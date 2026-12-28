@@ -2464,7 +2464,7 @@ mod tests {
     use super::head_commit_record;
     use super::incursion_range_commits;
     use super::reachability;
-    use crate::fixtures::fixture_git_command;
+    use crate::fixtures;
     use crate::git::CommandDeadlineExt as _;
     use crate::git::GitError;
     use crate::git::RepositorySnapshot;
@@ -3752,7 +3752,7 @@ mod tests {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> FixtureResult<usize> {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .args(["merge-base", "--all", &trunk.to_string(), &head.to_string()])
             .current_dir(fixture.root())
             .bounded_output()?;

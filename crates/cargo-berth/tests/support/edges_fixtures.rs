@@ -3,19 +3,15 @@
 
 use crate::edges_templates::INITIAL_INTEGRATION_PAIR;
 use crate::edges_templates::sequence;
-pub(super) use crate::fixtures::FIRST_RUN;
-pub(super) use crate::fixtures::GitDriver;
-pub(super) use crate::fixtures::IntegrationRepository;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
 use crate::fixtures::LedgerTemplate;
-pub(super) use crate::fixtures::OptionalLocks;
-pub(super) use crate::fixtures::RepositoryTemplate;
-pub(super) use crate::fixtures::SECOND_RUN;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
-pub(super) use crate::fixtures::assert_success;
-pub(super) use crate::fixtures::berth_command;
-pub(super) use crate::fixtures::claim_id;
-pub(super) use crate::fixtures::deferring_run_scope;
-pub(super) use crate::fixtures::write_file;
+use crate::fixtures::berth_command;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -53,9 +49,7 @@ pub(super) use std::process::Output;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
 
-use crate::fixtures::assert_reservation_open;
-use crate::fixtures::journal_events;
-use crate::fixtures::json;
+use crate::fixtures;
 use crate::recorded_history;
 
 pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
@@ -146,7 +140,7 @@ impl CheckpointedPair {
             SECOND_RUN,
             &predecessor_id,
         ));
-        assert_reservation_open(&run_berth(
+        fixtures::assert_reservation_open(&run_berth(
             &predecessor_root,
             &["release", &predecessor_id, "--json"],
         ));
@@ -177,7 +171,7 @@ pub(super) fn deferred_pair(holder_root: &Path, requester_root: &Path) -> (Strin
 /// ordering graph holds that reservation against `blocker`.
 pub(super) fn defer_claim(repository_root: &Path, scope: &str, run: &str, blocker: &str) -> Output {
     assert!(
-        claim(repository_root, &deferring_run_scope(run), run)
+        claim(repository_root, &fixtures::deferring_run_scope(run), run)
             .status
             .success()
     );
@@ -391,16 +385,16 @@ fn build_before_released_predecessor_ref_retires_only_after_every_successor_is_t
         "predecessor first",
     );
     assert!(sequence.status.success());
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         &predecessor_root,
         &["release", &predecessor_id, "--json"],
     ));
     git(repository.path(), &["merge", "--quiet", "predecessor"]);
-    assert_success(&run_berth(
+    fixtures::assert_success(&run_berth(
         repository.path(),
         &["release", &predecessor_id, "--json"],
     ));
-    assert_success(&run_berth(
+    fixtures::assert_success(&run_berth(
         repository.path(),
         &["release", &predecessor_id, "--json"],
     ));
@@ -480,7 +474,7 @@ fn build_before_successor_head_and_current_trunk_both_control_readiness(destinat
     );
     let second_successor_id = reservation_id(&second_successor);
     let checkpoint = run_berth(&predecessor_root, &["release", &predecessor_id, "--json"]);
-    assert_reservation_open(&checkpoint);
+    fixtures::assert_reservation_open(&checkpoint);
     git(repository.path(), &["merge", "--quiet", "predecessor"]);
 
     recorded_history::save(
@@ -513,15 +507,17 @@ fn build_before_same_target_edge_waits_for_predecessor_to_reach_integration(dest
     let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let predecessor = repo.lane("same-target-a", "integration");
     let successor = repo.lane("same-target-b", "integration");
-    write_file(&predecessor, "shared.txt", "A\n");
+    fixtures::write_file(&predecessor, "shared.txt", "A\n");
     let claimed = repo.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let predecessor_id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let predecessor_id = fixtures::claim_id(&claimed);
     let deferred = repo.defer_claim(&successor, "file:shared.txt", SECOND_RUN, &predecessor_id);
-    assert_success(&deferred);
-    let successor_id = claim_id(&deferred);
+    fixtures::assert_success(&deferred);
+    let successor_id = fixtures::claim_id(&deferred);
     repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-    assert_reservation_open(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    fixtures::assert_reservation_open(
+        &repo.run(&predecessor, &["release", &predecessor_id, "--json"]),
+    );
 
     recorded_history::save(
         destination,
@@ -561,7 +557,7 @@ fn build_before_sequence_rejects_each_invalid_identity_and_carries_alerts(destin
     git(&orphan_root, &["commit", "--quiet", "-m", "orphan work"]);
     let orphan = claim(&orphan_root, "file:orphan.txt", FIFTH_RUN);
     let orphan_id = reservation_id(&orphan);
-    assert_reservation_open(&run_berth(&orphan_root, &["release", &orphan_id, "--json"]));
+    fixtures::assert_reservation_open(&run_berth(&orphan_root, &["release", &orphan_id, "--json"]));
     fs::remove_dir_all(&orphan_root).expect("orphan worktree should be removable");
     git(repository.path(), &["worktree", "prune", "--expire", "now"]);
 
@@ -811,7 +807,7 @@ pub(super) const HISTORY_SAME_TARGET_EDGE_REFUSES_INTEGRATION_BEFORE_THE_PREDECE
             &successor_id,
             "A reaches I first",
         );
-        assert_success(&ordered);
+        fixtures::assert_success(&ordered);
         assert_eq!(
             json_output(&ordered)["payload"]["data"]["readiness"],
             serde_json::json!({
@@ -877,7 +873,7 @@ pub(super) const HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDE
             &successor_id,
             "A reaches I first",
         );
-        assert_success(&ordered);
+        fixtures::assert_success(&ordered);
         assert_eq!(
             json_output(&ordered)["payload"]["data"]["readiness"],
             serde_json::json!({
@@ -907,7 +903,7 @@ pub(super) const HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDE
             .expect("gate configuration writes");
         }
         let denied = repo.run(&successor, &["integrate", &successor_id, "--json"]);
-        let denied_json = json(&denied);
+        let denied_json = fixtures::json(&denied);
         assert_eq!(
             denied_json["status"], "blocked_by_ordering",
             "{denied_json}"
@@ -957,7 +953,7 @@ pub(super) const HISTORY_SAME_TARGET_EDGE_SETTLES_AFTER_SUCCESSOR_INCORPORATION:
                 &successor_id,
                 "A reaches I first",
             );
-            assert_success(&ordered);
+            fixtures::assert_success(&ordered);
             assert_eq!(
                 json_output(&ordered)["payload"]["data"]["readiness"],
                 serde_json::json!({
@@ -988,7 +984,7 @@ pub(super) const HISTORY_SAME_TARGET_EDGE_SETTLES_AFTER_SUCCESSOR_INCORPORATION:
                 .expect("gate configuration writes");
             }
             let denied = repo.run(&successor, &["integrate", &successor_id, "--json"]);
-            let denied_json = json(&denied);
+            let denied_json = fixtures::json(&denied);
             assert_eq!(
                 denied_json["status"], "blocked_by_ordering",
                 "{denied_json}"
@@ -1080,7 +1076,7 @@ fn build_many_ordered_holders(destination: &Path) {
         .map(|checkout| {
             let run = uuid::Uuid::now_v7().to_string();
             let output = claim(checkout, "file:src/lib.rs", &run);
-            assert_success(&output);
+            fixtures::assert_success(&output);
             reservation_id(&output)
         })
         .collect::<Vec<_>>();
@@ -1089,7 +1085,7 @@ fn build_many_ordered_holders(destination: &Path) {
     }
 
     let last_holder = holders.last().expect("last holder");
-    let mut padding_template = journal_events(root, "claim")
+    let mut padding_template = fixtures::journal_events(root, "claim")
         .into_iter()
         .find(|event| event["reservation_id"] == last_holder.as_str())
         .expect("last holder claim");
@@ -1227,10 +1223,12 @@ pub(super) const RELEASED_PREDECESSOR: LedgerTemplate =
         let predecessor = repo.lane("early-a", "integration");
         let _ = repo.lane("early-x", "integration");
         let claimed = repo.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
-        assert_success(&claimed);
-        let reservation_id = claim_id(&claimed);
+        fixtures::assert_success(&claimed);
+        let reservation_id = fixtures::claim_id(&claimed);
         repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-        assert_reservation_open(&repo.run(&predecessor, &["release", &reservation_id, "--json"]));
+        fixtures::assert_reservation_open(
+            &repo.run(&predecessor, &["release", &reservation_id, "--json"]),
+        );
         let protected_tip = repo.git_stdout(&predecessor, &["rev-parse", "HEAD"]);
 
         recorded_history::save(

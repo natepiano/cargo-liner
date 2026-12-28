@@ -6,6 +6,7 @@ use std::process::Output;
 
 use super::proof_subject_templates::INITIALIZED_REPOSITORY;
 use super::proof_subject_templates::STATE;
+use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
@@ -14,10 +15,7 @@ use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::TemplateBuildTiming;
-use crate::fixtures::assert_reservation_open;
-use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
-use crate::fixtures::claim_id;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
@@ -101,7 +99,7 @@ fn build_ordered_holders(root: &Path) {
             "--json",
         ],
     );
-    let predecessor_id = claim_id(&claimed);
+    let predecessor_id = fixtures::claim_id(&claimed);
     let answered = run(
         &worktrees.join("successor"),
         &[
@@ -118,7 +116,7 @@ fn build_ordered_holders(root: &Path) {
             "--json",
         ],
     );
-    let successor_id = claim_id(&answered);
+    let successor_id = fixtures::claim_id(&answered);
     fs::write(
         root.join(STATE),
         serde_json::to_vec(&OrderedHolders {
@@ -152,7 +150,7 @@ fn build_checkpointed_predecessor(root: &Path) {
         .env_remove("CARGO_BERTH_SESSION_ID")
         .output()
         .expect("predecessor release should run");
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
 }
 
 fn build_landed_predecessor(root: &Path) {
@@ -178,6 +176,6 @@ fn run(root: &Path, arguments: &[&str]) -> Output {
         .env_remove("CARGO_BERTH_SESSION_ID")
         .output()
         .expect("ordered fixture command should run");
-    assert_success(&output);
+    fixtures::assert_success(&output);
     output
 }

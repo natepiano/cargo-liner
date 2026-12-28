@@ -713,14 +713,14 @@ mod berth_command {
     use std::time::Duration;
 
     use crate::fixtures::berth_command;
-    use crate::git::with_spawn_lock;
+    use crate::git;
 
     #[test]
     fn fixture_commands_cannot_spawn_during_another_commands_pipe_setup()
     -> Result<(), Box<dyn Error>> {
         let (attempted, attempting) = mpsc::channel();
         let (finished, completed) = mpsc::channel();
-        let worker = with_spawn_lock(|| {
+        let worker = git::with_spawn_lock(|| {
             let worker = thread::spawn(move || {
                 attempted
                     .send(())
@@ -753,15 +753,15 @@ mod directory_snapshot {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
 
+    use crate::fixtures;
     use crate::fixtures::DirectorySnapshot;
     use crate::fixtures::FixtureCommand as Command;
-    use crate::fixtures::fixture_cache_root;
     use crate::git::CommandDeadlineExt as _;
 
     #[test]
     fn shared_script_replacement_keeps_its_other_copy_and_mutable_files_private() {
         // The inode assertion requires both installed scripts on the cache filesystem.
-        let parent = fixture_cache_root().join("private");
+        let parent = fixtures::fixture_cache_root().join("private");
         fs::create_dir_all(&parent).expect("cache fixture parent should exist");
         let root = tempfile::Builder::new()
             .prefix("shared-script-")
@@ -812,10 +812,10 @@ mod git_driver {
 
     use tempfile::tempdir;
 
+    use crate::fixtures;
     use crate::fixtures::FixtureCommand as Command;
     use crate::fixtures::GitDriver;
     use crate::fixtures::OptionalLocks;
-    use crate::fixtures::fixture_git_command;
     use crate::git::CommandDeadlineExt as _;
 
     #[test]
@@ -850,7 +850,7 @@ mod git_driver {
         let repository = tempdir().expect("fixture should exist");
         let root = repository.path();
         let run = |arguments: &[&str]| {
-            let output = fixture_git_command()
+            let output = fixtures::fixture_git_command()
                 .args([
                     "-c",
                     "user.name=Test",
@@ -918,14 +918,14 @@ mod git_driver {
         let repository = tempdir().expect("temporary repository should exist");
         let trace = repository.path().join("git-trace2.log");
 
-        let initialized = fixture_git_command()
+        let initialized = fixtures::fixture_git_command()
             .args(["init", "--quiet"])
             .current_dir(repository.path())
             .bounded_status()
             .expect("git init should run");
         assert!(initialized.success(), "git init should succeed");
 
-        let committed = fixture_git_command()
+        let committed = fixtures::fixture_git_command()
             .args([
                 "-c",
                 "user.name=Test",
@@ -961,16 +961,13 @@ mod repository_template {
 
     use tempfile::tempdir;
 
+    use crate::fixtures;
     use crate::fixtures::FIXTURE_CACHE_ROOT_ENV;
     use crate::fixtures::FixtureCommand as Command;
     use crate::fixtures::LedgerFixture;
     use crate::fixtures::LedgerTemplate;
     use crate::fixtures::RepositoryTemplate;
     use crate::fixtures::TemplateBuildTiming;
-    use crate::fixtures::fixture_cache_root;
-    use crate::fixtures::fixture_git_command;
-    use crate::fixtures::fixture_git_command_with_program;
-    use crate::fixtures::fixture_tempdir;
     use crate::git::CommandDeadlineExt as _;
 
     const RESTORE_PROBE_GIT: &str = "CARGO_BERTH_RESTORE_PROBE_GIT";
@@ -990,9 +987,9 @@ mod repository_template {
                 .into_iter()
                 .zip(["", "M  staged.txt\n M working.txt\n"])
             {
-                let repository = fixture_tempdir("restore-");
+                let repository = fixtures::fixture_tempdir("restore-");
                 template.repository.restore_into(repository.path());
-                let output = fixture_git_command_with_program(&git)
+                let output = fixtures::fixture_git_command_with_program(&git)
                     .current_dir(repository.path())
                     .args(["status", "--porcelain", "--untracked-files=all"])
                     .bounded_output()
@@ -1017,7 +1014,7 @@ mod repository_template {
         let empty_path = tempdir().expect("empty PATH directory should exist");
         let output = Command::new(env::current_exe().expect("test binary should resolve"))
             .args(["--exact", "repository_template::template_restore_needs_no_git_and_preserves_clean_and_dirty_indexes", "--nocapture"])
-            .env(FIXTURE_CACHE_ROOT_ENV, fixture_cache_root())
+            .env(FIXTURE_CACHE_ROOT_ENV, fixtures::fixture_cache_root())
             .env("PATH", empty_path.path())
             .env(RESTORE_PROBE_GIT, git)
             .bounded_output()
@@ -1067,7 +1064,7 @@ mod repository_template {
     }
 
     fn run_index_git(root: &Path, arguments: &[&str]) {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .current_dir(root)
             .args(arguments)
             .bounded_output()
@@ -1085,14 +1082,14 @@ mod repository_template {
             build_timing: TemplateBuildTiming::BeforeRun,
             ..template
         };
-        let real = fixture_tempdir("before-run-real-");
+        let real = fixtures::fixture_tempdir("before-run-real-");
         let links = tempdir().expect("link parent should exist");
         let linked = links.path().join("before-run");
         symlink(real.path(), &linked).expect("directory link should write");
         template.prepare_before_run(&linked);
-        let repository = fixture_tempdir("restore-");
+        let repository = fixtures::fixture_tempdir("restore-");
         template.restore_prebuilt_into(&linked, repository.path());
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .current_dir(repository.path())
             .args(["worktree", "list", "--porcelain"])
             .bounded_output()
@@ -1128,7 +1125,7 @@ mod repository_template {
         let test_binary =
             fs::canonicalize(env::current_exe().expect("test binary path should resolve"))
                 .expect("test binary should canonicalize");
-        let builds = fixture_cache_root()
+        let builds = fixtures::fixture_cache_root()
             .join(
                 test_binary
                     .file_name()

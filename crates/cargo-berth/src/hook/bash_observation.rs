@@ -401,7 +401,7 @@ mod tests {
     use super::Observation;
     use super::PriorBaseline;
     use super::Storage;
-    use crate::fixtures::fixture_git_command;
+    use crate::fixtures;
     use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn a_discard_succeeds_while_another_hook_holds_the_baseline() {
         let directory = tempfile::tempdir().expect("a scratch repository");
-        let git_init = fixture_git_command()
+        let git_init = fixtures::fixture_git_command()
             .args(["init", "--quiet"])
             .current_dir(directory.path())
             .bounded_status()

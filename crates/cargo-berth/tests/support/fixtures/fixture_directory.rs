@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use crate::fixtures::fixture_cache_root;
 
 /// Only the owner can read, write or enter a private fixture directory.
-pub(crate) const PRIVATE_MODE: u32 = 0o700;
+pub(super) const PRIVATE_MODE: u32 = 0o700;
 
 /// Create a private directory under the test scratch root.
 ///

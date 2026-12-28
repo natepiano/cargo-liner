@@ -23,7 +23,6 @@ mod tests {
     use rustix::process::WaitId;
     use rustix::process::WaitIdOptions;
 
-    use super::super::constants::GIT_COMMAND_DEADLINE;
     use super::CHILD_EXIT;
     use super::ChildDeadline;
     use super::ChildProcess;
@@ -31,6 +30,7 @@ mod tests {
     use super::DrainScheduling;
     use super::NEXT_DRAIN;
     use super::with_spawn_lock;
+    use crate::git::constants::GIT_COMMAND_DEADLINE;
 
     type ExitWait = fn(&mut Child, Duration) -> io::Result<ExitStatus>;
 

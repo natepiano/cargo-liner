@@ -10,7 +10,7 @@ use crate::fixtures::FixtureCommand as Command;
 
 /// A test command whose entire process group is terminated when its owner unwinds.
 /// Keep this guard before the temporary directories used by a pausing shim are removed.
-pub struct TestProcessGroup {
+pub(crate) struct TestProcessGroup {
     process: ChildProcess,
 }
 
@@ -19,26 +19,26 @@ impl TestProcessGroup {
     ///
     /// # Errors
     /// Returns the operating system error if the command cannot start.
-    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
         Ok(Self {
             process: super::with_spawn_lock(|| ChildProcess::spawn(command.command_mut()))??,
         })
     }
 
     /// Access the owned child to supply a hook payload or inspect readiness.
-    pub const fn child_mut(&mut self) -> &mut Child { self.process.child_mut() }
+    pub(crate) const fn child_mut(&mut self) -> &mut Child { self.process.child_mut() }
 
     /// Collect output after the test continues its shim, ending remaining descendants.
     ///
     /// # Errors
     /// Returns a named timeout or an I/O error when the child or its pipes fail.
-    pub fn wait_with_output(self) -> io::Result<Output> { self.output_with_input(&[]) }
+    pub(crate) fn wait_with_output(self) -> io::Result<Output> { self.output_with_input(&[]) }
 
     /// Supply input while draining output, ending the group on exit or timeout.
     ///
     /// # Errors
     /// Returns a named timeout or a pipe, worker, or wait error.
-    pub fn output_with_input(self, input: &[u8]) -> io::Result<Output> {
+    pub(crate) fn output_with_input(self, input: &[u8]) -> io::Result<Output> {
         self.process
             .output(input.to_vec(), GIT_COMMAND_DEADLINE, ChildProcess::stop)
     }

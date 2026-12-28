@@ -30,11 +30,11 @@ const AUTO_MAINTENANCE_DISABLED_CONFIGURATION: [(&str, &str); 2] =
     [("maintenance.auto", "false"), ("gc.auto", "0")];
 
 /// Variables that pass the test runner's Berth identity or bypass to a fixture.
-pub(crate) const BERTH_COORDINATION_ENVIRONMENT: [&str; 3] =
+pub(super) const BERTH_COORDINATION_ENVIRONMENT: [&str; 3] =
     [SESSION_ENVIRONMENT, "CARGO_BERTH_RUN", "CARGO_BERTH_BYPASS"];
 
 /// Keep git from leaving background maintenance in a test repository.
-pub(crate) fn disable_git_auto_maintenance(command: &mut Command) {
+pub(super) fn disable_git_auto_maintenance(command: &mut Command) {
     command.env(
         "GIT_CONFIG_COUNT",
         AUTO_MAINTENANCE_DISABLED_CONFIGURATION.len().to_string(),

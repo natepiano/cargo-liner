@@ -22,8 +22,7 @@ use crate::config::BerthConfig;
 use crate::config::ConfigurationLookup;
 use crate::config::Enrollment;
 use crate::coordination_identity::CoordinationIdentityProvenance;
-use crate::fixtures::copy_git_repository_seed;
-use crate::fixtures::fixture_git_command;
+use crate::fixtures;
 #[cfg(test)]
 use crate::git::CommandDeadlineExt as _;
 use crate::ids::CoordinationRunId;
@@ -140,7 +139,8 @@ impl TestActor {
 
 impl BoardFixture {
     pub(super) fn new() -> FixtureResult<Self> {
-        let repository = copy_git_repository_seed("board-model-configured-base", Self::build_seed);
+        let repository =
+            fixtures::copy_git_repository_seed("board-model-configured-base", Self::build_seed);
         Ledger::initialize(repository.path())?;
         let linked_worktree_directory = tempdir()?;
         let main_actor = TestActor::discover(repository.path())?;
@@ -438,7 +438,7 @@ fn git_object_id(repository_root: &Path, revision: &str) -> FixtureResult<GitObj
 }
 
 fn git(repository_root: &Path, arguments: &[&str]) -> FixtureResult<String> {
-    let output = fixture_git_command()
+    let output = fixtures::fixture_git_command()
         .arg("--no-optional-locks")
         .args(arguments)
         .current_dir(repository_root)

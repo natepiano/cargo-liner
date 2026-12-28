@@ -1,9 +1,9 @@
 //! Restore a recorded history into an existing test fixture.
 use std::path::Path;
 
+use crate::fixtures;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::LedgerTemplate;
-use crate::fixtures::relocate_tree;
 
 /// Restore a recorded history into an existing fixture with renewed owners.
 pub(crate) fn restore(template: LedgerTemplate, root: &Path) {
@@ -13,7 +13,7 @@ pub(crate) fn restore(template: LedgerTemplate, root: &Path) {
     }
     let source = template.instantiate();
     DirectorySnapshot::capture(source.path()).restore(root);
-    relocate_tree(
+    fixtures::relocate_tree(
         root,
         &[(
             source.path().to_string_lossy().into_owned(),

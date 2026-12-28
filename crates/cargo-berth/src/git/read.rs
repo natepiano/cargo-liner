@@ -1707,8 +1707,9 @@ mod tests {
     use super::filter_driver_read;
     use super::status;
     use crate::coordination_identity;
+    use crate::fixtures;
     use crate::fixtures::FixtureCommand;
-    use crate::fixtures::fixture_git_command;
+    use crate::git;
     use crate::git::CommandDeadlineExt as _;
     use crate::git::SpawnContention;
     use crate::git::child::ChildProcess;
@@ -1723,7 +1724,6 @@ mod tests {
     use crate::git::object::BranchUpstream;
     use crate::git::object::CommitObjectResolution;
     use crate::git::object::OperationObjectReader;
-    use crate::git::observe_spawn_contention;
     use crate::git::refs::IntegrationProofRef;
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;
@@ -2412,7 +2412,7 @@ mod tests {
         let proof = tempfile::tempdir()?;
         let config = proof.path().join("gitconfig");
         std::fs::write(&config, "[berth]\nsystemProbe = visible\n")?;
-        let control = fixture_git_command()
+        let control = fixtures::fixture_git_command()
             .args(["config", "--system", "--get", KEY])
             .env("GIT_CONFIG_SYSTEM", &config)
             .env_remove("GIT_CONFIG_NOSYSTEM")
@@ -2495,7 +2495,7 @@ mod tests {
         let root = installation.path();
         std::fs::write(root.join("excludes"), "*.ignored\n")?;
         let config = root.join("gitconfig");
-        let mut configure = fixture_git_command();
+        let mut configure = fixtures::fixture_git_command();
         let output = configure
             .args(["config", "--file"])
             .arg(&config)
@@ -2564,7 +2564,7 @@ mod tests {
             }
             let (attempting, attempted) = mpsc::channel();
             let other = scope.spawn(move || {
-                observe_spawn_contention(attempting, || {
+                git::observe_spawn_contention(attempting, || {
                     let mut git = command::git_command(root)?;
                     git.arg("--version");
                     command::spawn_with_piped_output(&mut git)?.output(

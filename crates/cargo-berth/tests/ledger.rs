@@ -2797,8 +2797,8 @@ mod slow_calls {
     use super::git_stdout;
     use super::run_berth;
     use super::run_berth_with_session;
+    use crate::fixtures;
     use crate::fixtures::AmbientHarnessSession;
-    use crate::fixtures::spawn_hook_verb;
     use crate::git::TestProcessGroup;
 
     const SESSION: &str = "projection-size";
@@ -2833,7 +2833,7 @@ mod slow_calls {
     }
 
     fn unmeasured_hook(root: &Path, event: &str, input: &[u8]) -> Output {
-        let output = spawn_hook_verb(
+        let output = fixtures::spawn_hook_verb(
             Path::new(BERTH_EXECUTABLE),
             root,
             event,

@@ -10,7 +10,7 @@ use std::process::Output;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
-pub(super) use crate::fixtures::FIRST_RUN;
+use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;

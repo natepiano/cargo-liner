@@ -4,17 +4,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
+use crate::fixtures;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::TemplateBuildTiming;
-use crate::fixtures::assert_reservation_open;
-use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
-use crate::fixtures::json;
-use crate::fixtures::reservation_row;
 use crate::git::CommandDeadlineExt as _;
 use crate::recorded_history;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -71,7 +68,7 @@ fn build_initialized(root: &Path) {
     GIT.run(root, ["add", "README.md"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "initial"]);
     let initialized = run_berth_with_session(root, &["init", "--json"], DIRECTOR_SESSION);
-    assert_success(&initialized);
+    fixtures::assert_success(&initialized);
     GIT.run(root, ["add", "--force", CONFIGURATION_PATH]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "configure berth"]);
 }
@@ -97,8 +94,8 @@ fn build_named(root: &Path, coverage: Phase16InitialCoverage) {
         &["claim", "file:shared.rs", "--json"],
         "holder-session",
     );
-    assert_success(&claimed);
-    let holder = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let holder = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("holder id")
         .to_owned();
@@ -122,20 +119,20 @@ fn build_named(root: &Path, coverage: Phase16InitialCoverage) {
                 ],
                 "dir-sid.phase-16",
             );
-            assert_success(&claimed);
-            json(&claimed)["payload"]["data"]["reservation_id"]
+            fixtures::assert_success(&claimed);
+            fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
                 .as_str()
                 .expect("phase 16 id")
                 .to_owned()
         },
     };
-    assert_success(&run_berth_with_session(
+    fixtures::assert_success(&run_berth_with_session(
         root,
         &["check", "--reservation", &r15, "file:a.rs", "--json"],
         DIRECTOR_SESSION,
     ));
     let mapping = run_berth_with_session(root, &["board", "--json"], DIRECTOR_SESSION);
-    assert_success(&mapping);
+    fixtures::assert_success(&mapping);
     fs::write(
         root.join(STATE),
         serde_json::to_vec(&NamedPhaseState { r15, r16, holder })
@@ -154,8 +151,8 @@ fn run_berth_with_session(root: &Path, arguments: &[&str], session: &str) -> Out
 }
 fn open_phase(root: &Path, path: &str, session_id: &str) -> String {
     let opened = run_berth_with_session(root, &["check", path, "--json"], session_id);
-    assert_success(&opened);
-    let opened = json(&opened);
+    fixtures::assert_success(&opened);
+    let opened = fixtures::json(&opened);
     assert_eq!(opened["payload"]["data"]["acquisition"]["kind"], "appended");
     opened["payload"]["data"]["acquisition"]["reservation_id"]
         .as_str()
@@ -165,8 +162,8 @@ fn open_phase(root: &Path, path: &str, session_id: &str) -> String {
 
 fn phase_board(root: &Path) -> serde_json::Value {
     let output = run_berth_with_session(root, &["board", "--json"], DIRECTOR_SESSION);
-    assert_success(&output);
-    json(&output)
+    fixtures::assert_success(&output);
+    fixtures::json(&output)
 }
 
 pub(super) const NAMED_METADATA: LedgerTemplate =
@@ -195,19 +192,19 @@ pub(super) const NAMED_METADATA: LedgerTemplate =
             ],
             "dir-sid.phase-16",
         );
-        assert_success(&claimed);
-        let claimed = json(&claimed);
+        fixtures::assert_success(&claimed);
+        let claimed = fixtures::json(&claimed);
         let r16 = claimed["payload"]["data"]["reservation_id"]
             .as_str()
             .expect("phase 16");
-        let original = reservation_row(&phase_board(root), r16).clone();
+        let original = fixtures::reservation_row(&phase_board(root), r16).clone();
         fs::write(root.join("a.rs"), "// keep phase 15 active\n").expect("phase 15 work");
         fs::write(root.join("b.rs"), "// keep phase 16 active\n").expect("phase 16 work");
         fs::write(root.join("later.txt"), "later head\n").expect("new commit");
         GIT.run(root, ["add", "later.txt"]);
         GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "advance caller head"]);
         assert_ne!(GIT.stdout(root, ["rev-parse", "HEAD"]), baseline);
-        assert_success(&run_berth_with_session(
+        fixtures::assert_success(&run_berth_with_session(
             root,
             &["check", "--reservation", &r15, "file:a.rs", "--json"],
             DIRECTOR_SESSION,
@@ -244,14 +241,14 @@ pub(crate) const SIBLING_PHASES_AFTER_DRIFT: LedgerTemplate =
         let repository = INITIALIZED.instantiate();
         let worktree_parent = tempfile::tempdir().expect("unit worktree directory");
         let phases = open_sibling_phases(repository.path(), worktree_parent.path());
-        assert_reservation_open(&run_berth_with_session(
+        fixtures::assert_reservation_open(&run_berth_with_session(
             &phases.unit,
             &["release", &phases.first, "--json"],
             "dir-sid.phase-1",
         ));
         fs::write(phases.unit.join("b-extra.rs"), "// phase B extra work\n")
             .expect("extra phase B file");
-        assert_success(&run_berth_with_session(
+        fixtures::assert_success(&run_berth_with_session(
             &phases.unit,
             &["drift", "--full", "--reservation", &phases.second, "--json"],
             "dir-sid.phase-2",

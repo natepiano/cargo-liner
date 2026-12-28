@@ -243,11 +243,11 @@ mod tests {
     use super::SSH_BATCH_MODE_ARG;
     use super::UpstreamFetchError;
     use super::fetch_upstream;
-    use crate::fixtures::fixture_git_command;
+    use crate::fixtures;
     use crate::git::CommandDeadlineExt as _;
 
     fn git(root: &Path, arguments: &[&str]) {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .current_dir(root)
             .args(arguments)
             .bounded_output()

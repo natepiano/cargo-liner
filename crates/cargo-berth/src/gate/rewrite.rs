@@ -700,8 +700,7 @@ mod tests {
     use super::ReferenceUpdate;
     use super::RewriteBase;
     use super::read_rewrite_map;
-    use crate::fixtures::copy_git_repository_seed;
-    use crate::fixtures::fixture_git_command;
+    use crate::fixtures;
     use crate::gate::rewrite_map::RewriteMapPair;
     use crate::git::CommandDeadlineExt as _;
     use crate::ids::GitObjectId;
@@ -1514,7 +1513,8 @@ mod tests {
     impl StackedRewriteFixture {
         /// Build T->A->B and T->S1->S2->B' without moving either old branch.
         fn new() -> Result<Self, Box<dyn Error>> {
-            let directory = copy_git_repository_seed("stacked-rewrite-history", Self::build_seed);
+            let directory =
+                fixtures::copy_git_repository_seed("stacked-rewrite-history", Self::build_seed);
             let [
                 base,
                 old_lower,
@@ -1628,7 +1628,7 @@ mod tests {
 
     /// Run a fixture Git command, keeping failures visible to the unit test.
     fn git_output(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .args(arguments)
             .current_dir(root)
             .bounded_output()?;

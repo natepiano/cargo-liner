@@ -1,12 +1,11 @@
 pub(super) use std::os::unix::fs::PermissionsExt;
 
-pub(super) use crate::fixtures::FIRST_RUN;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
 use crate::fixtures::LedgerTemplate;
-pub(super) use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
-use crate::fixtures::assert_reservation_open;
 use crate::fixtures::berth_command as fixture_berth_command;
-use crate::fixtures::read_journal;
 const FIXTURE_USER_NAME: &str = "Test User";
 
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
@@ -14,17 +13,11 @@ const FIXTURE_USER_EMAIL: &str = "test@example.com";
 // Shared starting histories and fixture operations.
 
 use crate::edges_templates::INITIAL_INTEGRATION_PAIR;
-pub(super) use crate::fixtures::EXECUTABLE_ENVIRONMENT;
-pub(super) use crate::fixtures::GitDriver;
-pub(super) use crate::fixtures::IntegrationRepository;
-pub(super) use crate::fixtures::OptionalLocks;
-pub(super) use crate::fixtures::RepositoryTemplate;
-pub(super) use crate::fixtures::assert_success;
-pub(super) use crate::fixtures::claim_id;
-pub(super) use crate::fixtures::deferring_run_scope;
-pub(super) use crate::fixtures::git_command;
-pub(super) use crate::fixtures::json;
-pub(super) use crate::fixtures::write_file;
+use crate::fixtures::EXECUTABLE_ENVIRONMENT;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
 use crate::ordered_target_pair_template;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
@@ -281,9 +274,15 @@ pub(super) fn defer_claim(
     blocker: &str,
 ) -> Output {
     assert!(
-        claim(repository_root, &deferring_run_scope(run), run, plan, phase)
-            .status
-            .success()
+        claim(
+            repository_root,
+            &fixtures::deferring_run_scope(run),
+            run,
+            plan,
+            phase
+        )
+        .status
+        .success()
     );
     run_berth(
         repository_root,
@@ -388,7 +387,7 @@ pub(super) fn commit_files_without_hooks(
             );
         }
     }
-    let mut child = git_command(BERTH_EXECUTABLE)
+    let mut child = fixtures::git_command(BERTH_EXECUTABLE)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -522,7 +521,7 @@ pub(super) fn checkpointed_reservations(repository_root: &Path, count: usize) ->
         .collect::<Vec<_>>();
     for reservation_id in &reservation_ids {
         let checkpointed = run_berth(repository_root, &["release", reservation_id, "--json"]);
-        assert_reservation_open(&checkpointed);
+        fixtures::assert_reservation_open(&checkpointed);
         assert_eq!(
             json_output(&checkpointed)["payload"]["data"]["status"],
             "checkpointed"
@@ -538,7 +537,7 @@ pub(super) fn checkpointed_reservations(repository_root: &Path, count: usize) ->
 }
 
 pub(super) fn apply_test_ref_transaction(repository_root: &Path, input: &str) {
-    let mut child = git_command(BERTH_EXECUTABLE)
+    let mut child = fixtures::git_command(BERTH_EXECUTABLE)
         .arg("--no-optional-locks")
         .args(["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"])
         .current_dir(repository_root)
@@ -662,7 +661,7 @@ impl HookedGit {
         contents: &str,
         message: &str,
     ) {
-        write_file(repository_root, path, contents);
+        fixtures::write_file(repository_root, path, contents);
         git(repository_root, &["add", path]);
         self.run(repository_root, &["commit", "--quiet", "-m", message]);
     }
@@ -676,10 +675,10 @@ pub(super) fn resolve_branch_work(repository_root: &Path, branch: &str, disposit
         repository_root,
         &["claim", &scope, "--run", FIRST_RUN, "--json"],
     );
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     let reservation_id = reservation_id(&claimed);
-    assert_reservation_open(&run_berth(repository_root, &["release", &reservation_id]));
-    assert_success(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(repository_root, &["release", &reservation_id]));
+    fixtures::assert_success(&run_berth(
         repository_root,
         &[
             "resolve",
@@ -852,7 +851,7 @@ fn build_before_prepared_gate_settles_actual_trunk_evidence_but_never_a_proposed
         "protected checkpoint",
     );
     let released = run_berth(&holder, &["release", &id, "--json"]);
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -896,15 +895,15 @@ fn build_before_listed_target_in_repository_path_with_backslash_is_gated(destina
     let repository = IntegrationRepository::with_repository_prefix(BERTH_EXECUTABLE, "repo\\tx");
     let predecessor = repository.lane("slash-a", "integration");
     let successor = repository.lane("slash-b", "integration");
-    write_file(&predecessor, "shared.txt", "A\n");
+    fixtures::write_file(&predecessor, "shared.txt", "A\n");
     let claimed = repository.claim(
         &predecessor,
         "file:shared.txt",
         FIRST_RUN,
         Some("integration"),
     );
-    assert_success(&claimed);
-    let predecessor_id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let predecessor_id = fixtures::claim_id(&claimed);
     let deferred = repository.defer_claim_to(
         &successor,
         "file:shared.txt",
@@ -912,9 +911,9 @@ fn build_before_listed_target_in_repository_path_with_backslash_is_gated(destina
         &predecessor_id,
         Some("integration"),
     );
-    assert_success(&deferred);
-    let successor_id = claim_id(&deferred);
-    assert_success(&repository.run(
+    fixtures::assert_success(&deferred);
+    let successor_id = fixtures::claim_id(&deferred);
+    fixtures::assert_success(&repository.run(
         repository.root(),
         &[
             "sequence",
@@ -965,17 +964,22 @@ fn build_before_target_gate_holds_neither_lane_after_a_default_answered_overlap(
     let requester = repository.lane("target-b", "integration");
     let integration_before =
         repository.git_stdout(repository.root(), &["rev-parse", "integration"]);
-    write_file(&holder, "shared.txt", "A\n");
-    assert_success(&repository.claim(&holder, "file:shared.txt", FIRST_RUN, Some("integration")));
+    fixtures::write_file(&holder, "shared.txt", "A\n");
+    fixtures::assert_success(&repository.claim(
+        &holder,
+        "file:shared.txt",
+        FIRST_RUN,
+        Some("integration"),
+    ));
     let mut configuration = OpenOptions::new()
         .append(true)
         .open(repository.root().join(CONFIGURATION_PATH))
         .expect("configuration should open");
     writeln!(configuration, "default_answer = \"first_ready\"")
         .expect("default answer should write");
-    assert_success(&repository.claim(
+    fixtures::assert_success(&repository.claim(
         &requester,
-        &deferring_run_scope(SECOND_RUN),
+        &fixtures::deferring_run_scope(SECOND_RUN),
         SECOND_RUN,
         Some("integration"),
     ));
@@ -985,8 +989,8 @@ fn build_before_target_gate_holds_neither_lane_after_a_default_answered_overlap(
         SECOND_RUN,
         Some("integration"),
     );
-    assert_success(&answered);
-    assert_eq!(json(&answered)["status"], "answered");
+    fixtures::assert_success(&answered);
+    assert_eq!(fixtures::json(&answered)["status"], "answered");
     repository.commit_file(&holder, "shared.txt", "A\n", "A work");
     repository.commit_file(&requester, "shared.txt", "B\n", "B work");
     let requester_tip = repository.git_stdout(&requester, &["rev-parse", "HEAD"]);
@@ -1021,13 +1025,13 @@ fn build_before_renamed_trunk_refusal_names_its_branch(destination: &Path) {
     let repository = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     repository.git(repository.root(), &["branch", "develop", "main"]);
     repository.set_trunk("develop");
-    assert_success(&repository.run(repository.root(), &["init", "--json"]));
+    fixtures::assert_success(&repository.run(repository.root(), &["init", "--json"]));
     let predecessor = repository.lane("develop-a", "develop");
     let successor = repository.lane("develop-b", "develop");
-    write_file(&predecessor, "shared.txt", "A\n");
+    fixtures::write_file(&predecessor, "shared.txt", "A\n");
     let claimed = repository.claim(&predecessor, "file:shared.txt", FIRST_RUN, Some("develop"));
-    assert_success(&claimed);
-    let predecessor_id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let predecessor_id = fixtures::claim_id(&claimed);
     let deferred = repository.defer_claim_to(
         &successor,
         "file:shared.txt",
@@ -1035,13 +1039,13 @@ fn build_before_renamed_trunk_refusal_names_its_branch(destination: &Path) {
         &predecessor_id,
         Some("develop"),
     );
-    assert_success(&deferred);
-    assert_success(&repository.run(
+    fixtures::assert_success(&deferred);
+    fixtures::assert_success(&repository.run(
         repository.root(),
         &[
             "sequence",
             &predecessor_id,
-            &claim_id(&deferred),
+            &fixtures::claim_id(&deferred),
             "--why",
             "A before B",
             "--json",
@@ -1154,7 +1158,7 @@ fn build_before_forced_checkpoint_consumes_its_permit_before_ordinary_reconcilia
         &fixture.blocked_root,
         &["release", &fixture.blocked_id, "--json"],
     );
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -1329,7 +1333,7 @@ impl OrderedPeer {
             peer_id,
         } = self;
         let received_tip = git_stdout(&peer, &["rev-parse", "HEAD"]);
-        assert_reservation_open(&run_berth(&peer, &["release", &peer_id, "--json"]));
+        fixtures::assert_reservation_open(&run_berth(&peer, &["release", &peer_id, "--json"]));
         recorded_history::save(
             destination,
             repository_root,
@@ -1379,7 +1383,7 @@ fn build_empty_checkpoint(destination: &Path) {
     let root = repository.path();
     let worktrees = tempdir().expect("worktree parent should exist");
     let lane = add_worktree(root, worktrees.path(), FOUNDATION_BRANCH);
-    assert_success(&claim(
+    fixtures::assert_success(&claim(
         &lane,
         &format!("file:{FOUNDATION_PATH}"),
         THIRD_RUN,
@@ -1442,7 +1446,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
                     "--json",
                 ],
             );
-            assert_success(&claimed);
+            fixtures::assert_success(&claimed);
             let id = reservation_id(&claimed);
             fs::write(
                 repository.path().join(scope),
@@ -1451,7 +1455,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
             .expect("scoped target source should write");
             commit_scoped_files(repository.path(), "protected proposal subject");
             let released = run_berth(repository.path(), &["release", &id, "--json"]);
-            assert_reservation_open(&released);
+            fixtures::assert_reservation_open(&released);
             assert_eq!(
                 json_output(&released)["payload"]["data"]["status"],
                 "checkpointed"
@@ -2024,10 +2028,10 @@ fn build_history_integrate_moves_the_present_target_and_missing_target_falls_bac
         },
         "integration",
     );
-    write_file(&lane, "work.txt", "work\n");
+    fixtures::write_file(&lane, "work.txt", "work\n");
     let claimed = repository.claim(&lane, "file:work.txt", FIRST_RUN, Some("integration"));
-    assert_success(&claimed);
-    let id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let id = fixtures::claim_id(&claimed);
     repository.commit_file(&lane, "work.txt", "work\n", "lane work");
     let tip = repository.git_stdout(&lane, &["rev-parse", "HEAD"]);
     let main_before = repository.git_stdout(repository.root(), &["rev-parse", "main"]);
@@ -2079,7 +2083,7 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
         "marker-gate",
     );
     let marker_seed_id = reservation_id(&marker_seed);
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         marker_repository.path(),
         &["release", &marker_seed_id, "--json"],
     ));
@@ -2129,7 +2133,7 @@ fn build_history_assert_reference_transaction_rejects_stale_session_mapping(dest
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         session_repository.path(),
         &["release", &mapped_reservation_id, "--json"],
     ));
@@ -2293,11 +2297,11 @@ pub(super) struct ListedTargetHistory {
 fn build_listed_target_history(destination: &Path) {
     let repository = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let lane = repository.lane("target-list-lane", "integration");
-    write_file(&lane, "listed.txt", "listed\n");
+    fixtures::write_file(&lane, "listed.txt", "listed\n");
     let claimed = repository.claim(&lane, "file:listed.txt", FIRST_RUN, Some("integration"));
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
 
-    let id = claim_id(&claimed);
+    let id = fixtures::claim_id(&claimed);
     recorded_history::save(
         destination,
         repository.root(),
@@ -2344,7 +2348,7 @@ fn build_history_settled_predecessor_gate(destination: &Path) {
         "protected predecessor",
     );
     let released = run_berth(&holder, &["release", &fixture.holder_id, "--json"]);
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     git(
         &fixture.blocked_root,
         &[
@@ -2606,7 +2610,7 @@ pub(super) fn update_branch(
     proposed: &str,
     release_valve: ReleaseValve,
 ) -> Output {
-    let mut command = git_command(BERTH_EXECUTABLE);
+    let mut command = fixtures::git_command(BERTH_EXECUTABLE);
     command
         .arg("--no-optional-locks")
         .args([
@@ -2712,7 +2716,7 @@ fn record_target_gate_retry(
     let retry = (!refusal.status.success() && integration_after_refusal == integration_before)
         .then(|| {
             let predecessor = repository.recorded_lane("target-a");
-            assert_reservation_open(
+            fixtures::assert_reservation_open(
                 &repository.run(&predecessor, &["release", predecessor_id, "--json"]),
             );
             repository.merge_fast_forward("target-a");
@@ -2877,7 +2881,7 @@ pub(super) fn assert_prepared_subject_pass(fixture: &PreparedGateScopedCompariso
     let added = after
         .strip_prefix(&before)
         .expect("a prepared call must preserve prior records");
-    let mut previous = read_journal(fixture.repository.path());
+    let mut previous = fixtures::read_journal(fixture.repository.path());
     let mut comparisons = previous.split_off(before.lines().count());
     for records in [&mut previous, &mut comparisons] {
         records.retain(|record| record["op"] == "scoped_patch_equivalence_checked");

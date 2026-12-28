@@ -401,9 +401,9 @@ mod tests {
     use super::TargetUpstreams;
     use super::UnreadTargetReason;
     use super::UpstreamReadOutcome;
+    use crate::fixtures;
     use crate::fixtures::GitDriver;
     use crate::fixtures::OptionalLocks;
-    use crate::fixtures::build_scratch_repository;
     use crate::git::RemoteReadDeadline;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
@@ -421,7 +421,7 @@ mod tests {
         let port = silent.local_addr()?.port();
         let url = format!("git://127.0.0.1:{port}/repository");
         let root = tempdir()?;
-        build_scratch_repository(root.path(), GIT);
+        fixtures::build_scratch_repository(root.path(), GIT);
         for arguments in [
             ["config", "remote.origin.url", url.as_str()],
             ["config", "branch.main.remote", "origin"],

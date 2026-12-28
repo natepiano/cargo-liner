@@ -152,7 +152,7 @@ mod tests {
     use super::prepare_once;
     use super::refresh;
     use super::version;
-    use crate::fixtures::fixture_git_command;
+    use crate::fixtures;
     use crate::git::CommandDeadlineExt as _;
     use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
     use crate::ledger::journal;
@@ -168,7 +168,7 @@ mod tests {
         let parent = tempfile::tempdir()?;
         let linked = parent.path().join("linked");
         assert!(
-            fixture_git_command()
+            fixtures::fixture_git_command()
                 .current_dir(root)
                 .args([
                     "-c",

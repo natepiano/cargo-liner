@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::IntegrationRepository;
@@ -12,7 +13,6 @@ use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
-use crate::fixtures::json;
 use crate::git::CommandDeadlineExt as _;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -87,7 +87,7 @@ fn claim_phase(root: &Path, scope: &str) -> String {
         "claim failed: {}",
         String::from_utf8_lossy(&claimed.stdout)
     );
-    json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("claim should return a reservation id")
         .to_owned()

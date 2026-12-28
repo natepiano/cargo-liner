@@ -10,6 +10,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
+use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
@@ -19,9 +20,6 @@ use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
-use crate::fixtures::build_scratch_repository;
-use crate::fixtures::git_command;
-use crate::fixtures::save_recorded_history;
 
 /// Where [`INTEGRATION_PHASE`] records its [`IntegrationPhase`].
 pub(super) const PHASE_STATE: &str = ".git/integration-phase-state.json";
@@ -53,7 +51,7 @@ pub(super) struct IntegrationPhase {
 }
 
 fn build_initialized(root: &Path) {
-    build_scratch_repository(root, GIT);
+    fixtures::build_scratch_repository(root, GIT);
     let initialized = run_berth(root, &["init", "--json"])
         .and_then(|output| require_success(&output, "cargo-berth init"));
     assert!(
@@ -76,7 +74,7 @@ fn record_integration_phase(destination: &Path) -> TestResult {
     let claimed = json_output(&claim(&phase_root, "file:integrated.rs", FIRST_RUN)?)?;
     let reservation_id = required_string(&claimed, "/payload/data/reservation_id")?.to_owned();
     commit_file(&phase_root, "integrated.rs", "integrated work\n")?;
-    save_recorded_history(
+    fixtures::save_recorded_history(
         BERTH_EXECUTABLE,
         destination,
         repository.path(),
@@ -146,7 +144,7 @@ pub(super) fn add_worktree(repository: &TempDir, branch: &str) -> TestResult<(Te
 }
 
 pub(super) fn run_git(repository_root: &Path, arguments: &[&str]) -> TestResult {
-    let output = git_command(BERTH_EXECUTABLE)
+    let output = fixtures::git_command(BERTH_EXECUTABLE)
         .args(arguments)
         .current_dir(repository_root)
         .output()?;

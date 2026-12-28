@@ -935,9 +935,8 @@ mod tests {
     use super::WorktreeRelocation;
     use super::observation;
     use super::registered_worktree_location;
+    use crate::fixtures;
     use crate::fixtures::berth_command;
-    use crate::fixtures::capture_git_trace;
-    use crate::fixtures::fixture_git_command;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
@@ -1194,7 +1193,7 @@ mod tests {
         register_shared_root(&root);
         run_git(&root, &["branch", "phase"]);
         let trace = root.join("trace");
-        let output = capture_git_trace(
+        let output = fixtures::capture_git_trace(
             berth_command(env::current_exe().expect("find the test program"))
                 .args(["--exact", TEST, "--nocapture"])
                 .env(TRACED_REPOSITORY, &root),
@@ -1332,7 +1331,7 @@ mod tests {
         run_git(&root, &["worktree", "add", "--detach", "peer"]);
         run_git(&root, &["checkout", "--orphan", "unborn"]);
         fs::write(root.join(".git/worktrees/peer/HEAD"), []).expect("empty the linked HEAD");
-        let list = fixture_git_command()
+        let list = fixtures::fixture_git_command()
             .args(["worktree", "list", "--porcelain", "-z"])
             .current_dir(&root)
             .bounded_output()
@@ -1545,7 +1544,7 @@ mod tests {
     }
 
     fn run_git(repository_root: &Path, arguments: &[&str]) {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .args(arguments)
             .current_dir(repository_root)
             .bounded_output()

@@ -698,8 +698,7 @@ mod tests {
     use super::automatically_selected_target;
     use super::committed_path_remains;
     use crate::answer::ConflictAuthorization;
-    use crate::fixtures::copy_git_repository_seed;
-    use crate::fixtures::fixture_git_command;
+    use crate::fixtures;
     use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
@@ -740,7 +739,7 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -761,7 +760,7 @@ mod tests {
             HolderLayout::Independent => ("requested-containment", "main"),
             HolderLayout::Siblings => ("requested-sibling-containment", "first"),
         };
-        let root = copy_git_repository_seed(seed, |root| {
+        let root = fixtures::copy_git_repository_seed(seed, |root| {
             git(root, &["init", "--quiet", "--initial-branch", "main"])?;
             git(root, &["config", "user.name", "Test"])?;
             git(root, &["config", "user.email", "test@example.com"])?;
@@ -885,7 +884,7 @@ mod tests {
 
     /// Make one branch for each kind of holder. The acting branch contains `contained`.
     fn drift_repository() -> TempDir {
-        copy_git_repository_seed("drift-holder-containment", |root| {
+        fixtures::copy_git_repository_seed("drift-holder-containment", |root| {
             git(root, &["init", "--quiet", "--initial-branch", "main"])?;
             git(root, &["config", "user.name", "Test"])?;
             git(root, &["config", "user.email", "test@example.com"])?;

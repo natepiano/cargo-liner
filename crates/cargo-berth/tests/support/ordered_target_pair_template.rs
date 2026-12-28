@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
+use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::IntegrationRepository;
@@ -13,7 +14,6 @@ use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
-use crate::fixtures::deferring_run_scope;
 use crate::git::CommandDeadlineExt as _;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -124,7 +124,7 @@ fn order_claims(root: &Path, predecessor: &Path, successor: &Path) -> (String, S
         ],
     );
     let predecessor_id = claim_id(&claimed);
-    let own_scope = deferring_run_scope(SECOND_RUN);
+    let own_scope = fixtures::deferring_run_scope(SECOND_RUN);
     drop(run_berth(
         successor,
         &[

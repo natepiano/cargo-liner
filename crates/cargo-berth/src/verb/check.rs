@@ -601,9 +601,8 @@ mod cost_tests {
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::fixtures;
     use crate::fixtures::berth_command;
-    use crate::fixtures::copy_git_repository_seed;
-    use crate::fixtures::fixture_git_command;
     use crate::gate;
     use crate::gate::IssuingCheckout;
     use crate::gate::ReferenceTransactionPhase;
@@ -1814,7 +1813,7 @@ mod cost_tests {
     }
 
     fn initialized_check_repository() -> Result<TempDir, Box<dyn Error>> {
-        let directory = copy_git_repository_seed("edit-check-base", |root| {
+        let directory = fixtures::copy_git_repository_seed("edit-check-base", |root| {
             run_git(root, &["init", "--quiet", "-b", "main"])?;
             run_git(root, &["config", "core.ignorecase", "false"])?;
             fs::write(root.join(HELD_PATH), "base\n")?;
@@ -1882,7 +1881,7 @@ mod cost_tests {
     }
 
     fn run_git(root: &Path, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
-        let status = fixture_git_command()
+        let status = fixtures::fixture_git_command()
             .args(arguments)
             .current_dir(root)
             .bounded_status()?;
@@ -1892,7 +1891,7 @@ mod cost_tests {
 
     #[test]
     fn check_reuses_merge_pairs_across_decision_passes() -> Result<(), Box<dyn std::error::Error>> {
-        let root = copy_git_repository_seed("check-pair-cache", |root| {
+        let root = fixtures::copy_git_repository_seed("check-pair-cache", |root| {
             for args in [
                 vec!["init", "--quiet"],
                 vec![

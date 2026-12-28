@@ -25,7 +25,7 @@ use super::constants::PIPE_EOF_DEADLINE;
 use crate::fixtures::FixtureCommand;
 
 /// Fixture command execution with the shared child-process deadline.
-pub trait CommandDeadlineExt {
+pub(crate) trait CommandDeadlineExt {
     /// Collect output with a named timeout and process-group cleanup.
     ///
     /// # Errors
@@ -49,7 +49,7 @@ impl CommandDeadlineExt for Command {
 }
 
 /// Bounded waits for fixtures that already own a standard-library child.
-pub trait ChildDeadlineExt {
+pub(crate) trait ChildDeadlineExt {
     /// Drain and collect the child with a deadline, without owning its parent's group.
     ///
     /// # Errors
@@ -101,7 +101,7 @@ impl CommandDeadlineExt for FixtureCommand {
 ///
 /// # Errors
 /// Returns a named timeout, spawn error, or pipe error.
-pub fn command_output(command: &mut Command) -> std::io::Result<Output> {
+pub(crate) fn command_output(command: &mut Command) -> std::io::Result<Output> {
     child_process::command_output(command, GIT_COMMAND_DEADLINE)
 }
 

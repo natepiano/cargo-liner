@@ -1,13 +1,13 @@
 // Shared starting histories and fixture operations.
 
 use crate::fixtures::CONFIGURATION_PATH;
-pub(super) use crate::fixtures::FIRST_RUN;
-pub(super) use crate::fixtures::GitDriver;
-pub(super) use crate::fixtures::OptionalLocks;
-pub(super) use crate::fixtures::RepositoryTemplate;
-pub(super) use crate::fixtures::SECOND_RUN;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
-pub(super) use crate::fixtures::berth_command;
+use crate::fixtures::berth_command;
 use crate::fixtures::build_scratch_repository as build_git_repository;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
@@ -38,11 +38,9 @@ pub(super) use std::process::Output;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
 
+use crate::fixtures;
 use crate::fixtures::IntegrationRepository;
 use crate::fixtures::LedgerTemplate;
-use crate::fixtures::assert_reservation_open;
-use crate::fixtures::assert_success;
-use crate::fixtures::claim_id;
 use crate::recorded_history;
 
 pub(super) const BYPASS_ENVIRONMENT: &str = "CARGO_BERTH_BYPASS";
@@ -152,8 +150,8 @@ pub(super) fn claim_with_overlap_answer(
     arguments.extend_from_slice(overlap_answer);
     arguments.push("--json");
     let claimed = run_berth(repository_root, &arguments);
-    assert_success(&claimed);
-    claim_id(&claimed)
+    fixtures::assert_success(&claimed);
+    fixtures::claim_id(&claimed)
 }
 
 pub(super) fn post_commit_drift(repository_root: &Path, arguments: &[&str]) -> Output {
@@ -269,7 +267,7 @@ fn build_history_widening_over_an_overlapped_holder(
             );
             let holder_id = claim(repository.path(), "file:shared/held.txt", FIRST_RUN);
             let checkpointed = run_berth(repository.path(), &["release", &holder_id, "--json"]);
-            assert_reservation_open(&checkpointed);
+            fixtures::assert_reservation_open(&checkpointed);
             assert_eq!(
                 json_output(&checkpointed)["payload"]["data"]["status"],
                 "checkpointed"
@@ -350,7 +348,7 @@ pub(super) fn commit_path_without_hooks(root: &Path, path: &str, contents: &str)
         "GIT_COMMITTER_DATE",
         "2030-01-01T00:00:00Z",
     );
-    assert_success(&committed);
+    fixtures::assert_success(&committed);
 }
 
 pub(super) fn git_stdout(repository_root: &Path, arguments: &[&str]) -> String {
@@ -387,7 +385,7 @@ fn build_released_sibling(destination: &Path) {
     let released_commit =
         commit_entering_path(repository.path(), "shared/held.txt", "released work\n");
     let checkpointed = run_berth(repository.path(), &["release", &released_id, "--json"]);
-    assert_reservation_open(&checkpointed);
+    fixtures::assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["status"],
         "checkpointed"
@@ -505,14 +503,14 @@ pub(super) const INTEGRATED_MERGE: LedgerTemplate =
         let repo = IntegrationRepository::new(BERTH_EXECUTABLE);
         let lane = repo.main_lane("receiving-unit");
         let child = repo.lane("child-unit", "integration");
-        assert_success(&repo.claim(&child, "file:child.txt", THIRD_RUN, None));
+        fixtures::assert_success(&repo.claim(&child, "file:child.txt", THIRD_RUN, None));
         let claim = repo.claim(&lane, "file:own.txt", SECOND_RUN, None);
-        assert_success(&claim);
+        fixtures::assert_success(&claim);
         let reservation_id = json_output(&claim)["payload"]["data"]["reservation_id"]
             .as_str()
             .expect("id")
             .to_owned();
-        assert_success(&repo.claim(&repo.integration, "file:held.txt", FIRST_RUN, None));
+        fixtures::assert_success(&repo.claim(&repo.integration, "file:held.txt", FIRST_RUN, None));
         commit_entering_path(&repo.integration, "held.txt", "integrated held content\n");
         commit_entering_path(
             &repo.integration,

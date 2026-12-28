@@ -10,7 +10,7 @@ use super::super::spawn_lock::PROCESS_SPAWN;
 
 /// The lock state at the observed spawn boundary.
 #[derive(Debug, PartialEq, Eq)]
-pub enum SpawnContention {
+pub(crate) enum SpawnContention {
     /// The thread acquired the lock without contention.
     Acquired,
     /// Another thread holds the lock; this thread must wait.
@@ -35,7 +35,7 @@ impl Drop for ObservationScope {
 }
 
 /// Observe spawn contention only within this thread's operation.
-pub fn observe_spawn_contention<T>(
+pub(crate) fn observe_spawn_contention<T>(
     sender: Sender<SpawnContention>,
     operation: impl FnOnce() -> T,
 ) -> T {
@@ -50,7 +50,7 @@ pub fn observe_spawn_contention<T>(
 ///
 /// # Errors
 /// Returns an error if the lock is poisoned or the observer has closed.
-pub fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T> {
+pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T> {
     let guard = match PROCESS_SPAWN.try_lock() {
         Ok(guard) => {
             report(SpawnContention::Acquired)?;

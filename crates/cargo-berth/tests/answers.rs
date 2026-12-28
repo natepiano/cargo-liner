@@ -22,7 +22,6 @@ mod stale_session_index;
 use answers_fixtures::AnsweredHolders;
 use answers_fixtures::BERTH_EXECUTABLE;
 use answers_fixtures::CONFIGURATION_PATH;
-use answers_fixtures::FIRST_RUN;
 use answers_fixtures::GIT;
 use answers_fixtures::RUN_ENVIRONMENT;
 use answers_fixtures::RecordedOrders;
@@ -39,6 +38,7 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use answers_fixtures::set_default_answer;
 use answers_fixtures::two_holders_of_the_library;
+use support::fixtures::FIRST_RUN;
 
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::SECOND_RUN;

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Output;
 
 use super::edges_templates;
+use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
@@ -13,7 +14,6 @@ use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
-use crate::fixtures::claim_id;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 /// The saved Git and reservation identities.
@@ -67,7 +67,7 @@ pub(crate) struct RewrittenTargetState {
 fn build_rewritten_target(root: &Path, source: &str) {
     INITIALIZED_REPOSITORY.restore_into(root);
     let phase_start_head = GIT.stdout(root, ["rev-parse", "HEAD"]);
-    let reservation_id = claim_id(&run_berth(
+    let reservation_id = fixtures::claim_id(&run_berth(
         root,
         &[
             "claim",

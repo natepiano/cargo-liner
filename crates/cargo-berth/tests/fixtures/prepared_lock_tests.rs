@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::Output;
 
+use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::IntegrationRepository;
@@ -16,12 +17,7 @@ use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::TemplateBuildTiming;
-use crate::fixtures::assert_reservation_open;
-use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
-use crate::fixtures::json;
-use crate::fixtures::last_journal_event;
-use crate::fixtures::reservation_row;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
@@ -184,7 +180,7 @@ fn initialize(root: &Path, file: &str, contents: &str) -> FixtureResult<()> {
         .map_err(|error| format!("initial source should write: {error}"))?;
     git(root, &["add", file]);
     git(root, &["commit", "--quiet", "-m", "initial"]);
-    assert_success(&run(root, &["init", "--json"])?);
+    fixtures::assert_success(&run(root, &["init", "--json"])?);
     Ok(())
 }
 
@@ -198,7 +194,7 @@ fn prepare_live_holder(root: &Path) -> FixtureResult<()> {
     initialize(root, "README.md", "held path fixture\n")?;
     let foreign = add_foreign_checkout(root, "live-holder")?;
     assert_eq!(foreign, root.join(LIVE_FOREIGN_HOLDER_CHECKOUT));
-    assert_success(&run(
+    fixtures::assert_success(&run(
         &foreign,
         &["claim", "file:foreign.rs", "--run", SECOND_RUN, "--json"],
     )?);
@@ -236,8 +232,8 @@ fn protected_phase(root: &Path) -> FixtureResult<ActiveProofHistory> {
             "--json",
         ],
     )?;
-    assert_success(&claimed);
-    let reservation_id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let reservation_id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .ok_or("reservation id")?
         .to_owned();
@@ -289,9 +285,9 @@ fn prepare_content(root: &Path) -> FixtureResult<()> {
         "equivalent proof target",
     );
     let output = run(root, &["board", "--json"])?;
-    assert_success(&output);
-    let board = json(&output);
-    let row = reservation_row(&board, &released.reservation_id);
+    fixtures::assert_success(&output);
+    let board = fixtures::json(&output);
+    let row = fixtures::reservation_row(&board, &released.reservation_id);
     let status = &row["integration_evidence"]["status"];
     assert_eq!(status["status"], "integrated");
     assert_eq!(status["proof"], "scoped_patch_equivalent");
@@ -341,7 +337,7 @@ fn settle_protected_phase(
     active: ActiveProofHistory,
 ) -> FixtureResult<ReleasedProofHistory<()>> {
     let journal_path = root.join(".git/cargo-berth/journal.ndjson");
-    let previous = last_journal_event(root);
+    let previous = fixtures::last_journal_event(root);
     let checkpoint = serde_json::json!({
         "schema_version":previous["schema_version"],
         "event_id":uuid::Uuid::now_v7().to_string(),
@@ -358,9 +354,9 @@ fn settle_protected_phase(
         .map_err(|error| format!("checkpoint should append: {error}"))?;
     drop(journal);
     let output = run(root, &["board", "--json"])?;
-    assert_success(&output);
-    let board = json(&output);
-    let row = reservation_row(&board, &active.reservation_id);
+    fixtures::assert_success(&output);
+    let board = fixtures::json(&output);
+    let row = fixtures::reservation_row(&board, &active.reservation_id);
     assert_eq!(
         row["lifecycle"]["stage"], "released",
         "ordinary reconciliation should settle the reachable checkpoint"
@@ -386,8 +382,8 @@ fn prepare_retention(root: &Path) -> FixtureResult<()> {
         MAIN_COORDINATION_RUN_ID,
         None,
     );
-    assert_success(&predecessor);
-    let predecessor_id = json(&predecessor)["reservations"][0]
+    fixtures::assert_success(&predecessor);
+    let predecessor_id = fixtures::json(&predecessor)["reservations"][0]
         .as_str()
         .ok_or("predecessor id")?
         .to_owned();
@@ -398,8 +394,10 @@ fn prepare_retention(root: &Path) -> FixtureResult<()> {
         repo.root(),
         &["commit", "--quiet", "-m", "outstanding work"],
     );
-    assert_reservation_open(&repo.run(repo.root(), &["release", &predecessor_id, "--json"]));
-    assert_success(&repo.run(repo.root(), &["board", "--json"]));
+    fixtures::assert_reservation_open(
+        &repo.run(repo.root(), &["release", &predecessor_id, "--json"]),
+    );
+    fixtures::assert_success(&repo.run(repo.root(), &["board", "--json"]));
     repo.git_without_hooks(repo.root(), &["pack-refs", "--all"]);
     let successor = repo.claim(
         repo.root(),
@@ -407,12 +405,12 @@ fn prepare_retention(root: &Path) -> FixtureResult<()> {
         MAIN_COORDINATION_RUN_ID,
         None,
     );
-    assert_success(&successor);
-    let successor_id = json(&successor)["reservations"][0]
+    fixtures::assert_success(&successor);
+    let successor_id = fixtures::json(&successor)["reservations"][0]
         .as_str()
         .ok_or("successor id")?
         .to_owned();
-    assert_success(&repo.run(
+    fixtures::assert_success(&repo.run(
         repo.root(),
         &[
             "sequence",
@@ -427,7 +425,7 @@ fn prepare_retention(root: &Path) -> FixtureResult<()> {
     repo.git_without_hooks(repo.root(), &["branch", "--force", "main", &tip]);
     repo.git_without_hooks(repo.root(), &["config", "core.packedRefsTimeout", "20"]);
     repo.git_without_hooks(repo.root(), &["config", "core.filesRefLockTimeout", "20"]);
-    assert_success(&repo.run(repo.root(), &["board", "--json"]));
+    fixtures::assert_success(&repo.run(repo.root(), &["board", "--json"]));
     let retained = format!("refs/cargo-berth/reservations/{predecessor_id}");
     assert_eq!(repo.git_stdout(repo.root(), &["rev-parse", &retained]), tip);
     repo.git_without_hooks(repo.root(), &["pack-refs", "--all"]);

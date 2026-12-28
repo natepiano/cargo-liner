@@ -79,10 +79,10 @@ pub struct LedgerTemplate {
 }
 
 /// One renewal map shared by identity files, journal actors and pending markers.
-pub(crate) struct IdentityRenewal(Vec<(String, String)>);
+pub(super) struct IdentityRenewal(Vec<(String, String)>);
 
 impl IdentityRenewal {
-    pub(crate) fn read(root: &Path) -> Self {
+    pub(super) fn read(root: &Path) -> Self {
         let mut paths = vec![
             root.join(REPOSITORY_IDENTITY_PATH),
             root.join(WORKTREE_IDENTITY_PATH),
@@ -108,7 +108,7 @@ impl IdentityRenewal {
     }
 
     /// Renew one owner consistently across a repository and its external worktrees.
-    pub(crate) fn apply_pair(
+    pub(super) fn apply_pair(
         self,
         repository: &mut DirectorySnapshot,
         worktrees: &mut DirectorySnapshot,
@@ -123,7 +123,7 @@ impl IdentityRenewal {
         }
     }
 
-    pub(crate) fn apply(self, snapshot: &mut DirectorySnapshot) {
+    pub(super) fn apply(self, snapshot: &mut DirectorySnapshot) {
         for (old, new) in self.0 {
             assert!(
                 !snapshot.replace_text(&old, &new).is_empty(),

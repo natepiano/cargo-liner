@@ -7,20 +7,18 @@ pub(super) use std::process::Output;
 
 pub(super) use tempfile::TempDir;
 
-pub(super) use crate::fixtures::FIRST_RUN;
-pub(super) use crate::fixtures::GitDriver;
-pub(super) use crate::fixtures::IntegrationRepository;
-pub(super) use crate::fixtures::LedgerFixture;
-pub(super) use crate::fixtures::LedgerTemplate;
-pub(super) use crate::fixtures::OptionalLocks;
-pub(super) use crate::fixtures::RepositoryTemplate;
-pub(super) use crate::fixtures::SECOND_RUN;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
-pub(super) use crate::fixtures::TemplateBuildTiming;
-use crate::fixtures::assert_reservation_open;
-pub(super) use crate::fixtures::assert_success;
-pub(super) use crate::fixtures::berth_command;
-pub(super) use crate::fixtures::json;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
 use crate::git_configuration;
 use crate::loose_refs;
 use crate::recorded_history;
@@ -75,7 +73,7 @@ pub(super) fn record_terminal_recovery_dispositions(repository: &Path) -> (Strin
         &["claim", "file:abandoned", "--run", FIRST_RUN, "--json"],
     );
     let abandoned_id = reservation_id(&abandoned_claim);
-    assert_reservation_open(&run_berth(repository, &["release", &abandoned_id]));
+    fixtures::assert_reservation_open(&run_berth(repository, &["release", &abandoned_id]));
     let abandoned = run_berth(
         repository,
         &[
@@ -97,7 +95,7 @@ pub(super) fn record_terminal_recovery_dispositions(repository: &Path) -> (Strin
         &["claim", "file:retired", "--run", FIRST_RUN, "--json"],
     );
     let retired_id = reservation_id(&retired_claim);
-    assert_reservation_open(&run_berth(repository, &["release", &retired_id]));
+    fixtures::assert_reservation_open(&run_berth(repository, &["release", &retired_id]));
     let retired = run_berth(
         repository,
         &[
@@ -259,14 +257,14 @@ fn build_before_released_integration_target_witness_can_be_replaced(destination:
     let repo = IntegrationRepository::from_template(INITIALIZED_REPOSITORY);
     let lane = repo.root();
     let claimed = repo.claim(lane, "file:replacement.txt", FIRST_RUN, Some("integration"));
-    assert_success(&claimed);
-    let id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("reservation id")
         .to_owned();
     repo.commit_file(lane, "replacement.txt", "work\n", "protected work");
     let checkpoint = repo.run(lane, &["release", &id, "--json"]);
-    assert_reservation_open(&checkpoint);
+    fixtures::assert_reservation_open(&checkpoint);
     let target_before = loose_refs::read_loose_ref(repo.root(), "refs/heads/integration");
     repo.commit_file(
         &repo.integration,
@@ -275,8 +273,8 @@ fn build_before_released_integration_target_witness_can_be_replaced(destination:
         "squashed integration",
     );
     let landed = repo.run(lane, &["release", &id, "--json"]);
-    assert_success(&landed);
-    assert_eq!(json(&landed)["status"], "integrated");
+    fixtures::assert_success(&landed);
+    assert_eq!(fixtures::json(&landed)["status"], "integrated");
 
     recorded_history::save(
         destination,
@@ -307,20 +305,20 @@ fn build_before_orphan_alert_and_manual_recovery_use_the_reservation_target(dest
     let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let lane = repo.lane("target-orphan-lane", "integration");
     let claimed = repo.claim(&lane, "file:orphan.txt", SECOND_RUN, None);
-    assert_success(&claimed);
-    let id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("reservation id")
         .to_owned();
     repo.commit_file(&lane, "orphan.txt", "work\n", "orphan work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_reservation_open(&checkpoint);
+    fixtures::assert_reservation_open(&checkpoint);
     let protected_tip = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
     repo.commit_file(&lane, "later.txt", "later\n", "later lane work");
     let later_head = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
     let before_prune = repo.run(repo.root(), &["board", "--json"]);
-    assert_success(&before_prune);
-    let before_prune = json(&before_prune);
+    fixtures::assert_success(&before_prune);
+    let before_prune = fixtures::json(&before_prune);
     let reservation = ["ready_now", "unconstrained_reservations"]
         .into_iter()
         .flat_map(|section| {
@@ -370,7 +368,7 @@ fn build_before_rewritten_integration_replacement_validates_evidence(destination
         &["claim", "file:rewritten", "--run", FIRST_RUN, "--json"],
     );
     let rewritten_id = reservation_id(&rewritten_claim);
-    assert_reservation_open(&run_berth(repository, &["release", &rewritten_id]));
+    fixtures::assert_reservation_open(&run_berth(repository, &["release", &rewritten_id]));
     GIT.run_without_hooks(repository, ["switch", "--quiet", "main"]);
 
     recorded_history::save(
@@ -400,16 +398,16 @@ fn build_before_release_recognizes_a_checkpoint_on_the_reservation_target(destin
     let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let lane = repo.lane("target-release-lane", "integration");
     let claim = repo.claim(&lane, "file:released.txt", FIRST_RUN, None);
-    assert_success(&claim);
-    let id = json(&claim)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claim);
+    let id = fixtures::json(&claim)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("reservation id")
         .to_owned();
     repo.commit_file(&lane, "released.txt", "landed\n", "release work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_reservation_open(&checkpoint);
+    fixtures::assert_reservation_open(&checkpoint);
     assert_eq!(
-        json(&checkpoint)["payload"]["data"]["status"],
+        fixtures::json(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
     );
 
@@ -455,7 +453,7 @@ fn build_before_unresolved_trunk_alert_survives_and_defers_integrated_as_recover
         ("integrated", "already_settled"),
     ] {
         let release = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
-        assert_success(&release);
+        fixtures::assert_success(&release);
         assert_eq!(json_output(&release)["status"], expected_status);
         assert_eq!(
             json_output(&release)["payload"]["data"]["status"],
@@ -488,16 +486,16 @@ fn build_history_direct_release_waits_for_a_cover_at_a_present_integration_targe
     let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let lane = repo.lane("cover-release-lane", "integration");
     let claimed = repo.claim(&lane, "file:lane.txt", FIRST_RUN, None);
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     let _ = repo.board();
-    let id = json(&claimed)["payload"]["data"]["reservation_id"]
+    let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("lane ID")
         .to_owned();
     repo.commit_file(&lane, "lane.txt", "landed\n", "lane work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_reservation_open(&checkpoint);
-    let waiting = json(&checkpoint);
+    fixtures::assert_reservation_open(&checkpoint);
+    let waiting = fixtures::json(&checkpoint);
     assert_eq!(waiting["status"], "outstanding", "{waiting}");
     assert_eq!(waiting["payload"]["data"]["status"], "checkpointed");
     assert!(
@@ -563,7 +561,7 @@ fn build_history_assert_stale_marker_check_and_new_claim(destination: &Path) {
         &["claim", "file:a", "--run", FIRST_RUN, "--json"],
     );
     let first_reservation_id = reservation_id(&first_claim);
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         repository.path(),
         &["release", &first_reservation_id],
     ));
@@ -602,7 +600,7 @@ fn build_history_assert_check_session_rejections(destination: &Path) {
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         repository.path(),
         &["release", &mapped_reservation_id, "--json"],
     ));
@@ -633,7 +631,7 @@ pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET: 
 
             let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
             let observed = repo.run(repo.root(), &["board", "--json"]);
-            let response = json(&observed);
+            let response = fixtures::json(&observed);
             let alert = response["payload"]["data"]["alerts"]["entries"]
                 .as_array()
                 .expect("alerts")
@@ -649,7 +647,7 @@ pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET: 
                 &["resolve", &id, "--integrated-as", &main_only, "--json"],
             );
             assert!(!refused.status.success());
-            let refusal = json(&refused);
+            let refusal = fixtures::json(&refused);
             assert_eq!(refusal["status"], "invalid_input");
             assert_eq!(
                 refusal["message"],
@@ -924,14 +922,14 @@ pub(super) const HISTORY_MISSING_TARGET_RECOVERY: LedgerTemplate =
         let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
         let lane = repo.lane("missing-target-recovery-lane", "integration");
         let claimed = repo.claim(&lane, "file:recovered.txt", SECOND_RUN, None);
-        assert_success(&claimed);
-        let id = json(&claimed)["payload"]["data"]["reservation_id"]
+        fixtures::assert_success(&claimed);
+        let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
             .as_str()
             .expect("reservation id")
             .to_owned();
         repo.commit_file(&lane, "recovered.txt", "work\n", "protected work");
         let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-        assert_reservation_open(&checkpoint);
+        fixtures::assert_reservation_open(&checkpoint);
         repo.commit_file(&lane, "later.txt", "later\n", "later lane work");
         repo.git(
             repo.root(),
@@ -1067,18 +1065,18 @@ pub(super) const ROUND_THREE_RELEASE_USES_TRUNK_AFTER_THE_RESERVATION_TARGET_DIS
         let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
         let lane = repo.lane("missing-target-release-lane", "integration");
         let claimed = repo.claim(&lane, "file:landed.txt", FIRST_RUN, None);
-        assert_success(&claimed);
-        let id = json(&claimed)["payload"]["data"]["reservation_id"]
+        fixtures::assert_success(&claimed);
+        let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
             .as_str()
             .expect("reservation id")
             .to_owned();
         repo.commit_file(&lane, "landed.txt", "landed\n", "lane work");
         let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-        assert_reservation_open(&checkpoint);
+        fixtures::assert_reservation_open(&checkpoint);
         repo.merge_by_commit("missing-target-release-lane");
         let first_release = repo.run(&lane, &["release", &id, "--json"]);
-        assert_success(&first_release);
-        assert_eq!(json(&first_release)["status"], "integrated");
+        fixtures::assert_success(&first_release);
+        assert_eq!(fixtures::json(&first_release)["status"], "integrated");
         repo.git(repo.root(), &["merge", "--ff-only", "integration"]);
 
         recorded_history::save(
@@ -1107,16 +1105,16 @@ pub(super) const ROUND_THREE_RETARGET_REFUSES_RELEASED_RESERVATION: LedgerTempla
                 "work to release",
             );
             let claim = repo.claim(&lane, "file:released-retarget.txt", FIRST_RUN, None);
-            assert_success(&claim);
-            let reservation_id = json(&claim)["payload"]["data"]["reservation_id"]
+            fixtures::assert_success(&claim);
+            let reservation_id = fixtures::json(&claim)["payload"]["data"]["reservation_id"]
                 .as_str()
                 .expect("claim reservation ID")
                 .to_owned();
             let release = repo.run(&lane, &["release", &reservation_id, "--json"]);
-            assert_reservation_open(&release);
+            fixtures::assert_reservation_open(&release);
             repo.merge_fast_forward("released-retarget-lane");
             let settled = repo.run(repo.root(), &["board", "--json"]);
-            assert_success(&settled);
+            fixtures::assert_success(&settled);
             assert!(
                 repo.journal()
                     .iter()
@@ -1159,7 +1157,7 @@ pub(super) const ROUND_THREE_PRUNABLE_AND_PRUNED_WORKTREES_KEEP_BLOCKING_AND_PRU
     );
     let reservation_id = reservation_id(&claim);
     let checkpoint = run_berth(&phase_worktree, &["release", &reservation_id, "--json"]);
-    assert_reservation_open(&checkpoint);
+    fixtures::assert_reservation_open(&checkpoint);
     let protected_tip = json_output(&checkpoint)["payload"]["data"]["protected_tip"]
         .as_str()
         .expect("checkpoint should report a protected tip")

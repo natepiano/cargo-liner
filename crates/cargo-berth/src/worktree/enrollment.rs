@@ -1031,9 +1031,9 @@ mod tests {
     use super::WorktreeEnrollmentFailureReason;
     use super::check_enrollment_operation;
     use crate::config::BerthConfig;
+    use crate::fixtures;
     use crate::fixtures::GitDriver;
     use crate::fixtures::OptionalLocks;
-    use crate::fixtures::build_scratch_repository;
     use crate::git;
     use crate::git::GitError;
     use crate::git::RepositorySnapshot;
@@ -1057,7 +1057,7 @@ mod tests {
         let root = parent.join("main");
         let linked = parent.join("linked");
         fs::create_dir(&root)?;
-        build_scratch_repository(&root, GIT);
+        fixtures::build_scratch_repository(&root, GIT);
         GIT.add_worktree_without_hooks(&root, &linked, "linked", "main");
         let registrations = root.join(".git/worktrees");
         let left = registrations.join(".removing-1");

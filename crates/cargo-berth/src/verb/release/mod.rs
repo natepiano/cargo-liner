@@ -3391,8 +3391,7 @@ mod tests {
     use super::integrated_release_operation;
     use super::revalidate_integrated_evidence;
     use crate::edge::CrossTargetPredecessorEvidence;
-    use crate::fixtures::assert_success;
-    use crate::fixtures::fixture_git_command;
+    use crate::fixtures;
     use crate::git::BlockingCheckpointClaim;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
@@ -3546,11 +3545,11 @@ mod tests {
     }
 
     fn git(checkout: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .current_dir(checkout)
             .args(args)
             .bounded_output()?;
-        assert_success(&output);
+        fixtures::assert_success(&output);
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 

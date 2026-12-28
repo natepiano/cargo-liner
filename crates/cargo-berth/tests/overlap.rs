@@ -21,24 +21,24 @@ use overlap_fixtures::BEFORE_CHECK_USES_THE_CURRENT_RUNS_TARGET_WHEN_AN_OLDER_RU
 use overlap_fixtures::BERTH_EXECUTABLE;
 use overlap_fixtures::CONFIGURATION_PATH;
 use overlap_fixtures::CheckUsesTheCurrentRunsTargetWhenAnOlderRunIsStillOutstandingState;
-use overlap_fixtures::FIRST_RUN;
 use overlap_fixtures::INTEGRATION_MAIN;
-use overlap_fixtures::IntegrationRepository;
 use overlap_fixtures::Output;
 use overlap_fixtures::Path;
 use overlap_fixtures::RUN_ENVIRONMENT;
-use overlap_fixtures::SECOND_RUN;
-use overlap_fixtures::assert_success;
-use overlap_fixtures::berth_command;
 use overlap_fixtures::foreign_worktree;
 use overlap_fixtures::fs;
 use overlap_fixtures::initialized_repository;
-use overlap_fixtures::json;
 use overlap_fixtures::json_output;
 use overlap_fixtures::make_dirty;
 use overlap_fixtures::reconcile_fixture;
 use overlap_fixtures::run_berth;
 use overlap_fixtures::tempdir;
+use support::fixtures::FIRST_RUN;
+use support::fixtures::IntegrationRepository;
+use support::fixtures::SECOND_RUN;
+use support::fixtures::assert_success;
+use support::fixtures::berth_command;
+use support::fixtures::json;
 
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
