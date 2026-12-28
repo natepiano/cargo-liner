@@ -1,4 +1,4 @@
-//! Keep approved findings open when the old file disappears without proof of removal.
+//! Keep approved findings open when code moves or the old file disappears.
 
 #[path = "support/search.rs"]
 mod search;
@@ -12,7 +12,6 @@ use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde_json::Value;
-use serde_json::json;
 use support::TestResult;
 
 const PATH: &str = "crates/alpha/src/lib.rs";
@@ -25,24 +24,16 @@ enum Change {
     Split,
     Rename,
     Include,
-    PartialMove,
-    NoOldFile,
-    MissingCommit,
-    OtherBranch,
     Removal,
 }
 
 #[test]
-fn next_requires_proof_before_it_waives_a_missing_file() -> TestResult<()> {
+fn next_keeps_a_finding_open_when_its_file_disappears() -> TestResult<()> {
     for change in [
         Change::Module,
         Change::Split,
         Change::Rename,
         Change::Include,
-        Change::PartialMove,
-        Change::NoOldFile,
-        Change::MissingCommit,
-        Change::OtherBranch,
         Change::Removal,
     ] {
         check_change(&change).map_err(|error| format!("{change:?}: {error}"))?;
@@ -53,29 +44,13 @@ fn next_requires_proof_before_it_waives_a_missing_file() -> TestResult<()> {
 fn check_change(change: &Change) -> TestResult<()> {
     let fixture = fixture_tempdir("cargo-style-moved-finding-");
     let root = fixture.path();
-    let restored = support::restore(root, "next/decision-waive-absent-sites")?;
-    assert!(
-        restored.status.success(),
-        "{change:?}: {}",
-        String::from_utf8_lossy(&restored.stderr)
-    );
+    restore(root, "next/decision-waive-absent-sites")?;
     let directory = root.join("site-moved");
     let repo = directory.join("repo");
     let src = repo.join("crates/alpha/src");
     let original = format!("{TARGET}{OTHER}");
     fs::write(repo.join(PATH), &original)?;
     let judged = commit(&repo, "Read the declaration")?;
-    let anchor = match change {
-        Change::MissingCommit => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        Change::OtherBranch => {
-            git(&repo, &["switch", "-c", "other"])?;
-            fs::write(repo.join(PATH), TARGET)?;
-            let branch = commit(&repo, "Read the declaration on another branch")?;
-            git(&repo, &["switch", "style-unit"])?;
-            branch
-        },
-        _ => String::new(),
-    };
     fs::remove_file(repo.join(PATH))?;
     match change {
         Change::Module => {
@@ -93,78 +68,95 @@ fn check_change(change: &Change) -> TestResult<()> {
             fs::write(src.join("group.inc"), TARGET)?;
             fs::write(src.join("other.rs"), "include!(\"group.inc\");\n")?;
         },
-        Change::PartialMove => {
-            fs::write(src.join("other.rs"), "fn other() {\n    inspect_members();\n}\n")?;
-        },
-        Change::NoOldFile | Change::MissingCommit | Change::OtherBranch | Change::Removal => {},
+        Change::Removal => {},
     }
-    let tip = commit(&repo, "Remove the old path")?;
+    let ledger = sync_change(&directory, "Remove the old path")?;
+    ledger.execute("UPDATE tickets SET base = ?1, checkpoint = ?1", [judged])?;
+    ledger.execute(
+        "UPDATE held_findings SET anchor_commit = '', text = 'fn find_in_group in lib.rs'",
+        [],
+    )?;
+    assert_wait_on_unchanged_ledger(
+        root,
+        &directory,
+        &ledger,
+        &format!("{PATH} is gone. Its code may have moved and needs a new reading."),
+    )
+}
+
+#[test]
+fn a_clean_judgment_of_the_old_file_cannot_waive_a_move_to_two_files() -> TestResult<()> {
+    let fixture = fixture_tempdir("cargo-style-two-destinations-");
+    let root = fixture.path();
+    restore(root, "next/waiver-releases-rank")?;
+    let directory = root.join("waiver-releases-rank");
+    let src = directory.join("repo/crates/alpha/src");
+    // Judgment 4 covers lib.rs. The first copy of the line is already in other.rs.
+    fs::copy(src.join("other.rs"), src.join("third.rs"))?;
+    let ledger = sync_change(&directory, "Copy the moved line to a second file")?;
+    ledger.execute("UPDATE held_findings SET text = 'moved_away!(1);'", [])?;
+    assert_wait_on_unchanged_ledger(
+        root,
+        &directory,
+        &ledger,
+        "Code from crates/alpha/src/lib.rs moved to crates/alpha/src/other.rs or \
+         crates/alpha/src/third.rs. It needs a new reading.",
+    )
+}
+
+fn restore(root: &Path, group: &str) -> TestResult<()> {
+    let restored = support::restore(root, group)?;
+    assert!(
+        restored.status.success(),
+        "{group}: {}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    Ok(())
+}
+
+fn sync_change(directory: &Path, message: &str) -> TestResult<Connection> {
+    let repo = directory.join("repo");
+    let tip = commit(&repo, message)?;
     for branch in ["main", "style/main"] {
         git(&repo, &["update-ref", &format!("refs/heads/{branch}"), &tip])?;
     }
     let ledger = Connection::open(directory.join("ledger.sqlite"))?;
-    let revision = if matches!(change, Change::NoOldFile) {
-        &tip
-    } else {
-        &judged
-    };
     ledger.execute("UPDATE sync SET tip = ?1", [&tip])?;
-    ledger.execute("UPDATE tickets SET base = ?1, checkpoint = ?1", [revision])?;
-    ledger.execute(
-        "UPDATE held_findings SET anchor_commit = ?1, text = 'fn find_in_group in lib.rs'",
-        [anchor],
-    )?;
+    Ok(ledger)
+}
+
+fn assert_wait_on_unchanged_ledger(
+    root: &Path,
+    directory: &Path,
+    ledger: &Connection,
+    reason: &str,
+) -> TestResult<()> {
     let unit: String = ledger.query_row("SELECT unit FROM tickets", [], |row| row.get(0))?;
-    let id: String = ledger.query_row(
-        "SELECT finding_id FROM held_findings WHERE state = 'filed'",
-        [],
-        |row| row.get(0),
-    )?;
     let state = tempfile::tempdir_in(root)?;
-    let first = next(root, &directory, &unit, state.path())?;
-    let second = next(root, &directory, &unit, state.path())?;
-    assert_eq!(first["notes"], second["notes"], "{change:?}");
-    assert_eq!(first["effects"], second["effects"], "{change:?}");
+    let first = next(root, directory, &unit, state.path())?;
+    let repeated = next(root, directory, &unit, state.path())?;
+    assert_eq!(first["notes"], repeated["notes"]);
+    assert_eq!(first["effects"], repeated["effects"]);
     let effects = first["effects"].as_array().ok_or("missing effects")?;
     let notes = first["notes"].as_array().ok_or("missing notes")?;
-    if matches!(change, Change::Removal) {
-        let reason = format!("{PATH} is not in synced commit {tip}");
-        assert!(
-            effects.iter().any(|effect| {
-                effect["kind"] == "waive"
-                    && effect["finding_ids"] == json!([id])
-                    && effect["reason"] == reason
-            }),
-            "{change:?}: {first}"
-        );
-        assert!(
-            notes.iter().any(|note| note["kind"] == "decision_waive" && note["reason"] == reason),
-            "{change:?}: {first}"
-        );
-    } else {
-        assert!(
-            effects.iter().all(|effect| !matches!(
-                effect["kind"].as_str(),
-                Some("waive" | "follow_declarations" | "close")
-            )),
-            "{change:?}: {first}"
-        );
-        assert!(
-            notes.iter().any(|note| {
-                note["kind"] == "finding_wait"
-                    && note["path"] == PATH
-                    && note["reason"]
-                        .as_str()
-                        .is_some_and(|reason| reason.contains("new reading"))
-            }),
-            "{change:?}: {first}"
-        );
-    }
+    assert!(
+        effects.iter().all(|effect| !matches!(
+            effect["kind"].as_str(),
+            Some("waive" | "follow_declarations" | "close")
+        )),
+        "{first}"
+    );
+    assert!(
+        notes.iter().any(|note| {
+            note["kind"] == "finding_wait" && note["path"] == PATH && note["reason"] == reason
+        }),
+        "{first}"
+    );
     Ok(())
 }
 
 fn commit(repo: &Path, message: &str) -> TestResult<String> {
-    git(repo, &["add", "-A"])?;
+    git(repo, &["add", "-A", "--", "crates/alpha/src"])?;
     git(repo, &["commit", "-m", message])?;
     git(repo, &["rev-parse", "HEAD"])
 }

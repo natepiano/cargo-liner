@@ -647,6 +647,36 @@ fn a_ticket_passes_from_add_to_drop() -> TestResult<()> {
     Ok(())
 }
 
+#[test]
+fn only_a_held_judgment_accepts_a_waiver() -> TestResult<()> {
+    let root = private_directory("guard-waive-");
+    let path = root.path().join("db");
+    let db = ledger(&path)?;
+    let waiver = |id: i64| {
+        json!({"identities":["finding"],"provenance":"ledger","actor":"ledger",
+            "judgments":[[id,"later"]],"detail":"rule does not apply"})
+    };
+    let judgment = |id: i64| {
+        let query = format!(
+            "SELECT verdict||'|'||verdict_detail||'|'||recorded_at FROM judgments WHERE id={id}"
+        );
+        text(&db, &query)
+    };
+    let row = "SELECT state||'|'||built_at||'|'||waive_provenance||'|'||waived_by||'|'||updated_at
+               FROM held_findings WHERE finding_id='finding'";
+    let before = revision(&db)?;
+    let refused = send(&db, &path, "waive-held", waiver(CLEAN))?;
+    assert_refused(&refused, "expected a held judgment");
+    assert_eq!(revision(&db)?, before);
+    assert_eq!(text(&db, row)?, "unfiled||unrecorded||then");
+    assert_eq!(judgment(CLEAN)?, "clean||then");
+
+    apply(&db, &path, "waive-held", waiver(HELD))?;
+    assert_eq!(text(&db, row)?, "waived||ledger|ledger|now");
+    assert_eq!(judgment(HELD)?, "waived|rule does not apply|later");
+    Ok(())
+}
+
 /// A waived finding whose judgment withdrew two findings. One of these has a second reason.
 fn waived_ledger(path: &Path) -> TestResult<Connection> {
     let db = ledger(path)?;

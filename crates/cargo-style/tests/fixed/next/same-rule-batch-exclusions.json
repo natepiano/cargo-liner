@@ -3,12 +3,6 @@
     "after": {
       "decision_commands": [
         [
-          "close",
-          "@FIXTURE@/same-rule-batch-with-exclusions/proposals/gone.md",
-          "--reason",
-          "nothing left to build: crates/alpha/src/gone.rs not in synced commit 5bbff89a3371b9d588acc1232ba35793fddd57dd"
-        ],
-        [
           "start",
           "@FIXTURE@/same-rule-batch-with-exclusions/proposals/00-first.md"
         ],
@@ -61,7 +55,7 @@
           "path": "crates/alpha/src/judged.rs",
           "person_read_by": "",
           "state": "filed",
-          "updated_at": "2100-01-01T00:00:00.000003+00:00",
+          "updated_at": "2100-01-01T00:00:00.000001+00:00",
           "waive_provenance": "unrecorded",
           "waived_by": ""
         },
@@ -94,10 +88,10 @@
           "line": 2,
           "path": "crates/alpha/src/gone.rs",
           "person_read_by": "",
-          "state": "waived",
-          "updated_at": "2100-01-01T00:00:00.000000+00:00",
-          "waive_provenance": "ledger",
-          "waived_by": "ledger"
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:24.524250+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
         },
         "ab8235b8068170ea": {
           "build_ticket": "",
@@ -146,7 +140,7 @@
           "path": "crates/alpha/src/first.rs",
           "person_read_by": "",
           "state": "filed",
-          "updated_at": "2100-01-01T00:00:00.000003+00:00",
+          "updated_at": "2100-01-01T00:00:00.000001+00:00",
           "waive_provenance": "unrecorded",
           "waived_by": ""
         },
@@ -163,7 +157,7 @@
           "path": "crates/alpha/src/ready.rs",
           "person_read_by": "",
           "state": "filed",
-          "updated_at": "2100-01-01T00:00:00.000003+00:00",
+          "updated_at": "2100-01-01T00:00:00.000001+00:00",
           "waive_provenance": "unrecorded",
           "waived_by": ""
         }
@@ -376,18 +370,6 @@
     "board_reads": 1,
     "effects": [
       {
-        "finding_ids": [
-          "5ad8576db88a387b"
-        ],
-        "kind": "waive",
-        "reason": "crates/alpha/src/gone.rs is not in synced commit 5bbff89a3371b9d588acc1232ba35793fddd57dd"
-      },
-      {
-        "issue": "@FIXTURE@/same-rule-batch-with-exclusions/proposals/gone.md",
-        "kind": "close",
-        "reason": "nothing left to build: crates/alpha/src/gone.rs not in synced commit 5bbff89a3371b9d588acc1232ba35793fddd57dd"
-      },
-      {
         "kind": "advance_ticket_counter",
         "value": 1
       },
@@ -467,13 +449,9 @@
       {
         "count": 1,
         "issue": "@FIXTURE@/same-rule-batch-with-exclusions/proposals/gone.md",
-        "kind": "decision_waive",
-        "reason": "crates/alpha/src/gone.rs is not in synced commit 5bbff89a3371b9d588acc1232ba35793fddd57dd"
-      },
-      {
-        "issue": "@FIXTURE@/same-rule-batch-with-exclusions/proposals/gone.md",
-        "kind": "decision_close",
-        "reason": "nothing left to build: crates/alpha/src/gone.rs not in synced commit 5bbff89a3371b9d588acc1232ba35793fddd57dd"
+        "kind": "finding_wait",
+        "path": "crates/alpha/src/gone.rs",
+        "reason": "crates/alpha/src/gone.rs is gone. Its code may have moved and needs a new reading."
       },
       {
         "issue": "@FIXTURE@/same-rule-batch-with-exclusions/proposals/unsynced.md",

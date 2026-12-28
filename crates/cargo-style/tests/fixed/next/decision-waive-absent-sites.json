@@ -200,17 +200,7 @@
   },
   {
     "after": {
-      "decision_commands": [
-        [
-          "close",
-          "@FIXTURE@/site-moved/proposals/decision.md",
-          "--reason",
-          "nothing left to build: every finding is waived"
-        ],
-        [
-          "renumber"
-        ]
-      ],
+      "decision_commands": [],
       "decision_files": {
         "@FIXTURE@/site-moved/proposals/decision.md": {
           "shared": "decision-1"
@@ -229,10 +219,10 @@
           "line": 1,
           "path": "crates/alpha/src/lib.rs",
           "person_read_by": "",
-          "state": "waived",
-          "updated_at": "2100-01-01T00:00:00.000000+00:00",
-          "waive_provenance": "ledger",
-          "waived_by": "ledger"
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:24.688975+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
         }
       },
       "judgments": {},
@@ -351,21 +341,6 @@
     "board_reads": 1,
     "effects": [
       {
-        "finding_ids": [
-          "6502ad0ccf65f656"
-        ],
-        "kind": "waive",
-        "reason": "crates/alpha/src/lib.rs site moved to crates/alpha/src/other.rs in synced commit c59e72785043ae3a1b038fce074ee57011cbe2fe"
-      },
-      {
-        "issue": "@FIXTURE@/site-moved/proposals/decision.md",
-        "kind": "close",
-        "reason": "nothing left to build: every finding is waived"
-      },
-      {
-        "kind": "renumber"
-      },
-      {
         "kind": "advance_ticket_counter",
         "value": 2
       },
@@ -408,13 +383,9 @@
       {
         "count": 1,
         "issue": "@FIXTURE@/site-moved/proposals/decision.md",
-        "kind": "decision_waive",
-        "reason": "crates/alpha/src/lib.rs site moved to crates/alpha/src/other.rs in synced commit c59e72785043ae3a1b038fce074ee57011cbe2fe"
-      },
-      {
-        "issue": "@FIXTURE@/site-moved/proposals/decision.md",
-        "kind": "decision_close",
-        "reason": "nothing left to build: every finding is waived"
+        "kind": "finding_wait",
+        "path": "crates/alpha/src/lib.rs",
+        "reason": "Code from crates/alpha/src/lib.rs moved to crates/alpha/src/other.rs. It needs a new reading."
       }
     ],
     "observed": {

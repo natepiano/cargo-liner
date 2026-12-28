@@ -15,13 +15,7 @@ use crate::coverage::SupersedingJudgments;
 use crate::declaration_reading::FilingEligibility;
 use crate::finding::RuleFindingReader;
 use crate::finding_anchor::FindingAnchor;
-use crate::finding_source::CommitResolution;
-use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
-use crate::finding_source::FindingSourceFailure;
-use crate::finding_source::TreeBlobs;
-use crate::ledger_read::AnchorEvidence;
-use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::HeldSite;
 use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
@@ -37,12 +31,11 @@ use crate::sites::Rule;
 use crate::source_lines;
 
 pub(super) struct DecisionEvidence<'a, 'reader> {
-    tip:            &'a str,
-    pins:           &'a RuleSnapshot,
-    judgments:      SupersedingJudgments<'a>,
-    sites:          &'reader mut RuleFindingReader,
-    lines:          HashMap<(String, String), Rc<HashSet<String>>>,
-    deletions_only: HashMap<String, bool>,
+    tip:       &'a str,
+    pins:      &'a RuleSnapshot,
+    judgments: SupersedingJudgments<'a>,
+    sites:     &'reader mut RuleFindingReader,
+    lines:     HashMap<(String, String), Rc<HashSet<String>>>,
 }
 
 pub(super) enum FindingDisposition {
@@ -86,7 +79,6 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
             judgments: SupersedingJudgments::read(connection, tip)?,
             sites,
             lines: HashMap::new(),
-            deletions_only: HashMap::new(),
         })
     }
 
@@ -100,14 +92,6 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         let tip = self.tip;
         let path = &row.path;
         if source.blob(tip, path)?.is_none() {
-            if let SiteReading::UnreadDeclaration(held) | SiteReading::ReadDeclaration(held) =
-                admission.site
-                && self.removed(source, &held.finding.anchor)?
-            {
-                return Ok(FindingDisposition::Waive(format!(
-                    "{path} is not in synced commit {tip}"
-                )));
-            }
             return Ok(FindingDisposition::Wait(format!(
                 "{path} is gone. Its code may have moved and needs a new reading."
             )));
@@ -117,11 +101,14 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
             SiteReading::UnreadDeclaration(held) => {
                 if let FindingAnchor::Anchored(anchor) =
                     RuleFindingReader::prove_anchor(&held.finding.anchor, source)?
-                    && let Some(destination) = self.destination(source, tip, row, &anchor.commit)?
                 {
-                    return Ok(FindingDisposition::Waive(format!(
-                        "{path} site moved to {destination} in synced commit {tip}"
-                    )));
+                    let destinations = self.destinations(source, tip, row, &anchor.commit)?;
+                    if !destinations.is_empty() {
+                        let targets = destinations.join(" or ");
+                        return Ok(FindingDisposition::Wait(format!(
+                            "Code from {path} moved to {targets}. It needs a new reading."
+                        )));
+                    }
                 }
                 held
             },
@@ -164,56 +151,6 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         })
     }
 
-    // If only files disappeared, no surviving file could have gained the code.
-    fn removed(
-        &mut self,
-        source: &mut FindingSource<'_>,
-        anchor: &HeldAnchor,
-    ) -> Result<bool, FindingSourceFailure> {
-        let revisions = match &anchor.evidence {
-            AnchorEvidence::Followed(commit) | AnchorEvidence::Recorded(commit) => {
-                std::slice::from_ref(commit)
-            },
-            AnchorEvidence::Judging(judging) => judging.candidates(),
-            AnchorEvidence::NoJudgingTicket => return Ok(false),
-        };
-        for revision in revisions {
-            let CommitResolution::Resolved(commit) = source.resolve_commit(revision)?.clone() else {
-                return Ok(false);
-            };
-            if !source.is_ancestor(&commit, self.tip)?
-                || source.blob(&commit, &anchor.path)?.is_none()
-                || !self.only_deletions(source, &commit)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(!revisions.is_empty())
-    }
-
-    // Git diff can hide submodule changes. Compare every surviving entry against the old tree.
-    fn only_deletions(
-        &mut self,
-        source: &mut FindingSource<'_>,
-        commit: &str,
-    ) -> Result<bool, FindingSourceFailure> {
-        if let Some(&answer) = self.deletions_only.get(commit) {
-            return Ok(answer);
-        }
-        let TreeBlobs::Listed(old) = source.tree(commit)? else {
-            return Ok(false);
-        };
-        let old = Rc::clone(old);
-        let TreeBlobs::Listed(current) = source.tree(self.tip)? else {
-            return Ok(false);
-        };
-        let answer = current.iter().all(|(path, entry)| {
-            entry.kind == EntryKind::Directory || old.get(path) == Some(entry)
-        });
-        let _ = self.deletions_only.insert(commit.to_owned(), answer);
-        Ok(answer)
-    }
-
     fn site_eligibility(
         &mut self,
         source: &mut FindingSource<'_>,
@@ -222,13 +159,13 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         Ok(self.sites.filing_eligibility(held, self.tip, source)?)
     }
 
-    fn destination(
+    fn destinations(
         &mut self,
         source: &mut FindingSource<'_>,
         tip: &str,
         row: &DecisionFinding,
         read: &str,
-    ) -> Result<Option<String>, QueueError> {
+    ) -> Result<Vec<String>, QueueError> {
         let text = row.text.trim();
         if text.is_empty()
             || source_lines::split_lines(text).count() != 1
@@ -237,20 +174,18 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
                 .iter()
                 .any(|line| line.contains(text))
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let changed = source.changed_paths(read, tip)?;
-        let mut found = None;
+        let mut found = Vec::new();
         for path in changed.iter().filter(|path| *path != &row.path) {
             if self.lines(source, tip, path)?.contains(text)
                 && !self.lines(source, read, path)?.contains(text)
             {
-                if found.is_some() {
-                    return Ok(None);
-                }
-                found = Some(path.clone());
+                found.push(path.clone());
             }
         }
+        found.sort_unstable();
         Ok(found)
     }
 
