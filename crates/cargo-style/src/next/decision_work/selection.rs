@@ -63,6 +63,7 @@ use crate::next::sync::MainChanges;
 use crate::next::sync::TicketSyncWait;
 use crate::queue::busy::BusyFiles;
 use crate::queue::busy::FileAvailability;
+use crate::queue::proposals::ProposalSource;
 use crate::queue::ranking::RankAdmission;
 use crate::queue::ranking::RankNotes;
 use crate::queue::reply::TicketKind;
@@ -709,6 +710,16 @@ impl DecisionSelection<'_, '_> {
             });
         }
         Ok(priorities)
+    }
+
+    /// A saved file can say closed after the decision moves to the List.
+    pub(in crate::next) fn decision_closed(&self, issue: &Path) -> bool {
+        let proposals = &self.state.queue.proposals;
+        self.decisions.closed.contains(issue)
+            || matches!(proposals, ProposalSource::Supplied(_))
+                && proposals
+                    .read(issue)
+                    .is_ok_and(|record| record.header().values("status") == ["closed"])
     }
 
     pub(in crate::next) fn queued_names(
