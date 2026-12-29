@@ -6,6 +6,7 @@ use crate::fixtures::LedgerTemplate;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::berth_command as fixture_berth_command;
+use crate::stale_session_index;
 const FIXTURE_USER_NAME: &str = "Test User";
 
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
@@ -2138,7 +2139,7 @@ fn build_history_assert_reference_transaction_rejects_stale_session_mapping(dest
         session_repository.path(),
         &["release", &mapped_reservation_id, "--json"],
     ));
-    let stale_mapping = crate::stale_session_index::without_journal_position(&stale_mapping)
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
         .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
     let session_input = format!("{session_previous} {session_proposed} refs/heads/main\n");

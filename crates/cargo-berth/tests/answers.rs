@@ -45,7 +45,6 @@ use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::USAGE_ERROR_EXIT_CODE;
 use crate::fixtures::assert_reservation_open;
-use crate::fixtures::assert_success;
 use crate::fixtures::use_git_read_subprocess;
 use crate::git::TestProcessGroup;
 

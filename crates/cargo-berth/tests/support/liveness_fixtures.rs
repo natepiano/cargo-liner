@@ -22,6 +22,7 @@ use crate::fixtures::berth_command;
 use crate::git_configuration;
 use crate::loose_refs;
 use crate::recorded_history;
+use crate::stale_session_index;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -604,7 +605,7 @@ fn build_history_assert_check_session_rejections(destination: &Path) {
         repository.path(),
         &["release", &mapped_reservation_id, "--json"],
     ));
-    let stale_mapping = crate::stale_session_index::without_journal_position(&stale_mapping)
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
         .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
 
