@@ -65,6 +65,7 @@ use edges_templates::sequence;
 
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::IntegrationRepository;
+use crate::fixtures::RESERVATION_UNJUDGED_EXIT_CODE;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
@@ -1614,6 +1615,37 @@ fn assert_release_from_successor_keeps(
     assert_eq!(
         reservation_row(&board, &predecessor.reservation_id)["lifecycle"],
         serde_json::json!({"stage": "outstanding", "protected_tip": &predecessor.protected_tip})
+    );
+}
+
+#[test]
+fn release_names_the_missing_checkpoint_and_keeps_the_reservation_and_refs() {
+    let repository = HISTORY_READINESS_MISSING_OBJECT.instantiate();
+    let root = repository.path();
+    let CheckpointReadinessHistory { predecessor_id, .. } = recorded_history::read(root);
+    let checkpoint = read_journal(root)
+        .into_iter()
+        .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == predecessor_id)
+        .expect("the predecessor has a checkpoint");
+    let refs = || git_stdout(root, &["for-each-ref", "refs/cargo-berth/"]);
+    let before = refs();
+    let release = run_berth(root, &["release", &predecessor_id, "--json"]);
+    let answer = json_output(&release);
+    assert_eq!(
+        release.status.code(),
+        Some(RESERVATION_UNJUDGED_EXIT_CODE),
+        "{answer}"
+    );
+    assert_eq!(answer["status"], "object_unknown");
+    let cause = &answer["payload"]["cause"];
+    assert_eq!(cause["kind"], "object_missing");
+    assert_eq!(cause["object_id"], checkpoint["protected_tip"]);
+    assert_eq!(refs(), before);
+
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        reservation_row(&board, &predecessor_id)["lifecycle"]["stage"],
+        "outstanding"
     );
 }
 

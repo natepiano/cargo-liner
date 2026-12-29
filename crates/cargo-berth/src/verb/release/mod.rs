@@ -2564,7 +2564,11 @@ fn evidence_operation(
     diagnostic: ReleaseDiagnostic,
 ) -> ReleaseAppend {
     let reservation_id = reservation.id();
-    ReleaseAppend::new(
+    let missing_tip = matches!(
+        &diagnostic,
+        ReleaseDiagnostic::MissingObject(commit) if commit == protected_tip.as_ref()
+    );
+    let mut append = ReleaseAppend::new(
         JournalOperation::EvidenceRevalidated {
             reservation_id,
             status: evidence.clone(),
@@ -2579,7 +2583,11 @@ fn evidence_operation(
         },
         reservation_id,
         protected_tip,
-    )
+    );
+    if missing_tip {
+        append.retention_plan = ReleaseRetentionPlan::Preserve;
+    }
+    append
 }
 
 fn marker_plan_for(
@@ -3645,10 +3653,6 @@ mod tests {
                         ..
                     }
                 ));
-                assert!(matches!(
-                    release_append.retention_plan,
-                    ReleaseRetentionPlan::RetainProtectedTip { .. }
-                ));
                 Ok(release_append)
             },
         }
@@ -3737,6 +3741,18 @@ mod tests {
             &head,
             reservation_progress,
         )?;
+        if matches!(reservation_progress, ReservationProgress::Open) {
+            match evidence_case {
+                EvidenceCase::MissingTip => assert!(matches!(
+                    release_append.retention_plan,
+                    ReleaseRetentionPlan::Preserve
+                )),
+                EvidenceCase::MissingHolder | EvidenceCase::TreeAsTip => assert!(matches!(
+                    release_append.retention_plan,
+                    ReleaseRetentionPlan::RetainProtectedTip { .. }
+                )),
+            }
+        }
         let output = release_append.payload_seed.into_output(
             CoordinationRunMarkerRetirement::AlreadyAbsent,
             SessionIdentityMappingPublication::Published,
