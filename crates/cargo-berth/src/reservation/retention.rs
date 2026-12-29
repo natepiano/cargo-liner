@@ -1074,8 +1074,7 @@ impl ReservationFacts {
     /// The report includes other worktrees even when the caller owns their claims.
     pub(crate) fn has_failed_holder_read_outside(&self, worktree: WorktreeId) -> bool {
         self.has_failed_holder_read(|holder| {
-            holder.actor().worktree != worktree
-                && !matches!(holder.lifecycle(), ReservationLifecycle::Released { .. })
+            holder.actor().worktree != worktree && is_unreleased(holder)
         })
     }
 
