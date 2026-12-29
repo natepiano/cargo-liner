@@ -9,7 +9,7 @@ use crate::identity::Priority;
 pub(crate) struct MailName {
     pub(crate) due:      u64,
     pub(crate) id:       MessageId,
-    pub(super) priority: Priority,
+    pub(crate) priority: Priority,
 }
 
 impl TryFrom<&str> for MailName {

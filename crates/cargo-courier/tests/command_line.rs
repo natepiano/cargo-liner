@@ -7,7 +7,7 @@ use std::io;
 
 use machine::Machine;
 
-const COMMANDS: [&str; 3] = ["send", "read", "status"];
+const COMMANDS: [&str; 4] = ["send", "read", "status", "wait"];
 
 #[test]
 fn no_command_prints_the_usage_to_stderr() -> io::Result<()> {

@@ -123,7 +123,14 @@ The command checks file names without opening messages or creating folders.
 
 A malformed ID gives `REFUSED`.
 
-### Exit codes
+### Wait
+
+Only the hook starts `cargo-courier wait`. It runs beside one agent on Linux.
+When mail is due, the waiter wakes a Claude session or queues a message for Codex.
+Quiet time and a pause delay routine signals. Urgent signals ignore both.
+For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
+
+### Exit codes for send and read
 
 | Code | Meaning |
 | --- | --- |
