@@ -7150,6 +7150,7 @@ fn integration_status_with_retained_verdict(
             integration_status_from_retained_scoped_patch_comparison(
                 comparison,
                 witness,
+                protected_tip,
                 target,
                 previous_trunk,
                 target_evidence_context.integration_reachability,
@@ -7360,6 +7361,7 @@ fn scoped_patch_journal_update(
 fn integration_status_from_retained_scoped_patch_comparison(
     scoped_patch_comparison: DurableScopedPatchComparison,
     witness: IntegrationWitness,
+    protected_tip: &ProtectedReservationTip,
     target: &GitObjectId,
     previous_trunk: &GitObjectId,
     integration_reachability: &TargetIntegrationReachability,
@@ -7369,6 +7371,12 @@ fn integration_status_from_retained_scoped_patch_comparison(
             trunk_oid: target.clone(),
             proof: IntegrationProof::ScopedPatchEquivalent,
             witness,
+        },
+        DurableScopedPatchComparison::Different
+            if integration_reachability.for_ancestor(protected_tip.as_ref())
+                == Reachability::ObjectUnknown =>
+        {
+            IntegrationEvidenceStatus::ObjectUnknown
         },
         DurableScopedPatchComparison::Different => {
             unproven_integration_status(previous_trunk, integration_reachability)

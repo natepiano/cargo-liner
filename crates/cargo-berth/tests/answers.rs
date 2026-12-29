@@ -336,20 +336,13 @@ fn multi_path_first_touch_widens_the_single_answered_reservation() {
 fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
     let repository = initialized_repository();
 
-    GIT.run_without_hooks(repository.path(), ["switch", "--quiet", "-c", "phase"]);
     assert!(
         check(repository.path(), &["file:src/lib.rs"], SECOND_RUN)
             .status
             .success()
     );
     let checkpointed_reservation_id = reservation_id_from_last_journal_event(repository.path());
-    commit_file(
-        repository.path(),
-        "src/lib.rs",
-        "first work\n",
-        "first work",
-    );
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         repository.path(),
         ["release", &checkpointed_reservation_id, "--json"],
     ));
@@ -367,13 +360,7 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
         .as_str()
         .expect("replacement reservation identifier should be a string")
         .to_owned();
-    commit_file(
-        repository.path(),
-        "src/lib.rs",
-        "replacement work\n",
-        "replacement work",
-    );
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         repository.path(),
         ["release", &replacement_reservation_id, "--json"],
     ));

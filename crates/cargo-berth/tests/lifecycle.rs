@@ -6507,7 +6507,10 @@ mod merge_extent {
 
     fn integrate_shared_history(trunk: &Path, history: SharedHistory) {
         match history {
-            SharedHistory::RemovesSecondFileEdit => return,
+            SharedHistory::RemovesSecondFileEdit => {
+                GIT.run(trunk, ["merge", "--ff-only", "copied-work"]);
+                return;
+            },
             SharedHistory::SideCopiesFirstPart => {
                 GIT.run(trunk, ["switch", "side"]);
                 GIT.run(trunk, ["cherry-pick", "holder^"]);
@@ -6822,6 +6825,9 @@ mod merge_extent {
                 let id = claim_shared_files(trunk, holder, &BOTH_FILES);
                 copy_both_file_edits(trunk, holder);
                 commit(holder, SECOND_FILE, HELD_CONTENT);
+                // Restore the original copy on main after the checkpoint.
+                GIT.run(trunk, ["branch", "copied-work"]);
+                GIT.run(trunk, ["reset", "--keep", "HEAD^"]);
                 id
             },
             SharedHistory::SideCopiesFirstPart => prepare_side_copy(trunk, holder),

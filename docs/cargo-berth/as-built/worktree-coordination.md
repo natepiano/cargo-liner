@@ -1371,6 +1371,7 @@ Ordinary revalidation keeps it.
 Each entry records its witness, evaluator version and position rules.
 Lookup reuses an `Integrated` verdict.
 It reuses `NotIntegrated` or `TrunkRewritten` only if both the evaluator version and the position rules are current.
+A saved negative verdict gives `ObjectUnknown` when Git cannot resolve the protected commit. This check starts no new comparison.
 The journal records a verdict as `ScopedPatchEquivalenceChecked`.
 For `ObjectUnknown` or `HistoricalEvidenceUnavailable`, it records only `ScopedPatchComparisonAttempted`.
 These results can come from a temporary fault, and a stored verdict would keep that fault after a restart.

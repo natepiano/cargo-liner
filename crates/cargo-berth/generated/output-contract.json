@@ -11017,7 +11017,7 @@
           ]
         },
         "unread_target_reason": {
-          "description": "Why this command did not read a target branch from its remote.",
+          "description": "Why this pass did not read a target branch from its remote.",
           "oneOf": [
             {
               "description": "The remote gave no answer in time, or Git refused the read.",
@@ -18669,7 +18669,7 @@
           "type": "object"
         },
         "unread_target_reason": {
-          "description": "Why this command did not read a target branch from its remote.",
+          "description": "Why this pass did not read a target branch from its remote.",
           "oneOf": [
             {
               "description": "The remote gave no answer in time, or Git refused the read.",

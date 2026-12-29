@@ -1671,6 +1671,7 @@ These operation fields use the following tagged values:
   Proof in parts has no separate rules value.
   For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.
   The refusal stays until the target moves or you run `release` explicitly.
+  A saved `different` comparison gives `object_unknown` while Git does not have the protected tip. The saved comparison stays valid.
   For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
   It reuses the refusal until that `HEAD` moves, even if main moves.
   A definitive replacement takes precedence in either journal order.

@@ -22,6 +22,7 @@ The message adds “No Git object is known to be missing.”
 
 An `integrate` refusal and the trunk gate name the check that failed for an order (List 6282).
 For the predecessor, they record only that Berth cannot verify it, not why. That text names no missing object. It gives the command that reads the cause.
+When a saved predecessor commit is gone, the board tells the reader to repair it, also after an earlier negative check.
 
 ```text
 Berth cannot verify reservation <predecessor> against <target>. Run `cargo-berth release <predecessor>` to read the cause and its repair. After the repair, run `cargo-berth integrate <id>`.

@@ -402,6 +402,7 @@ It retries a refusal for the same subject and target if the evaluator version or
 Proof in parts has no separate rules value.
 For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.
 The refusal stays until the target moves or you run `release` explicitly.
+Reconciliation checks that Git still has the protected tip before it uses a saved refusal. A positive verdict keeps its witness.
 For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
 It reuses the refusal until that `HEAD` moves, even if main moves.
 The new verdict takes precedence in either journal order.

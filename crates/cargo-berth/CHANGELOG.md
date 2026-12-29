@@ -215,6 +215,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When Git loses a saved predecessor commit after a negative integration check, the board now asks the user to repair the object. The merge gate gives the `release` command that checks the cause (List 6851).
+
 - The journal opens again after one pass releases an old reservation as `unchanged_scopes` and saves
   a comparison of its successor (List 3093). Such a release cancels the orders that wait for the reservation,
   so `cargo-berth` now writes no comparison for them and ignores a saved one.
