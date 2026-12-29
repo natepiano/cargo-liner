@@ -59,18 +59,22 @@ impl BlobReader {
         })
     }
 
+    pub(crate) fn has_git_overrides() -> bool {
+        [
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_OBJECT_DIRECTORY",
+        ]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+    }
+
     /// The blob proof already opened this commit. Leave symbolic and indirect names to Git.
     pub(crate) fn branch_at_checkpoint(&self, branch: &str, commit: &str) -> bool {
         if !branch.starts_with("refs/heads/")
             || !self.has_stable_objects()
-            || [
-                "GIT_DIR",
-                "GIT_COMMON_DIR",
-                "GIT_NAMESPACE",
-                "GIT_OBJECT_DIRECTORY",
-            ]
-            .iter()
-            .any(|name| env::var_os(name).is_some())
+            || Self::has_git_overrides()
         {
             return false;
         }

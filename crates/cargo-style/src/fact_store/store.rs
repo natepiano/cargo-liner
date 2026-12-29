@@ -1,16 +1,20 @@
 //! Open, validate, and configure the selection database.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
+use std::time::Duration;
 use std::time::Instant;
 
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::TransactionBehavior;
+use rusqlite::params;
 use tempfile::TempDir;
 
 use super::follow_memos;
@@ -22,13 +26,19 @@ use crate::constants::CREATE_CELLS;
 use crate::constants::CREATE_CODE_IDENTITIES;
 use crate::constants::CREATE_HISTORIES;
 use crate::constants::CREATE_MEMBERSHIP;
+use crate::constants::CREATE_OBSERVATIONS;
+use crate::constants::DELETE_OBSERVATION;
 use crate::constants::DROP_OLD_ANSWERS;
 use crate::constants::HISTORY_TABLE;
 use crate::constants::MEMBERSHIP_TABLE;
+use crate::constants::SAVE_OBSERVATION;
+use crate::constants::SELECT_OBSERVATIONS;
 use crate::constants::SELECT_TABLES;
 use crate::constants::WAL_RETRY_INTERVAL;
 use crate::home_path;
 use crate::home_path::HomePathError;
+use crate::outside_reads::InputKey;
+use crate::outside_reads::Observation;
 use crate::sqlite_read;
 use crate::sqlite_read::DatabaseFiles;
 use crate::sqlite_read::DatabaseReadMode;
@@ -131,6 +141,8 @@ impl Snapshot {
             // SQLite checks the private file mode when it opens the WAL.
             fs::File::create(&view)?;
             files.copy_wal(path, &view)?;
+            #[cfg(test)]
+            crate::outside_reads::WAL_COPIES.set(crate::outside_reads::WAL_COPIES.get() + 1);
             let database = sqlite_read::open_read_only(&view, DatabaseReadMode::PrivateWal(path))?;
             // Keep the WAL index in memory. SQLite can share an index by inode even across paths.
             database.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
@@ -197,6 +209,8 @@ pub(crate) enum FactCache {
 pub(crate) enum CacheFailure {
     #[error("{0}")]
     Location(#[from] io::Error),
+    #[error("{source}")]
+    MissingStore { path: PathBuf, source: io::Error },
     #[error(transparent)]
     FollowSpool(#[from] super::FollowSpoolFailure),
     #[error("{0}")]
@@ -225,11 +239,18 @@ impl FactCache {
     }
 
     pub(crate) fn open_existing(common_dir: &Path) -> Self {
-        match database_path(common_dir).and_then(|path| path.canonicalize()) {
+        let path = match database_path(common_dir) {
+            Ok(path) => path,
+            Err(error) => return Self::Unavailable(error.into()),
+        };
+        match path.canonicalize() {
             Ok(path) => Self::Reader(FactReader {
                 path,
                 snapshot: None,
             }),
+            Err(source) if source.kind() == ErrorKind::NotFound => {
+                Self::Unavailable(CacheFailure::MissingStore { path, source })
+            },
             Err(error) => Self::Unavailable(error.into()),
         }
     }
@@ -268,22 +289,124 @@ impl FactCache {
     }
 }
 
+impl FactCache {
+    // BlobReader supplies the common directory even before the first write.
+    pub(crate) fn observation_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Reader(reader) => Some(reader.path.clone()),
+            Self::Unavailable(CacheFailure::MissingStore { path, .. }) => Some(path.clone()),
+            Self::Unavailable(_) => None,
+            Self::Open(store) => store.database.path().map(PathBuf::from),
+        }
+    }
+
+    pub(crate) fn observations(&mut self, scope: &str) -> HashMap<InputKey, Observation> {
+        self.lookup(HashMap::new(), |store| {
+            let Ok(mut query) = store.database.prepare(SELECT_OBSERVATIONS) else {
+                // A store from before the first scan has no observation table.
+                return Ok(HashMap::new());
+            };
+            let rows = query.query_map([scope, ProgramVersion::CURRENT.0], |row| {
+                Ok((
+                    InputKey {
+                        kind: row.get(0)?,
+                        path: row.get(1)?,
+                    },
+                    Observation {
+                        stamp:  row.get(2)?,
+                        digest: row.get(3)?,
+                        value:  row.get(4)?,
+                    },
+                ))
+            })?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+    }
+
+    pub(crate) fn save_observations(
+        path: &Path,
+        scope: &str,
+        updates: &HashMap<InputKey, Observation>,
+        removed: &HashMap<InputKey, Observation>,
+    ) {
+        // A late writer can replace a newer row. The next stamp check then forces one more read.
+        #[cfg(not(test))]
+        let _ = FactStore::write_observations(path, scope, updates, removed);
+        #[cfg(test)]
+        {
+            let result = FactStore::write_observations(path, scope, updates, removed);
+            crate::outside_reads::SAVE_ERROR.set(result.err().map(|error| error.to_string()));
+        }
+    }
+}
+
+impl FactStore {
+    fn write_observations(
+        path: &Path,
+        scope: &str,
+        updates: &HashMap<InputKey, Observation>,
+        removed: &HashMap<InputKey, Observation>,
+    ) -> Result<(), CacheFailure> {
+        #[cfg(test)]
+        crate::outside_reads::SAVES.set(crate::outside_reads::SAVES.get() + 1);
+        let mut database = Self::connect(path, Duration::ZERO)?;
+        #[cfg(test)]
+        assert_eq!(
+            database.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))?,
+            0
+        );
+        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(CREATE_OBSERVATIONS)?;
+        {
+            let mut save = transaction.prepare(SAVE_OBSERVATION)?;
+            let mut delete = transaction.prepare(DELETE_OBSERVATION)?;
+            for (key, row) in updates {
+                let _ = save.execute(params![
+                    scope,
+                    key.kind,
+                    key.path,
+                    row.stamp,
+                    row.digest,
+                    row.value,
+                    ProgramVersion::CURRENT.0
+                ])?;
+            }
+            for (key, row) in removed {
+                let _ = delete.execute(params![scope, key.kind, key.path, row.digest])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
 impl FactStore {
     fn open(common_dir: &Path) -> Result<Self, CacheFailure> {
         Self::open_path(&database_path(common_dir)?)
     }
 
-    fn open_path(path: &Path) -> Result<Self, CacheFailure> {
+    fn connect(path: &Path, timeout: Duration) -> Result<Connection, CacheFailure> {
+        #[cfg(test)]
+        crate::outside_reads::WRITERS.set(crate::outside_reads::WRITERS.get() + 1);
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory)?;
         }
-        let mut database = Connection::open(path)?;
-        database.busy_timeout(BUSY_TIMEOUT)?;
+        let database = Connection::open(path)?;
+        // SQLite can silently open a read-only file. Starting WAL can then leave a read-only index.
+        if database.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(io::Error::from(ErrorKind::PermissionDenied).into());
+        }
+        database.busy_timeout(timeout)?;
         // cargo-style can make these facts again, so most commits do not wait for the disk.
         // In WAL mode, NORMAL can lose the last commits at a power failure but keeps the file
         // sound.
         database.pragma_update(None, "synchronous", "NORMAL")?;
-        enable_wal(&database)?;
+        enable_wal(&database, timeout)?;
+        Ok(database)
+    }
+
+    fn open_path(path: &Path) -> Result<Self, CacheFailure> {
+        let mut database = Self::connect(path, BUSY_TIMEOUT)?;
         let tables = StoreTables::read(&database)?;
         if tables != StoreTables::CREATED {
             let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -333,7 +456,7 @@ fn expand_home(path: &Path) -> io::Result<PathBuf> {
     })
 }
 
-pub(super) fn enable_wal(database: &Connection) -> Result<(), CacheFailure> {
+pub(super) fn enable_wal(database: &Connection, timeout: Duration) -> Result<(), CacheFailure> {
     let start = Instant::now();
     loop {
         let mode: String = database.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
@@ -348,7 +471,7 @@ pub(super) fn enable_wal(database: &Connection) -> Result<(), CacheFailure> {
             Ok(mode) => return Err(CacheFailure::JournalMode(mode)),
             Err(error)
                 if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
-                    && start.elapsed() < BUSY_TIMEOUT =>
+                    && start.elapsed() < timeout =>
             {
                 // SQLite can skip the busy handler during the first transition to WAL.
                 thread::sleep(WAL_RETRY_INTERVAL);
@@ -449,7 +572,7 @@ mod tests {
         let directory = test_process::private_directory("wal-appends-");
         let path = directory.path().join("facts.sqlite");
         let writer = Connection::open(&path)?;
-        super::enable_wal(&writer)?;
+        super::enable_wal(&writer, super::BUSY_TIMEOUT)?;
         writer.execute_batch(crate::constants::CREATE_MEMBERSHIP)?;
         let insert = crate::constants::INSERT_MEMBERSHIP;
         let version = super::ProgramVersion::CURRENT.0;
@@ -481,7 +604,7 @@ mod tests {
         let directory = test_process::private_directory("wal-restart-");
         let path = directory.path().join("facts.sqlite");
         let writer = Connection::open(&path)?;
-        super::enable_wal(&writer)?;
+        super::enable_wal(&writer, super::BUSY_TIMEOUT)?;
         writer.execute_batch(
             "CREATE TABLE probe(value INTEGER);
              INSERT INTO probe VALUES(1);
@@ -515,7 +638,7 @@ mod tests {
         let directory = test_process::private_directory("checkpoint-lookup-");
         let path = directory.path().join("test + facts.sqlite");
         let writer = Connection::open(&path)?;
-        super::enable_wal(&writer)?;
+        super::enable_wal(&writer, super::BUSY_TIMEOUT)?;
         writer.execute_batch(
             "CREATE TABLE probe(value INTEGER);
              INSERT INTO probe VALUES(1);

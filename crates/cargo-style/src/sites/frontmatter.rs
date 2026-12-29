@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::path::Path;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Error;
 
@@ -11,7 +12,7 @@ use crate::source_lines;
 
 pub(super) type Fields = BTreeMap<String, Field>;
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 pub(super) enum Field {
     Scalar(String),

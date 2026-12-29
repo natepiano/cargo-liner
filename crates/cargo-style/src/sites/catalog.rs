@@ -20,14 +20,15 @@ use crate::footprint;
 use crate::outside_reads;
 use crate::outside_reads::FolderEntry;
 use crate::outside_reads::Links;
+use crate::outside_reads::ObservedInputs;
 use crate::outside_reads::PathKind;
+use crate::outside_reads::WorkspaceSource;
 use crate::rule_snapshot;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::Surface;
 use crate::site_ledger::InputScope;
-use crate::tip_view;
 use crate::tip_view::WorkspaceMember;
 use crate::tip_view::WorkspaceReadFailure;
 
@@ -37,7 +38,7 @@ pub(crate) struct Catalog {
     rules:               Vec<Rule>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct RulePolicy {
     pub(crate) tier:        Tier,
     pub(crate) family:      RuleFamily,
@@ -63,7 +64,7 @@ pub(crate) struct Rule {
 }
 
 /// How a rule's findings are proposed, from its `mode` field.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) enum ProposalMode {
     /// `mode: propose`: every finding is a restructure proposal.
     Restructure,
@@ -117,6 +118,7 @@ impl Reach {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub(super) enum Generator {
     Regex(RegexSpec),
     FieldAffixes,
@@ -136,6 +138,7 @@ pub(super) enum Generator {
     Unsupported { kind: String, origin: PathBuf },
 }
 
+#[derive(Deserialize, Serialize)]
 pub(super) enum Listing {
     Candidates(Generator),
     Prefilter(String),
@@ -151,6 +154,7 @@ impl Listing {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub(super) struct RegexSpec {
     pub(super) origin:     PathBuf,
     pub(super) pattern:    String,
@@ -160,18 +164,20 @@ pub(super) struct RegexSpec {
     pub(super) exemptions: Vec<String>,
 }
 
+#[derive(Deserialize, Serialize)]
 pub(super) struct StructFieldsSpec {
     pub(super) origin:             PathBuf,
     pub(super) structs:            Vec<String>,
     pub(super) field_type_pattern: String,
 }
 
+#[derive(Deserialize, Serialize)]
 pub(super) enum Exclusion {
     None,
     Pattern(String),
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Origin {
     Global,
@@ -225,9 +231,27 @@ impl Catalog {
         repository: Option<&Path>,
         names: &[String],
     ) -> Result<Self, CatalogFailure> {
+        Self::scan(global, repository, names, &mut ObservedInputs::default())
+    }
+
+    pub(crate) fn observed(
+        checkout: &Path,
+        inputs: &mut ObservedInputs,
+    ) -> Result<Self, CatalogFailure> {
+        let checkout = canonical(checkout)?;
+        Self::scan(&global_root()?, Some(&checkout), &[], inputs)
+    }
+
+    fn scan(
+        global: &Path,
+        repository: Option<&Path>,
+        names: &[String],
+        inputs: &mut ObservedInputs,
+    ) -> Result<Self, CatalogFailure> {
         let mut rules = Vec::new();
         if names.is_empty() || names.iter().any(|name| name.starts_with("global:")) {
             load_directory(
+                inputs,
                 &global.join("rust"),
                 global,
                 Origin::Global,
@@ -245,6 +269,7 @@ impl Catalog {
         };
         let docs = checkout.join("docs");
         load_directory(
+            inputs,
             &docs.join("style"),
             checkout,
             Origin::Local,
@@ -253,15 +278,15 @@ impl Catalog {
             &mut rules,
         )?;
 
-        let directories = children(&docs)?
+        let directories = children(inputs, &docs)?
             .into_iter()
             .map(|path| path.join("style"))
             .filter(|path| outside_reads::is_dir(path))
             .collect::<Vec<_>>();
         if !directories.is_empty() {
-            let members = checkout_members(checkout)?;
+            let members = checkout_members(inputs, checkout)?;
             for directory in directories {
-                let paths = markdown(&directory, checkout, Origin::Local, names)?;
+                let paths = markdown(inputs, &directory, checkout, Origin::Local, names)?;
                 if paths.is_empty() {
                     continue;
                 }
@@ -284,6 +309,7 @@ impl Catalog {
                         reason: format!("member-local rule names no workspace member {member}"),
                     })?;
                 add_rules(
+                    inputs,
                     paths,
                     checkout,
                     Origin::Local,
@@ -348,8 +374,29 @@ impl Catalog {
     }
 }
 
+/// A ticket can request the text again after the catalog scan.
+#[derive(Deserialize, Serialize)]
+struct RuleDocument {
+    text: String,
+    rule: Result<ParsedRule, String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ParsedRule {
+    pin:           String,
+    policy:        RulePolicy,
+    listing:       Listing,
+    mechanism:     String,
+    identity:      String,
+    mode:          ProposalMode,
+    fields:        Fields,
+    title:         String,
+    body_identity: String,
+}
+
 impl Rule {
     fn read(
+        inputs: &mut ObservedInputs,
         path: &Path,
         root: &Path,
         origin: Origin,
@@ -363,40 +410,84 @@ impl Rule {
         let relative = path
             .strip_prefix(root)
             .map_err(|error| fail(error.to_string()))?;
-        let bytes = outside_reads::read(&path).map_err(|source| CatalogFailure::Read {
-            path: path.clone(),
-            source,
-        })?;
-        let text = std::str::from_utf8(&bytes).map_err(|error| fail(error.to_string()))?;
-        let fields = frontmatter::parse(text)
-            .map_err(|reason| fail(frontmatter::diagnostic(&path, &reason)))?;
-        let (policy, listing) = classify(&fields, origin, &path).map_err(fail)?;
+        let document =
+            Self::document(inputs, &path, origin).map_err(|source| CatalogFailure::Read {
+                path: path.clone(),
+                source,
+            })?;
+        let parsed = document.rule.map_err(fail)?;
+        Ok(Self {
+            id: origin.id(relative),
+            reach: reach.clone(),
+            path,
+            origin,
+            pin: parsed.pin,
+            policy: parsed.policy,
+            listing: parsed.listing,
+            mechanism: parsed.mechanism,
+            identity: parsed.identity,
+            mode: parsed.mode,
+            fields: parsed.fields,
+            title: parsed.title,
+            body_identity: parsed.body_identity,
+        })
+    }
+
+    pub(crate) fn current_text(&self, inputs: &mut ObservedInputs) -> Result<String, Error> {
+        Ok(Self::document(inputs, &self.path, self.origin)?.text)
+    }
+
+    fn document(
+        inputs: &mut ObservedInputs,
+        path: &Path,
+        origin: Origin,
+    ) -> Result<RuleDocument, Error> {
+        let kind = match origin {
+            Origin::Global => "global_rule",
+            Origin::Local => "local_rule",
+        };
+        inputs.file(kind, path, |bytes| match String::from_utf8(bytes) {
+            Ok(text) => RuleDocument {
+                rule: Self::parse(path, origin, &text),
+                text,
+            },
+            Err(error) => RuleDocument {
+                text: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                rule: Err(error.utf8_error().to_string()),
+            },
+        })
+    }
+
+    fn parse(path: &Path, origin: Origin, text: &str) -> Result<ParsedRule, String> {
+        let fields =
+            frontmatter::parse(text).map_err(|reason| frontmatter::diagnostic(path, &reason))?;
+        let (policy, listing) = classify(&fields, origin, path)?;
         let mechanism = scalar(&fields, "mechanism", "")
             .unwrap_or_default()
             .to_owned();
-        let mode = if scalar(&fields, "mode", "").map_err(fail)? == "propose" {
+        let mode = if scalar(&fields, "mode", "")? == "propose" {
             ProposalMode::Restructure
         } else {
             ProposalMode::FindingKind
         };
-        let pin = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
-            .map_err(|error| fail(error.to_string()))?
-            .to_string();
-        Ok(Self {
-            id: origin.id(relative),
+        let pin = gix::objs::compute_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Blob,
+            text.as_bytes(),
+        )
+        .map_err(|error| error.to_string())?
+        .to_string();
+        Ok(ParsedRule {
             pin,
-            reach: reach.clone(),
             fields,
-            title: evaluation::title(&path, text).to_owned(),
+            title: evaluation::title(path, text).to_owned(),
             body_identity: rule_snapshot::body_identity(text),
             policy,
             listing,
             mechanism,
             mode,
             identity: rule_snapshot::judgment_identity(text)
-                .map_err(|error| fail(error.to_string()))?,
-            path,
-            origin,
+                .map_err(std::string::ToString::to_string)?,
         })
     }
 
@@ -475,6 +566,7 @@ pub(crate) fn declares_manifest_scope(text: &str) -> bool {
 }
 
 fn load_directory(
+    inputs: &mut ObservedInputs,
     directory: &Path,
     root: &Path,
     origin: Origin,
@@ -482,16 +574,12 @@ fn load_directory(
     names: &[String],
     rules: &mut Vec<Rule>,
 ) -> Result<(), CatalogFailure> {
-    add_rules(
-        markdown(directory, root, origin, names)?,
-        root,
-        origin,
-        reach,
-        rules,
-    )
+    let paths = markdown(inputs, directory, root, origin, names)?;
+    add_rules(inputs, paths, root, origin, reach, rules)
 }
 
 fn add_rules(
+    inputs: &mut ObservedInputs,
     paths: Vec<PathBuf>,
     root: &Path,
     origin: Origin,
@@ -499,7 +587,7 @@ fn add_rules(
     rules: &mut Vec<Rule>,
 ) -> Result<(), CatalogFailure> {
     for path in paths {
-        rules.push(Rule::read(&path, root, origin, reach)?);
+        rules.push(Rule::read(inputs, &path, root, origin, reach)?);
     }
     Ok(())
 }
@@ -529,16 +617,19 @@ fn canonical(path: &Path) -> Result<PathBuf, CatalogFailure> {
     })
 }
 
-fn children(directory: &Path) -> Result<Vec<PathBuf>, CatalogFailure> {
-    Ok(entries(directory)?
+fn children(inputs: &mut ObservedInputs, directory: &Path) -> Result<Vec<PathBuf>, CatalogFailure> {
+    Ok(entries(inputs, directory)?
         .into_iter()
         .map(|entry| entry.path)
         .collect())
 }
 
 /// The entries of `directory` in path order, or none when it is absent.
-fn entries(directory: &Path) -> Result<Vec<FolderEntry>, CatalogFailure> {
-    let mut entries = match outside_reads::read_dir(directory) {
+fn entries(
+    inputs: &mut ObservedInputs,
+    directory: &Path,
+) -> Result<Vec<FolderEntry>, CatalogFailure> {
+    let mut entries = match inputs.folder(directory) {
         Ok(entries) => entries,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Vec::new());
@@ -555,6 +646,7 @@ fn entries(directory: &Path) -> Result<Vec<FolderEntry>, CatalogFailure> {
 }
 
 fn markdown(
+    inputs: &mut ObservedInputs,
     directory: &Path,
     root: &Path,
     origin: Origin,
@@ -576,7 +668,7 @@ fn markdown(
             }
         }
     }
-    Ok(children(directory)?
+    Ok(children(inputs, directory)?
         .into_iter()
         .filter(|path| {
             path.extension().is_some_and(|extension| extension == "md")
@@ -793,11 +885,14 @@ fn read_classification(fields: &Fields) -> Result<RulePolicy, String> {
     })
 }
 
-fn checkout_members(root: &Path) -> Result<Vec<WorkspaceMember>, CatalogFailure> {
+fn checkout_members(
+    inputs: &mut ObservedInputs,
+    root: &Path,
+) -> Result<Vec<WorkspaceMember>, CatalogFailure> {
     let mut directories = vec![root.to_owned()];
     let mut manifests = BTreeMap::new();
     while let Some(directory) = directories.pop() {
-        for entry in entries(&directory)? {
+        for entry in entries(inputs, &directory)? {
             let path = entry.path;
             if entry.kind == PathKind::Folder {
                 directories.push(path);
@@ -810,18 +905,24 @@ fn checkout_members(root: &Path) -> Result<Vec<WorkspaceMember>, CatalogFailure>
                 } else {
                     relative.to_string_lossy().into_owned()
                 };
-                let text = outside_reads::read_to_string(&path).map_err(|source| {
-                    CatalogFailure::Read {
+                let text = inputs
+                    .file("manifest", &path, std::convert::identity)
+                    .and_then(|bytes| {
+                        String::from_utf8(bytes)
+                            .map_err(|error| Error::new(ErrorKind::InvalidData, error))
+                    })
+                    .map_err(|source| CatalogFailure::Read {
                         path: path.clone(),
                         source,
-                    }
-                })?;
+                    })?;
                 let _ = manifests.insert(name, text);
             }
         }
     }
-    tip_view::workspace_members(&manifests).map_err(|source| CatalogFailure::Workspace {
-        root: root.to_owned(),
-        source,
-    })
+    inputs
+        .workspace(root, WorkspaceSource::Checkout, &manifests)
+        .map_err(|source| CatalogFailure::Workspace {
+            root: root.to_owned(),
+            source,
+        })
 }

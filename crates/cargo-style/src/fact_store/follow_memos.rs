@@ -135,6 +135,32 @@ impl PendingMemos {
         self.rows.is_empty() && self.advances.is_empty() && self.removals.is_empty()
     }
 
+    pub(crate) fn needs_writer(&self, cache: &mut FactCache, unit: &str) -> bool {
+        if self
+            .rows
+            .keys()
+            .chain(self.advances.keys())
+            .any(|id| !self.removals.contains(id))
+        {
+            return true;
+        }
+        // Keep all removal IDs for the transaction, including any late insertions.
+        !self.removals.is_empty()
+            && cache.lookup(true, |store| {
+                if store.tables.memos == StoreTable::Present {
+                    let mut query = store.database.prepare(
+                        "SELECT 1 FROM follow_memos WHERE unit = ?1 AND finding_id = ?2",
+                    )?;
+                    for id in &self.removals {
+                        if query.exists(params![unit, id])? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            })
+    }
+
     pub(crate) fn discard(&mut self, id: &str) {
         let _ = self.rows.remove(id);
         let _ = self.advances.remove(id);
@@ -345,14 +371,37 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn failed_removal_lookup_requires_a_writer() -> Result<(), Box<dyn Error>> {
+        let mut cache = FactCache::memo_fixture()?;
+        let mut pending = PendingMemos::default();
+        pending.keep(MemoUpdate::Remove("closed".to_owned()))?;
+        assert!(!pending.needs_writer(&mut cache, "names"));
+        let FactCache::Open(store) = &cache else {
+            return Err("missing memo store".into());
+        };
+        store.database.execute_batch("DROP TABLE follow_memos")?;
+        assert!(pending.needs_writer(&mut cache, "names"));
+        assert!(matches!(cache, FactCache::Unavailable(_)));
+        assert!(pending.removals.contains("closed"));
+        Ok(())
+    }
+
     fn check_delayed_advances(cache: &mut FactCache) -> Result<(), Box<dyn Error>> {
         enum Writer {
+            AdvanceOnly,
             Other,
             Same,
         }
         let original_key = "original key";
         let original_tip = "original tip";
         for (finding, key, tip, writer) in [
+            (
+                "advance only",
+                original_key,
+                "advanced tip",
+                Writer::AdvanceOnly,
+            ),
             ("changed key", "replacement", original_tip, Writer::Other),
             (
                 "changed tip",
@@ -391,21 +440,29 @@ mod tests {
                 reads:      reads.clone(),
                 result:     finding.as_bytes().to_vec(),
             });
-            if matches!(writer, Writer::Same) {
-                delayed.keep(replacement)?;
-            } else {
-                let mut other = PendingMemos::default();
-                other.keep(replacement)?;
-                cache.store_memos("names", &other);
+            match writer {
+                Writer::AdvanceOnly => {},
+                Writer::Same => delayed.keep(replacement)?,
+                Writer::Other => {
+                    let mut other = PendingMemos::default();
+                    other.keep(replacement)?;
+                    cache.store_memos("names", &other);
+                },
             }
+            assert!(delayed.needs_writer(cache, "names"));
             cache.store_memos("names", &delayed);
             let stored = cache
                 .lookup_memo("names", finding)
                 .ok_or("missing replacement memo")?;
             assert_eq!(stored.key, key, "{finding}");
             assert_eq!(stored.tip, tip, "{finding}");
-            assert_eq!(stored.reads, reads, "{finding}");
-            assert_eq!(stored.result, finding.as_bytes(), "{finding}");
+            if matches!(writer, Writer::AdvanceOnly) {
+                assert_eq!(stored.reads, validated.reads);
+                assert_eq!(stored.result, validated.result);
+            } else {
+                assert_eq!(stored.reads, reads, "{finding}");
+                assert_eq!(stored.result, finding.as_bytes(), "{finding}");
+            }
         }
         Ok(())
     }

@@ -5,6 +5,8 @@ mod workspace;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Error as JsonError;
 use toml::Table;
 use toml::Value;
@@ -66,7 +68,8 @@ impl RepositoryTip {
             };
             let _ = manifests.insert(parent(path).to_owned(), text);
         }
-        let crates = workspace_members(&manifests)?
+        let crates = source
+            .workspace_members(commit, &manifests)?
             .into_iter()
             .map(|member| member.directory)
             .collect();
@@ -379,6 +382,7 @@ impl IgnorePattern {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub(crate) struct WorkspaceMember {
     pub(crate) directory: String,
     pub(crate) package:   String,
