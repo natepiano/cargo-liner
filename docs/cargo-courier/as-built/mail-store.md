@@ -104,7 +104,7 @@ The signal can fail, or the waiter can stop before it signals Codex.
 If no waiter holds the lock at the check, the direct scan finds no new mail from that batch.
 Then `send` omits `, not live` if the scan finds no other new due mail.
 This can affect every message in the batch.
-Later scans do not signal those names again.
+Later scans do not signal those names again until a user prompt or `SessionStart` empties the list.
 The mail stays in `new/` until the recipient reads it.
 
 A failed direct signal leaves the mail in `new/` and records no names.

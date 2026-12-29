@@ -1,11 +1,10 @@
 //! Follow the process that owns the account and serialize queue commands.
 
-use std::ffi::OsStr;
+use std::env;
 use std::fs;
 use std::fs::File;
+use std::io;
 use std::io::ErrorKind;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,26 +14,15 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
-use rustix::event::PollFd;
-use rustix::event::PollFlags;
 use rustix::io::Errno;
 use rustix::process;
 use rustix::process::Pid;
-use rustix::process::PidfdFlags;
 use rustix::process::Signal;
 
 use super::constants::SIGNAL_LOCK;
-use super::mail::Deadline;
 use super::waiter;
-
-pub(super) enum Owner<'a> {
-    Live(Session<'a>),
-    Ended,
-}
+use crate::outcome;
+use crate::outcome::Problem;
 
 pub(super) enum Coverage {
     SameProcess,
@@ -42,80 +30,57 @@ pub(super) enum Coverage {
 }
 
 pub(super) struct Session<'a> {
-    pid:               Pid,
-    pub(super) pidfd:  OwnedFd,
     pub(super) home:   PathBuf,
     pub(super) thread: &'a str,
     pub(super) limit:  Duration,
 }
 
 impl<'a> Session<'a> {
-    pub(super) fn open(thread: &'a str, number: &str, seconds: &str) -> Result<Owner<'a>> {
-        let limit = Duration::from_secs(seconds.parse().context("invalid time limit in seconds")?);
-        ensure!(!limit.is_zero(), "time limit must be positive");
-        let raw = number.parse::<i32>().context("invalid process ID")?;
-        ensure!(raw > 0, "expected a positive process ID");
-        let pid = Pid::from_raw(raw).context("invalid process ID")?;
-        let pidfd = match process::pidfd_open(pid, PidfdFlags::empty()) {
-            Err(Errno::SRCH) => return Ok(Owner::Ended),
-            result => result.context("watch Codex process")?,
+    pub(super) fn open(thread: &'a str, limit: Duration) -> Result<Self, Problem> {
+        let folder = |key: &str| {
+            env::var_os(key)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
         };
-        let environment = fs::read(format!("/proc/{raw}/environ"));
-        if ended(&pidfd)? {
-            return Ok(Owner::Ended);
-        }
-        let environment = environment.context("read Codex environment")?;
-        let variable = |prefix: &[u8]| {
-            environment
-                .split(|&byte| byte == 0)
-                .find_map(|entry| entry.strip_prefix(prefix))
-                .filter(|value| !value.is_empty())
-                .map(|value| PathBuf::from(OsStr::from_bytes(value)))
-        };
-        let home = variable(b"CODEX_HOME=")
-            .or_else(|| variable(b"HOME=").map(|path| path.join(".codex")))
-            .context("Codex process has no CODEX_HOME or HOME")?;
-        Ok(Owner::Live(Self {
-            pid,
-            pidfd,
+        let home = folder("CODEX_HOME")
+            .or_else(|| folder("HOME").map(|path| path.join(".codex")))
+            .ok_or_else(|| Problem::refuse("waiter has no CODEX_HOME or HOME"))?;
+        Ok(Self {
             home,
             thread,
             limit,
-        }))
+        })
     }
+}
 
-    pub(super) fn coverage(&self, holder: Pid) -> Result<Coverage> {
-        let id = holder.as_raw_nonzero();
-        let command = match fs::read(format!("/proc/{id}/cmdline")) {
-            Ok(command) => command,
-            // The holder can exit after the kernel reports its lock.
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    || error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
-            {
-                return Ok(Coverage::Retry);
-            },
-            Err(error) => return Err(error).context("read waiter command line"),
-        };
-        let command = String::from_utf8_lossy(&command);
-        let args: Vec<_> = command.split_terminator('\0').collect();
-        if let [_, "wait", "codex", _, _, number, _] = args.as_slice()
-            && number.parse::<i32>() == Ok(self.pid.as_raw_nonzero().get())
+pub(super) fn coverage(pid: Pid, holder: Pid) -> Result<Coverage, Problem> {
+    let id = holder.as_raw_nonzero();
+    let path = PathBuf::from(format!("/proc/{id}/cmdline"));
+    let command = match fs::read(&path) {
+        Ok(command) => command,
+        // The holder can exit after the kernel reports its lock.
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                || error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
         {
-            return Ok(Coverage::SameProcess);
-        }
-        Ok(Coverage::Retry)
+            return Ok(Coverage::Retry);
+        },
+        Err(error) => outcome::at("read waiter command line", &path, Err(error))?,
+    };
+    let command = String::from_utf8_lossy(&command);
+    let args: Vec<_> = command.split_terminator('\0').collect();
+    if let [_, "wait", "codex", _, _, number, _] = args.as_slice()
+        && number.parse::<i32>() == Ok(pid.as_raw_nonzero().get())
+    {
+        return Ok(Coverage::SameProcess);
     }
+    Ok(Coverage::Retry)
 }
 
-pub(super) fn ended(pidfd: &OwnedFd) -> Result<bool> {
-    let mut process = [PollFd::new(pidfd, PollFlags::IN)];
-    Ok(waiter::poll(&mut process, Deadline::At(Duration::ZERO))? != 0)
-}
-
-pub(super) fn lock(root: &Path) -> Result<File> {
-    let lock = waiter::lock_file(&root.join(SIGNAL_LOCK))?;
-    lock.lock().context("lock Codex signals")?;
+pub(super) fn lock(root: &Path) -> Result<File, Problem> {
+    let path = root.join(SIGNAL_LOCK);
+    let lock = waiter::lock_file(&path)?;
+    outcome::at("lock Codex signals", &path, lock.lock())?;
     Ok(lock)
 }
 
@@ -135,7 +100,12 @@ fn end_with_parent(command: &mut Command) {
     }
 }
 
-pub(super) fn signal(home: &Path, thread: &str, count: usize, limit: Duration) -> Result<()> {
+pub(super) fn signal(
+    home: &Path,
+    thread: &str,
+    count: usize,
+    limit: Duration,
+) -> Result<(), Problem> {
     let mut command = Command::new("codex");
     end_with_parent(&mut command);
     let mut child = command
@@ -146,23 +116,31 @@ pub(super) fn signal(home: &Path, thread: &str, count: usize, limit: Duration) -
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("start command")?;
+        .map_err(|error| outcome::failed("start command", error))?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                ensure!(status.success(), "command ended with {status}");
-                return Ok(());
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(io::Error::other(format!("command ended with {status}")).into());
             },
             Ok(None) if start.elapsed() < limit => {
                 thread::sleep(Duration::from_millis(10));
             },
             result => {
                 let stopped = child.kill();
-                child.wait().context("collect command")?;
-                stopped.context("stop command")?;
-                result.context("check command")?;
-                bail!("command exceeded {} seconds", limit.as_secs());
+                child
+                    .wait()
+                    .map_err(|error| outcome::failed("collect command", error))?;
+                stopped.map_err(|error| outcome::failed("stop command", error))?;
+                result.map_err(|error| outcome::failed("check command", error))?;
+                return Err(io::Error::other(format!(
+                    "command exceeded {} seconds",
+                    limit.as_secs()
+                ))
+                .into());
             },
         }
     }

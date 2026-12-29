@@ -9,10 +9,13 @@ use super::arguments::URGENT;
 use super::output;
 use crate::config::Settings;
 use crate::constants::HELP_OPTION;
+use crate::constants::HOOK;
 use crate::constants::PROGRAM;
 use crate::constants::READ;
 use crate::constants::VERSION_OPTION;
 use crate::constants::WAIT;
+#[cfg(target_os = "linux")]
+use crate::hook;
 use crate::identity::NativeId;
 use crate::notice;
 use crate::outcome;
@@ -29,6 +32,8 @@ enum Command {
     Send(NativeId),
     Read,
     Status,
+    #[cfg(target_os = "linux")]
+    Hook,
 }
 
 fn usage() -> String {
@@ -37,6 +42,7 @@ fn usage() -> String {
   {SEND} {TO} NAME [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
   {READ}   Prints due mail and archives it. Moves invalid mail to damaged/.
   {STATUS} ID   Shows waiting, read or unknown mail.
+  {HOOK}   Only for the hook entries: saves the prompt time and starts the waiter.
   {WAIT}   Only for hook: waits beside the agent and wakes it when mail is due.
 
 Routine mail waits for the quiet period. {HUMAN} permits repeated urgent mail."
@@ -55,6 +61,13 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
             Err(error) => return output::report(error.outcome(), error),
         },
         Some(STATUS) => Command::Status,
+        #[cfg(target_os = "linux")]
+        Some(HOOK) => Command::Hook,
+        #[cfg(not(target_os = "linux"))]
+        Some(HOOK) => {
+            output::error(format_args!("{PROGRAM} hook needs Linux"));
+            return Outcome::Failed.exit();
+        },
         Some(READ) => Command::Read,
         _ => {
             output::error(usage());
@@ -84,6 +97,8 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
     match command {
         Command::Send(id) => report(settings.and_then(|settings| send::run(&args, &settings, id))),
         Command::Status => report(settings.and_then(|settings| status::run(&args, &settings))),
+        #[cfg(target_os = "linux")]
+        Command::Hook => hook::run(&args, settings),
         Command::Read => match settings.and_then(|settings| read::run(&args, &settings)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

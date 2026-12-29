@@ -14,6 +14,8 @@ mod address;
 mod cli;
 mod config;
 mod constants;
+#[cfg(target_os = "linux")]
+mod hook;
 mod identity;
 mod mailbox;
 mod message;

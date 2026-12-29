@@ -79,12 +79,16 @@ impl Problem {
 }
 
 pub(crate) fn at<T>(operation: &str, path: &Path, result: io::Result<T>) -> io::Result<T> {
-    result.map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            one_line(&format!("cannot {operation} {}: {error}", path.display())),
-        )
-    })
+    result.map_err(|error| failed(format_args!("{operation} {}", path.display()), error))
+}
+
+#[cold]
+pub(crate) fn failed(operation: impl Display, cause: impl Into<Error>) -> Error {
+    let error = cause.into();
+    Error::new(
+        error.kind(),
+        one_line(&format!("cannot {operation}: {error}")),
+    )
 }
 
 pub(crate) fn one_line(text: &str) -> String {

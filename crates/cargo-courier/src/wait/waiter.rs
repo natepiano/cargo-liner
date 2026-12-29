@@ -11,12 +11,9 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
-use anyhow::ensure;
 use rustix::event;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
@@ -31,11 +28,10 @@ use rustix::process;
 use rustix::process::Flock;
 use rustix::process::FlockType;
 use rustix::process::Pid;
-use rustix::process::Signal;
+use rustix::process::PidfdFlags;
 
 use super::codex;
 use super::codex::Coverage;
-use super::codex::Owner;
 use super::codex::Session;
 use super::constants::EVENT_BYTES;
 use super::constants::LOCK_RETRY;
@@ -54,8 +50,16 @@ use crate::constants::NEW;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::constants::PROGRAM;
 use crate::mailbox::MAILBOXES_FOLDER;
+use crate::outcome;
+use crate::outcome::Problem;
 
-enum Agent<'a> {
+struct Agent<'a> {
+    pid:      Pid,
+    pidfd:    OwnedFd,
+    delivery: Delivery<'a>,
+}
+
+enum Delivery<'a> {
     Claude,
     Codex(Session<'a>),
 }
@@ -80,63 +84,90 @@ fn report(line: Arguments<'_>) {
 }
 
 pub(crate) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let parent = process::getppid();
     let args = args
         .map(OsString::into_string)
         .collect::<Result<Vec<_>, _>>();
     match args
-        .map_err(|_| anyhow::anyhow!("invalid UTF-8 argument"))
-        .and_then(|args| start(parent, &args))
+        .map_err(|_| Problem::refuse("invalid UTF-8 argument"))
+        .and_then(|args| start(&args))
     {
         Ok(status) => status,
         Err(error) => {
-            report(format_args!("{PROGRAM} wait: {error:#}"));
+            report(format_args!("{PROGRAM} wait: {error}"));
             ExitCode::from(FAILURE_STATUS)
         },
     }
 }
 
-fn start(parent: Option<Pid>, args: &[String]) -> Result<ExitCode> {
-    let id = args.get(1).context("missing mailbox ID")?;
-    ensure!(
-        !matches!(id.as_str(), "" | "." | "..") && !id.contains('/'),
-        "invalid mailbox ID"
-    );
-    let agent = match args {
-        [kind, _] if kind == "claude" => {
-            process::set_parent_process_death_signal(Some(Signal::KILL))
-                .context("request SIGKILL on parent exit")?;
-            if process::getppid() != parent {
-                return Ok(ExitCode::SUCCESS);
-            }
-            Agent::Claude
-        },
+fn start(args: &[String]) -> Result<ExitCode, Problem> {
+    let id = args
+        .get(1)
+        .ok_or_else(|| Problem::refuse("missing mailbox ID"))?;
+    if matches!(id.as_str(), "" | "." | "..") || id.contains('/') {
+        return Err(Problem::refuse("invalid mailbox ID"));
+    }
+    match args {
+        [kind, _, pid] if kind == "claude" => follow(pid, id, Delivery::Claude),
         [kind, _, thread, pid, seconds] if kind == "codex" && !thread.is_empty() => {
-            match Session::open(thread, pid, seconds)? {
-                Owner::Live(session) => Agent::Codex(session),
-                Owner::Ended => return Ok(ExitCode::SUCCESS),
+            let seconds = seconds.parse::<u64>().map_err(|error| {
+                Problem::Refused(format!("invalid time limit in seconds: {error}"))
+            })?;
+            if seconds == 0 {
+                return Err(Problem::refuse("time limit must be positive"));
             }
+            let limit = Duration::from_secs(seconds);
+            follow(pid, id, Delivery::Codex(Session::open(thread, limit)?))
         },
-        _ => bail!("expected claude <mailbox> or codex <mailbox> <thread> <pid> <seconds>"),
+        _ => Err(Problem::refuse(
+            "expected claude <mailbox> <pid> or codex <mailbox> <thread> <pid> <seconds>",
+        )),
+    }
+}
+
+fn follow(number: &str, id: &str, delivery: Delivery<'_>) -> Result<ExitCode, Problem> {
+    let raw = number
+        .parse::<i32>()
+        .map_err(|error| Problem::Refused(format!("invalid process ID: {error}")))?;
+    if raw <= 0 {
+        return Err(Problem::refuse("expected a positive process ID"));
+    }
+    let pid = Pid::from_raw(raw).ok_or_else(|| Problem::refuse("invalid process ID"))?;
+    let pidfd = match process::pidfd_open(pid, PidfdFlags::empty()) {
+        Err(Errno::SRCH) => return Ok(ExitCode::SUCCESS),
+        result => result.map_err(|error| outcome::failed("watch agent process", error))?,
+    };
+    if ended(&pidfd)? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let agent = Agent {
+        pid,
+        pidfd,
+        delivery,
     };
     listen(&agent, id)
 }
 
-fn acquire(lock: &File, agent: &Agent<'_>) -> Result<Acquisition> {
+fn ended(pidfd: &OwnedFd) -> Result<bool, Problem> {
+    let mut owner = [PollFd::new(pidfd, PollFlags::IN)];
+    Ok(poll(&mut owner, Deadline::At(Duration::ZERO))? != 0)
+}
+
+fn acquire(lock: &File, path: &Path, agent: &Agent<'_>) -> Result<Acquisition, Problem> {
     let start = Instant::now();
     loop {
         match fs::fcntl_lock(lock, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(Acquisition::Acquired),
             Err(Errno::AGAIN | Errno::ACCESS) => {},
-            Err(error) => return Err(error).context("lock mailbox waiter"),
+            Err(error) => outcome::at("lock mailbox waiter", path, Err(error.into()))?,
         }
-        let Agent::Codex(session) = agent else {
+        let Delivery::Codex(_) = &agent.delivery else {
             return Ok(Acquisition::Exit);
         };
         let query = Flock::from(FlockType::WriteLock);
-        let holder = process::fcntl_getlk(lock, &query).context("find mailbox waiter")?;
+        let holder = process::fcntl_getlk(lock, &query);
+        let holder = outcome::at("find mailbox waiter for", path, holder.map_err(Into::into))?;
         if let Some(pid) = holder.and_then(|held| held.pid)
-            && matches!(session.coverage(pid)?, Coverage::SameProcess)
+            && matches!(codex::coverage(agent.pid, pid)?, Coverage::SameProcess)
         {
             return Ok(Acquisition::Exit);
         }
@@ -144,7 +175,7 @@ fn acquire(lock: &File, agent: &Agent<'_>) -> Result<Acquisition> {
         if remaining.is_zero() {
             return Ok(Acquisition::Exit);
         }
-        let mut owner = [PollFd::new(&session.pidfd, PollFlags::IN)];
+        let mut owner = [PollFd::new(&agent.pidfd, PollFlags::IN)];
         let deadline = Deadline::At(mail::now() + LOCK_RETRY.min(remaining));
         if poll(&mut owner, deadline)? != 0 {
             return Ok(Acquisition::Exit);
@@ -152,96 +183,114 @@ fn acquire(lock: &File, agent: &Agent<'_>) -> Result<Acquisition> {
     }
 }
 
-fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode> {
-    let root = constants::state_root()?;
+fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode, Problem> {
+    let root = constants::state_root().map_err(Problem::refuse)?;
     let folder = root.join(MAILBOXES_FOLDER).join(id);
     let new = folder.join(NEW);
-    DirBuilder::new()
+    let created = DirBuilder::new()
         .recursive(true)
         .mode(PRIVATE_FOLDER_MODE)
-        .create(&new)
-        .context("create mailbox")?;
+        .create(&new);
+    outcome::at("create mailbox", &new, created)?;
     // Keep one descriptor open until exit. Closing any descriptor for this file releases the lock.
-    let lock = lock_file(&folder.join(WAITER_LOCK))?;
-    if matches!(acquire(&lock, agent)?, Acquisition::Exit) {
+    let path = folder.join(WAITER_LOCK);
+    let lock = lock_file(&path)?;
+    if matches!(acquire(&lock, &path, agent)?, Acquisition::Exit) {
         return Ok(ExitCode::SUCCESS);
     }
+    drop(path);
 
-    let events = inotify::init(CreateFlags::CLOEXEC).context("start inotify")?;
+    let events = inotify::init(CreateFlags::CLOEXEC)
+        .map_err(|error| outcome::failed("start inotify", error))?;
     watch(&events, &new)?;
     watch(&events, &folder)?;
     let mut pause = Pause::Inactive;
     loop {
-        if let Agent::Codex(session) = agent
-            && codex::ended(&session.pidfd)?
-        {
+        if ended(&agent.pidfd)? {
             return Ok(ExitCode::SUCCESS);
         }
-        let mut scan = || mail::scan(&folder, id, &events, &mut pause).context("scan mailbox");
+        let mut scan = || match mail::scan(&folder, id, &events, &mut pause) {
+            Err(Problem::Failed(error)) => {
+                outcome::at("scan mailbox", &folder, Err(error)).map_err(Into::into)
+            },
+            Err(Problem::Refused(reason)) => {
+                Err(Problem::Refused(format!("cannot scan mailbox: {reason}")))
+            },
+            batch => batch,
+        };
         let batch = scan()?;
         if batch.count == 0 {
             let deadline = batch.deadline;
             drop(batch);
-            wait_for_mail(&events, agent, deadline)?;
+            wait_for_mail(&events, &agent.pidfd, deadline)?;
             continue;
         }
-        let Agent::Codex(session) = agent else {
+        let Delivery::Codex(session) = &agent.delivery else {
+            if ended(&agent.pidfd)? {
+                return Ok(ExitCode::SUCCESS);
+            }
             batch.record(&folder)?;
             report(format_args!("{}", message(batch.count)));
             return Ok(ExitCode::from(MAIL_DUE));
         };
         drop(batch);
         let lock = codex::lock(&root)?;
-        if codex::ended(&session.pidfd)? {
+        if ended(&agent.pidfd)? {
             return Ok(ExitCode::SUCCESS);
         }
         let due = scan()?;
         if due.count > 0 {
-            if codex::ended(&session.pidfd)? {
+            if ended(&agent.pidfd)? {
                 return Ok(ExitCode::SUCCESS);
             }
             due.record(&folder)?;
             if let Err(error) =
                 codex::signal(&session.home, session.thread, due.count, session.limit)
             {
-                report(format_args!("{PROGRAM} wait: codex queue: {error:#}"));
+                report(format_args!("{PROGRAM} wait: codex queue: {error}"));
             }
         }
         drop(lock);
     }
 }
 
-pub(super) fn lock_file(path: &Path) -> Result<File> {
-    File::options()
+pub(super) fn lock_file(path: &Path) -> Result<File, Problem> {
+    let file = File::options()
         .append(true)
         .create(true)
         .mode(PRIVATE_FILE_MODE)
-        .open(path)
-        .context("open lock file")
+        .open(path);
+    outcome::at("open lock file", path, file).map_err(Into::into)
 }
 
-pub(super) fn watch(events: &OwnedFd, path: &Path) -> Result<i32> {
-    inotify::add_watch(events, path, WatchFlags::MOVED_TO).context("watch folder for renames")
+pub(super) fn watch(events: &OwnedFd, path: &Path) -> Result<i32, Problem> {
+    let watch = inotify::add_watch(events, path, WatchFlags::MOVED_TO);
+    outcome::at("watch folder for renames", path, watch.map_err(Into::into)).map_err(Into::into)
 }
 
-pub(super) fn poll(fds: &mut [PollFd<'_>], deadline: Deadline) -> Result<usize> {
+pub(super) fn poll(fds: &mut [PollFd<'_>], deadline: Deadline) -> Result<usize, Problem> {
     loop {
         let timeout = match deadline {
-            Deadline::At(due) => Some(Timespec::try_from(due.saturating_sub(mail::now()))?),
+            Deadline::At(due) => Some(
+                Timespec::try_from(due.saturating_sub(mail::now())).map_err(|error| {
+                    outcome::failed("convert poll timeout", io::Error::other(error))
+                })?,
+            ),
             Deadline::OnChange => None,
         };
         match event::poll(fds, timeout.as_ref()) {
             Err(Errno::INTR) => {},
-            result => return result.context("poll descriptors"),
+            Err(error) => return Err(outcome::failed("poll descriptors", error).into()),
+            Ok(count) => return Ok(count),
         }
     }
 }
 
-fn wait_for_mail(events: &OwnedFd, agent: &Agent<'_>, deadline: Deadline) -> Result<()> {
-    let mut fds = vec![PollFd::new(events, PollFlags::IN)];
-    if let Agent::Codex(session) = agent {
-        fds.push(PollFd::new(&session.pidfd, PollFlags::IN));
-    }
+fn wait_for_mail(events: &OwnedFd, pidfd: &OwnedFd, deadline: Deadline) -> Result<(), Problem> {
+    let mut fds = [
+        PollFd::new(events, PollFlags::IN),
+        PollFd::new(pidfd, PollFlags::IN),
+    ];
     pages::release();
     poll(&mut fds, deadline)?;
     if let Some(fd) = fds.first()
@@ -250,7 +299,7 @@ fn wait_for_mail(events: &OwnedFd, agent: &Agent<'_>, deadline: Deadline) -> Res
         match rustix::io::read(events, &mut [0_u8; EVENT_BYTES][..]) {
             // A new scan also covers an interrupted read.
             Ok(_) | Err(Errno::INTR) => {},
-            Err(error) => return Err(error).context("read rename events"),
+            Err(error) => return Err(outcome::failed("read rename events", error).into()),
         }
     }
     Ok(())

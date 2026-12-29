@@ -1,7 +1,7 @@
 //! Wait for mail without loading settings or other commands.
 
 mod codex;
-mod constants;
+pub(crate) mod constants;
 mod direct;
 mod mail;
 mod pages;
