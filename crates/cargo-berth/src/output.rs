@@ -5591,10 +5591,10 @@ impl OutputEnvelope {
             return self;
         };
         let notices = report.unconfirmed_merges(conflicts);
-        let orphans = conflicts
+        let orphans = report.journal_snapshot.reservations()
             .iter()
-            .map(|conflict| conflict.reservation_id)
-            .filter(|&id| report.can_check_orphan_retirement(id))
+            .filter(|reservation| report.can_check_orphan_retirement(reservation, conflicts))
+            .map(Reservation::id)
             .map(|id| format!(
                 "Reservation {id} has no worktree. Run `cargo-berth board` to check whether it can retire."
             ))

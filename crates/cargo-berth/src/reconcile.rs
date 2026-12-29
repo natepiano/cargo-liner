@@ -250,23 +250,27 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
-    pub(crate) fn can_check_orphan_retirement(&self, id: ReservationId) -> bool {
+    pub(crate) fn can_check_orphan_retirement(
+        &self,
+        reservation: &Reservation,
+        conflicts: &[ReservationConflict],
+    ) -> bool {
+        let ReconciledPathCase::Known(path_case) = self.path_case else {
+            return false;
+        };
+        let id = reservation.id();
         let snapshot = &self.repository_snapshot;
-        self.covers
-            .decision(snapshot.recorded_target(id))
-            .check()
-            .is_err()
-            && snapshot
-                .reservation(id)
-                .is_ok_and(|holder| holder.worktree_liveness == WorktreeLiveness::Orphaned)
-            && self
-                .journal_snapshot
-                .reservations()
-                .reservation(id)
-                .is_ok_and(|reservation| {
-                    matches!(reservation.lifecycle(), ReservationLifecycle::Active)
-                        && orphan_retirement_key(reservation.merge_extent()).is_some()
-                })
+        let Ok(holder) = snapshot.reservation(id) else {
+            return false;
+        };
+        let target = snapshot.recorded_target(id);
+        holder.worktree_liveness == WorktreeLiveness::Orphaned
+            && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+            && orphan_retirement_key(reservation.merge_extent()).is_some()
+            && self.covers.decision(target).check().is_err()
+            && conflicts.iter().any(|conflict| {
+                reservation.contributes_to_conflict(conflict, self.invoking_worktree, path_case)
+            })
     }
 
     /// State each merge that blocks requested files only because the remote did not confirm it.

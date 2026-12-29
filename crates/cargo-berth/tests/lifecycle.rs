@@ -8010,7 +8010,7 @@ mod merge_extent {
         );
     }
 
-    fn checkpoint_gap_plan_hold() -> (Repository, String) {
+    fn checkpoint_gap_plan_hold() -> (Repository, String, String) {
         let fixture = Repository::new();
         let trunk = fixture.trunk();
         commit(trunk, "plan.md", "# Plan\n");
@@ -8039,15 +8039,14 @@ mod merge_extent {
             .and_then(|event| event["reservation_id"].as_str())
             .expect("the edit should create a plan hold")
             .to_owned();
-        (fixture, id)
+        (fixture, phase, id)
     }
 
     #[test]
     fn an_empty_orphan_plan_hold_names_the_board_that_can_retire_it() {
-        let (fixture, id) = checkpoint_gap_plan_hold();
+        let (fixture, phase, id) = checkpoint_gap_plan_hold();
         let root = fixture.trunk();
         GIT.run_without_hooks(root, ["branch", "integration", "holder"]);
-        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-edit", "holder"]);
         succeed(&berth(
             &fixture.holder,
             &["retarget", &id, "--target", "integration", "--json"],
@@ -8059,7 +8058,7 @@ mod merge_extent {
         assert_every_edit_refused(
             &fixture.outsider,
             "plan.md",
-            &id,
+            &phase,
             &format!(
                 "Reservation {id} has no worktree. Run `cargo-berth board` to check whether it can retire."
             ),
@@ -8069,7 +8068,7 @@ mod merge_extent {
 
     #[test]
     fn accepting_held_files_transfers_a_plan_hold_to_the_next_phase() {
-        let (fixture, hold) = checkpoint_gap_plan_hold();
+        let (fixture, _, hold) = checkpoint_gap_plan_hold();
         claim(&fixture.outsider, "file:other.rs", THIRD_RUN);
         commit(&fixture.holder, "plan.md", "# Revised plan\n");
         GIT.run(&fixture.holder, ["branch", "integration"]);
@@ -8130,7 +8129,7 @@ mod merge_extent {
     /// person must not count for the work that the holder left on its claim branch.
     #[test]
     fn a_plan_hold_waits_for_the_work_on_a_claim_branch_that_the_holder_left() {
-        let (fixture, id) = checkpoint_gap_plan_hold();
+        let (fixture, _, id) = checkpoint_gap_plan_hold();
         let trunk = fixture.trunk();
         commit(&fixture.holder, "plan.md", "# Plan as built\n");
         commit(trunk, "plan.md", "# Plan of another person\n");

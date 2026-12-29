@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use super::absent_holder::HolderIntegration;
 use super::absent_holder::HolderIntegrationRecord;
+use super::conflict::ReservationConflict;
 use super::evidence::ProtectedReservationTip;
 use super::lifecycle::EditBlockingStatus;
 use super::lifecycle::IntegrationEvidenceStatus;
@@ -564,6 +565,22 @@ impl Reservation {
             merge_extent,
             ..self.clone()
         }
+    }
+
+    pub(crate) fn contributes_to_conflict(
+        &self,
+        conflict: &ReservationConflict,
+        worktree: WorktreeId,
+        path_case: PathCase,
+    ) -> bool {
+        let ReservationProtection::Protected(scopes) = self.protection_in_worktree(worktree) else {
+            return false;
+        };
+        let shared = conflict.overlapping_scopes.as_slice();
+        let overlaps =
+            |held: &ReservationScope| shared.iter().any(|scope| held.overlaps(scope, path_case));
+        self.actor.worktree == conflict.holder_worktree_id()
+            && scopes.as_slice().iter().any(overlaps)
     }
 
     /// Check the board protection without a containment test.
