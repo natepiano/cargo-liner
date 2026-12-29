@@ -456,18 +456,29 @@ impl WorktreeRegistry {
             .collect()
     }
 
-    /// Find the registered checkout with this local branch attached.
     pub(crate) fn context_for_branch(&self, branch: &FullRefName) -> Option<&WorktreeContext> {
-        self.registrations.iter().find_map(|registration| {
+        self.checkout_for_branch(branch).ok().flatten()
+    }
+
+    /// Return the registered path if no checkout for the branch is available.
+    pub(crate) fn checkout_for_branch(
+        &self,
+        branch: &FullRefName,
+    ) -> Result<Option<&WorktreeContext>, &Path> {
+        let mut result = Ok(None);
+        for registration in &self.registrations {
             if let WorktreeBranchAttachment::Attached(attached) = &registration.attachment
                 && attached == branch
-                && let RegisteredWorktreeLocation::Discovered { context, .. } =
-                    &registration.location
             {
-                return Some(context);
+                if let RegisteredWorktreeLocation::Discovered { context, .. } =
+                    &registration.location
+                {
+                    return Ok(Some(context));
+                }
+                result = Err(registration.root.as_path());
             }
-            None
-        })
+        }
+        result
     }
 
     /// Classify one recorded holder without treating any absence as abandonment.

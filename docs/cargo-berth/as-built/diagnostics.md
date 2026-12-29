@@ -133,7 +133,8 @@ The first applicable rule selects among the other steps.
 4. Without such a notice, the message gives `integrate` and the alternatives `resolve --integrated-as` and `release --abandon`.
 
 For an open reservation, `evidence_revalidated` with `object_unknown` gives exit 9.
-If the saved commit is missing, cargo-berth leaves the refs unchanged and omits the notice about a missing upstream copy.
+If the protected commit is missing, `release` creates no retention ref for it.
+It omits the notice about a missing upstream copy. Reconciliation can maintain other refs.
 Otherwise it gives that notice when the upstream copy is missing.
 
 If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, the exit code is 8. If the command saved no checkpoint, `payload.data.status` is `target_unread`. The cause is:

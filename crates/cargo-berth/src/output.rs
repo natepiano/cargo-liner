@@ -950,10 +950,10 @@ pub(crate) enum CheckpointDetail {
     BusyLedger,
     /// The checkpoint accepted these files outside the reservation.
     AcceptedFiles(String),
-    /// A later pass needs the outcome and any failure of the evidence check.
-    Ended {
+    Ended(String),
+    EndedWithoutEvidence {
         outcome:    String,
-        diagnostic: Option<String>,
+        diagnostic: String,
     },
     /// Git could not judge the commit even though the holder has pending files.
     Unjudged(String),
@@ -965,10 +965,14 @@ fn ended_detail(
     evidence: &IntegrationEvidenceStatus,
     diagnostic: &ReleaseDiagnostic,
 ) -> CheckpointDetail {
-    CheckpointDetail::Ended {
-        outcome:    release_outcome(disposition),
-        diagnostic: matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown)
-            .then(|| diagnostic.recovery(id)),
+    let outcome = release_outcome(disposition);
+    if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
+        CheckpointDetail::EndedWithoutEvidence {
+            outcome,
+            diagnostic: diagnostic.recovery(id),
+        }
+    } else {
+        CheckpointDetail::Ended(outcome)
     }
 }
 
@@ -1987,6 +1991,10 @@ pub(crate) enum ReleaseDiagnostic {
     ExtentUnavailable(PendingPathsUnavailableCause),
     /// The object reader confirmed the missing ID.
     MissingObject(GitObjectId),
+    MissingWitnessWithUnreadTip {
+        witness: GitObjectId,
+        failure: String,
+    },
     /// Git could not verify integration.
     GitFailure(String),
 }
@@ -2004,8 +2012,10 @@ impl ReleaseDiagnostic {
             Self::RemovedHolderWithKeptWork { paths, .. } => UnjudgedCause::GitInconclusive {
                 detail: MergeExtent::kept_work_detail(paths),
             },
-            Self::MissingObject(oid) => UnjudgedCause::ObjectMissing {
-                object_id: oid.clone(),
+            Self::MissingObject(oid) | Self::MissingWitnessWithUnreadTip { witness: oid, .. } => {
+                UnjudgedCause::ObjectMissing {
+                    object_id: oid.clone(),
+                }
             },
             Self::ExtentUnavailable(cause) => UnjudgedCause::GitInconclusive {
                 detail: cause.to_string(),
@@ -2038,6 +2048,11 @@ impl ReleaseDiagnostic {
             ),
             Self::ExtentUnavailable(cause) => {
                 format!("Berth cannot verify the remaining edits because {cause}.")
+            },
+            Self::MissingWitnessWithUnreadTip { witness, failure } => {
+                format!(
+                    "Git object {witness} is missing. {failure} Restore the missing Git objects."
+                )
             },
             Self::MissingObject(oid) => {
                 format!("Git object {oid} is missing. Restore the missing Git objects.")
@@ -4540,13 +4555,15 @@ impl OutputEnvelope {
     pub(crate) fn release_target_uncovered(
         reservation_id: ReservationId,
         target: IntegrationTarget,
-        cause: &CoverCause,
+        cause: CoverCause,
+        mut alerts: Vec<Alert>,
     ) -> Self {
         let message = format!(
             "Target {} is uncovered; reservation {reservation_id} remains outstanding. {} Run `cargo-berth release {reservation_id}`.",
             target.short_name(),
             cause.step()
         );
+        alert::record_missing_cover(&mut alerts, &target, reservation_id, cause);
         let finished_release = FinishedRelease::Unjudged(UnjudgedCause::TargetUncovered {
             target: target.clone(),
         });
@@ -4558,6 +4575,7 @@ impl OutputEnvelope {
             finished_release,
             message,
         )
+        .with_alerts(alerts)
     }
 
     /// Select notices after either path can report a failed remote read.
@@ -4982,7 +5000,7 @@ impl OutputEnvelope {
             answer.payload.release_reservation_state,
             Some(ReleaseReservationState::EndedNow | ReleaseReservationState::AlreadyEnded)
         ) {
-            alerts.retain_mut(|alert| alert.retain_reservations(|waiting| waiting != id));
+            alert::remove_released_reservation(&mut alerts, id);
         }
         answer.payload.alerts = alerts;
         answer.maintenance_notice = maintenance;
@@ -5073,15 +5091,16 @@ impl OutputEnvelope {
                 end(&release_outcome(disposition))
             },
             _ => {
-                let CheckpointDetail::Ended { outcome, .. } = &self.checkpoint_detail else {
+                let (CheckpointDetail::Ended(outcome)
+                | CheckpointDetail::EndedWithoutEvidence { outcome, .. }) = &self.checkpoint_detail
+                else {
                     return self;
                 };
                 end(outcome)
             },
         };
-        if let CheckpointDetail::Ended {
-            diagnostic: Some(detail),
-            ..
+        if let CheckpointDetail::EndedWithoutEvidence {
+            diagnostic: detail, ..
         } = &self.checkpoint_detail
         {
             self.message.push(' ');
@@ -8695,19 +8714,28 @@ mod tests {
         let output = OutputEnvelope::release_target_uncovered(
             id,
             IntegrationTarget::from_branch_argument("main")?,
-            &CoverCause::NoCheckout,
+            CoverCause::NoCheckout,
+            vec![Alert::TargetMissing {
+                reservation_id: id,
+                target:         IntegrationTarget::from_branch_argument("main")?,
+                commands:       Vec::new(),
+            }],
         );
+        assert!(matches!(output.payload.alerts.as_slice(),
+            [Alert::TargetUncovered { waiting_reservations, .. }] if waiting_reservations.as_slice() == [id]));
         assert_release_answer(&output, BerthExit::ReservationUnjudged, "open")?;
         assert_eq!(
             serde_json::to_value(&output)?["payload"]["cause"],
             serde_json::json!({"kind": "target_uncovered", "target": "refs/heads/main"})
         );
-        assert_recovery(
-            &output,
-            &format!(
-                "Target main is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
-            ),
-        )?;
+        let message = format!(
+            "Target main is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+        );
+        assert_eq!(serde_json::to_value(&output)?["message"], message);
+        assert_eq!(
+            output.render_text(),
+            format!("{message}\n{}", output.payload.alerts[0])
+        );
         let answer = saved_checkpoint(id, &"a".repeat(40))?.after_checkpoint(
             output,
             id,

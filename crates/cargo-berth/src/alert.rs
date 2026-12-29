@@ -40,6 +40,8 @@ pub(crate) enum CoverCause {
     #[default]
     CauseAbsentFromJson,
     NoCheckout,
+    UnavailableCheckout(String),
+    NewClaim,
     WrongTip {
         checkout: String,
         tip:      GitObjectId,
@@ -93,8 +95,14 @@ impl CoverCause {
         match self {
             Self::CauseAbsentFromJson => "The JSON does not give the cause.".to_owned(),
             Self::NoCheckout => "Register a worktree for the target.".to_owned(),
+            Self::UnavailableCheckout(path) => format!(
+                "The registered worktree at {path} is prunable or its checkout is unavailable. Repair or prune that registration."
+            ),
+            Self::NewClaim => {
+                "This pass claimed the cover. Run `cargo-berth board` again.".to_owned()
+            },
             Self::WrongTip { checkout, tip } => format!(
-                "The checkout at {checkout} differs from the judged tip {tip}. Update that checkout to {tip}."
+                "The checkout at {checkout} differs from the judged tip {tip}. Preserve local commits. Publish the branch if it is ahead. Advance it if it is behind. Reconcile divergent histories."
             ),
             Self::Claim { checkout, failure } => format!(
                 "The checkout at {checkout} has no confirmed cover. {failure} Correct the checkout and retry."
@@ -158,7 +166,76 @@ pub(crate) enum Alert {
     OrphanedOutstanding(OrphanedOutstandingAlert),
 }
 
+/// The transaction can find a new branch or tip. Keep separate failures of the stale comparison.
+pub(crate) fn record_missing_cover(
+    alerts: &mut Vec<Alert>,
+    target: &IntegrationTarget,
+    id: ReservationId,
+    cause: CoverCause,
+) {
+    alerts.retain_mut(|alert| {
+        if !alert.retain_current_target(id, target) {
+            return false;
+        }
+        if let Alert::TargetUncovered { cause: old, .. } = alert
+            && *old != cause
+            && !matches!(old, CoverCause::TrunkUnread(_) | CoverCause::Comparison(_))
+        {
+            return alert.retain_reservations(|waiting| waiting != id);
+        }
+        true
+    });
+    add_uncovered(alerts, target, id, cause);
+}
+
+pub(crate) fn add_uncovered(
+    alerts: &mut Vec<Alert>,
+    target: &IntegrationTarget,
+    id: ReservationId,
+    cause: CoverCause,
+) {
+    for alert in alerts.iter_mut() {
+        if let Alert::TargetUncovered {
+            target: branch,
+            waiting_reservations,
+            cause: reason,
+        } = alert
+            && branch == target
+            && *reason == cause
+        {
+            if !waiting_reservations.contains(&id) {
+                waiting_reservations.push(id);
+            }
+            return;
+        }
+    }
+    alerts.push(Alert::TargetUncovered {
+        target: target.clone(),
+        waiting_reservations: vec![id],
+        cause,
+    });
+}
+
+pub(crate) fn remove_released_reservation(alerts: &mut Vec<Alert>, released: ReservationId) {
+    alerts.retain_mut(|alert| alert.retain_reservations(|id| id != released));
+}
+
 impl Alert {
+    /// Keep the alerts that still apply after a target change.
+    pub(crate) fn retain_current_target(
+        &mut self,
+        id: ReservationId,
+        current: &IntegrationTarget,
+    ) -> bool {
+        match self {
+            Self::TargetMissing { .. } => self.reservation_id() != id,
+            Self::TargetUncovered { target, .. } if target != current => {
+                self.retain_reservations(|waiting| waiting != id)
+            },
+            _ => true,
+        }
+    }
+
     /// Return the reservation whose retained state keeps this alert active.
     pub(crate) fn reservation_id(&self) -> ReservationId {
         match self {
@@ -522,6 +599,13 @@ pub(crate) fn target_uncovered_detail(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    if matches!(cause, CoverCause::NewClaim) {
+        return format!(
+            "Target {} awaits a cover check for reservations {ids}. {}",
+            target.short_name(),
+            cause.step()
+        );
+    }
     if !matches!(cause, CoverCause::NoCheckout) {
         return format!(
             "Target {} has no current cover. Reservations {ids} remain open. {} Run `cargo-berth board`.",

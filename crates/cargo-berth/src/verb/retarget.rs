@@ -1,6 +1,7 @@
 //! Replace a live reservation's durable integration branch.
 
 use super::claim;
+use crate::alert::Alert;
 use crate::config::Enrollment;
 use crate::ids::ReservationId;
 use crate::ledger;
@@ -35,26 +36,28 @@ pub(crate) fn execute(reservation_id: ReservationId, target_argument: &str) -> O
             return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error);
         },
     };
-    let report = match reconcile::reconcile(&invocation_directory, RecoveredBypassReporting::Defer)
-    {
-        Ok(Enrollment::Enrolled(report)) => report,
-        Ok(Enrollment::Unconfigured {
-            expected_configuration_path,
-        }) => {
-            return OutputEnvelope::unconfigured(
-                CommandVerb::Retarget,
-                &expected_configuration_path,
-            );
-        },
-        Err(error) => return error.into_output(CommandVerb::Retarget),
-    };
-    let response = execute_after_reconciliation(reservation_id, target_argument);
+    let mut report =
+        match reconcile::reconcile(&invocation_directory, RecoveredBypassReporting::Defer) {
+            Ok(Enrollment::Enrolled(report)) => report,
+            Ok(Enrollment::Unconfigured {
+                expected_configuration_path,
+            }) => {
+                return OutputEnvelope::unconfigured(
+                    CommandVerb::Retarget,
+                    &expected_configuration_path,
+                );
+            },
+            Err(error) => return error.into_output(CommandVerb::Retarget),
+        };
+    let response =
+        execute_after_reconciliation(reservation_id, target_argument, &mut report.alerts);
     report.into_output(response)
 }
 
 fn execute_after_reconciliation(
     reservation_id: ReservationId,
     target_argument: &str,
+    alerts: &mut Vec<Alert>,
 ) -> OutputEnvelope {
     let target = match IntegrationTarget::from_branch_argument(target_argument) {
         Ok(target) => target,
@@ -126,10 +129,13 @@ fn execute_after_reconciliation(
         }))
     });
     match outcome {
-        Ok(LedgerTransactionOutcome::Appended { .. }) => OutputEnvelope::retargeted(
-            reservation_id,
-            TargetView::retargeted(&target, &target_commit),
-        ),
+        Ok(LedgerTransactionOutcome::Appended { .. }) => {
+            alerts.retain_mut(|alert| alert.retain_current_target(reservation_id, &target));
+            OutputEnvelope::retargeted(
+                reservation_id,
+                TargetView::retargeted(&target, &target_commit),
+            )
+        },
         Ok(LedgerTransactionOutcome::Rejected(RetargetRejection::InvalidInput(error))) => {
             OutputEnvelope::invalid_input(CommandVerb::Retarget, &error)
         },

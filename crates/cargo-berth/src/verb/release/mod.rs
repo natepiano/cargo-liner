@@ -29,8 +29,8 @@ use removed_holder::holder_worktree_is_removed;
 use removed_holder::removed_holder_evidence;
 use removed_holder::removed_holder_operation;
 
-use crate::alert::Alert;
 use crate::alert::CoverCause;
+use crate::alert::remove_released_reservation;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
@@ -176,12 +176,12 @@ struct ReleaseTransactionContext<'context> {
     lifecycle_admission:  ReleaseLifecycleAdmission,
     selection:            &'context ReleaseSelection,
     target_upstreams:     &'context TargetUpstreams,
-    observed_integration: Option<&'context ReleaseObservation<'context>>,
+    observation:          &'context ReleaseObservation<'context>,
 }
 
-struct ReleaseObservation<'pass> {
-    report:     &'pass ReconciliationReport,
-    historical: Option<ObservedIntegration>,
+enum ReleaseObservation<'pass> {
+    Current(&'pass ReconciliationReport),
+    Historical(&'pass ReconciliationReport, ObservedIntegration),
 }
 
 /// The commit in the history of the target that carries the saved work, as reconciliation found it.
@@ -193,8 +193,17 @@ struct ObservedIntegration {
     witness:       RewrittenIntegrationTrunkCommit,
 }
 
-impl ObservedIntegration {
-    fn from_evidence(evidence: Option<&RepositoryReservationEvidence>) -> Option<Self> {
+impl<'pass> ReleaseObservation<'pass> {
+    const fn report(&self) -> &'pass ReconciliationReport {
+        match self {
+            Self::Current(report) | Self::Historical(report, _) => report,
+        }
+    }
+
+    fn from_evidence(
+        report: &'pass ReconciliationReport,
+        evidence: Option<&RepositoryReservationEvidence>,
+    ) -> Self {
         let Some(RepositoryReservationEvidence::Outstanding {
             protected_tip,
             integration_status:
@@ -204,12 +213,15 @@ impl ObservedIntegration {
                 },
         }) = evidence
         else {
-            return None;
+            return Self::Current(report);
         };
-        Some(Self {
-            protected_tip: protected_tip.clone(),
-            witness:       witness.clone(),
-        })
+        Self::Historical(
+            report,
+            ObservedIntegration {
+                protected_tip: protected_tip.clone(),
+                witness:       witness.clone(),
+            },
+        )
     }
 }
 
@@ -352,10 +364,6 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
     (output.with_retention_maintenance(&maintenance), notices)
 }
 
-fn remove_released_reservation(alerts: &mut Vec<Alert>, released: ReservationId) {
-    alerts.retain_mut(|alert| alert.retain_reservations(|id| id != released));
-}
-
 /// Complete a release request using the settlements and evidence just revalidated.
 fn release_reconciled_request(
     invocation_directory: &Path,
@@ -387,7 +395,8 @@ fn release_reconciled_request(
         release_request.selection,
         ReleaseSelection::IntegrationCheckpoint
     ) {
-        let output = explicit_release_output(release_request, target_upstreams);
+        let output =
+            explicit_release_output(release_request, target_upstreams, &reconciliation_report);
         if output.exit_code == BerthExit::Clear {
             remove_released_reservation(&mut reconciliation_report.alerts, id);
         }
@@ -401,10 +410,7 @@ fn release_reconciled_request(
         Ok(evidence) => evidence,
         Err(error) => return release_error_output(error).with_alerts(reconciliation_report.alerts),
     };
-    let observed_integration = ReleaseObservation {
-        report:     &reconciliation_report,
-        historical: ObservedIntegration::from_evidence(evidence),
-    };
+    let observation = ReleaseObservation::from_evidence(&reconciliation_report, evidence);
     let target = reconciliation_report
         .repository_snapshot
         .recorded_target(id);
@@ -414,20 +420,20 @@ fn release_reconciled_request(
             integration_status: IntegrationEvidenceStatus::Integrated { .. },
             ..
         })
-    ) && let Some(cause) = reconciliation_report.missing_cover(target)
+    ) && let Err(cause) = reconciliation_report.cover(target).check()
     {
-        return OutputEnvelope::release_target_uncovered(id, target.clone(), cause)
-            .with_alerts(reconciliation_report.alerts);
+        return OutputEnvelope::release_target_uncovered(
+            id,
+            target.clone(),
+            cause.clone(),
+            reconciliation_report.alerts,
+        );
     }
     if let Some(output) = reconciled_release_output(&reconciliation_report, id, target) {
         return output.with_alerts(reconciliation_report.alerts);
     }
     let checkpoint_release = |target_upstreams: &TargetUpstreams| {
-        execute_checkpoint_release(
-            release_request,
-            target_upstreams,
-            Some(&observed_integration),
-        )
+        execute_checkpoint_release(release_request, target_upstreams, &observation)
     };
     let release_result = match checkpoint_release(target_upstreams) {
         // Another reservation can share this read. Git runs without the journal lock.
@@ -470,53 +476,16 @@ fn checkpoint_release_output(
         }) => OutputEnvelope::unconfigured(CommandVerb::Release, &expected_configuration_path),
         Err(ReleaseError::Uncovered(detail)) => {
             let (target, cause) = *detail;
-            record_missing_cover(
-                &mut reconciliation_report.alerts,
+            return OutputEnvelope::release_target_uncovered(
                 reservation_id,
-                &target,
-                &cause,
+                target,
+                cause,
+                reconciliation_report.alerts,
             );
-            OutputEnvelope::release_target_uncovered(reservation_id, target, &cause)
         },
         Err(error) => release_error_output(error),
     };
     output_envelope.with_alerts(reconciliation_report.alerts)
-}
-
-/// A transaction can find a different target or a new tip.
-fn record_missing_cover(
-    alerts: &mut Vec<Alert>,
-    id: ReservationId,
-    target: &IntegrationTarget,
-    cause: &CoverCause,
-) {
-    let mut listed = false;
-    alerts.retain_mut(|alert| {
-        let Alert::TargetUncovered {
-            target: branch,
-            waiting_reservations,
-            cause: reason,
-        } = alert
-        else {
-            return true;
-        };
-        if branch == target && reason == cause {
-            if !waiting_reservations.contains(&id) {
-                waiting_reservations.push(id);
-            }
-            listed = true;
-            return true;
-        }
-        alert.retain_reservations(|waiting| waiting != id)
-    });
-    if listed {
-        return;
-    }
-    alerts.push(Alert::TargetUncovered {
-        target:               target.clone(),
-        waiting_reservations: vec![id],
-        cause:                cause.clone(),
-    });
 }
 
 /// Borrow the observed evidence of a retained reservation.
@@ -541,19 +510,19 @@ fn observed_evidence<'snapshot>(
 fn execute_checkpoint_release(
     release_request: &ReleaseRequest,
     target_upstreams: &TargetUpstreams,
-    observed_integration: Option<&ReleaseObservation<'_>>,
+    observation: &ReleaseObservation<'_>,
 ) -> Result<Enrollment<OutputEnvelope>, ReleaseError> {
     match execute_release(
         release_request,
         ReleaseLifecycleAdmission::ActiveCheckpointOnly,
         target_upstreams,
-        observed_integration,
+        observation,
     ) {
         Err(ReleaseError::RequiresReconcileFirst(_)) => execute_release(
             release_request,
             ReleaseLifecycleAdmission::AnyRetainedLifecycle,
             target_upstreams,
-            observed_integration,
+            observation,
         ),
         result => result,
     }
@@ -851,7 +820,7 @@ fn execute_release(
     release_request: &ReleaseRequest,
     lifecycle_admission: ReleaseLifecycleAdmission,
     target_upstreams: &TargetUpstreams,
-    observed_integration: Option<&ReleaseObservation<'_>>,
+    observation: &ReleaseObservation<'_>,
 ) -> Result<Enrollment<OutputEnvelope>, ReleaseError> {
     let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
@@ -899,7 +868,7 @@ fn execute_release(
                         lifecycle_admission,
                         selection: &release_request.selection,
                         target_upstreams,
-                        observed_integration,
+                        observation,
                     },
                 )
             },
@@ -1125,11 +1094,7 @@ fn release_operation_for_request(
                 && matches!(append.operation, JournalOperation::Release { .. })
             {
                 if let ReservationJudgingBranch::ReservationTarget(branch) = judging_branch {
-                    require_release_cover(
-                        context.observed_integration,
-                        branch,
-                        &append.prerequisites,
-                    )?;
+                    require_release_cover(context.observation, branch, &append.prerequisites)?;
                 }
                 if context
                     .target_upstreams
@@ -1147,7 +1112,7 @@ fn release_operation_for_request(
 
 /// Check the commit of the transaction, including a squash that the pass deferred.
 fn require_release_cover(
-    observation: Option<&ReleaseObservation<'_>>,
+    observation: &ReleaseObservation<'_>,
     target: &IntegrationTarget,
     prerequisites: &[JournalOperation],
 ) -> Result<(), ReleaseRejection> {
@@ -1158,10 +1123,8 @@ fn require_release_cover(
         } => Some(trunk_oid),
         _ => None,
     });
-    observation
-        .zip(tip)
-        .ok_or(CoverCause::TargetChanged)
-        .and_then(|(pass, tip)| pass.report.release_cover(target, tip))
+    tip.ok_or(CoverCause::TargetChanged)
+        .and_then(|tip| observation.report().cover(target).at_tip(tip))
         .map_err(|cause| ReleaseRejection::Uncovered(Box::new((target.clone(), cause))))
 }
 
@@ -1299,12 +1262,13 @@ fn holder_head(
 fn explicit_release_output(
     request: &ReleaseRequest,
     target_upstreams: &TargetUpstreams,
+    report: &ReconciliationReport,
 ) -> OutputEnvelope {
     match execute_release(
         request,
         ReleaseLifecycleAdmission::AnyRetainedLifecycle,
         target_upstreams,
-        None,
+        &ReleaseObservation::Current(report),
     ) {
         Ok(Enrollment::Enrolled(output)) => output,
         Ok(Enrollment::Unconfigured {
@@ -1349,9 +1313,10 @@ fn operation_for_state(
         reservation,
         scopes: &landing_scopes,
         merge_extent: reservation.merge_extent(),
-        observed_integration: context
-            .observed_integration
-            .and_then(|pass| pass.historical.as_ref()),
+        observed_integration: match context.observation {
+            ReleaseObservation::Historical(_, proof) => Some(proof),
+            ReleaseObservation::Current(_) => None,
+        },
     };
     match evidence_state {
         ReservationEvidenceState::Active { .. } => {
@@ -2584,9 +2549,6 @@ fn judged_evidence_operation(
     judged_branch: JudgedBranch,
     next_step: NextStep<'_>,
 ) -> ReleaseAppend {
-    let recovery = (matches!(judgment, ReservationIntegrationJudgment::Outstanding { .. })
-        && !matches!(diagnostic, ReleaseDiagnostic::Conclusive))
-    .then(|| diagnostic.recovery(reservation.id()));
     let mut append = evidence_operation(
         release_repository_context,
         reservation,
@@ -2595,6 +2557,14 @@ fn judged_evidence_operation(
         diagnostic,
     );
     if let ReservationIntegrationJudgment::Outstanding { pending_paths, .. } = judgment {
+        let recovery = match &append.payload_seed {
+            ReleasePayloadSeed::EvidenceRevalidated { diagnostic, .. }
+                if !matches!(diagnostic, ReleaseDiagnostic::Conclusive) =>
+            {
+                Some(diagnostic.recovery(reservation.id()))
+            },
+            _ => None,
+        };
         let pending_files = release_repository_context.pending_files(pending_paths, &[]);
         let (reason, committed_evidence) = match &next_step {
             NextStep::OpenReason { evidence, .. } => (
@@ -2635,14 +2605,33 @@ fn evidence_operation(
     reservation: &Reservation,
     evidence: IntegrationEvidenceStatus,
     protected_tip: ProtectedReservationTip,
-    diagnostic: ReleaseDiagnostic,
+    mut diagnostic: ReleaseDiagnostic,
 ) -> ReleaseAppend {
     let reservation_id = reservation.id();
-    let missing_tip = matches!(
-        &diagnostic,
-        ReleaseDiagnostic::MissingObject(commit) if commit == protected_tip.as_ref()
-            || context.repository.object_reader().first_missing_commit(&[protected_tip.as_ref()]).is_some()
-    );
+    let preserve = match &diagnostic {
+        ReleaseDiagnostic::MissingObject(commit) if commit == protected_tip.as_ref() => true,
+        ReleaseDiagnostic::MissingObject(commit) => {
+            match context
+                .repository
+                .object_reader()
+                .commit(&protected_tip.as_ref().to_string())
+            {
+                Ok(_) => false,
+                Err(GitError::MissingCommitExpression { .. }) => true,
+                Err(error) => {
+                    diagnostic = ReleaseDiagnostic::MissingWitnessWithUnreadTip {
+                        witness: commit.clone(),
+                        failure: format!(
+                            "Cannot read the protected commit {}. {error}",
+                            protected_tip.as_ref()
+                        ),
+                    };
+                    true
+                },
+            }
+        },
+        _ => false,
+    };
     let mut append = ReleaseAppend::new(
         JournalOperation::EvidenceRevalidated {
             reservation_id,
@@ -2659,7 +2648,7 @@ fn evidence_operation(
         reservation_id,
         protected_tip,
     );
-    if missing_tip {
+    if preserve {
         append.retention_plan = ReleaseRetentionPlan::Preserve;
     }
     append
@@ -3580,6 +3569,7 @@ mod tests {
     use super::BerthExit;
     use super::OutputEnvelope;
     use super::PendingFiles;
+    use super::ReleaseAppend;
     use super::ReleaseError;
     use super::ReleasePayloadSeed;
     use super::ReleasePendingPaths;
@@ -3804,6 +3794,27 @@ mod tests {
         Ok(())
     }
 
+    fn assert_unread_tip_after_missing_witness(
+        context: &ReleaseRepositoryContext<'_>,
+        tip: &ProtectedReservationTip,
+    ) -> Result<(), Box<dyn Error>> {
+        let witness = "b".repeat(40).parse::<GitObjectId>()?;
+        let append = evidence_operation(
+            context,
+            context.reservation,
+            IntegrationEvidenceStatus::ObjectUnknown,
+            tip.clone(),
+            ReleaseDiagnostic::MissingObject(witness.clone()),
+        );
+        assert!(matches!(append, ReleaseAppend {
+            retention_plan: ReleaseRetentionPlan::Preserve,
+            payload_seed: ReleasePayloadSeed::EvidenceRevalidated {
+                diagnostic: ReleaseDiagnostic::MissingWitnessWithUnreadTip { witness: missing, failure }, ..
+            }, ..
+        } if missing == witness && !failure.is_empty()));
+        Ok(())
+    }
+
     fn release_diagnostic(
         evidence_case: EvidenceCase,
         reservation_progress: ReservationProgress,
@@ -3875,10 +3886,15 @@ mod tests {
                         ReleaseRetentionPlan::RetainProtectedTip { .. }
                     ));
                 },
-                EvidenceCase::MissingHolder | EvidenceCase::TreeAsTip => assert!(matches!(
-                    release_append.retention_plan,
-                    ReleaseRetentionPlan::RetainProtectedTip { .. }
-                )),
+                EvidenceCase::MissingHolder | EvidenceCase::TreeAsTip => {
+                    assert!(matches!(
+                        release_append.retention_plan,
+                        ReleaseRetentionPlan::RetainProtectedTip { .. }
+                    ));
+                    if matches!(evidence_case, EvidenceCase::TreeAsTip) {
+                        assert_unread_tip_after_missing_witness(&release_repository_context, &tip)?;
+                    }
+                },
             }
         }
         let output = release_append.payload_seed.into_output(

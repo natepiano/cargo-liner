@@ -3010,6 +3010,7 @@ mod merge_extent {
     use std::time::Instant;
 
     use serde_json::Value;
+    use serde_json::json;
     use tempfile::TempDir;
     use tempfile::tempdir;
 
@@ -13516,24 +13517,7 @@ mod merge_extent {
         let root = fixture.trunk();
         GIT.run(root, ["branch", "integration"]);
         let checkpoint = |lane: &Path, run: &str, file: &str| {
-            let output = berth(
-                lane,
-                &[
-                    "claim",
-                    &format!("file:{file}"),
-                    "--target",
-                    "integration",
-                    "--run",
-                    run,
-                    "--json",
-                ],
-                run,
-            );
-            succeed(&output);
-            let id = json(&output)["payload"]["data"]["reservation_id"]
-                .as_str()
-                .expect("reservation")
-                .to_owned();
+            let id = claim_on_integration(lane, run, file);
             commit(lane, file, "saved work\n");
             fixtures::assert_reservation_open(&berth(lane, &["release", &id, "--json"], run));
             id
@@ -13562,6 +13546,19 @@ mod merge_extent {
             format!(
                 "Target integration is uncovered; reservation {second} remains outstanding. Register a worktree for the target. Run `cargo-berth release {second}`."
             )
+        );
+        // A board would run another pass and could supply the deferred proof.
+        let journal = fixtures::read_journal(root);
+        assert_eq!(
+            latest_evidence(&journal, &first)["status"]["status"],
+            "integrated"
+        );
+        assert!(
+            !journal
+                .iter()
+                .any(|event| event["op"] == "evidence_revalidated"
+                    && event["reservation_id"] == second
+                    && event["status"]["status"] == "integrated")
         );
         let observed = assert_board_stage(&fixture, &second, "outstanding");
         assert_eq!(
@@ -13653,6 +13650,71 @@ mod merge_extent {
     }
 
     #[test]
+    fn a_removed_checkout_keeps_its_registration_in_the_cover_alert() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        GIT.run_without_hooks(&fixture.outsider, ["switch", "--quiet", "integration"]);
+        fs::remove_dir_all(&fixture.outsider).expect("remove the registered checkout");
+        let observed = assert_board_stage(&fixture, &id, "outstanding");
+        assert_waiting_for_cover(&observed, &id);
+        let detail = observed["presentation"].to_string();
+        assert!(
+            detail.contains(fixture.outsider.to_str().expect("registered path")),
+            "{detail}"
+        );
+        assert!(!detail.contains("Register a worktree"), "{detail}");
+    }
+
+    fn claim_on_integration(lane: &Path, run: &str, file: &str) -> String {
+        let claimed = berth(
+            lane,
+            &[
+                "claim",
+                &format!("file:{file}"),
+                "--target",
+                "integration",
+                "--run",
+                run,
+                "--json",
+            ],
+            run,
+        );
+        succeed(&claimed);
+        json(&claimed)["payload"]["data"]["reservation_id"]
+            .as_str()
+            .expect("reservation")
+            .to_owned()
+    }
+
+    #[test]
+    fn resolve_abandon_keeps_the_other_reservation_in_the_cover_alert() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        let other = claim_on_integration(&fixture.outsider, SECOND_RUN, "other.rs");
+        let resolved = berth(
+            fixture.trunk(),
+            &[
+                "resolve",
+                &id,
+                "--abandon",
+                "--why",
+                "discarded work",
+                "--json",
+            ],
+            THIRD_RUN,
+        );
+        succeed(&resolved);
+        let answer = json(&resolved);
+        let alert = answer["payload"]["alerts"]
+            .as_array()
+            .expect("alerts")
+            .iter()
+            .find(|alert| alert["kind"] == "target_uncovered")
+            .expect("shared alert");
+        assert_eq!(alert["data"]["waiting_reservations"], json!([other]));
+    }
+
+    #[test]
     fn a_cover_checkout_behind_the_upstream_needs_an_update() {
         let fixture = Repository::new();
         let root = fixture.trunk();
@@ -13677,7 +13739,9 @@ mod merge_extent {
         ] {
             assert!(message.contains(checkout), "{message}");
             assert!(message.contains(&tip), "{message}");
-            assert!(message.contains("Update"), "{message}");
+            assert!(message.contains("Preserve local commits"), "{message}");
+            assert!(message.contains("Publish"), "{message}");
+            assert!(message.contains("Advance"), "{message}");
             assert!(!message.contains("Register a worktree"), "{message}");
         }
         GIT.run(
@@ -13691,9 +13755,31 @@ mod merge_extent {
     fn an_unreadable_trunk_explains_the_wait_for_cover() {
         let fixture = Repository::new();
         let id = land_stale_checkpoint(&fixture);
+        let other = claim_on_integration(&fixture.outsider, SECOND_RUN, "other.rs");
         remove_trunk(&fixture);
         let observed = assert_board_stage(&fixture, &id, "outstanding");
         assert_waiting_for_cover(&observed, &id);
+        assert_waiting_for_cover(&observed, &other);
+        let groups = observed["payload"]["data"]["alerts"]["entries"]
+            .as_array()
+            .expect("alerts")
+            .iter()
+            .filter(|entry| entry["kind"] == "target_uncovered")
+            .map(|entry| &entry["waiting_reservations"])
+            .collect::<Vec<_>>();
+        assert_eq!(groups.len(), 2, "{observed}");
+        assert!(
+            groups.iter().any(|group| group
+                .as_array()
+                .is_some_and(|ids| matches!(ids.as_slice(), [only] if only == &id))),
+            "{observed}"
+        );
+        assert!(
+            groups
+                .iter()
+                .any(|ids| ids.as_array().is_some_and(|ids| ids.len() == 2)),
+            "{observed}"
+        );
         let text = observed["presentation"].to_string();
         assert!(text.contains("Cannot read the trunk main"), "{text}");
         assert!(text.contains("cargo-berth board"), "{text}");
@@ -13738,11 +13824,22 @@ mod merge_extent {
         let fixture = Repository::new();
         let id = land_stale_checkpoint(&fixture);
         assert_board_stage(&fixture, &id, "outstanding");
-        succeed(&berth(
+        let retarget = berth(
             &fixture.holder,
             &["retarget", &id, "--target", "main", "--json"],
             FIRST_RUN,
-        ));
+        );
+        succeed(&retarget);
+        let answer = json(&retarget);
+        assert!(
+            answer["payload"]["alerts"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .all(|alert| alert["kind"] != "target_uncovered"
+                    && alert["kind"] != "target_missing"),
+            "{answer}"
+        );
         GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
         assert_board_stage(&fixture, &id, "released");
     }
