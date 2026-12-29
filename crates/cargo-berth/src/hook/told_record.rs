@@ -1,16 +1,10 @@
-//! The notice lines each hook reader has already been told.
+//! Without a record, `PostToolUse` repeats standing alerts after each Bash call.
+//! A reader is one context that receives hook output. Each context needs its own record.
+//! A subagent shares its parent's `session_id` and has its own `agent_id` and context.
 //!
-//! A `PostToolUse` notice restates every standing alert after every Bash call, so without a
-//! record the same lines reach the same reader after each one. A reader is one context the
-//! harness publishes hook output into: a session's main agent, or one of its subagents. A
-//! subagent's payload carries its parent's `session_id` beside its own `agent_id`, and the
-//! subagent keeps a context of its own, so it is told separately from the main agent.
-//!
-//! Each reader's record lists the lines already stated to it. The record is disposable: a
-//! missing, unreadable or foreign record means nothing has been told yet, and a failed write
-//! only means a line may be stated again. `SessionStart` forgets the main agent's record,
-//! because the context that record describes is gone, and removes every record left unwritten
-//! for 24 hours.
+//! The record is disposable. A missing, unreadable or foreign record counts as empty.
+//! A failed write can cause a repeat. Each warning expires 24 hours after its first statement.
+//! The hook also removes records that nobody wrote for 24 hours.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -81,6 +75,48 @@ impl UntoldLines {
     }
 }
 
+/// The lines of one notice with a verified prefix of mismatch warnings.
+struct NoticeDetail<'a> {
+    text:                &'a str,
+    lines:               Vec<(usize, &'a str)>,
+    first_ordinary_line: usize,
+}
+
+impl<'a> NoticeDetail<'a> {
+    fn new(text: &'a str, warnings: &'a [String]) -> Self {
+        let mut rest = text;
+        let mut lines = Vec::new();
+        let mut first_ordinary_line = 0;
+        // A folder name can span several physical lines. Keep each warning whole.
+        for warning in warnings {
+            let Some(tail) = rest
+                .strip_prefix(warning.as_str())
+                .filter(|tail| !warning.is_empty() && (tail.is_empty() || tail.starts_with('\n')))
+            else {
+                // A different rendering must never hide part of the notice.
+                lines.clear();
+                first_ordinary_line = 0;
+                rest = text;
+                break;
+            };
+            lines.push((first_ordinary_line, warning.as_str()));
+            first_ordinary_line += warning.split('\n').count();
+            rest = tail.strip_prefix('\n').unwrap_or(tail);
+        }
+        lines.extend(
+            rest.split('\n')
+                .enumerate()
+                .filter(|(_, line)| !line.is_empty())
+                .map(|(index, line)| (first_ordinary_line + index, line)),
+        );
+        Self {
+            text,
+            lines,
+            first_ordinary_line,
+        }
+    }
+}
+
 /// The file form of one reader's record, or of the record of the repository.
 ///
 /// The file name is a hash of the reader, so the reader is stored beside its lines: a record
@@ -94,6 +130,9 @@ struct ToldRecordFile {
     /// Each line expires even when other notices keep this reader's file active.
     #[serde(default)]
     stated_at:          BTreeMap<String, SystemTime>,
+    /// The lines that survive a session start.
+    #[serde(default)]
+    mismatch_warnings:  BTreeSet<String>,
     /// The facts of each incursion line in `lines`.
     #[serde(default)]
     incursions:         ToldIncursions,
@@ -106,6 +145,7 @@ impl ToldRecordFile {
             agent_id,
             lines: BTreeSet::new(),
             stated_at: BTreeMap::new(),
+            mismatch_warnings: BTreeSet::new(),
             incursions: ToldIncursions::default(),
         }
     }
@@ -140,6 +180,9 @@ impl ToldRecordFile {
             .stated_at
             .retain(|line, _| told_record_file.lines.contains(line));
         told_record_file
+            .mismatch_warnings
+            .retain(|line| told_record_file.lines.contains(line));
+        told_record_file
             .incursions
             .retain_lines(&told_record_file.lines);
         told_record_file
@@ -150,21 +193,17 @@ impl ToldRecordFile {
         ledger_directory: &Path,
         record_path: &Path,
         empty: Self,
-        detail: &str,
+        detail: NoticeDetail<'_>,
         told_incursions: &ToldIncursions,
     ) -> UntoldDetail {
-        let stated_lines = detail
-            .split('\n')
-            .enumerate()
-            .filter(|(_, line)| !line.is_empty())
-            .collect::<Vec<_>>();
-        if stated_lines.is_empty() {
-            return UntoldDetail::Untold(UntoldLines::all(detail));
+        if detail.lines.is_empty() {
+            return UntoldDetail::Untold(UntoldLines::all(detail.text));
         }
         let now = SystemTime::now();
         remove_stale_records(ledger_directory, now);
         let mut told_record_file = Self::read_unexpired(record_path, empty, now);
-        let untold_lines = stated_lines
+        let untold_lines = detail
+            .lines
             .into_iter()
             .filter(|(_, line)| !told_record_file.lines.contains(*line))
             .collect::<Vec<_>>();
@@ -172,7 +211,12 @@ impl ToldRecordFile {
             return UntoldDetail::NothingNew;
         };
         let mut text = String::new();
-        for (_, line) in &untold_lines {
+        for (position, line) in &untold_lines {
+            if *position < detail.first_ordinary_line {
+                told_record_file
+                    .mismatch_warnings
+                    .insert((*line).to_owned());
+            }
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -196,7 +240,7 @@ pub(crate) fn tell_repository_once(ledger_directory: &Path, detail: &str) -> Unt
         ledger_directory,
         &repository_record_path(ledger_directory),
         ToldRecordFile::empty(None, None),
-        detail,
+        NoticeDetail::new(detail, &[]),
         &ToldIncursions::default(),
     )
 }
@@ -241,10 +285,22 @@ impl HookReader {
     /// a line whose facts change — a new incident, new commits, new paths — is new text. The
     /// record lives in the ledger directory of the repository this process has entered; with
     /// no such repository there is nothing to record against, and `detail` is stated whole.
-    pub(super) fn tell_once(&self, detail: &str, told_incursions: &ToldIncursions) -> UntoldDetail {
+    pub(super) fn tell_once(
+        &self,
+        detail: &str,
+        told_incursions: &ToldIncursions,
+        mismatch_warnings: &[String],
+    ) -> UntoldDetail {
         current_ledger_directory().map_or_else(
             || UntoldDetail::Untold(UntoldLines::all(detail)),
-            |ledger_directory| self.tell_once_in(&ledger_directory, detail, told_incursions),
+            |ledger_directory| {
+                self.tell_once_in(
+                    &ledger_directory,
+                    detail,
+                    told_incursions,
+                    mismatch_warnings,
+                )
+            },
         )
     }
 
@@ -253,14 +309,32 @@ impl HookReader {
         ledger_directory: &Path,
         detail: &str,
         told_incursions: &ToldIncursions,
+        mismatch_warnings: &[String],
     ) -> UntoldDetail {
         ToldRecordFile::tell_once(
             ledger_directory,
             &self.told_record_path(ledger_directory),
             self.empty_record(),
-            detail,
+            NoticeDetail::new(detail, mismatch_warnings),
             told_incursions,
         )
+    }
+
+    fn forget_for_start(&self, ledger_directory: &Path) {
+        let path = self.told_record_path(ledger_directory);
+        let mut record =
+            ToldRecordFile::read_unexpired(&path, self.empty_record(), SystemTime::now());
+        // A failed write must not leave an old stop in the record.
+        drop(fs::remove_file(&path));
+        if record.mismatch_warnings.is_empty() {
+            return;
+        }
+        record.lines.clone_from(&record.mismatch_warnings);
+        record
+            .stated_at
+            .retain(|line, _| record.lines.contains(line));
+        record.incursions = ToldIncursions::default();
+        publication::publish_record(&path, &record);
     }
 
     /// The incursions that this reader was told within [`TOLD_RECORD_RETENTION`].
@@ -317,12 +391,10 @@ impl HookReader {
     }
 }
 
-/// Forget what an opening session's main agent was told, and remove expired records.
-///
-/// `SessionStart` fires for a main agent alone, on startup, resume, clear, compaction and fork;
-/// in each case the context the main agent's record describes is not the one it now reads, so
-/// the record goes. Subagent records are never reset this way, since no event marks a
-/// subagent's context as new; the retention sweep removes them once they go unwritten.
+/// `SessionStart` runs only for the main agent at startup, resume, clear, compaction and fork.
+/// Keep unexpired mismatch warnings with their original times.
+/// Forget other lines because the main agent can lose them when its context changes.
+/// No event marks a new subagent context. Only the sweep for expired records affects subagents.
 pub(super) fn forget_for_opening_session(
     harness_session_identity_availability: &HarnessSessionIdentityAvailability,
 ) {
@@ -336,9 +408,7 @@ pub(super) fn forget_for_opening_session(
             harness_session_id: harness_session_id.clone(),
             agent:              HookReaderAgent::Main,
         };
-        std::mem::drop(fs::remove_file(
-            main_hook_reader.told_record_path(&ledger_directory),
-        ));
+        main_hook_reader.forget_for_start(&ledger_directory);
     }
     remove_stale_records(&ledger_directory, SystemTime::now());
 }
@@ -383,11 +453,16 @@ mod tests {
         reason = "tests should panic on unexpected values"
     )]
 
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::fs::File;
+    use std::slice;
     use std::time::Duration;
     use std::time::SystemTime;
 
+    use serde::Deserialize;
+    use serde::Serialize;
     use tempfile::TempDir;
 
     use super::FAILED_MERGES_FILE;
@@ -401,8 +476,13 @@ mod tests {
     use super::remove_stale_records;
     use super::repository_record_path;
     use super::tell_repository_once;
+    use crate::ids::ReservationId;
+    use crate::ledger::ForeignReservationIdSet;
+    use crate::ledger::IncursionIncidentId;
+    use crate::ledger::IncursionPathSet;
     use crate::ledger::publication;
     use crate::session::HarnessSessionId;
+    use crate::told_incursion::ToldIncursion;
     use crate::told_incursion::ToldIncursions;
 
     fn reader(agent_id: Option<&str>) -> HookReader {
@@ -415,7 +495,12 @@ mod tests {
     }
 
     fn untold(reader: &HookReader, ledger_directory: &TempDir, detail: &str) -> Option<String> {
-        match reader.tell_once_in(ledger_directory.path(), detail, &ToldIncursions::default()) {
+        match reader.tell_once_in(
+            ledger_directory.path(),
+            detail,
+            &ToldIncursions::default(),
+            &[],
+        ) {
             UntoldDetail::NothingNew => None,
             UntoldDetail::Untold(untold) => Some(untold.text),
         }
@@ -448,8 +533,31 @@ mod tests {
         assert_eq!(untold(&main, &directory, warning).as_deref(), Some(warning));
         let detail = format!("{warning}\nmaintenance");
         assert!(matches!(
-            main.tell_once_in(directory.path(), &detail, &ToldIncursions::default()),
+            main.tell_once_in(directory.path(), &detail, &ToldIncursions::default(), &[]),
             UntoldDetail::Untold(lines) if lines.first_line == 2 && lines.text == "maintenance"
+        ));
+
+        let warnings = [
+            "mismatch in first\nsecond".to_owned(),
+            "unclaimed file".to_owned(),
+        ];
+        let warning = warnings.join("\n");
+        let tell = |detail: &str| {
+            main.tell_once_in(
+                directory.path(),
+                detail,
+                &ToldIncursions::default(),
+                &warnings,
+            )
+        };
+        assert!(matches!(
+            tell(&warning),
+            UntoldDetail::Untold(lines) if lines.text == warning
+        ));
+        main.forget_for_start(directory.path());
+        assert!(matches!(
+            tell(&format!("{warning}\nmaintenance")),
+            UntoldDetail::Untold(lines) if lines.first_line == 3 && lines.text == "maintenance"
         ));
     }
 
@@ -549,6 +657,115 @@ mod tests {
             "a continuously active reader still expires yesterday's notices"
         );
         assert_eq!(untold(&main_hook_reader, &directory, "old\nrecent"), None);
+    }
+
+    #[test]
+    fn a_start_does_not_extend_the_day_of_a_mismatch_warning() {
+        let directory = TempDir::new().expect("scratch ledger");
+        let main = reader(None);
+        let path = main.told_record_path(directory.path());
+        let warn = || {
+            main.tell_once_in(
+                directory.path(),
+                "warning",
+                &ToldIncursions::default(),
+                &["warning".to_owned()],
+            )
+        };
+        assert!(matches!(warn(), UntoldDetail::Untold(_)));
+        let mut record = ToldRecordFile::read(&path, main.empty_record());
+        let first = SystemTime::now() - Duration::from_hours(1);
+        record.stated_at.insert("warning".to_owned(), first);
+        publication::publish_record(&path, &record);
+        main.forget_for_start(directory.path());
+        let mut kept = ToldRecordFile::read(&path, main.empty_record());
+        assert_eq!(kept.stated_at.get("warning"), Some(&first));
+        kept.stated_at
+            .insert("warning".to_owned(), first - TOLD_RECORD_RETENTION);
+        publication::publish_record(&path, &kept);
+        assert!(
+            ToldRecordFile::read_unexpired(&path, main.empty_record(), SystemTime::now())
+                .mismatch_warnings
+                .is_empty()
+        );
+        assert!(matches!(warn(), UntoldDetail::Untold(_)));
+    }
+
+    #[test]
+    fn a_start_keeps_the_warning_and_forgets_the_incursion() {
+        let directory = TempDir::new().expect("scratch ledger");
+        let main = reader(None);
+        let path = main.told_record_path(directory.path());
+        let incident_id = IncursionIncidentId::new();
+        let mut incursions = ToldIncursions::default();
+        incursions.insert(
+            "incursion".to_owned(),
+            ToldIncursion {
+                reservation_id: ReservationId::new(),
+                incident_id,
+                paths: IncursionPathSet::try_from(vec!["file.rs".parse().expect("valid path")])
+                    .expect("one path"),
+                holders: ForeignReservationIdSet::try_from(vec![ReservationId::new()])
+                    .expect("one holder"),
+            },
+        );
+        let warning = "warning".to_owned();
+        assert!(matches!(
+            main.tell_once_in(
+                directory.path(),
+                "warning\nincursion",
+                &incursions,
+                slice::from_ref(&warning)
+            ),
+            UntoldDetail::Untold(_)
+        ));
+        assert!(
+            ToldRecordFile::read(&path, main.empty_record())
+                .incursions
+                .names_incident(incident_id)
+        );
+        main.forget_for_start(directory.path());
+        let kept = ToldRecordFile::read(&path, main.empty_record());
+        assert_eq!(kept.lines, [warning].into());
+        assert_eq!(kept.stated_at.len(), 1);
+        assert!(!kept.incursions.names_incident(incident_id));
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct PreviousToldRecordFile {
+        harness_session_id: Option<String>,
+        agent_id:           Option<String>,
+        lines:              BTreeSet<String>,
+        #[serde(default)]
+        stated_at:          BTreeMap<String, SystemTime>,
+        #[serde(default)]
+        incursions:         ToldIncursions,
+    }
+
+    #[test]
+    fn both_versions_read_each_others_records_and_a_start_forgets_old_lines() {
+        let directory = TempDir::new().expect("scratch ledger");
+        let main = reader(None);
+        let path = main.told_record_path(directory.path());
+        assert!(matches!(
+            main.tell_once_in(
+                directory.path(),
+                "warning",
+                &ToldIncursions::default(),
+                &["warning".to_owned()]
+            ),
+            UntoldDetail::Untold(_)
+        ));
+        let bytes = fs::read(&path).expect("new record");
+        let previous: PreviousToldRecordFile =
+            serde_json::from_slice(&bytes).expect("previous reader accepts the new record");
+        assert!(previous.lines.contains("warning"));
+        publication::publish_record(&path, &previous);
+        let record = ToldRecordFile::read(&path, main.empty_record());
+        assert_eq!(record.lines, previous.lines);
+        assert!(record.mismatch_warnings.is_empty());
+        main.forget_for_start(directory.path());
+        assert!(!path.exists());
     }
 
     #[test]
