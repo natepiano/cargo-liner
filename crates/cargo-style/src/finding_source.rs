@@ -25,6 +25,9 @@ use serde_json::Error as JsonError;
 
 use crate::blob_reader::BlobReader;
 use crate::commit_ancestry::Ancestry;
+use crate::constants::DECLARATION_INDEX_BYTE_LIMIT;
+use crate::constants::DIFF_DESTINATION_PREFIX;
+use crate::constants::DIFF_SOURCE_PREFIX;
 use crate::constants::PROOF_SOURCE_BYTES;
 use crate::constants::RAW_BLOB_BYTES;
 use crate::constants::TREE_BYTES;
@@ -478,8 +481,6 @@ impl<'a> FindingSource<'a> {
 
     // Check all sizes first. A large commit needs no blob contents or word allocations.
     fn declaration_words(&mut self, commit: &str) -> DeclarationWords {
-        const DECLARATION_INDEX_BYTE_LIMIT: u64 = 256 * 1024;
-
         if !self.blob_reader.is_commit_id(commit) {
             return DeclarationWords::Git;
         }
@@ -1417,8 +1418,8 @@ impl<'a> FindingSource<'a> {
         if paths.len() < 2 {
             return;
         }
-        let Ok(diff) = Self::diff_bytes(self.repo, base, tip, paths.iter().map(String::as_str))
-        else {
+        let path_names: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let Ok(diff) = Self::diff_bytes(self.repo, base, tip, &path_names) else {
             return;
         };
         // diff_bytes fixes both prefixes. Require an exact header and leave quoted paths to Git.
@@ -1426,7 +1427,10 @@ impl<'a> FindingSource<'a> {
             .into_iter()
             .map(|path| {
                 (
-                    format!("diff --git a/{path} b/{path}\n").into_bytes(),
+                    format!(
+                        "diff --git {DIFF_SOURCE_PREFIX}{path} {DIFF_DESTINATION_PREFIX}{path}\n"
+                    )
+                    .into_bytes(),
                     (path, Vec::new()),
                 )
             })
@@ -1453,19 +1457,21 @@ impl<'a> FindingSource<'a> {
         }
     }
 
-    fn diff_bytes<'p>(
+    fn diff_bytes(
         repo: &Path,
-        base: &'p str,
-        tip: &'p str,
-        paths: impl Iterator<Item = &'p str>,
+        base: &str,
+        tip: &str,
+        paths: &[&str],
     ) -> Result<Vec<u8>, FindingSourceFailure> {
+        let source_prefix = format!("--src-prefix={DIFF_SOURCE_PREFIX}");
+        let destination_prefix = format!("--dst-prefix={DIFF_DESTINATION_PREFIX}");
         let mut arguments = vec![
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
             "--no-renames",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
+            &source_prefix,
+            &destination_prefix,
             "--diff-algorithm=myers",
             "--no-indent-heuristic",
             "--unified=0",
@@ -1483,7 +1489,7 @@ impl<'a> FindingSource<'a> {
         tip: &str,
         path: &str,
     ) -> Result<String, FindingSourceFailure> {
-        let bytes = Self::diff_bytes(repo, base, tip, std::iter::once(path))?;
+        let bytes = Self::diff_bytes(repo, base, tip, &[path])?;
         Ok(git_text("diff", &bytes)?.to_owned())
     }
 

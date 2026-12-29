@@ -14,6 +14,8 @@ pub(crate) const WAL_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 // command arguments
 pub(crate) const CHECKOUT_FLAG: &str = "--checkout";
 pub(crate) const COVERAGE_SUBCOMMAND: &str = "coverage";
+pub(crate) const DIFF_DESTINATION_PREFIX: &str = "b/";
+pub(crate) const DIFF_SOURCE_PREFIX: &str = "a/";
 /// The flag that names the user's answers on decision files for the declaration reading.
 pub(crate) const FINDING_APPROVALS_FLAG: &str = "--approvals";
 /// The flag that selects a base commit for finding footprint searches.
@@ -100,6 +102,8 @@ pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
 
 // retained proof reads
+/// Maximum source bytes for the declaration word index of one commit.
+pub(crate) const DECLARATION_INDEX_BYTE_LIMIT: u64 = 256 * 1024;
 /// Source text bytes for declaration files that share body data across proof searches.
 pub(crate) const DECLARATION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 /// Source text bytes for the decoded source cache.
