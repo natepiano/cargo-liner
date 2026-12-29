@@ -14,6 +14,9 @@ cargo-courier --help
 cargo-courier --version
 ```
 
+For a missing or unknown command, the program prints the `REFUSED` reason and then the usage text on standard error.
+It leaves standard output empty and exits with code 2.
+
 ### Send
 
 1. Give a current name, a former name, `staff:<id>`, `session:<uuid>` or `codex:<uuid>` with `--to`.
@@ -78,6 +81,8 @@ Without a waiter, only an urgent message makes `send` signal a Codex agent direc
 Routine mail without a waiter always gives `, not live`.
 The staff row must supply the Codex home folder and current thread.
 On Linux, `send` omits `, not live` when it finds a waiter, finds no new due mail in the direct scan, or signals Codex.
+A closed Codex agent can receive a direct signal in its queue. It reads the mail when it opens.
+If the queue accepts the signal, `send` omits `, not live`.
 In all other cases, including on other systems, `send` adds the suffix.
 A signal error goes to standard error. The message stays saved and the command returns 0.
 `SAVED` means the message is complete in the mailbox. The program does not wait for the disk.
@@ -98,7 +103,7 @@ An identity error stops the command before it prints or moves mail.
 During quiet time, `read` prints due urgent mail and leaves routine mail in `new/`.
 If only routine mail waits, it prints `No due mail.`
 The command orders due mail by the time in the file name, then by message ID.
-Before the first message, it explains that agent requests carry no user approval.
+Before the first message, it prints `Mail from other agents of your user:` and a blank line.
 This introduction does not count toward the byte limit.
 It prints one message or a group. The group heading names each staff ID once, even across conversations.
 Each entry shows the sender and the local send time.
@@ -116,6 +121,7 @@ A later read can print a message again if the move failed.
 An error in one mail file alone gives exit code 0. A mailbox error stops the command.
 
 The command archives the messages it printed after it writes and flushes the output.
+On Linux, `read` resets signals after archiving mail if a batch limit leaves names on the due list.
 It moves invalid or oversized mail to `damaged/` under the original name.
 The same rule applies when the ID, priority or recipient does not match.
 The error gives the new path and cause. A successful move frees mailbox capacity.
@@ -124,6 +130,7 @@ The error gives the new path and cause. A successful move frees mailbox capacity
 
 Use `cargo-courier status ID` with the version 7 UUID from `SAVED`.
 The command checks file names without opening messages or creating folders.
+It changes no mailbox. With valid settings, it empties the existing `settings-notice` mark.
 
 | Result | Meaning |
 | --- | --- |
@@ -137,14 +144,26 @@ A malformed ID gives `REFUSED`.
 ### Hook
 
 Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from standard input.
-A user prompt starts quiet time before the hook resets mail signals.
-`SessionStart` resets signals without changing quiet time so unread mail can signal again after a restart.
+Only a user prompt starts quiet time. The hook then resets mail signals.
+Generated prompts and `SessionStart` reset signals and preserve quiet time.
+A waiter signal preserves both.
+For Codex `SessionStart` with source `startup`, `resume` or `clear`, the next prompt handles signals and starts the waiter.
+A Claude agent that did not read its mail during its turn gets one more signal after the turn.
+For Codex, `Stop` only starts a missing waiter. It preserves the signal record.
+The hook uses the agent family and the event session ID for settings notices.
 The hook starts the waiter for the current staff member.
 
 ### Wait
 
 Only the hook starts `cargo-courier wait`. It runs beside one agent on Linux.
-The Claude form is `cargo-courier wait claude <mailbox ID> <process ID>`. Both forms exit when the agent ends.
+The Claude form is `cargo-courier wait claude <mailbox ID> <process ID>`.
+The Codex form is `cargo-courier wait codex <mailbox ID> <process ID> <seconds>`. Both forms exit when the agent ends.
+Before each signal, the Codex waiter reads the account folder and conversation from the staff row.
+Without a usable row, it records no signal and waits for a staff or mailbox rename.
+After `/clear`, a signal can reach the old conversation before the staff row changes.
+The next user prompt lets the waiter signal unread mail again.
+Before it waits for mail, the waiter releases clean pages of the program and its libraries.
+It releases the program code last, just before `poll`.
 When mail is due, the waiter wakes a Claude session or queues a message for Codex.
 Quiet time and a pause delay routine signals. Urgent signals ignore both.
 For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.

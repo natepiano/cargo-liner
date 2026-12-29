@@ -248,7 +248,7 @@ impl ObservedBashCall {
         if Ledger::has_stopped_hook() {
             restore_current_baseline(&mut prior_baseline);
             return Ok(PostToolUseAnswer::recorded_by(&output)
-                .told_once_to(&reader, &told_incursions)
+                .told_once_to(&reader, &told_incursions, &[])
                 .answer
                 .after_stop()
                 .with_holder_notice(&output));
@@ -259,7 +259,7 @@ impl ObservedBashCall {
             let recorded = PostToolUseAnswer::recorded_by(&output);
             let effect = recorded.effect();
             return Ok(recorded
-                .told_once_to(&reader, &told_incursions)
+                .told_once_to(&reader, &told_incursions, &[])
                 .answer
                 .with_unverified_incursions(effect)
                 .with_holder_notice(&output));
@@ -269,7 +269,7 @@ impl ObservedBashCall {
         // The next reconciliation must try the deferred maintenance again.
         let repeats = !output.has_deferred_maintenance() && stated.repeats_after(drift_check_end);
         let answer = stated
-            .told_once_to(&reader, &told_incursions)
+            .told_once_to(&reader, &told_incursions, &output.mismatch_warnings())
             .with_work_reasons(&output)
             .with_holder_notice(&output);
         // Drift appended a record, and then another process held the mutation lock.
@@ -494,6 +494,7 @@ impl PostToolUseAnswer {
         self,
         hook_reader: &HookReader,
         told_incursions: &ToldIncursions,
+        mismatch_warnings: &[String],
     ) -> ReaderAnswer {
         let mut first_new_line = 0;
         let answer = match self {
@@ -503,7 +504,7 @@ impl PostToolUseAnswer {
                 summary,
                 detail,
                 effect,
-            } => match hook_reader.tell_once(&detail, told_incursions) {
+            } => match hook_reader.tell_once(&detail, told_incursions, mismatch_warnings) {
                 UntoldDetail::NothingNew => Self::Silent,
                 UntoldDetail::Untold(lines) => {
                     first_new_line = lines.first_line;

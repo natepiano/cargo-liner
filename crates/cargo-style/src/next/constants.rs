@@ -25,6 +25,10 @@ pub(super) const WORKSPACE_BUILD_INPUTS: &[&str] = &[
 // program
 pub(crate) const SUBCOMMAND: &str = "next";
 
+// queued tickets
+pub(super) const CLOSED_DECISION: &str = "a decision is closed";
+pub(super) const NEWER_JUDGMENTS: &str = "each cell has a newer judgment";
+
 // staff authority
 pub(super) const REMOTE_SECONDS_KEY: &str = "remote_seconds";
 pub(super) const SSH_UNREACHABLE: i32 = 255;

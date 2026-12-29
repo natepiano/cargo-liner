@@ -2,8 +2,8 @@
 
 #[path = "../src/cache_constants.rs"]
 mod cache_constants;
-#[path = "support/search.rs"]
-mod search;
+#[path = "support/next_command.rs"]
+mod next_command;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
 mod support;
@@ -67,27 +67,11 @@ impl Selection {
 
     fn command(&self, command: &mut Command, store: &str) -> TestResult<Vec<u8>> {
         let root = self.root.path();
+        next_command::prepare(command, root, &self.directory, &self.unit)?;
         let output = test_process::output(
             command
-                .current_dir(&self.directory)
                 .env_remove(PARSE_COUNT_ENV)
-                .env("PATH", search::path()?)
-                .env("HOME", root.join("home"))
-                .env("CONF_DIR", root.join("home/.claude/config"))
-                .env("TMPDIR", root.join("temp"))
-                .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-                .env("SHOWRUNNER_STATE_DIR", self.directory.join("showrunners"))
-                .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-                .env("STAFF_FILE", root.join("staff.json"))
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env(STATE_DIRECTORY, root.join(store))
-                .args(["next", "--repo"])
-                .arg(self.directory.join("repo"))
-                .arg("--ledger")
-                .arg(self.directory.join("ledger.sqlite"))
-                .args(["--unit", &self.unit, "--state"])
-                .arg(self.directory.join("state.json")),
+                .env(STATE_DIRECTORY, root.join(store)),
         )?;
         assert!(
             output.status.success(),

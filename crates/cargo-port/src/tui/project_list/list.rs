@@ -64,6 +64,7 @@ use crate::project::ProjectInfo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestInfoAccess;
+use crate::project::RemoteFetchUrl;
 use crate::project::RepoInfo;
 use crate::project::RootCiDisplayStatus;
 use crate::project::RootCiPathStatus;
@@ -1174,15 +1175,20 @@ impl ProjectList {
                 .listed()
                 .iter()
                 .find(|r| r.name == name)
-                .and_then(|r| r.url.as_deref())
+                .and_then(|r| match &r.url {
+                    RemoteFetchUrl::Normalized(url) => Some(url.as_str()),
+                    RemoteFetchUrl::Unrecognized => None,
+                })
                 .filter(|url| ci::parse_owner_repo(url).is_some())
         };
         parseable("upstream")
             .or_else(|| parseable("origin"))
             .or_else(|| {
                 repo.remotes.listed().iter().find_map(|r| {
-                    let url = r.url.as_deref()?;
-                    ci::parse_owner_repo(url).map(|_| url)
+                    let RemoteFetchUrl::Normalized(url) = &r.url else {
+                        return None;
+                    };
+                    ci::parse_owner_repo(url).map(|_| url.as_str())
                 })
             })
             .map(String::from)

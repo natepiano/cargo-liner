@@ -14,23 +14,49 @@ Use `cargo-courier hook` for these Linux hook entries.
 1. The hook reads one JSON object from standard input. It needs `hook_event_name`, `session_id` and, for UserPromptSubmit, `prompt`.
 2. It reads each ancestor's `/proc/<pid>/status` until the full name equals `claude` or `codex`. It skips `codex-code-mode`.
 3. It matches the family and session ID against the staff record. A worker or an unknown conversation needs no waiter.
-4. For SessionStart or a user prompt, the hook takes the mailbox lock.
+4. For SessionStart, a generated prompt or a user prompt, the hook takes the mailbox lock.
 5. For a user prompt only, it writes the new deadline to `.quiet-until` and renames it to `quiet-until`.
-6. For both events, it creates an empty `.hook-signaled` and renames it to `signaled`. This rename wakes a live waiter.
+6. It creates an empty `.hook-signaled` and renames it to `signaled`. This rename wakes a live waiter.
 7. It releases the mailbox lock.
 8. It starts the waiter with the staff ID as the mailbox ID.
 
-A user prompt is a UserPromptSubmit without the waiter signal text.
-Stop and a waiter signal skip steps 4 through 7.
-SessionStart preserves any existing quiet time.
+For Codex `SessionStart` with source `startup`, `resume` or `clear`, the hook handles settings notices and skips steps 3 through 8 until the next prompt.
+A prompt that contains the waiter signal text skips steps 4 through 7.
+For Claude Stop, the hook uses the procedure below in place of steps 4 through 8. Codex Stop skips steps 4 through 7.
+For other prompts, the hook ignores leading white space.
+It treats a prompt as generated if a line starts with `Sender native id:` or the prompt starts with a known prefix.
+`GENERATED_PREFIXES` in `src/hook/constants.rs` lists these prefixes.
+Generated prompts and SessionStart preserve quiet time. Only a user prompt starts quiet time.
 
 The deadline counts milliseconds since the Unix epoch. The hook adds the quiet period from `send.conf` to the current time.
 A producer or test producer uses `producer_batch_minutes`. Other members use `session_batch_minutes`.
 
 Claude replaces the hook process with `wait claude <mailbox ID> <process ID>`.
-Codex starts `wait codex <mailbox ID> <session ID> <process ID> <seconds>` in a separate process group.
+Codex starts `wait codex <mailbox ID> <process ID> <seconds>` in a separate process group.
 The time limit comes from `size.short.seconds` in `waits.conf`.
-The Codex waiter inherits `CODEX_HOME` and `HOME` from the hook. It uses `/dev/null` for standard input, output and error.
+The Codex waiter reads the account folder and conversation from the staff row before each signal.
+Without a usable row, it records nothing and waits for a staff or mailbox rename.
+It uses `/dev/null` for standard input, output and error.
+
+## Stop
+
+At Claude Stop, the hook permits one more signal for each unread message that received one signal.
+
+1. Read `signaled` without the mailbox lock. A missing file or a symbolic link counts as an empty file.
+2. Check only plain names in the file against `new/`.
+3. If none still waits, skip to step 10 without a write.
+4. Take the mailbox lock.
+5. Read `signaled` again.
+6. Omit missing messages.
+7. Change each remaining plain `NAME` to `NAME again`. Existing `again` and `twice` states stay the same.
+8. If a plain name changed, publish the new record by renaming `.hook-signaled` to `signaled`.
+9. Release the lock.
+10. Start the waiter.
+
+Stop leaves quiet time and the pause unchanged. The waiter records `NAME twice` when it sends the second signal.
+A later Stop cannot renew that signal. Codex has no Stop entry yet.
+A Codex Stop event only starts a missing waiter because the queue can still hold the first signal.
+After archiving mail, `read` resets signals if a batch limit leaves names on the due list.
 
 ## Invariants
 
@@ -42,10 +68,19 @@ The Codex waiter inherits `CODEX_HOME` and `HOME` from the hook. It uses `/dev/n
 
 ## Limits and gotchas
 
-If the waiter saves `signaled` during a reset, unread mail can miss a second signal until the next prompt or SessionStart.
+A signal after `/clear` can reach the old conversation before the staff row changes.
+The next user prompt permits another signal for unread mail.
+The waiter writes `signaled` without the mailbox lock.
+If it writes between the second read and the rename at Stop, a message can receive a third signal.
+A scan that spans Stop can erase `again` until the next Stop, but its signal wakes the agent to read another batch.
+If the reader moves mail between the check and the rename, the waiter drops the stale line on its next write.
+If the waiter saves `signaled` during a reset, unread mail can miss a second signal until the next reset.
 The hook still resets signals if the settings or the deadline write fail.
-A prompt file error goes to standard error. The hook still starts the waiter.
-A settings fault triggers the usual notice. Claude reports the fault and starts the waiter without a new quiet time.
+The hook reports file errors on standard error, including errors at Stop. The hook still starts the waiter.
+For a settings fault, the hook identifies the caller by the agent family and the session ID in the event.
+It sends the notice even if the conversation has no mailbox.
+An invalid event or a missing agent prevents the notice. The next eligible command can send it.
+Claude reports the fault and starts the waiter without a new quiet time.
 Codex needs the time limit and exits with status 1.
 
 | Status | Meaning |

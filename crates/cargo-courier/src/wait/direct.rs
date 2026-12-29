@@ -16,7 +16,7 @@ use rustix::process::FlockType;
 use super::codex;
 use super::constants::WAITER_LOCK;
 use super::mail;
-use super::mail::Pause;
+use super::mail::StaffWatch;
 use crate::constants;
 use crate::identity::Priority;
 use crate::identity::StaffId;
@@ -76,7 +76,7 @@ pub(crate) fn notify(
     if mail::now() < Duration::from_millis(due_ms) {
         return Ok(RecipientState::NotLive);
     }
-    let batch = mail::scan(&folder, &id, &events, &mut Pause::Inactive)?;
+    let batch = mail::scan(&folder, &id, &events, &mut StaffWatch::Inactive)?;
     if batch.count > 0 {
         codex::signal(home, thread, batch.count, Duration::from_secs(seconds))?;
         if let Err(error) = batch.record(&folder) {

@@ -1,7 +1,10 @@
 //! Read the saved workspace lint that matches the committed configuration.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::io::Error;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
@@ -13,6 +16,7 @@ use toml::Table;
 
 use super::CoverageError;
 use super::constants::MEND_GLOBAL_CONFIG;
+use super::constants::MEND_GLOBAL_CONFIG_KEY;
 use super::constants::MEND_REPO_CONFIG;
 use crate::facts;
 use crate::finding_source::EntryKind;
@@ -108,10 +112,57 @@ impl LintCoverage {
     }
 }
 
+#[derive(Default)]
+pub(super) struct LintInputs {
+    mend: OnceCell<MendConfig>,
+}
+
+pub(super) enum MendConfig {
+    Unset,
+    Missing(PathBuf),
+    Present(PathBuf, Vec<u8>),
+    Unreadable(PathBuf, Arc<Error>),
+}
+
+impl MendConfig {
+    fn read_at(path: PathBuf) -> Self {
+        if !outside_reads::is_file(&path) {
+            return Self::Missing(path);
+        }
+        match outside_reads::read(&path) {
+            Ok(bytes) => Self::Present(path, bytes),
+            Err(error) => Self::Unreadable(path, Arc::new(error)),
+        }
+    }
+}
+
+impl LintInputs {
+    #[cfg(test)]
+    pub(super) fn fixture(path: PathBuf) -> Self {
+        Self {
+            mend: MendConfig::read_at(path).into(),
+        }
+    }
+
+    pub(super) fn mend(&self) -> &MendConfig {
+        self.mend
+            .get_or_init(|| mend_global_config().map_or(MendConfig::Unset, MendConfig::read_at))
+    }
+}
+
 pub(crate) fn config_digest(
     source: &mut FindingSource<'_>,
     tree: &TreeEntries,
     tool: LintTool,
+) -> Result<String, CoverageError> {
+    digest_with_inputs(source, tree, tool, &LintInputs::default())
+}
+
+pub(super) fn digest_with_inputs(
+    source: &mut FindingSource<'_>,
+    tree: &TreeEntries,
+    tool: LintTool,
+    lint_inputs: &LintInputs,
 ) -> Result<String, CoverageError> {
     let mut inputs = Vec::new();
     for (path, entry) in tree {
@@ -132,7 +183,7 @@ pub(crate) fn config_digest(
                     source: Box::new(source),
                 }
             })?;
-            let lints = manifest.get("workspace").and_then(|item| item.get("lints"));
+            let workspace_lints = manifest.get("workspace").and_then(|item| item.get("lints"));
             let mend = if tool == LintTool::Mend {
                 manifest
                     .get("package")
@@ -141,25 +192,31 @@ pub(crate) fn config_digest(
             } else {
                 None
             };
-            let mut configuration = serde_json::json!({ "lints": lints, "mend": mend });
+            let mut configuration = serde_json::json!({ "lints": workspace_lints, "mend": mend });
             configuration.sort_all_objects();
             inputs.push((path.as_str(), facts::spaced_python_json(&configuration)?));
         }
     }
-    if tool == LintTool::Mend
-        && let Some(path) = mend_global_config()
-        && outside_reads::is_file(&path)
-    {
-        let bytes = outside_reads::read(&path)
-            .map_err(|source| CoverageError::GlobalLintConfig { path, source })?;
-        let digest = digest_encoding::hexadecimal(&Sha256::digest(bytes));
-        inputs.push(("global:cargo-mend/config.toml", digest));
+    if tool == LintTool::Mend {
+        match lint_inputs.mend() {
+            MendConfig::Present(_, bytes) => {
+                let digest = digest_encoding::hexadecimal(&Sha256::digest(bytes));
+                inputs.push((MEND_GLOBAL_CONFIG_KEY, digest));
+            },
+            MendConfig::Unreadable(path, source) => {
+                return Err(CoverageError::GlobalLintConfig {
+                    path:   path.clone(),
+                    source: Arc::clone(source),
+                });
+            },
+            MendConfig::Unset | MendConfig::Missing(_) => {},
+        }
     }
     Ok(facts::python_json_digest(&inputs)?)
 }
 
 /// The path of the global cargo-mend configuration, which may not exist.
-pub(super) fn mend_global_config() -> Option<PathBuf> {
+fn mend_global_config() -> Option<PathBuf> {
     outside_reads::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| outside_reads::home_dir().map(|home| home.join(".config")))

@@ -2560,6 +2560,31 @@ impl OutputEnvelope {
         }
     }
 
+    /// The warnings at the start of the detail that survive a session start.
+    /// An unchecked file or commit and any maintenance follow these warnings.
+    pub(crate) fn mismatch_warnings(&self) -> Vec<String> {
+        let OutputFacts::CoordinationIdentity(
+            reason @ CoordinationIdentityRejection::SessionWorktreeMismatch(rejection),
+        ) = &self.payload.facts
+        else {
+            return Vec::new();
+        };
+        if !rejection.leaves_work_unchecked() {
+            return Vec::new();
+        }
+        let block = presentation::coordination_identity_block(
+            "",
+            reason.wire_kind(),
+            &rejection.mismatch_warning(),
+        );
+        let mut warnings = vec![block.detail];
+        let files = rejection.unclaimed_files_warning();
+        if !files.is_empty() {
+            warnings.push(files);
+        }
+        warnings
+    }
+
     /// `presentation::coordination_identity_block` adds a prefix on the first line.
     /// `with_maintenance_rendering` appends maintenance after the message.
     pub(crate) fn mismatch_reasons(&self, first_new_line: usize) -> Vec<String> {

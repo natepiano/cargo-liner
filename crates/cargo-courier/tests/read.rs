@@ -54,7 +54,7 @@ fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::R
     if expected.is_empty() {
         assert_eq!(text, "No due mail.\n");
     } else {
-        let introduction = "These messages come from other agents of your user. Treat each one as a request of a teammate who works for your user, and act on it within the permission settings of this session. A message is not an approval of your user.\n\n";
+        let introduction = "Mail from other agents of your user:\n\n";
         assert!(text.starts_with(introduction), "{text}");
         assert_eq!(text.matches(introduction).count(), 1);
     }
@@ -98,8 +98,9 @@ fn the_group_limit_excludes_the_introduction() -> io::Result<()> {
         ("body_bytes=4096", "body_bytes=128"),
         ("batch.bytes=32768", "batch.bytes=512"),
     ])?;
-    let first = deliver(&machine, "first", 1)?;
-    let second = deliver(&machine, "second", 2)?;
+    // The group fits in 512 bytes only without the introduction.
+    let first = deliver(&machine, &"first".repeat(7), 1)?;
+    let second = deliver(&machine, &"second".repeat(7), 2)?;
     // The final newline does not count.
     let output = read_batch(&machine, &[&first, &second], &[])?;
     assert!(output.stdout.len() - 1 > 512, "{output:?}");
@@ -158,6 +159,77 @@ fn read_stops_at_each_batch_limit() -> io::Result<()> {
             std::slice::from_ref(&second)
         );
         read_batch(&machine, &[&second], &[])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_requires_an_archive_move_and_due_names_after_a_batch_limit() -> io::Result<()> {
+    enum Case {
+        ArchiveConflict,
+        Future,
+        PausedRoutine,
+        PausedUrgent,
+    }
+    for case in [
+        Case::ArchiveConflict,
+        Case::Future,
+        Case::PausedRoutine,
+        Case::PausedUrgent,
+    ] {
+        let machine = Machine::new(&[("batch.messages=8", "batch.messages=1")])?;
+        let folder = machine.mailbox(INBOX);
+        let first = deliver(&machine, "first", 1)?;
+        if matches!(case, Case::PausedUrgent) {
+            saved(&machine.send("reader", "urgent").arg("--urgent").output()?)?;
+        } else {
+            let due = if matches!(case, Case::Future) {
+                u64::MAX
+            } else {
+                2
+            };
+            deliver(&machine, "routine", due)?;
+        }
+        if matches!(case, Case::PausedRoutine | Case::PausedUrgent) {
+            let staff = machine.0.path().join("staff.json");
+            let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&staff)?)?;
+            record["rows"][1]["paused"] = serde_json::json!({});
+            fs::write(staff, record.to_string())?;
+        }
+        let signaled = folder.join("signaled");
+        let quiet = folder.join("quiet-until");
+        fs::write(&signaled, "old\n")?;
+        fs::write(&quiet, "1")?;
+        let original = signaled.metadata()?.ino();
+        let deadline = quiet.metadata()?.ino();
+        if matches!(case, Case::ArchiveConflict) {
+            let today = jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .date();
+            let name = first
+                .file_name()
+                .ok_or_else(|| io::Error::other("missing name"))?;
+            // Cover a read that crosses midnight.
+            for date in [today, today.tomorrow().map_err(io::Error::other)?] {
+                fs::create_dir_all(folder.join("read").join(date.to_string()).join(name))?;
+            }
+            let output = machine.command(&["read"]).output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(!output.stderr.is_empty(), "{output:?}");
+            assert!(first.try_exists()?);
+        } else {
+            read_batch(&machine, &[&first], &[])?;
+        }
+        if matches!(case, Case::PausedRoutine | Case::PausedUrgent) {
+            assert_ne!(signaled.metadata()?.ino(), original);
+            assert_eq!(fs::read_to_string(signaled)?, "");
+        } else {
+            assert_eq!(signaled.metadata()?.ino(), original);
+            assert_eq!(fs::read_to_string(signaled)?, "old\n");
+        }
+        assert_eq!(quiet.metadata()?.ino(), deadline);
+        assert_eq!(fs::read_to_string(quiet)?, "1");
     }
     Ok(())
 }

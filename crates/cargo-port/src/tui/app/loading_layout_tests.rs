@@ -15,9 +15,12 @@ use crate::project::ManifestFingerprint;
 use crate::project::NonRustProject;
 use crate::project::PackageRecord;
 use crate::project::PublishPolicy;
+use crate::project::RemoteFetchUrl;
 use crate::project::RemoteInfo;
 use crate::project::RemoteKind;
 use crate::project::RemoteList;
+use crate::project::RemoteOwnerName;
+use crate::project::RemoteRepositoryName;
 use crate::project::RepoInfo;
 use crate::project::RepositoryDescription;
 use crate::project::ResolvedBranch;
@@ -107,9 +110,11 @@ fn github_remote(app: &mut App, path: &AbsolutePath) {
         info: RepoInfo {
             remotes:           RemoteList::Listed(vec![RemoteInfo {
                 name:         "origin".to_string(),
-                url:          Some("https://github.com/acme/loading-layout".to_string()),
-                owner:        None,
-                repo:         None,
+                url:          RemoteFetchUrl::Normalized(
+                    "https://github.com/acme/loading-layout".to_string(),
+                ),
+                owner:        RemoteOwnerName::NotExtracted,
+                repo:         RemoteRepositoryName::NotExtracted,
                 tracked_ref:  TrackedRef::Untracked,
                 ahead_behind: crate::project::Comparison::NotCompared,
                 kind:         RemoteKind::Clone,

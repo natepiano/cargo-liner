@@ -32,7 +32,7 @@ use rustix::process::PidfdFlags;
 
 use super::codex;
 use super::codex::Coverage;
-use super::codex::Session;
+use super::codex::SignalTarget;
 use super::constants::EVENT_BYTES;
 use super::constants::LOCK_RETRY;
 use super::constants::MAIL_DUE;
@@ -42,8 +42,9 @@ use super::constants::TAKEOVER_LIMIT;
 use super::constants::WAITER_LOCK;
 use super::mail;
 use super::mail::Deadline;
-use super::mail::Pause;
+use super::mail::StaffWatch;
 use super::pages;
+use super::pages::CleanRanges;
 use crate::constants;
 use crate::constants::FAILURE_STATUS;
 use crate::constants::NEW;
@@ -53,15 +54,15 @@ use crate::mailbox::MAILBOXES_FOLDER;
 use crate::outcome;
 use crate::outcome::Problem;
 
-struct Agent<'a> {
+struct Agent {
     pid:      Pid,
     pidfd:    OwnedFd,
-    delivery: Delivery<'a>,
+    delivery: Delivery,
 }
 
-enum Delivery<'a> {
+enum Delivery {
     Claude,
-    Codex(Session<'a>),
+    Codex(Duration),
 }
 
 enum Acquisition {
@@ -108,7 +109,7 @@ fn start(args: &[String]) -> Result<ExitCode, Problem> {
     }
     match args {
         [kind, _, pid] if kind == "claude" => follow(pid, id, Delivery::Claude),
-        [kind, _, thread, pid, seconds] if kind == "codex" && !thread.is_empty() => {
+        [kind, _, pid, seconds] if kind == "codex" => {
             let seconds = seconds.parse::<u64>().map_err(|error| {
                 Problem::Refused(format!("invalid time limit in seconds: {error}"))
             })?;
@@ -116,15 +117,15 @@ fn start(args: &[String]) -> Result<ExitCode, Problem> {
                 return Err(Problem::refuse("time limit must be positive"));
             }
             let limit = Duration::from_secs(seconds);
-            follow(pid, id, Delivery::Codex(Session::open(thread, limit)?))
+            follow(pid, id, Delivery::Codex(limit))
         },
         _ => Err(Problem::refuse(
-            "expected claude <mailbox> <pid> or codex <mailbox> <thread> <pid> <seconds>",
+            "expected claude <mailbox> <pid> or codex <mailbox> <pid> <seconds>",
         )),
     }
 }
 
-fn follow(number: &str, id: &str, delivery: Delivery<'_>) -> Result<ExitCode, Problem> {
+fn follow(number: &str, id: &str, delivery: Delivery) -> Result<ExitCode, Problem> {
     let raw = number
         .parse::<i32>()
         .map_err(|error| Problem::Refused(format!("invalid process ID: {error}")))?;
@@ -152,7 +153,7 @@ fn ended(pidfd: &OwnedFd) -> Result<bool, Problem> {
     Ok(poll(&mut owner, Deadline::At(Duration::ZERO))? != 0)
 }
 
-fn acquire(lock: &File, path: &Path, agent: &Agent<'_>) -> Result<Acquisition, Problem> {
+fn acquire(lock: &File, path: &Path, agent: &Agent) -> Result<Acquisition, Problem> {
     let start = Instant::now();
     loop {
         match fs::fcntl_lock(lock, FlockOperation::NonBlockingLockExclusive) {
@@ -183,7 +184,7 @@ fn acquire(lock: &File, path: &Path, agent: &Agent<'_>) -> Result<Acquisition, P
     }
 }
 
-fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode, Problem> {
+fn listen(agent: &Agent, id: &str) -> Result<ExitCode, Problem> {
     let root = constants::state_root().map_err(Problem::refuse)?;
     let folder = root.join(MAILBOXES_FOLDER).join(id);
     let new = folder.join(NEW);
@@ -204,12 +205,12 @@ fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode, Problem> {
         .map_err(|error| outcome::failed("start inotify", error))?;
     watch(&events, &new)?;
     watch(&events, &folder)?;
-    let mut pause = Pause::Inactive;
+    let mut staff = StaffWatch::Inactive;
     loop {
         if ended(&agent.pidfd)? {
             return Ok(ExitCode::SUCCESS);
         }
-        let mut scan = || match mail::scan(&folder, id, &events, &mut pause) {
+        let scan = |staff: &mut StaffWatch| match mail::scan(&folder, id, &events, staff) {
             Err(Problem::Failed(error)) => {
                 outcome::at("scan mailbox", &folder, Err(error)).map_err(Into::into)
             },
@@ -218,14 +219,14 @@ fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode, Problem> {
             },
             batch => batch,
         };
-        let batch = scan()?;
+        let batch = scan(&mut staff)?;
         if batch.count == 0 {
             let deadline = batch.deadline;
             drop(batch);
             wait_for_mail(&events, &agent.pidfd, deadline)?;
             continue;
         }
-        let Delivery::Codex(session) = &agent.delivery else {
+        let Delivery::Codex(limit) = agent.delivery else {
             if ended(&agent.pidfd)? {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -238,15 +239,21 @@ fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode, Problem> {
         if ended(&agent.pidfd)? {
             return Ok(ExitCode::SUCCESS);
         }
-        let due = scan()?;
+        // Check the pause after the account lookup in case a paused row just returned.
+        let target = codex::current_target(id, &events, &mut staff)?;
+        let due = scan(&mut staff)?;
         if due.count > 0 {
+            let SignalTarget::Ready { home, thread } = target else {
+                drop(due);
+                drop(lock);
+                wait_for_mail(&events, &agent.pidfd, Deadline::OnChange)?;
+                continue;
+            };
             if ended(&agent.pidfd)? {
                 return Ok(ExitCode::SUCCESS);
             }
             due.record(&folder)?;
-            if let Err(error) =
-                codex::signal(&session.home, session.thread, due.count, session.limit)
-            {
+            if let Err(error) = codex::signal(&home, &thread, due.count, limit) {
                 report(format_args!("{PROGRAM} wait: codex queue: {error}"));
             }
         }
@@ -269,6 +276,14 @@ pub(super) fn watch(events: &OwnedFd, path: &Path) -> Result<i32, Problem> {
 }
 
 pub(super) fn poll(fds: &mut [PollFd<'_>], deadline: Deadline) -> Result<usize, Problem> {
+    poll_with_release(fds, deadline, CleanRanges::default())
+}
+
+fn poll_with_release(
+    fds: &mut [PollFd<'_>],
+    deadline: Deadline,
+    mut ranges: CleanRanges,
+) -> Result<usize, Problem> {
     loop {
         let timeout = match deadline {
             Deadline::At(due) => Some(
@@ -278,6 +293,7 @@ pub(super) fn poll(fds: &mut [PollFd<'_>], deadline: Deadline) -> Result<usize, 
             ),
             Deadline::OnChange => None,
         };
+        ranges.release();
         match event::poll(fds, timeout.as_ref()) {
             Err(Errno::INTR) => {},
             Err(error) => return Err(outcome::failed("poll descriptors", error).into()),
@@ -291,8 +307,7 @@ fn wait_for_mail(events: &OwnedFd, pidfd: &OwnedFd, deadline: Deadline) -> Resul
         PollFd::new(events, PollFlags::IN),
         PollFd::new(pidfd, PollFlags::IN),
     ];
-    pages::release();
-    poll(&mut fds, deadline)?;
+    poll_with_release(&mut fds, deadline, pages::clean_ranges())?;
     if let Some(fd) = fds.first()
         && fd.revents().contains(PollFlags::IN)
     {

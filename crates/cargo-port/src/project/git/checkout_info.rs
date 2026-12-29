@@ -39,6 +39,7 @@ use super::directories::CheckoutGitDirectory;
 use super::head_state;
 use super::head_state::HeadState;
 use super::probes;
+use super::repo::RemoteFetchUrl;
 use super::repo::RemoteInfo;
 use super::repo::RepoInfo;
 use super::repository_root;
@@ -185,10 +186,10 @@ impl CheckoutInfo {
     /// Resolve the URL of the remote named by `primary_tracked_ref`.
     pub(crate) fn primary_url<'a>(&self, repo: &'a RepoInfo) -> PrimaryRemoteUrl<'a> {
         match self.primary_remote(repo) {
-            PrimaryRemoteResolution::Resolved(remote) => remote
-                .url
-                .as_deref()
-                .map_or(PrimaryRemoteUrl::UrlUnavailable, PrimaryRemoteUrl::Known),
+            PrimaryRemoteResolution::Resolved(remote) => match &remote.url {
+                RemoteFetchUrl::Normalized(url) => PrimaryRemoteUrl::Known(url),
+                RemoteFetchUrl::Unrecognized => PrimaryRemoteUrl::UrlUnavailable,
+            },
             PrimaryRemoteResolution::NoUpstream
             | PrimaryRemoteResolution::TrackedRefNotInRemoteMetadata => {
                 PrimaryRemoteUrl::NoResolvedTrackedRemote

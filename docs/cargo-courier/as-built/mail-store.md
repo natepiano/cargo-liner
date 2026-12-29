@@ -90,21 +90,31 @@ It uses the same family rule as the conversation lookup.
 1. Take the exclusive lock for all Codex signals under the state root.
 2. Check the waiter lock again. A waiter that started during the lock wait handles the mail.
 3. If the system clock shows a time before the message is due, return `, not live`.
-4. Scan the mailbox with a separate inotify descriptor and `Pause::Inactive`.
+4. Scan the mailbox with a separate inotify descriptor and `StaffWatch::Inactive`.
 5. Skip the signal if the scan finds no new due mail.
 6. Signal the thread with the count and the time limit from `waits.conf` (`size.short.seconds`).
 7. Record the names only after the signal succeeds.
+
+If `read` reaches a batch limit before the queue command of `send` ends, `send` can overwrite the reset.
+The remaining mail can then miss a signal until the next reset.
 
 A waiter at the second check counts as live.
 A pause or quiet time cannot delay urgent mail.
 An empty scan counts as live. Usually another process already read the urgent message or sent its signal.
 
+The hook starts `wait codex <mailbox ID> <process ID> <seconds>`.
+Under the signal lock, the waiter reads the staff row for the current account folder and conversation.
+Without a usable row, it records nothing and waits for a staff or mailbox rename.
+A signal after `/clear` can reach the old conversation before the row changes. The next user prompt permits another signal.
 A waiter records the names in a batch before it signals Codex.
 The signal can fail, or the waiter can stop before it signals Codex.
 If no waiter holds the lock at the check, the direct scan finds no new mail from that batch.
 Then `send` omits `, not live` if the scan finds no other new due mail.
 This can affect every message in the batch.
-Later scans do not signal those names again until a user prompt or `SessionStart` empties the list.
+Codex `Stop` only starts a missing waiter. For Claude, `Stop` changes each plain name for unread mail in `signaled` to `NAME again`.
+A later scan can signal that mail once more and record `NAME twice`. Routine mail still respects quiet time and a pause.
+A user prompt, a generated prompt or `SessionStart` clears all signal states, except for Codex `SessionStart` with source `startup`, `resume` or `clear`.
+After archiving mail, `read` also resets signals if a batch limit leaves names on the due list.
 The mail stays in `new/` until the recipient reads it.
 
 A failed direct signal leaves the mail in `new/` and records no names.
@@ -129,7 +139,7 @@ The reader uses `CLAUDE_CODE_SESSION_ID` for selection only when `CODEX_THREAD_I
 When both variables have a value, the reader checks for a conflict before it opens a mailbox.
 Different staff IDs stop the command.
 The reader locks the archive directory to exclude a second reader during output.
-It takes the mailbox lock only to list due files, move damaged files and archive the batch. A slow output stream cannot delay senders.
+It takes the mailbox lock to list due files, move damaged files, archive the batch and reset signals. A slow output stream cannot delay senders.
 The reader sorts due names by numeric due time, then message ID.
 It reads the JSON and checks the ID, priority and recipient against the file and mailbox.
 For each file error, the reader reports the operation, path and cause on one line of standard error.
@@ -142,6 +152,8 @@ A failed move leaves the file in `new/`.
 An error in one file does not stop the reader or change the exit code. A mailbox error stops the reader.
 The group heading uses the first name for each staff ID across all conversations.
 
+The reader prints `Mail from other agents of your user:` and a blank line before the first message.
+The byte limit excludes this introduction.
 The first readable message always fits.
 Each additional message must fit both the count and the byte limit of the group text.
 The reader stops before the first message that does not fit.
@@ -150,6 +162,7 @@ A failed output write leaves the batch in `new/`.
 A stop after output can cause a later read to print a message again.
 If one archive rename fails, the reader leaves that file in `new/` and continues with the other files.
 The archive uses the local read date and the original file name.
+On Linux, `read` locks the mailbox again for a reset and reports any failure on standard error without changing the exit code.
 
 ## Status
 
@@ -157,6 +170,7 @@ The archive uses the local read date and the original file name.
 It scans all mailboxes in three passes to include files that move during the search.
 The file name alone identifies the message.
 It checks `new/`, then `read/`, then `damaged/`. It creates no folder and opens no message.
+It changes no mailbox. With valid settings, it empties the existing `settings-notice` mark.
 It skips archive dates more than one day before the local date of the ID.
 Waiting and archived mail give `WAITS` with the due time and `READ` with the archive date.
 Both return 0. Missing and damaged mail give `UNKNOWN` and return 2.
@@ -164,8 +178,10 @@ The damaged result names the damage. A malformed ID gives `REFUSED`.
 
 ## Settings faults
 
-The first error stops the command.
-`send` and `status` report the fault once on standard output. `read` reports it once on standard error. Only `send` and `read` send fault notices. The program locks `settings-notice` under the state root.
+The first settings error stops `send`, `read` and `status`.
+`send` and `status` report the fault once on standard output. `read` reports it once on standard error.
+`send`, `read` and `hook` send fault notices. The hook uses the agent family and the session ID in the event.
+The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
 All marks keep their original files.
 Both notices use `cargo-courier, started by <agent>` and the conversation identity with no reply address.

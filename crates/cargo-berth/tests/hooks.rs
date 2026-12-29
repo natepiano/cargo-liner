@@ -6461,6 +6461,35 @@ impl WorklessMismatch {
         })
     }
 
+    fn start_after_warning(&self, source: &str) -> TestResult {
+        fs::write(self.issuing.join("first.rs"), "// first\n")?;
+        let warning = self.stated_mismatch()?;
+        assert!(
+            warning.contains("No active claim in") && warning.contains("first.rs"),
+            "{warning}"
+        );
+        self.start(source)
+    }
+
+    fn start(&self, source: &str) -> TestResult {
+        let mut payload = session_start_payload(&self.issuing, Some(QUIET_DRIFT_SESSION));
+        payload["source"] = Value::String(source.to_owned());
+        let output = run_session_start(&self.issuing, &payload, &AmbientHarnessSession::Absent)?;
+        require_success(&output, "session start")?;
+        if !output.stdout.is_empty() {
+            let feedback = hook_feedback(&output, HookResponseEvent::SessionStart, source)?;
+            assert!(
+                !matches!(
+                    feedback.system_message.as_str(),
+                    "cargo-berth rejected an invalid SessionStart payload."
+                        | "cargo-berth could not reconcile this session."
+                ),
+                "{feedback:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn answer_quietly(&self) -> TestResult {
         let output = run_post_tool_use(&self.issuing, &self.payload)?;
         assert_quiet_post_tool_use(&output)?;
@@ -6633,6 +6662,57 @@ fn a_mismatch_names_both_the_commit_and_the_covered_file() -> TestResult {
         )),
         "{context}"
     );
+    Ok(())
+}
+
+#[test]
+fn the_same_mismatch_stays_quiet_after_compaction_and_resume() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.start_after_warning("compact")?;
+    workless.answer_quietly()?;
+    workless.start("resume")?;
+    workless.answer_quietly()
+}
+
+#[test]
+fn another_unclaimed_file_after_resume_states_only_the_file_list() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.start_after_warning("resume")?;
+    fs::write(workless.issuing.join("second.rs"), "// second\n")?;
+    let output = run_post_tool_use(&workless.issuing, &workless.payload)?;
+    let context =
+        hook_feedback(&output, HookResponseEvent::PostToolUse, "changed list")?.additional_context;
+    assert_eq!(context.lines().count(), 1, "{context}");
+    assert!(
+        context.starts_with("No active claim in") && context.contains("second.rs"),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn selecting_another_folder_after_resume_states_the_new_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.start_after_warning("resume")?;
+    let cleared = run_berth_with_session(
+        workless.repository.path(),
+        &["identity", "clear-session", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&cleared, "clear the first selection")?;
+    let (directory, other) = add_worktree(&workless.repository, "next-holder")?;
+    let claimed = run_berth_with_session(
+        &other,
+        &["claim", "file:other.rs", "--run", SECOND_RUN, "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&claimed, "claim in another folder")?;
+    let warning = workless.stated_mismatch()?;
+    assert!(
+        warning.contains(&claimed_reservation_id(&claimed)?),
+        "{warning}"
+    );
+    drop(directory);
     Ok(())
 }
 
@@ -9049,14 +9129,26 @@ fn post_tool_use_states_every_incursion_of_one_bash_call() -> TestResult {
 fn post_tool_use_states_the_replay_failure_route() -> TestResult {
     let repository = typed_replay_failure_repository()?;
 
-    let output = run_post_tool_use(
-        repository.path(),
-        &bash_payload(repository.path(), REPLAY_DRIFT_SESSION),
-    )?;
+    let payload = bash_payload(repository.path(), REPLAY_DRIFT_SESSION);
+    let output = run_post_tool_use(repository.path(), &payload)?;
 
     assert_stop_causes(&output, &["history_unreadable"])?;
     assert_post_tool_use_feedback_matches_corpus(
         &output,
+        POST_TOOL_USE_REPLAY_ENTRY,
+        &[replay_journal(&repository)?],
+    )?;
+    assert_quiet_post_tool_use(&run_post_tool_use(repository.path(), &payload)?)?;
+
+    run_session_start(
+        repository.path(),
+        &session_start_payload(repository.path(), Some(REPLAY_DRIFT_SESSION)),
+        &AmbientHarnessSession::Absent,
+    )?;
+    let repeated = run_post_tool_use(repository.path(), &payload)?;
+    assert_stop_causes(&repeated, &["history_unreadable"])?;
+    assert_post_tool_use_feedback_matches_corpus(
+        &repeated,
         POST_TOOL_USE_REPLAY_ENTRY,
         &[replay_journal(&repository)?],
     )

@@ -381,9 +381,10 @@ The local branch moves with each new commit.
 The first changed file or commit that needs protection brings the warning back to a reader who did not receive it.
 The hook names the check that failed when it cannot check the files or commits (List 6282).
 
-The hook states the mismatch and the line for files without a local claim once per reader.
-That line names up to 20 files.
-A change to that line can cause another warning.
+The hook states each mismatch warning and each list of files without a local claim once in 24 hours for each session id and agent id (List 7251).
+The told record marks these lines in `mismatch_warnings`.
+Each line keeps its original time across session starts, including compaction and resume.
+The list names up to 20 files. A changed line is stated if the reader did not receive that exact line in the last 24 hours.
 The hook adds reasons when it states the mismatch, the file list or a new failure to check the files.
 A reason alone never causes a warning. A maintenance notice alone gets no reason.
 
@@ -438,7 +439,11 @@ A busy baseline lock can prevent the next Bash call from reporting the incursion
 An incident that such a call recorded has no statement yet. A later call that states an incursion thus adds each open incident of the worktree that is not in the told incursions of the reader. A record from an older program has no such facts, so the hook can state an incident one more time after an update. The added line says that an earlier check recorded the incident. After five added lines (`MAXIMUM_EARLIER_INCIDENTS`), one more line gives the number of the others and names `cargo-berth board`.
 A later report of a stated incident can add its commits, and the hook does not state those commits. A new path or a new holder is a new fact, so the hook states the incident again.
 
-SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
+`SessionStart` keeps only the main agent's unexpired mismatch warnings and file lists for that session.
+It forgets all incursion facts and other lines, including notices about checks that failed.
+It removes the record if no marked line remains.
+The hook writes the record before it sends its answer. A hook that stops between these two steps can hide the marked lines of that answer for up to 24 hours: the mismatch, the file list, or both.
+It also removes told records and quiet notes older than 24 hours for all readers.
 
 **The quiet note**
 

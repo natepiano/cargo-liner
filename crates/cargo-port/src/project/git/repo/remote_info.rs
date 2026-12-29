@@ -2,21 +2,22 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::push;
-use super::push::PushState;
+use super::push_state;
+use super::push_state::PushState;
+use super::push_state::PushUrlSetting;
 use crate::config::CargoPortConfig;
 use crate::constants::GIT_REMOTE_SUFFIX;
 use crate::project::git::branches;
 use crate::project::git::branches::ResolvedBranch;
-use crate::project::git::checkout::Comparison;
+use crate::project::git::checkout_info::Comparison;
 use crate::project::git::constants::GIT_GET_URL_ARG;
 use crate::project::git::constants::GIT_HEAD_REVSPEC_PREFIX;
 use crate::project::git::constants::GIT_REMOTE_COMMAND;
 use crate::project::git::constants::GIT_REMOTE_ORIGIN;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
+use crate::project::git::head_state::HeadState;
 use crate::project::git::support;
 use crate::project::git::support::GitReadError;
-use crate::project::git::support::HeadBranch;
 use crate::project::git::support::TrackedRef;
 
 /// Whether a project is a plain clone or a fork (has an "upstream" remote).
@@ -42,14 +43,50 @@ pub(crate) enum RemoteKind {
     Fork,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum RemoteFetchUrl {
+    Unrecognized,
+    Normalized(String),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RemoteFetchUrlRef<'a> {
+    Unrecognized,
+    Normalized(&'a str),
+}
+
+impl RemoteFetchUrl {
+    fn as_ref(&self) -> RemoteFetchUrlRef<'_> {
+        match self {
+            Self::Unrecognized => RemoteFetchUrlRef::Unrecognized,
+            Self::Normalized(url) => RemoteFetchUrlRef::Normalized(url),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum RemoteOwnerName {
+    NotExtracted,
+    Extracted(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum RemoteRepositoryName {
+    NotExtracted,
+    Extracted(String),
+}
+
 /// Per-remote metadata. A repo may have any number of these (`origin`,
 /// `upstream`, and others).
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct RemoteInfo {
     pub name:         String,
-    pub url:          Option<String>,
-    pub owner:        Option<String>,
-    pub repo:         Option<String>,
+    pub url:          RemoteFetchUrl,
+    pub owner:        RemoteOwnerName,
+    pub repo:         RemoteRepositoryName,
     pub tracked_ref:  TrackedRef,
     pub ahead_behind: Comparison,
     pub kind:         RemoteKind,
@@ -77,14 +114,14 @@ pub(super) struct RemoteResolveContext<'a> {
     pub(super) upstream_remote:   UpstreamRemote,
     pub(super) current_upstream:  &'a TrackedRef,
     pub(super) default_branch:    &'a ResolvedBranch,
-    pub(super) current_branch:    HeadBranch<'a>,
+    pub(super) current_head:      &'a HeadState,
     pub(super) cargo_port_config: &'a CargoPortConfig,
 }
 
 pub(super) fn build_remote_info(
     context: &RemoteResolveContext<'_>,
     name: &str,
-    pushurl: Option<&str>,
+    pushurl: PushUrlSetting<'_>,
 ) -> Result<RemoteInfo, GitReadError> {
     let output = support::git_output_logged(
         context.repo_root,
@@ -97,7 +134,7 @@ pub(super) fn build_remote_info(
         name,
         context.current_upstream,
         context.default_branch,
-        context.current_branch,
+        context.current_head.branch_name(),
         context.cargo_port_config,
     );
     let comparison = match &tracked_ref {
@@ -114,7 +151,7 @@ pub(super) fn build_remote_info(
         (GIT_REMOTE_ORIGIN, UpstreamRemote::Present) => RemoteKind::Fork,
         (_, UpstreamRemote::Present | UpstreamRemote::Missing) => RemoteKind::Clone,
     };
-    let push = push::resolve_push_state(url.as_deref(), pushurl);
+    let push = push_state::resolve_push_state(url.as_ref(), pushurl);
     Ok(RemoteInfo {
         name: name.to_string(),
         url,
@@ -145,25 +182,40 @@ pub(super) fn list_remote_names(repo_root: &Path) -> Result<Vec<String>, GitRead
 ///
 /// SSH forms are canonicalized to HTTPS so downstream prefix-matching against
 /// `default_remote_host_url` works uniformly.
-fn parse_remote_url(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+fn parse_remote_url(raw: &str) -> (RemoteOwnerName, RemoteFetchUrl, RemoteRepositoryName) {
+    let owner_name = |owner: Option<&str>| {
+        owner.map_or(RemoteOwnerName::NotExtracted, |name| {
+            RemoteOwnerName::Extracted(name.to_string())
+        })
+    };
+    let repository_name = |repo: Option<&str>| {
+        repo.map_or(RemoteRepositoryName::NotExtracted, |name| {
+            RemoteRepositoryName::Extracted(name.to_string())
+        })
+    };
+
     if let Some(after_at) = raw.strip_prefix("git@")
         && let Some((host, path)) = after_at.split_once(':')
     {
         let path = path.strip_suffix(GIT_REMOTE_SUFFIX).unwrap_or(path);
         let mut parts = path.splitn(2, '/');
-        let owner = parts.next().map(String::from);
-        let repo = parts.next().map(String::from);
+        let owner = owner_name(parts.next());
+        let repo = repository_name(parts.next());
         let url = format!("https://{host}/{path}");
-        return (owner, Some(url), repo);
+        return (owner, RemoteFetchUrl::Normalized(url), repo);
     }
 
     if raw.starts_with("https://") || raw.starts_with("http://") {
         let clean = raw.strip_suffix(GIT_REMOTE_SUFFIX).unwrap_or(raw);
         let mut segments = clean.split('/').skip(3);
-        let owner = segments.next().map(String::from);
-        let repo = segments.next().map(String::from);
-        return (owner, Some(clean.to_string()), repo);
+        let owner = owner_name(segments.next());
+        let repo = repository_name(segments.next());
+        return (owner, RemoteFetchUrl::Normalized(clean.to_string()), repo);
     }
 
-    (None, None, None)
+    (
+        RemoteOwnerName::NotExtracted,
+        RemoteFetchUrl::Unrecognized,
+        RemoteRepositoryName::NotExtracted,
+    )
 }

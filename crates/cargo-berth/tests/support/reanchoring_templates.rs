@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::json;
 use split_rebase::write_first_rebase_action;
 use tempfile::tempdir;
 
@@ -388,6 +389,125 @@ pub(super) const CHECKPOINT_BEFORE_OTHER_REBASE: LedgerTemplate = LedgerTemplate
     ..TWO_REBASE_HISTORY
 };
 
+pub(super) const PENDING_REWRITE_WITH_OTHER_ACTIVE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "pending-rewrite-with-other-active",
+        build: |root| build_pending_rewrite(root, SplitReservationStage::Active),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+pub(super) const PENDING_REWRITE_WITH_OTHER_OUTSTANDING: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "pending-rewrite-with-other-outstanding",
+        build: |root| build_pending_rewrite(root, SplitReservationStage::Outstanding),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+pub(super) const REFUSED_REF_WITH_OTHER_ACTIVE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "refused-ref-with-other-active",
+        build: |root| build_refused_ref(root, PENDING_REWRITE_WITH_OTHER_ACTIVE),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+pub(super) const REFUSED_REF_WITH_OTHER_OUTSTANDING: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "refused-ref-with-other-outstanding",
+        build: |root| build_refused_ref(root, PENDING_REWRITE_WITH_OTHER_OUTSTANDING),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PendingRewriteState {
+    pub(super) reservations:    OtherReservationState,
+    pub(super) original_marker: PathBuf,
+}
+
+fn build_pending_rewrite(root: &Path, other_stage: SplitReservationStage) {
+    match other_stage {
+        SplitReservationStage::Active => CHECKPOINT_BEFORE_OTHER_REBASE.restore_into(root),
+        SplitReservationStage::Outstanding => restore_two_checkpoints(root),
+    }
+    let reservations: OtherReservationState = read_state(root);
+    if matches!(other_stage, SplitReservationStage::Outstanding) {
+        let other = other_reservation_worktree(root);
+        // The judgment reads through the checkpoint. The ref for the later HEAD adds an unread tip.
+        fs::write(other.join("other.txt"), "later work\n").expect("the file should change");
+        GIT.run(
+            &other,
+            [
+                "commit",
+                "--quiet",
+                "-m",
+                "later work",
+                "--only",
+                "--",
+                "other.txt",
+            ],
+        );
+        board(root);
+        let head = GIT.stdout(&other, ["rev-parse", "HEAD"]);
+        assert_ref_holds_commit(root, &reservations.other_id, &head);
+    }
+    let marker = RewriteRepository::at_root(root).deferred_amend("base", "later");
+    let original_marker = marker
+        .strip_prefix(root)
+        .expect("the marker belongs to this repository")
+        .to_owned();
+    write_state(
+        root,
+        &PendingRewriteState {
+            reservations,
+            original_marker,
+        },
+    );
+}
+
+fn build_refused_ref(root: &Path, pending: LedgerTemplate) {
+    pending.restore_into(root);
+    let fixture = RewriteRepository::at_root(root);
+    let state: PendingRewriteState = read_state(root);
+    let OtherReservationState { id, old_tip, .. } = state.reservations;
+    let amended = fixture.head();
+    remove_commit_ref(root, &id, &amended);
+    fixture.land_old_tip(&old_tip);
+    let _ = fixtures::lock_reference(root, &commit_reference(&id, &amended));
+    // Each board can compare one reservation. The marker records completed_subjects.
+    board(root);
+    board(root);
+}
+
+/// The reservation can be open or ended, so the ref can be a recorded HEAD or a kept commit.
+#[track_caller]
+pub(super) fn assert_ref_holds_commit(root: &Path, id: &str, commit: &str) {
+    let references = GIT.stdout(
+        root,
+        [
+            "for-each-ref",
+            "--format=%(objectname)",
+            &format!("refs/cargo-berth/*/{id}/{commit}"),
+        ],
+    );
+    assert_eq!(references, commit);
+}
+
+pub(super) fn commit_reference(id: &str, commit: &str) -> String {
+    format!("refs/cargo-berth/heads/{id}/{commit}")
+}
+
+/// Remove the ref of this commit. An earlier hook or command can already give it.
+pub(super) fn remove_commit_ref(root: &Path, id: &str, commit: &str) {
+    GIT.run_without_hooks(root, ["update-ref", "-d", &commit_reference(id, commit)]);
+}
+
 fn build_before_other_rebase(root: &Path, stage: SplitReservationStage) {
     REWRITE_MAIN.restore_into(root);
     let fixture = RewriteRepository::at_root(root);
@@ -705,6 +825,69 @@ impl RewriteRepository {
             || head.trim().to_owned(),
             |reference| loose_refs::read_loose_ref(self.root(), reference),
         )
+    }
+
+    /// Block journal writes so the committed hook leaves its marker.
+    pub(super) fn deferred_amend(&self, first: &str, later: &str) -> PathBuf {
+        let old_tip = self.head();
+        self.amend_without_journal(first, later);
+        let markers = fixtures::pending_markers(self.root());
+        assert_eq!(
+            markers.len(),
+            1,
+            "the committed hook must durably capture the rewrite: {markers:?}"
+        );
+        let marker: Value =
+            serde_json::from_slice(&fs::read(&markers[0]).expect("captured marker should read"))
+                .expect("captured marker should decode");
+        assert_eq!(marker["kind"], "branch_rewrite");
+        assert_eq!(
+            marker["worktree_administrative_directory"],
+            GIT.stdout(&self.holder, ["rev-parse", "--absolute-git-dir"])
+        );
+        assert_eq!(
+            marker["pairs"],
+            json!([{"old": old_tip, "new": self.head()}])
+        );
+        markers[0].clone()
+    }
+
+    /// Amend the checkpoint while the hooks cannot write to the journal.
+    pub(super) fn amend_without_journal(&self, first: &str, later: &str) {
+        fs::write(self.holder.join("phase.txt"), contents(first, later))
+            .expect("amend source should write");
+        self.rewrite_without_journal(
+            &self.holder,
+            &[
+                "commit",
+                "--amend",
+                "--quiet",
+                "-m",
+                "deferred rewritten checkpoint",
+                "--only",
+                "--",
+                "phase.txt",
+            ],
+        );
+    }
+
+    /// Run the rewrite in `worktree` while the hooks cannot write to the journal.
+    pub(super) fn rewrite_without_journal(&self, worktree: &Path, arguments: &[&str]) {
+        let journal = self.root().join(JOURNAL_PATH);
+        let permissions = make_read_only(&journal);
+        let rewritten = GIT.output(worktree, arguments);
+        fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
+        assert!(
+            rewritten.status.success(),
+            "committed hook must not undo the rewrite: {}",
+            String::from_utf8_lossy(&rewritten.stderr)
+        );
+    }
+
+    pub(super) fn land_old_tip(&self, old_tip: &str) {
+        GIT.run_without_hooks(self.root(), ["merge", "--quiet", "--ff-only", old_tip]);
+        GIT.run_without_hooks(&self.holder, ["switch", "--quiet", "--detach", "main"]);
+        GIT.run_without_hooks(self.root(), ["branch", "--quiet", "-D", "holder"]);
     }
 
     pub(super) fn start_phase(&self) -> String {

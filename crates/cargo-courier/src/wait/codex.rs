@@ -1,10 +1,11 @@
 //! Follow the process that owns the account and serialize queue commands.
 
-use std::env;
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::io::BufReader;
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -18,39 +19,68 @@ use rustix::io::Errno;
 use rustix::process;
 use rustix::process::Pid;
 use rustix::process::Signal;
+use serde::Deserialize;
 
 use super::constants::SIGNAL_LOCK;
+use super::mail::StaffWatch;
 use super::waiter;
+use crate::constants;
+use crate::identity::StaffId;
 use crate::outcome;
 use crate::outcome::Problem;
+use crate::routing::CodexAccount;
+use crate::routing::StaffRow;
+use crate::support::regular_file;
 
 pub(super) enum Coverage {
     SameProcess,
     Retry,
 }
 
-pub(super) struct Session<'a> {
-    pub(super) home:   PathBuf,
-    pub(super) thread: &'a str,
-    pub(super) limit:  Duration,
+#[derive(Deserialize)]
+struct StaffRecord {
+    schema: u64,
+    rows:   Vec<StaffRow>,
 }
 
-impl<'a> Session<'a> {
-    pub(super) fn open(thread: &'a str, limit: Duration) -> Result<Self, Problem> {
-        let folder = |key: &str| {
-            env::var_os(key)
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
+pub(super) enum SignalTarget {
+    Ready { home: PathBuf, thread: String },
+    Unavailable,
+}
+
+fn target(path: &Path, id: &str) -> SignalTarget {
+    let (Ok(file), Ok(id)) = (regular_file::open(path), StaffId::try_from(id)) else {
+        return SignalTarget::Unavailable;
+    };
+    let Ok(record) = serde_json::from_reader::<_, StaffRecord>(BufReader::new(file)) else {
+        return SignalTarget::Unavailable;
+    };
+    let mut matches = record.rows.iter().filter(|row| row.id == id);
+    if record.schema == 2
+        && let (Some(row), None) = (matches.next(), matches.next())
+        && let CodexAccount::Ready { home, thread } = row.codex_account()
+    {
+        return SignalTarget::Ready {
+            home:   home.to_owned(),
+            thread: thread.to_owned(),
         };
-        let home = folder("CODEX_HOME")
-            .or_else(|| folder("HOME").map(|path| path.join(".codex")))
-            .ok_or_else(|| Problem::refuse("waiter has no CODEX_HOME or HOME"))?;
-        Ok(Self {
-            home,
-            thread,
-            limit,
-        })
     }
+    SignalTarget::Unavailable
+}
+
+pub(super) fn current_target(
+    id: &str,
+    events: &OwnedFd,
+    staff: &mut StaffWatch,
+) -> Result<SignalTarget, Problem> {
+    let path = constants::staff_record().map_err(Problem::refuse)?;
+    let current = target(&path, id);
+    if matches!(current, SignalTarget::Unavailable) && matches!(staff, StaffWatch::Inactive) {
+        staff.start(events, &path)?;
+        // A rename during the first read must not leave the waiter asleep.
+        return Ok(target(&path, id));
+    }
+    Ok(current)
 }
 
 pub(super) fn coverage(pid: Pid, holder: Pid) -> Result<Coverage, Problem> {
@@ -69,7 +99,7 @@ pub(super) fn coverage(pid: Pid, holder: Pid) -> Result<Coverage, Problem> {
     };
     let command = String::from_utf8_lossy(&command);
     let args: Vec<_> = command.split_terminator('\0').collect();
-    if let [_, "wait", "codex", _, _, number, _] = args.as_slice()
+    if let [_, "wait", "codex", _, number, _] = args.as_slice()
         && number.parse::<i32>() == Ok(pid.as_raw_nonzero().get())
     {
         return Ok(Coverage::SameProcess);
