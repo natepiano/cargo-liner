@@ -9,10 +9,12 @@ mod parity;
 mod support;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
 use parity::ExpectedSites;
+use parity::SitesParityCase;
 use parity::run_sites_parity;
 use rusqlite::Connection;
 use support::TestResult;
@@ -39,8 +41,17 @@ fn compare_changed_tip(group: &str, directory_prefix: &str) -> TestResult<()> {
     let directory = private_directory(directory_prefix);
     let root = directory.path();
     let state = root.join("state");
-    let mut cases = parity::oracle_cases(root, group)?;
-    cases.retain(|case| case.rule == "--all");
+    let saved = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixed/{group}.json"));
+    let cases: Vec<SitesParityCase> = serde_json::from_slice(&std::fs::read(saved)?)?;
+    let names: Vec<_> = cases
+        .iter()
+        .filter(|case| case.rule == "--all")
+        .map(|case| case.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return Err(format!("no saved listings for {group}").into());
+    }
+    let cases = parity::oracle_cases(root, group, &names)?;
     let tips: BTreeSet<_> = cases
         .iter()
         .filter_map(|case| match &case.expected {

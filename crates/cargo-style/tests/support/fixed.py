@@ -20,7 +20,7 @@ def fixture_writer(path: Path):
         yield db
 
 
-def relocate_manifest(root):
+def relocate_manifest(root, files):
     """Git hashes the absolute workspace member. Rebuild the commit under this test directory."""
     import subprocess
 
@@ -33,6 +33,8 @@ def relocate_manifest(root):
         return subprocess.check_output(["git", "-C", repo, *args], env=env, input=data).strip()
 
     ledger = root / "absolute member in the request repository.sqlite"
+    if ledger.name not in files:
+        return
     with fixture_writer(ledger) as db, db:
         tip, = db.execute("SELECT tip FROM sync").fetchone()
         source = git("show", tip + ":Cargo.toml").decode()
@@ -85,7 +87,34 @@ def restore_decisions(cases):
                 files[path] = list(content)
 
 
-def restore(root, name):
+def case_entries(cases):
+    """The tests always use repo, even when a case has a separate checkout."""
+    entries = {"repo"}
+    for case in cases:
+        for key in ("ledger", "checkout", "rules"):
+            if key in case:
+                entry = case[key].split("/", 1)[0]
+                entries.add(entry)
+                if key == "ledger" and entry == case[key]:
+                    entries.update((entry + "-wal", entry + "-shm"))
+    return entries
+
+
+def select_cases(data, names):
+    """Omit only top-level entries that other cases name and no selected case names."""
+    cases = data["reply"]
+    requested = set(names)
+    selected = [case for case in cases if case["name"] in requested]
+    missing = requested.difference(case["name"] for case in selected)
+    if missing:
+        raise ValueError(f"Unknown cases: {sorted(missing)}")
+    omitted = case_entries(cases) - case_entries(selected)
+    data["files"] = {path: entry for path, entry in data["files"].items()
+                     if path.split("/", 1)[0] not in omitted}
+    data["reply"] = selected
+
+
+def restore(root, name, names=()):
     snapshot = Path(__file__).resolve().parents[1] / "fixed" / (name + ".json.gz")
     with gzip.open(snapshot, "rt", encoding="utf-8") as source:
         data = json.loads(source.read().replace("@FIXTURE@", json.dumps(str(root))[1:-1]))
@@ -94,6 +123,8 @@ def restore(root, name):
         data["reply"] = json.loads(reply.replace("@FIXTURE@", json.dumps(str(root))[1:-1]))
     if not data["reply"] and name != "ledger_read/oracle":
         raise ValueError(f"No reply in {name}")
+    if names:
+        select_cases(data, names)
     if name.startswith("next/"):
         restore_decisions(data["reply"])
         relocate_staff(root, name, data)
@@ -125,9 +156,9 @@ def restore(root, name):
     for path, target in links:
         path.symlink_to(target)
     if name == "sites/structure_oracle":
-        relocate_manifest(root)
+        relocate_manifest(root, data["files"])
     print(json.dumps(data["reply"]))
 
 
 if __name__ == "__main__":
-    restore(Path(sys.argv[1]), sys.argv[2])
+    restore(Path(sys.argv[1]), sys.argv[2], sys.argv[3:])

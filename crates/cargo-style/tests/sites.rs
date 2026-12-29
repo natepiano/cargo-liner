@@ -20,6 +20,7 @@ use serde_json::json;
 #[path = "support/parity.rs"]
 mod support;
 
+use support::Fixture;
 use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::test_process::TestProcess;
@@ -53,10 +54,22 @@ struct SitesCase {
     expected: ExpectedSites,
 }
 
-fn oracle_cases(root: &Path) -> TestResult<Vec<SitesCase>> {
+fn saved_cases() -> TestResult<Vec<SitesCase>> {
+    Ok(serde_json::from_str(include_str!(
+        "fixed/sites/oracle.json"
+    ))?)
+}
+
+fn oracle_cases(root: &Path, names: &[&str]) -> TestResult<Vec<SitesCase>> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = support::restore(root, "sites/oracle")?;
+    let output = support::restore(
+        root,
+        Fixture {
+            group: "sites/oracle",
+            names,
+        },
+    )?;
     assert!(
         output.status.success(),
         "Python sites oracle: {}",
@@ -202,8 +215,16 @@ fn check_group(group: SitesGroup) -> TestResult<()> {
     let directory = private_directory("cargo-style-sites-");
     let root = directory.path();
     let state = root.join("state");
-    let mut cases = oracle_cases(root)?;
-    cases.retain(|case| case.group() == group);
+    let saved = saved_cases()?;
+    let names: Vec<_> = saved
+        .iter()
+        .filter(|case| case.group() == group)
+        .map(|case| case.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return Err(format!("no saved cases for {group:?}").into());
+    }
+    let cases = oracle_cases(root, &names)?;
     assert!(!cases.is_empty(), "no oracle cases for {group:?}");
     for case in &cases {
         case.compare(&case.run(root, &state)?)?;
@@ -328,24 +349,35 @@ fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResu
     Ok(TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
 }
 
+fn candidate_listing(root: &Path, select: impl Fn(&Value) -> bool) -> TestResult<SitesCase> {
+    let saved = saved_cases()?;
+    let listing = saved
+        .iter()
+        .find(|case| {
+            case.rule == "--all"
+                && matches!(case.settings, RegexSettings::Default)
+                && matches!(&case.expected, ExpectedSites::Reply { value } if select(value))
+        })
+        .ok_or("missing listing")?;
+    oracle_cases(root, &[&listing.name])?
+        .pop()
+        .ok_or_else(|| "missing restored listing".into())
+}
+
 #[test]
 fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()> {
     let directory = private_directory("candidate-mismatch-");
     let root = directory.path();
-    let cases = oracle_cases(root)?;
-    let (case, tip) = cases
-        .iter()
-        .find_map(|case| {
-            if case.rule == "--all"
-                && matches!(case.settings, RegexSettings::Default)
-                && let ExpectedSites::Reply { value } = &case.expected
-                && !value["observed"]["rule_pins"].as_object()?.is_empty()
-            {
-                return Some((case, value["observed"]["tip"].as_str()?));
-            }
-            None
-        })
-        .ok_or("missing listing")?;
+    let case = candidate_listing(root, |value| {
+        value["observed"]["rule_pins"]
+            .as_object()
+            .is_some_and(|pins| !pins.is_empty())
+            && value["observed"]["tip"].is_string()
+    })?;
+    let ExpectedSites::Reply { value } = &case.expected else {
+        return Err("missing listing".into());
+    };
+    let tip = value["observed"]["tip"].as_str().ok_or("missing tip")?;
     for (commit, reason) in [
         (
             "missing-commit",
@@ -362,7 +394,7 @@ fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()>
     ] {
         let current = json!({"commit":commit,"catalog":"catalog","pins":[["wrong","pin"]],"regex_tool":"new"});
         let decision = json!({"refresh_candidate_sites":{"checkout":root.join(&case.checkout),"current":current,"previous":null}});
-        let output = candidate_output(root, case, &decision)?;
+        let output = candidate_output(root, &case, &decision)?;
         assert!(!output.status.success());
         let message = String::from_utf8(output.stderr)?;
         assert!(message.starts_with(&reason), "{message}");
@@ -381,23 +413,16 @@ fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()>
 fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
     let directory = private_directory("candidate-sites-");
     let root = directory.path();
-    let cases = oracle_cases(root)?;
-    let (case, value) = cases
-        .iter()
-        .find_map(|case| {
-            if case.rule == "--all"
-                && matches!(case.settings, RegexSettings::Default)
-                && let ExpectedSites::Reply { value } = &case.expected
-                && value["rules"]
-                    .as_object()?
-                    .values()
-                    .any(|sites| sites.as_array().is_some_and(|rows| !rows.is_empty()))
-            {
-                return Some((case, value));
-            }
-            None
+    let case = candidate_listing(root, |value| {
+        value["rules"].as_object().is_some_and(|rules| {
+            rules
+                .values()
+                .any(|sites| sites.as_array().is_some_and(|rows| !rows.is_empty()))
         })
-        .ok_or("missing full listing")?;
+    })?;
+    let ExpectedSites::Reply { value } = &case.expected else {
+        return Err("missing full listing".into());
+    };
     let database = root.join(&case.ledger);
     let db = Connection::open(&database)?;
     let tip = &value["observed"]["tip"];
@@ -408,7 +433,7 @@ fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
     let mut previous = current.clone();
     previous["regex_tool"] = json!("old");
     let run = |decision: Value| -> TestResult<Value> {
-        let output = candidate_output(root, case, &decision)?;
+        let output = candidate_output(root, &case, &decision)?;
         assert!(
             output.status.success(),
             "{}",
