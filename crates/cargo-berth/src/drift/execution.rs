@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use super::classification;
 use super::classification::CheckedBashFiles;
+use super::classification::ForeignFileCheck;
 use super::classification::HolderReport;
 use super::classification::PreLockForeignPathClassification;
 use super::classification::RefusedRunPathEntry;
@@ -32,6 +33,7 @@ use super::observation;
 use super::observation::ComparedHistory;
 use super::observation::FailedComparison;
 use super::observation::FingerprintObservation;
+use super::observation::HolderPaths;
 use super::observation::ObservedDriftChanges;
 use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
@@ -179,7 +181,7 @@ pub(crate) enum ForeignHeldFiles {
     Observed {
         files:    CheckedBashFiles,
         worktree: WorktreeId,
-        paths:    Vec<ReservationScopePath>,
+        paths:    HolderPaths,
     },
 }
 
@@ -250,13 +252,30 @@ impl ForeignHeldFiles {
         }
     }
 
+    /// Drift defers all writes during a merge. Read the paths only for the holder report.
+    fn during_merge(repository: &RepositorySnapshot, report: &ReconciliationReport) -> Self {
+        let Ok(paths) =
+            HolderPaths::during_merge(repository, report.repository_snapshot.repository_trunk())
+        else {
+            return Self::Unavailable;
+        };
+        Self::Observed {
+            files: CheckedBashFiles {
+                foreign_held_files:   ForeignFileCheck::Deferred,
+                changed_file_holders: HolderReport::Unknown,
+            },
+            worktree: report.invoking_worktree(),
+            paths,
+        }
+    }
+
     /// Keep the paths for an incursion check even if first touch discards the replay.
     fn keep_paths(&mut self, observation: BashObservation) {
         let (
             Self::Checked(files),
             BashObservation::Observed {
                 authorization,
-                mut paths,
+                paths,
                 ..
             },
         ) = (&mut *self, observation)
@@ -266,13 +285,12 @@ impl ForeignHeldFiles {
         if paths.is_empty() {
             return;
         }
-        ordering::normalize_paths(&mut paths);
         let worktree = authorization.worktree_id;
         files.changed_file_holders = HolderReport::Unknown;
         *self = Self::Observed {
             files: mem::take(files),
             worktree,
-            paths,
+            paths: paths.into(),
         };
     }
 
@@ -607,18 +625,27 @@ pub(crate) fn execute(
     } = reconciled_drift_preflight;
     // A Git operation can start after an earlier observation saved the Bash baseline.
     // `CompletedUnchanged` then compares nothing, so the next call must check these files again.
-    if matches!(
+    let deferred = matches!(
         observation,
         Ok(PreparedDriftExecution::CompletedUnchanged(_))
-    ) {
+    );
+    if deferred {
         prior_baseline.restore_for_retry(&invocation_directory);
     }
-    *foreign_held_files = check_bash_files(
-        &repository,
-        &reconciliation_report.journal_snapshot,
-        &dirty_files,
-        &mut observation,
-    );
+    *foreign_held_files = if completed_bash_call()
+        && deferred
+        && WorktreeOperation::observe(repository.context().administrative_directory())
+            == WorktreeOperation::Merge
+    {
+        ForeignHeldFiles::during_merge(&repository, &reconciliation_report)
+    } else {
+        check_bash_files(
+            &repository,
+            &reconciliation_report.journal_snapshot,
+            &dirty_files,
+            &mut observation,
+        )
+    };
     let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
     foreign_held_files.keep_paths(dirty_files);
     let mut replay = DriftReplay {
@@ -1012,7 +1039,9 @@ fn check_bash_files(
         .foreign_file_probe(*authorization, &containment, path_case)
         .map_or(ForeignHeldFiles::Unavailable, |probe| {
             ForeignHeldFiles::Checked(CheckedBashFiles {
-                foreign_held_files: classification::foreign_held_files(&probe, paths),
+                foreign_held_files: ForeignFileCheck::Checked(classification::foreign_held_files(
+                    &probe, paths,
+                )),
                 ..CheckedBashFiles::default()
             })
         });
@@ -2318,6 +2347,7 @@ mod tests {
     use super::DriftExecutionError;
     use super::DriftReplay;
     use super::DriftSelectionError;
+    use super::ForeignFileCheck;
     use super::ForeignHeldFiles;
     use super::HeadCommitRecord;
     use super::HolderRead;
@@ -2721,7 +2751,7 @@ mod tests {
         let expected = paths.clone();
         assert!(!expected.is_empty());
         let mut result = ForeignHeldFiles::Checked(CheckedBashFiles {
-            foreign_held_files: expected.clone(),
+            foreign_held_files: ForeignFileCheck::Checked(expected.clone()),
             ..CheckedBashFiles::default()
         });
         fs::remove_file(preflight.ledger.journal_path())?;

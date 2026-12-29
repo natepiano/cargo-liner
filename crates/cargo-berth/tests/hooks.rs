@@ -6601,13 +6601,39 @@ fn a_dirty_file_skips_the_clean_merge_comparison() -> TestResult {
     assert!(merge_main(&workless.issuing, "--no-edit")?);
     let head = git_revision(&workless.issuing, "HEAD")?;
     fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+    GIT.run_without_hooks(&workless.issuing, ["add", "local.rs"]);
     let trace = root.join(".git/dirty-merge-trace");
     let output = capture_git_trace(&mut workless.hook()?, &trace)?;
+    assert_no_file_holders(&output)?;
     let context = stated_mismatch(&output)?;
     assert!(context.contains(&format!(
         "Berth found merge {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation. Berth did not check the merge results because a changed file already causes this warning."
     )), "{context}");
+    // The command summary omits the installation probe. Count every Git start in the raw trace.
+    let mut verbs = Vec::new();
+    for line in fs::read_to_string(trace.with_extension("events"))?.lines() {
+        let event: Value = serde_json::from_str(line)?;
+        if event["event"] == "start" {
+            let arguments = required_array(&event, "/argv", "Git start")?;
+            let verb = arguments
+                .iter()
+                .skip(1)
+                .filter_map(Value::as_str)
+                .find(|argument| !argument.starts_with('-'))
+                .ok_or_else(|| failure(format!("Git start has no verb in {line}")))?;
+            verbs.push(verb.to_owned());
+        }
+    }
+    assert_eq!(verbs, ["config", "rev-list"]);
     let commands = fs::read_to_string(trace)?;
+    assert_eq!(
+        commands
+            .lines()
+            .filter(|line| line.starts_with("diff --cached "))
+            .count(),
+        0,
+        "{commands}"
+    );
     assert_eq!(
         commands
             .lines()
@@ -9891,7 +9917,15 @@ fn post_tool_use_does_not_charge_a_trial_merge_to_an_active_reservation() -> Tes
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
 
-    trial.assert_silent_without_edit_records(&before)
+    let output = trial.assert_silent_without_edit_records(&before)?;
+    let holders = changed_file_holders(&output)?;
+    assert!(
+        required_array(&holders, "/files", "side branch files")?
+            .iter()
+            .any(|file| file["path"] == "peer.rs")
+    );
+    assert!(holders.get("from_target").is_none());
+    Ok(())
 }
 
 #[test]
@@ -9919,7 +9953,7 @@ fn post_tool_use_defers_a_cherry_pick_stopped_on_a_real_conflict() -> TestResult
     );
     assert!(trial.subject_root.join("free.rs").exists());
 
-    trial.assert_silent_without_edit_records(&before)
+    trial.assert_silent_without_edit_records(&before).map(drop)
 }
 
 #[test]
@@ -10121,8 +10155,9 @@ impl PendingPeerOperation {
         )
     }
 
-    fn assert_silent_without_edit_records(&self, before: &[Value]) -> TestResult {
-        assert_quiet_post_tool_use(&self.check()?)?;
+    fn assert_silent_without_edit_records(&self, before: &[Value]) -> TestResult<Output> {
+        let output = self.check()?;
+        assert_quiet_post_tool_use(&output)?;
         let events = read_journal(self.repository.path());
         let edit_records = events[before.len()..]
             .iter()
@@ -10137,7 +10172,7 @@ impl PendingPeerOperation {
             edit_records.is_empty(),
             "a pending operation must neither first-touch, claim, widen nor record incursions: {edit_records:?}"
         );
-        Ok(())
+        Ok(output)
     }
 }
 
@@ -11211,6 +11246,109 @@ fn post_tool_use_names_both_holders_including_a_detached_holder() -> TestResult 
             .any(|entry| entry["holder"]["branch"]["kind"] == "detached")
     );
     Ok(())
+}
+
+#[test]
+fn post_tool_use_separates_target_files_until_a_local_edit() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_acting_directory, acting) = add_worktree(&repository, "acting")?;
+    let (_holder_directory, holder) = add_worktree(&repository, "holder")?;
+    let released = claim_path(&acting, "released.rs", WIDENING_SESSION)?;
+    let release = run_berth_with_session(
+        &acting,
+        &[
+            "release",
+            &released,
+            "--abandon",
+            "--why",
+            "finished",
+            "--json",
+        ],
+        WIDENING_SESSION,
+    )?;
+    require_success(&release, "release the file")?;
+    let claim = run_berth_with_session(
+        &holder,
+        &[
+            "claim",
+            "file:conflict.rs",
+            "file:main.rs",
+            "file:other.rs",
+            "--json",
+        ],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "claim the peer files")?;
+    let id = claimed_reservation_id(&claim)?;
+    for path in ["conflict.rs", "main.rs", "other.rs"] {
+        dirty_source(&holder, path)?;
+    }
+    commit_fixture_file(&acting, "conflict.rs")?;
+    for path in ["conflict.rs", "main.rs", "released.rs", "free.rs"] {
+        fs::write(root.join(path), "main version\n")?;
+    }
+    GIT.run_without_hooks(
+        root,
+        ["add", "conflict.rs", "main.rs", "released.rs", "free.rs"],
+    );
+    GIT.run_without_hooks(root, ["commit", "-qm", "change main"]);
+    assert!(!merge_main(&acting, "--no-edit")?);
+    assert_eq!(
+        git_revision(&acting, "MERGE_HEAD")?,
+        git_revision(root, "HEAD")?
+    );
+
+    let payload = bash_payload(&acting, WIDENING_SESSION);
+    let check = || run_post_tool_use(&acting, &payload);
+    let output = check()?;
+    assert_quiet_post_tool_use(&output)?;
+    assert!(
+        json_output(&output)?["hookSpecificOutput"]["berth"]
+            .get("foreign_held_files")
+            .is_none()
+    );
+    let holders = changed_file_holders(&output)?;
+    let conflict = json!({"path": "conflict.rs", "reservation_ids": [id], "held_here": false});
+    assert_eq!(holders["files"], json!([conflict]));
+    assert_eq!(holders["from_target"], json!(["main.rs", "released.rs"]));
+    assert_eq!(holders["released_here"], json!([]));
+    assert_eq!(holders["holders"][0]["reservation_id"], id);
+
+    let check_edit = || -> TestResult {
+        let edited = changed_file_holders(&check()?)?;
+        assert_eq!(
+            edited["files"],
+            json!([
+                conflict,
+                {"path": "main.rs", "reservation_ids": [id], "held_here": false}
+            ])
+        );
+        assert_eq!(edited["holders"], holders["holders"]);
+        assert_eq!(edited["from_target"], json!(["released.rs"]));
+        Ok(())
+    };
+    dirty_source(&acting, "main.rs")?;
+    check_edit()?;
+    GIT.run_without_hooks(&acting, ["add", "main.rs"]);
+    check_edit()
+}
+
+#[test]
+fn post_tool_use_keeps_a_held_file_when_the_merge_comparison_fails() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "holder")?;
+    let id = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "incoming.rs")?;
+    commit_fixture_file(root, "incoming.rs")?;
+    GIT.run_without_hooks(root, ["switch", "-qc", "acting", "HEAD^"]);
+    assert!(merge_main(root, "--no-commit")?);
+    // The index matches main, but Git cannot compare a blob as a merge parent.
+    let blob = git_revision(root, ":incoming.rs")?;
+    fs::write(root.join(".git/MERGE_HEAD"), format!("{blob}\n"))?;
+    let output = run_post_tool_use(root, &bash_payload(root, WIDENING_SESSION))?;
+    assert_file_holders(root, &output, "incoming.rs", vec![id], false)
 }
 
 #[test]

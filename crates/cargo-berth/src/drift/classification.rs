@@ -10,6 +10,7 @@ use serde::Serialize;
 use super::identity::DriftScopeAcquisition;
 use super::identity::DriftWideningAuthorization;
 use super::observation::FingerprintObservation;
+use super::observation::HolderPaths;
 use super::observation::ObservedDriftChanges;
 use super::observation::ReservationPhaseHistory;
 use super::ordering;
@@ -115,10 +116,23 @@ impl ForeignPathWriteOrigin {
     }
 }
 
-/// The foreign file list and the holder report use the same dirty paths.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(super) enum ForeignFileCheck {
+    #[default]
+    Deferred,
+    Checked(Vec<ReservationScopePath>),
+}
+
+impl ForeignFileCheck {
+    const fn is_deferred(&self) -> bool { matches!(self, Self::Deferred) }
+}
+
+/// During a merge, drift defers the foreign file check. The hook can still report holders.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct CheckedBashFiles {
-    pub(super) foreign_held_files:   Vec<ReservationScopePath>,
+    #[serde(default, skip_serializing_if = "ForeignFileCheck::is_deferred")]
+    pub(super) foreign_held_files:   ForeignFileCheck,
     #[serde(default, skip_serializing_if = "HolderReport::is_unknown")]
     pub(super) changed_file_holders: HolderReport,
 }
@@ -126,14 +140,17 @@ pub(crate) struct CheckedBashFiles {
 impl Default for CheckedBashFiles {
     fn default() -> Self {
         Self {
-            foreign_held_files:   Vec::new(),
+            foreign_held_files:   ForeignFileCheck::Checked(Vec::new()),
             changed_file_holders: HolderReport::Known(ChangedFileHolders::default()),
         }
     }
 }
 
 impl CheckedBashFiles {
-    pub(crate) const fn has_holder_report(&self) -> bool { !self.changed_file_holders.is_unknown() }
+    pub(crate) const fn can_reuse(&self) -> bool {
+        matches!(self.foreign_held_files, ForeignFileCheck::Checked(_))
+            && !self.changed_file_holders.is_unknown()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -150,7 +167,7 @@ impl HolderReport {
     pub(super) fn collect(
         reservations: &RetainedReservationSet,
         worktree: WorktreeId,
-        paths: &[ReservationScopePath],
+        paths: &HolderPaths,
     ) -> Self {
         if !reservations.has_settled_history(worktree) {
             return Self::Unknown;
@@ -174,6 +191,8 @@ pub(super) struct ChangedFileHolders {
     files:         Vec<HeldFile>,
     holders:       Vec<FileHolder>,
     released_here: Vec<ReleasedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    from_target:   Vec<ReservationScopePath>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -202,15 +221,13 @@ struct ReleasedFile {
 }
 
 impl ChangedFileHolders {
-    /// Match the script's literal Git paths, including files whose foreign work is in HEAD.
-    fn collect(
-        facts: &ReservationFacts,
-        worktree: WorktreeId,
-        paths: &[ReservationScopePath],
-    ) -> Self {
+    /// Match literal Git paths even when HEAD contains the foreign work.
+    /// Report target files separately so the script checks them after a local edit.
+    fn collect(facts: &ReservationFacts, worktree: WorktreeId, paths: &HolderPaths) -> Self {
         let mut result = Self::default();
         let mut named = HashSet::new();
-        for path in paths {
+        for path in &paths.dirty {
+            let imported = paths.from_target.contains(path);
             let bytes = path.as_str().as_bytes();
             let mut foreign = Vec::new();
             let mut local = LocalCoverage::None;
@@ -231,7 +248,7 @@ impl ChangedFileHolders {
                     }
                 } else if reservation.protects_path_in_worktree(worktree, bytes) {
                     foreign.push(reservation.id());
-                    if named.insert(reservation.id()) {
+                    if !imported && named.insert(reservation.id()) {
                         result.holders.push(FileHolder {
                             reservation_id: reservation.id(),
                             holder:         HolderLocation {
@@ -241,6 +258,12 @@ impl ChangedFileHolders {
                         });
                     }
                 }
+            }
+            if imported {
+                if !foreign.is_empty() || matches!(local, LocalCoverage::Ended(_)) {
+                    result.from_target.push(path.clone());
+                }
+                continue;
             }
             if !foreign.is_empty() {
                 result.files.push(HeldFile {

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`.
+- The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
 - `check --accept-held` accepts files that the selected active reservation declares before it checks for conflicts.
 - Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
   The file `cargo-berth/slow-calls.jsonl` in the common Git directory gives step times, Git process times and status reads.

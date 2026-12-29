@@ -1145,19 +1145,32 @@ Without that snapshot, the hook keeps `foreign_held_files` and omits `changed_fi
 The hook also omits the report if the snapshot lacks local history or the journal length check fails.
 Use the board when `changed_file_holders` is absent.
 
-The holder report describes the state after the hook finishes its changes. It uses the dirty paths from the same Git status.
+The holder report uses the final reservation state and the paths from one Git status read.
+During an open merge, drift defers the foreign file check.
+The hook can still give `changed_file_holders` without `foreign_held_files`.
 
-- `files` lists each dirty path that another worktree protects, in path order.
+- `files` lists dirty paths that another worktree protects, in path order. It excludes paths in `from_target`.
   `reservation_ids` gives all those holders in ID order. `held_here` means an active local reservation covers the path.
-  A foreign holder still counts when this HEAD contains its work or the caller owns the foreign reservation.
-- `holders` gives one entry per foreign ID. The board supplies the same worktree root and branch.
+  For these paths, a foreign holder still counts when this HEAD contains its work or the caller owns the reservation.
+- `holders` gives one entry per foreign ID in `files`. The board supplies the same worktree root and branch.
   A detached branch has `kind: "detached"` and `head`.
 - `released_here` lists dirty paths in path order when only ended local reservations cover them.
+  It excludes paths in `from_target`.
   `last_activity_at` gives the latest board activity time among those reservations.
   `released_here` names reservations of this worktree ID, so a new worktree in a removed worktree’s folder starts with none.
+- During an open merge, `from_target` lists target paths that would otherwise appear in `files` or `released_here`, in path order.
+  The hook omits `from_target` when it has no entries.
+  The script must not record these paths as checked. A later local edit needs a new check.
 
-The lists have no length limit. All three lists are empty when no path qualifies.
-The hook skips a quiet note that lacks this member.
+For a single merge parent, the hook compares staged files with that parent if the target contains it.
+If Git confirms that the target lacks that parent, the hook compares them with the current target.
+Only matching files without local edits move to `from_target`.
+Conflicts, unstaged edits and staged differences keep their usual classification.
+If the target commit is unknown or Git cannot compare the files, no path moves.
+The hook keeps this classification when it reads the holders again.
+
+The lists have no length limit. When no path qualifies, `files`, `holders` and `released_here` are empty.
+The hook reuses a quiet note only if it contains both `foreign_held_files` and `changed_file_holders`.
 
 Example of a Bash answer with two dirty files
 

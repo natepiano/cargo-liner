@@ -80,7 +80,7 @@ impl<'reader> ObservedState<'reader> {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<QuietNote>(&bytes).ok())
             .filter(|quiet_note| {
-                quiet_note.files.has_holder_report()
+                quiet_note.files.can_reuse()
                     && quiet_note.digest == self.digest
                     && quiet_note.is_current(SystemTime::now())
             })
@@ -94,7 +94,7 @@ impl<'reader> ObservedState<'reader> {
     /// module text names what the digest leaves out. The caller skips this note when a retry
     /// needs the prior baseline.
     pub(super) fn remember_quiet_answer(&self, files: &CheckedBashFiles) {
-        if !files.has_holder_report() {
+        if !files.can_reuse() {
             return;
         }
         publication::publish_record(
