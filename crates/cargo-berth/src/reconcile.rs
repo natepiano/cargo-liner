@@ -315,32 +315,6 @@ impl ReconciliationReport {
             .with_stale_unlanded_work(&self.stale_unlanded)
     }
 
-    pub(crate) fn into_capacity_output(mut self, mut output: OutputEnvelope) -> OutputEnvelope {
-        let routing = self.alert_routing(EngineAnswerOccasion::current());
-        let reservations = self.journal_snapshot.reservations();
-        let snapshot = &self.repository_snapshot;
-        self.alerts = routing.after_capacity(
-            output.take_alerts(),
-            self.alerts,
-            |id| {
-                reservations
-                    .reservation(id)
-                    .is_ok_and(Reservation::is_unreleased)
-            },
-            |id, target| {
-                let reservation = reservations.reservation(id).ok()?;
-                if !matches!(reservation.lifecycle(), ReservationLifecycle::Active)
-                    || snapshot.recorded_target(id) != target
-                    || !matches!(reservation.merge_extent(), MergeExtent::Empty { .. })
-                {
-                    return None;
-                }
-                self.covers.decision(target).check().err().cloned()
-            },
-        );
-        self.into_output(output)
-    }
-
     /// Route this report's alerts for a response that answers on `occasion`.
     ///
     /// Each retained reservation's holder is its journal actor's worktree, judged by the
@@ -4633,15 +4607,9 @@ fn missing_upstream_step(objects: &OperationObjectReader, target: &IntegrationTa
         );
     };
     let name = upstream.reference().as_str();
-    if upstream.is_tracking_ref() {
-        format!(
-            "The remote-tracking ref {name} is missing. The repository owner must run `git fetch`."
-        )
-    } else {
-        format!(
-            "The upstream ref {name} is missing. The repository owner must restore it or correct the upstream setting."
-        )
-    }
+    format!(
+        "The upstream ref {name} is missing. The repository owner must fetch it or correct the upstream setting."
+    )
 }
 
 /// The unreleased reservations sharing one holder worktree and target, the reservation included.

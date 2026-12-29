@@ -5660,8 +5660,6 @@ impl OutputEnvelope {
         (!texts.is_empty()).then(|| texts.join("\n"))
     }
 
-    pub(crate) fn take_alerts(&mut self) -> Vec<Alert> { take(&mut self.payload.alerts) }
-
     /// Attach alerts derived by the reconciliation that preceded this command.
     ///
     /// An `Alert::HolderUnread` of this command stays, because cargo-berth shows it one time.

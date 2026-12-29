@@ -93,6 +93,7 @@ use crate::ledger::WorktreeAdministrativeLocator;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::CoordinationRunMarkerPublication;
+use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::output::TargetView;
 use crate::reconcile;
@@ -146,9 +147,11 @@ impl ClaimCapacityRecovery {
     }
 
     pub(crate) fn into_output(self, output: OutputEnvelope) -> OutputEnvelope {
-        self.reports
-            .into_iter()
-            .fold(output, |output, report| report.into_capacity_output(output))
+        self.reports.into_iter().fold(output, |output, mut report| {
+            let routing = report.alert_routing(EngineAnswerOccasion::current());
+            report.alerts = routing.route(report.alerts);
+            report.into_output(output)
+        })
     }
 }
 

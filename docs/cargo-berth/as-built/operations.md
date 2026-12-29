@@ -315,7 +315,8 @@ The alert omits unfinished reservations that only share the target.
 The board, `claim` and a full `check` can show waits of other worktrees.
 The Bash hook shows an alert only if the invoking worktree holds a listed reservation.
 A session opening can also show alerts for locked holders or reservations without a live holder.
-After capacity recovery, the answer keeps valid waits for merged runs that the recovery pass skipped.
+When a full ledger forces a command to end old reservations first, the answer shows only the reconciliation alerts from that pass.
+The next full pass gives the complete list.
 For a deleted target, cargo-berth reports `target_missing` and judges the work against the trunk.
 
 ### Migrate a uniform integration trunk to per-branch targets
@@ -664,8 +665,7 @@ The board lists the waiting reservations in `target_uncovered`. Use the step for
 - The target owner must register a worktree if the target has none.
 - The checkout owner must publish or update the branch if its HEAD differs from the judged tip.
 - The repository owner must correct the reported setting or comparison error.
-- The repository owner must run `git fetch` for a missing remote-tracking ref.
-- For a missing local upstream, the owner must restore the branch or correct the upstream setting.
+- The repository owner must fetch the missing upstream ref or correct the upstream setting.
 
 Run `cargo-berth board --json` again. A complete observation can supply the cover.
 An active orphan can retire without a cover when the target adds no change to the trunk in its reserved files.

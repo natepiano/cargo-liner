@@ -108,12 +108,6 @@ impl IntegrationProofRef {
         objects.commit(self.reference().as_str())
     }
 
-    pub(crate) fn is_tracking_ref(&self) -> bool {
-        self.reference()
-            .as_str()
-            .starts_with(GIT_TRACKING_REF_PREFIX)
-    }
-
     /// Whether a remote owns the proof, so the local copy of its ref can be old.
     pub(crate) fn is_remote(&self) -> bool {
         match self {
