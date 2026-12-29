@@ -173,8 +173,9 @@ fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(
         let error = waiter.arg(pid.to_string()).exec();
         return outcome::at("start Claude waiter", &program, Err(error)).map_err(Into::into);
     }
-    let seconds = settings?.signal_seconds;
-    waiter.args([pid.to_string(), seconds.to_string()]);
+    let limit = settings?.signal_seconds.saturating_mul(1_000);
+    let retry_delay = limit.saturating_mul(2);
+    waiter.args([pid.to_string(), limit.to_string(), retry_delay.to_string()]);
     // The hook exits immediately. The waiter follows the agent in its own group.
     let child = waiter
         .process_group(0)

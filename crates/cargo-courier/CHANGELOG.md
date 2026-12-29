@@ -2,12 +2,16 @@
 
 ## Unreleased
 
+- Record Codex waiter signals after success. Retry failed commands after the specified delay.
+  Record a timeout without a retry. Send one alert per mailbox for each continuous fault.
 - At Claude `Stop`, permit one more signal for unread mail that received one signal during the turn.
 - Add `hook` on Linux to start the waiter. Only a user prompt starts quiet time.
   For Codex `SessionStart` with source `startup`, `resume` or `clear`, defer the reset and waiter start to the next prompt.
   Generated prompts reset signals. Waiter signals preserve quiet time and signal records.
 - On Linux, reset signals after `read` archives mail if a batch limit leaves names on the due list.
-- Use `wait codex <mailbox ID> <process ID> <seconds>`. Read the current staff account and conversation before each signal.
+- Use `wait codex <mailbox ID> <process ID> <limit milliseconds> <retry milliseconds>`.
+  The hook converts `size.short.seconds` to milliseconds for the limit and sets the retry delay to twice that limit.
+  Read the current staff account and conversation before each signal.
   Without a usable row, wait for a staff or mailbox rename without recording a signal.
   A signal after `/clear` can reach the old conversation until the row changes. The next user prompt permits another signal.
   Codex `Stop` only starts a missing waiter.

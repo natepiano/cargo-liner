@@ -16,7 +16,10 @@ Ordinary tests regenerate it in memory and require an exact byte match.
 
 Board JSON includes a `target` view on each reservation row and a sorted top-level `targets` array. Each target entry has `ref`, its observed `commit` (or `"unresolved"`), and the ids of its non-released reservations. The array always includes the repository trunk. An unrecorded legacy claim shows the repository trunk with `source: "unrecorded"`. A vanished non-trunk target raises `target_missing`: reconcile alerts carry `kind: "target_missing"` with `data: {reservation_id, target, commands}`, while board alerts put those three fields beside `kind`. The command is `cargo-berth retarget <id> --target <branch>`.
 
-An engine-created cover row has `source: {"kind":"cover","covered_branch":"refs/heads/<branch>"}`. Its separate `target` view names the covered branch's own target, the automatic selection for that branch. An ordinary reservation serving as a cover keeps its original source. A present non-trunk target that no registered checkout has checked out raises reconcile alert `{"kind":"target_uncovered","data":{"target":"refs/heads/<branch>","waiting_reservations":["<id>"]}}`; the board alert puts `target` and `waiting_reservations` beside `kind`. Direct `release` of integrated work while the target lacks a fresh cover returns envelope status `outstanding` with release payload data `{status: "target_uncovered", reservation_id, target}` and leaves the reservation outstanding.
+An engine-created cover row has `source: {"kind":"cover","covered_branch":"refs/heads/<branch>"}`. Its separate `target` view names the covered branch's own target, the automatic selection for that branch. An ordinary reservation serving as a cover keeps its original source. When a missing cover blocks an end on a present non-trunk target, the answer includes the alert `{"kind":"target_uncovered","data":{"target":"refs/heads/<branch>","waiting_reservations":["<id>"]}}`; the board alert puts `target` and `waiting_reservations` beside `kind`.
+Each target has at most two `target_uncovered` entries. Each waiting ID occurs in only one entry.
+One entry can group failed comparisons with the trunk. The other lists the remaining reservations that need the cover.
+Direct `release` of integrated work while the target lacks a fresh cover returns envelope status `outstanding` with release payload data `{status: "target_uncovered", reservation_id, target}` and leaves the reservation outstanding.
 
 `integrate` payloads with `status: "integrated"` or `status: "blocked"` include `target`, the full local ref the command would move: the reservation's judged branch, which is the repository trunk when its recorded target ref is missing. The hook's prepared decision uses the same target-specific ordering evidence.
 
@@ -461,7 +464,7 @@ The sections mean:
   rows; a `released` reservation is always resolved audit history.
 - `resolved`: released reservation audit history. Its six dispositions are
   `integrated`, `rewritten_integration`, `kept_on_branch`, `abandoned`,
-  `retired_orphan`, and `unchanged_scopes`. Work kept on its branch, orphan
+  `retired_orphan`, and `unchanged_scopes`. Work kept for later, orphan
   retirement, and deliberate abandonment stay distinct. `unchanged_scopes`
   marks a stale reservation that reconciliation released by itself because no
   path in its scopes differed from its target.
@@ -478,8 +481,7 @@ The sections mean:
   `target_missing` with `reservation_id`, `target`, and `commands` (the
   `cargo-berth retarget <id> --target <branch>` command) for an unreleased
   reservation whose non-trunk target ref is gone; `target_uncovered` with
-  `target` and `waiting_reservations` for a present non-trunk target that no
-  registered checkout has checked out; stale reservations and their
+  `target` and `waiting_reservations` for a present non-trunk target without a current cover; stale reservations and their
   `resolution.action = "renew"`; or bypasses not yet recorded and an instruction
   for restoring the journal audit path. A lost-evidence alert identifies the
   released reservation, protected tip, current evidence status, and whether
@@ -722,6 +724,7 @@ The reservation must be active with `race_extent.status` equal to `editing`.
 Each requested path must have a file scope in that reservation. A file that drift added qualifies.
 Neither a tree request nor a tree scope qualifies.
 If a local plan hold covers a requested path, the ordinary check runs to transfer the hold.
+If `--accept-held` detects a change in journal length, the ordinary check reads the inputs again before it decides.
 
 When these conditions hold, the command returns `clear` and exits with code 0 before reconciliation or conflict checks.
 This applies even if another worktree protects a file or the repository has a default answer.
@@ -1179,7 +1182,7 @@ Use the board when `changed_file_holders` is absent.
 
 After any Git status recheck, the hook saves one set of paths.
 The holder report uses that set and the final reservation state.
-`files`, `held_here` and `released_here` compare the letters of each path exactly, even when the repository ignores letter case.
+`files`, `held_here` and `released_here` use the repository rule for letter case, including during an open merge.
 During an open merge, drift defers the foreign file check.
 The hook can still give `changed_file_holders` without `foreign_held_files`.
 
@@ -1343,8 +1346,8 @@ exit code 5 and no JSON.
 
 | `reservation_state` | Meaning | `exit_code` |
 |---|---|---|
-| `ended_now` | This release ended the reservation. | 0 |
-| `already_ended` | The reservation ended before this release. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
+| `ended_now` | This command ended the reservation, or the reservation ended after this command saved a checkpoint. | 0 |
+| `already_ended` | The command found a recorded release. This includes cases where Berth lost the integration evidence. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
 | `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
 | `open` with `cause` | Berth cannot judge the open reservation. | 9 |
 | `not_found` | No reservation has this ID. | 5 |
@@ -1375,29 +1378,37 @@ values:
   If the holder is gone and the target contains the checkpoint, `kept` scopes can still prevent release.
   In this case, `detail` names the paths that the recorded commits cannot explain.
 
-A checkpoint that cannot list its pending paths has exit code 8. Its status
-ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent
-list is not an empty list.
+For `checkpointed` and `resnapshotted`, `pending_paths` uses the second comparison when the message gives it.
+Otherwise, the first list stays.
+Statuses ending in `_pending_paths_unavailable` omit `pending_paths`.
+When Git cannot judge the checkpoint, the message gives the cause and omits the second list.
+If the second pass compares the same checkpoint and the reservation stays open, the status and exit code 8 stay the same.
+A new commit between passes can replace the checkpoint.
+The replacement gives `resnapshotted` or `resnapshotted_pending_paths_unavailable`.
+Both statuses give exit 8.
 
 A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
 
 - `checkpointed`: an active reservation recorded its checkpoint. It carries
   `protected_tip`, `trunk_oid`, `marker`, `session_mapping_publication`, and
-  `pending_paths`, the paths in the reservation's freshly observed merge
-  extent (`[]` when that extent is empty).
+  `pending_paths`.
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
-  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
+  first pass cannot observe the extent. The message gives the holder worktree path and the cause.
 - `outstanding`: the reservation's own merge extent still holds work, or its
   worktree is removed and its holder has work after the saved commit that the
   target does not have. It carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
-  and `pending_paths` (`[]` when the observed extent is empty).
+  and `pending_paths`.
 - `resnapshotted_pending_paths_unavailable`: the same resnapshot when the
-  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
+  first pass cannot observe the extent. The message gives the holder worktree path and the cause.
 - `target_uncovered`: integration is proved but the present non-trunk target
-  has no fresh cover. It carries `target`.
+  has no fresh cover. It carries `target`. A proof at a new tip needs a new cover check.
+  The board presentation and the release message give the cause and the next step.
+  The structured alert contains only the target and waiting IDs.
+  The answer removes an ended ID from waiting alerts, even after an incomplete second pass.
+  A lost integration evidence alert can still name a reservation that ended before this command.
 - `target_unread`: the target must confirm the merge, but no read of its
   upstream answered. It carries `target` and `reason`. The `kind` of `reason` is
   `remote_failed` with `detail`, `branch_missing`, or `reads_disabled`.
@@ -1428,7 +1439,14 @@ returns exit 2. The message names the recorded target and the missing commit.
 Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
-For a reservation that ended, `object_unknown` returns exit 0. For an open
+A corrupt target ref can stop the branch lookup before Berth checks the saved commit.
+This failure gives `ledger_unreadable` and exit 4.
+For an open reservation, Berth also checks the saved commit if it cannot read the selected branch tip.
+A missing saved commit then gives `object_missing` and exit 9.
+With a readable tip and a missing saved commit, a live holder with pending files gets exit 8.
+Without pending files, the missing commit gives exit 9.
+If another commit is also missing, cargo-berth can name that commit first. It creates no ref for the missing protected tip.
+For a reservation that ended, `object_unknown` returns exit 0. The message keeps the diagnostic when the reservation ends between passes. For an open
 reservation, it returns exit 9 with `cause` if the command saved no new
 checkpoint. The `message` names the unavailable holder worktree or describes the failed check. Only a confirmed
 missing object ID warrants “Restore the missing Git objects.”

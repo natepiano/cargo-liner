@@ -9,6 +9,7 @@ mod http;
 mod lint;
 mod project;
 mod scan;
+mod support;
 #[cfg(test)]
 mod test_support;
 mod themes;

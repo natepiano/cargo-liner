@@ -27,6 +27,7 @@ use serde_json::Value;
 use crate::alert;
 use crate::alert::Alert;
 use crate::alert::AlertRouting;
+use crate::alert::CoverCause;
 use crate::answer;
 use crate::answer::ContradictedOrdering;
 use crate::answer::OverlapApprover;
@@ -900,26 +901,32 @@ declare_output_contract_metadata! {
 pub(crate) enum ReleasePassNotices {
     Incomplete,
     Complete {
-        targets:   Vec<String>,
-        kept_work: Vec<String>,
+        unread_targets: Vec<String>,
+        local_only:     Vec<String>,
+        kept_work:      Vec<String>,
     },
 }
 
 impl ReleasePassNotices {
-    /// Keep the order of the passes. Give each notice once.
+    /// Replace failed reads after a complete pass. Keep each release notice once.
     pub(crate) fn publish(self, second: Self, output: OutputEnvelope) -> OutputEnvelope {
         let mut targets = Vec::new();
+        let mut local = Vec::new();
         let mut kept_work = Vec::new();
         for notices in [self, second] {
             if let Self::Complete {
-                targets: branches,
+                unread_targets,
+                local_only,
                 kept_work: messages,
             } = notices
             {
-                append_distinct(&mut targets, branches);
+                targets.clear();
+                append_distinct(&mut targets, unread_targets);
+                append_distinct(&mut local, local_only);
                 append_distinct(&mut kept_work, messages);
             }
         }
+        targets.extend(local);
         output
             .with_target_notices(targets)
             .with_kept_work(kept_work)
@@ -943,8 +950,30 @@ pub(crate) enum CheckpointDetail {
     BusyLedger,
     /// The checkpoint accepted these files outside the reservation.
     AcceptedFiles(String),
+    Ended(String),
+    EndedWithoutEvidence {
+        outcome:    String,
+        diagnostic: String,
+    },
     /// Git could not judge the commit even though the holder has pending files.
     Unjudged(String),
+}
+
+fn ended_detail(
+    id: ReservationId,
+    disposition: &ReleaseDisposition,
+    evidence: &IntegrationEvidenceStatus,
+    diagnostic: &ReleaseDiagnostic,
+) -> CheckpointDetail {
+    let outcome = release_outcome(disposition);
+    if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
+        CheckpointDetail::EndedWithoutEvidence {
+            outcome,
+            diagnostic: diagnostic.recovery(id),
+        }
+    } else {
+        CheckpointDetail::Ended(outcome)
+    }
 }
 
 /// Structured facts and additive alerts returned inside the typed payload field.
@@ -970,9 +999,10 @@ struct OutputPayload {
 #[schemars(rename = "release_reservation_state")]
 #[serde(tag = "reservation_state", rename_all = "snake_case")]
 pub(crate) enum ReleaseReservationState {
-    /// This release ended the reservation.
+    /// This command ended the reservation, or the reservation ended after this command saved a
+    /// checkpoint.
     EndedNow,
-    /// The reservation ended before this release.
+    /// The command found a recorded release.
     AlreadyEnded,
     /// The reservation is still open.
     Open {
@@ -1032,9 +1062,10 @@ impl From<ReservationJudgment> for Option<UnjudgedCause> {
 
 /// The state of the reservation after a release that finished. It selects the [`BerthExit`].
 enum FinishedRelease {
-    /// This release ended the reservation.
+    /// This command ended the reservation, or the reservation ended after this command saved a
+    /// checkpoint.
     EndedNow,
-    /// The reservation ended before this release.
+    /// The command found a recorded release.
     AlreadyEnded,
     /// The reservation is still open.
     Open,
@@ -1960,6 +1991,10 @@ pub(crate) enum ReleaseDiagnostic {
     ExtentUnavailable(PendingPathsUnavailableCause),
     /// The object reader confirmed the missing ID.
     MissingObject(GitObjectId),
+    MissingWitnessWithUnreadTip {
+        witness: GitObjectId,
+        failure: String,
+    },
     /// Git could not verify integration.
     GitFailure(String),
 }
@@ -1977,8 +2012,10 @@ impl ReleaseDiagnostic {
             Self::RemovedHolderWithKeptWork { paths, .. } => UnjudgedCause::GitInconclusive {
                 detail: MergeExtent::kept_work_detail(paths),
             },
-            Self::MissingObject(oid) => UnjudgedCause::ObjectMissing {
-                object_id: oid.clone(),
+            Self::MissingObject(oid) | Self::MissingWitnessWithUnreadTip { witness: oid, .. } => {
+                UnjudgedCause::ObjectMissing {
+                    object_id: oid.clone(),
+                }
             },
             Self::ExtentUnavailable(cause) => UnjudgedCause::GitInconclusive {
                 detail: cause.to_string(),
@@ -2011,6 +2048,11 @@ impl ReleaseDiagnostic {
             ),
             Self::ExtentUnavailable(cause) => {
                 format!("Berth cannot verify the remaining edits because {cause}.")
+            },
+            Self::MissingWitnessWithUnreadTip { witness, failure } => {
+                format!(
+                    "Git object {witness} is missing. {failure} Restore the missing Git objects."
+                )
             },
             Self::MissingObject(oid) => {
                 format!("Git object {oid} is missing. Restore the missing Git objects.")
@@ -2087,17 +2129,18 @@ impl PendingFiles {
         }
     }
 
-    /// The end of a sentence about a checkpoint that was judged at `commit`.
-    fn judged_at(&self, commit: &GitObjectId) -> String {
-        let mut text = format!(
-            ", judged at {} ({})",
-            self.reference,
-            short_object_id(commit)
-        );
+    /// List the differences at the checkpoint before the integration check.
+    fn differences(&self, commit: &GitObjectId) -> String {
+        let mut text = String::new();
         if self.has_own() {
-            let _ = write!(text, "; pending paths: {}", joined_paths(&self.own));
+            let _ = write!(
+                text,
+                " Files that differ from {} ({}): {}.",
+                self.reference,
+                short_object_id(commit),
+                joined_paths(&self.own)
+            );
         }
-        text.push('.');
         if let Some(other_files) = self.other_files() {
             let _ = write!(text, " {other_files}");
         }
@@ -2395,7 +2438,7 @@ fn release_outcome(disposition: &ReleaseDisposition) -> String {
             evidence.target_commit()
         ),
         ReleaseDisposition::KeptOnBranch(reason) => {
-            format!("The work remains on its branch: {reason}")
+            format!("The release kept the work: {reason}")
         },
         ReleaseDisposition::Abandoned(reason) => format!("The owner abandoned the work: {reason}"),
         ReleaseDisposition::RetiredOrphan(reason) => {
@@ -4310,7 +4353,7 @@ impl OutputEnvelope {
         target: &IntegrationTarget,
     ) -> Self {
         let message = format!(
-            "Reservation {reservation_id} remains outstanding; {} has the saved commit {protected_tip}, but not the later work of {source}. Pending paths: {}. Integrate {source}. Run `cargo-berth release {reservation_id}`.",
+            "Reservation {reservation_id} remains outstanding; {} has the work of the saved commit {protected_tip}, but not the later work of {source}. Pending paths: {}. Integrate {source}. Run `cargo-berth release {reservation_id}`.",
             target.reference(),
             joined_paths(&pending_paths)
         );
@@ -4537,11 +4580,15 @@ impl OutputEnvelope {
     pub(crate) fn release_target_uncovered(
         reservation_id: ReservationId,
         target: IntegrationTarget,
+        cause: CoverCause,
+        mut alerts: Vec<Alert>,
     ) -> Self {
         let message = format!(
-            "Target {} is uncovered; reservation {reservation_id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {reservation_id}`.",
-            target.short_name()
+            "Target {} is uncovered; reservation {reservation_id} remains outstanding. {} Run `cargo-berth release {reservation_id}`.",
+            target.short_name(),
+            cause.step()
         );
+        alert::record_missing_cover(&mut alerts, &target, reservation_id, cause);
         let finished_release = FinishedRelease::Unjudged(UnjudgedCause::TargetUncovered {
             target: target.clone(),
         });
@@ -4553,6 +4600,19 @@ impl OutputEnvelope {
             finished_release,
             message,
         )
+        .with_alerts(alerts)
+    }
+
+    /// Select notices after either path can report a failed remote read.
+    pub(crate) fn unread_target_notices(&self, upstreams: &TargetUpstreams) -> Vec<String> {
+        match &self.payload.facts {
+            OutputFacts::Release(ReleasePayload::TargetUnread {
+                reservation_id,
+                target,
+                ..
+            }) => upstreams.remaining_unread_notices(target, *reservation_id),
+            _ => upstreams.unread_notices().collect(),
+        }
     }
 
     /// Keep a reservation open when no remote read confirmed its merge.
@@ -4612,8 +4672,8 @@ impl OutputEnvelope {
         marker: CoordinationRunMarkerRetirement,
     ) -> Self {
         let message = format!(
-            "Reservation {reservation_id} now retains protected tip {protected_tip}{} The checkpoint is saved.",
-            pending_files.judged_at(&trunk_oid)
+            "Reservation {reservation_id} now retains protected tip {protected_tip}.{} The checkpoint is saved.",
+            pending_files.differences(&trunk_oid)
         );
         Self::release_in_state(
             ReleasePayload::Resnapshotted {
@@ -4705,6 +4765,7 @@ impl OutputEnvelope {
         diagnostic: &ReleaseDiagnostic,
     ) -> Self {
         let marker = CoordinationRunMarkerRetirement::AlreadyAbsent;
+        let detail = ended_detail(reservation_id, disposition, &evidence, diagnostic);
         if let Some(message) = lost_integration_message(
             reservation_id,
             disposition,
@@ -4717,7 +4778,8 @@ impl OutputEnvelope {
                 ReleaseReservationState::AlreadyEnded,
                 message,
                 BerthExit::BlockedByOrdering,
-            );
+            )
+            .with_checkpoint_detail(detail);
         }
         let message = if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
             diagnostic.message(reservation_id, "was already released")
@@ -4736,6 +4798,7 @@ impl OutputEnvelope {
             FinishedRelease::AlreadyEnded,
             message,
         )
+        .with_checkpoint_detail(detail)
     }
 
     pub(crate) fn release_already_settled(
@@ -4766,6 +4829,7 @@ impl OutputEnvelope {
                 already_released_message(reservation_id, &disposition),
             ),
         };
+        let detail = ended_detail(reservation_id, &disposition, &evidence, diagnostic);
         Self::release_response(
             ReleasePayload::AlreadySettled {
                 reservation_id,
@@ -4776,6 +4840,7 @@ impl OutputEnvelope {
             message,
             exit_code,
         )
+        .with_checkpoint_detail(detail)
     }
 
     /// Report a release of a reservation whose earlier disposition Git cannot verify.
@@ -4832,6 +4897,22 @@ impl OutputEnvelope {
         )
     }
 
+    /// A transaction can find an end after reconciliation listed the reservation as waiting.
+    pub(crate) fn without_ended_waits(mut self, id: ReservationId) -> Self {
+        match self.payload.release_reservation_state {
+            Some(ReleaseReservationState::EndedNow) => {
+                alert::remove_reservation_from_alerts(&mut self.payload.alerts, id, |_| true);
+            },
+            Some(ReleaseReservationState::AlreadyEnded) => {
+                alert::remove_reservation_from_alerts(&mut self.payload.alerts, id, |alert| {
+                    !matches!(alert, Alert::LostIntegrationEvidence(_))
+                });
+            },
+            _ => {},
+        }
+        self
+    }
+
     /// Only a new or replacement checkpoint needs another pass.
     pub(crate) const fn saved_checkpoint(&self) -> bool {
         matches!(
@@ -4881,6 +4962,32 @@ impl OutputEnvelope {
         }
     }
 
+    const fn release_mapping_failure(&self) -> Option<&str> {
+        let OutputFacts::Release(
+            ReleasePayload::Checkpointed {
+                session_mapping_publication,
+                ..
+            }
+            | ReleasePayload::CheckpointedPendingPathsUnavailable {
+                session_mapping_publication,
+                ..
+            }
+            | ReleasePayload::Released {
+                session_mapping_publication,
+                ..
+            },
+        ) = &self.payload.facts
+        else {
+            return None;
+        };
+        match session_mapping_publication {
+            SessionIdentityMappingPublication::Unavailable { diagnostic } => {
+                Some(diagnostic.as_str())
+            },
+            _ => None,
+        }
+    }
+
     /// Use the alerts and maintenance result of the last complete reconciliation.
     pub(crate) fn after_checkpoint(
         mut self,
@@ -4909,7 +5016,16 @@ impl OutputEnvelope {
             .release_marker_mut()
             .filter(|marker| !matches!(marker, CoordinationRunMarkerRetirement::AlreadyAbsent))
             .cloned();
+        let first_failure = self.release_mapping_failure().map(str::to_owned);
         let mut answer = self.checkpoint_answer(second, id, &alerts);
+        if let Some(diagnostic) = first_failure
+            && answer.release_mapping_failure() != Some(diagnostic.as_str())
+        {
+            answer = answer.with_notices(
+                "The first pass could not publish the session mapping.",
+                vec![mapping_failure_notice(&diagnostic)],
+            );
+        }
         if let Some(field) = answer.release_marker_mut()
             && let Some(marker) = later.or_else(|| first.clone())
         {
@@ -4923,7 +5039,7 @@ impl OutputEnvelope {
         }
         answer.payload.alerts = alerts;
         answer.maintenance_notice = maintenance;
-        answer.with_notices(
+        answer.without_ended_waits(id).with_notices(
             "The checkpoint contains files that its reservation does not hold.",
             notices,
         )
@@ -4931,7 +5047,7 @@ impl OutputEnvelope {
 
     /// A new checkpoint or an end replaces the first answer. An open reservation keeps its
     /// checkpoint.
-    fn checkpoint_answer(self, mut second: Self, id: ReservationId, alerts: &[Alert]) -> Self {
+    fn checkpoint_answer(mut self, mut second: Self, id: ReservationId, alerts: &[Alert]) -> Self {
         if second.saved_checkpoint() {
             let warning = "New commits arrived. cargo-berth did not compare the new checkpoint.";
             let notice = Self::release_retry_message(id, warning, &second.message);
@@ -4940,6 +5056,9 @@ impl OutputEnvelope {
         match second.payload.release_reservation_state {
             Some(ReleaseReservationState::Open { .. }) => {
                 let comparison = second.checkpoint_comparison(id, alerts, &self.message);
+                if !matches!(second.checkpoint_detail, CheckpointDetail::Unjudged(_)) {
+                    self.use_compared_paths(second.payload.facts);
+                }
                 self.with_notices("The checkpoint is saved.", vec![comparison])
             },
             None | Some(ReleaseReservationState::Unknown) => {
@@ -4953,12 +5072,81 @@ impl OutputEnvelope {
                 );
                 second.with_release_reservation_state_or_unknown()
             },
-            Some(
-                ReleaseReservationState::AlreadyEnded
-                | ReleaseReservationState::EndedNow
-                | ReleaseReservationState::NotFound,
-            ) => second,
+            Some(ReleaseReservationState::AlreadyEnded | ReleaseReservationState::EndedNow) => {
+                second.ended_during_release(id)
+            },
+            Some(ReleaseReservationState::NotFound) => second,
         }
+    }
+
+    /// Keep the checkpoint status and use the files from the comparison when available.
+    fn use_compared_paths(&mut self, comparison: OutputFacts) {
+        let OutputFacts::Release(
+            ReleasePayload::Outstanding { pending_paths, .. }
+            | ReleasePayload::EvidenceRevalidated {
+                pending_paths: Some(pending_paths),
+                ..
+            },
+        ) = comparison
+        else {
+            return;
+        };
+        if let OutputFacts::Release(
+            ReleasePayload::Checkpointed {
+                pending_paths: paths,
+                ..
+            }
+            | ReleasePayload::Resnapshotted {
+                pending_paths: paths,
+                ..
+            },
+        ) = &mut self.payload.facts
+        {
+            *paths = pending_paths;
+        }
+    }
+
+    /// The first pass saved a checkpoint, so the reservation was open at the start.
+    fn ended_during_release(mut self, id: ReservationId) -> Self {
+        if self.exit_code != BerthExit::Clear {
+            return self;
+        }
+        let end =
+            |outcome: &str| format!("Reservation {id} ended while this release ran. {outcome}.");
+        self.message = match &self.payload.facts {
+            OutputFacts::Release(ReleasePayload::Released {
+                disposition,
+                session_mapping_publication,
+                ..
+            }) => message_with_session_mapping_publication(
+                end(&release_outcome(disposition)),
+                session_mapping_publication,
+            ),
+            OutputFacts::Release(ReleasePayload::AlreadySettled { disposition, .. }) => {
+                end(&release_outcome(disposition))
+            },
+            _ => {
+                let (CheckpointDetail::Ended(outcome)
+                | CheckpointDetail::EndedWithoutEvidence { outcome, .. }) = &self.checkpoint_detail
+                else {
+                    return self;
+                };
+                end(outcome)
+            },
+        };
+        if let CheckpointDetail::EndedWithoutEvidence {
+            diagnostic: detail, ..
+        } = &self.checkpoint_detail
+        {
+            self.message.push(' ');
+            self.message.push_str(detail);
+        }
+        self.payload.release_reservation_state = Some(ReleaseReservationState::EndedNow);
+        self.presentation = engine_result_presentation(
+            &format!("cargo-berth updated reservation {id}."),
+            &self.message,
+        );
+        self
     }
 
     /// A checkpoint without pending paths already gives the retry command.
@@ -4999,18 +5187,13 @@ impl OutputEnvelope {
         alerts: &[Alert],
         prior_message: &str,
     ) -> String {
-        let failure = "cargo-berth could not compare the checkpoint with the integration target.";
+        let failure = "cargo-berth could not find out if the integration target has the work of the checkpoint.";
         if matches!(self.checkpoint_detail, CheckpointDetail::BusyLedger) {
             return Self::release_retry_message(
                 id,
                 &format!("{failure} The ledger lock is busy."),
                 prior_message,
             );
-        }
-        if let Some(missing) = alerts.iter().find(|alert| {
-            matches!(alert, Alert::TargetMissing { reservation_id, .. } if *reservation_id == id)
-        }) {
-            return format!("{failure} {missing}");
         }
         if let CheckpointDetail::Unjudged(cause) = &self.checkpoint_detail {
             let recovery = Self::checkpoint_recovery(id, cause, prior_message);
@@ -5024,14 +5207,21 @@ impl OutputEnvelope {
                 let recovery = Self::checkpoint_recovery(id, &self.message, prior_message);
                 format!("{failure} {recovery}")
             },
+            OutputFacts::Release(ReleasePayload::TargetUnread { .. }) => {
+                format!("{failure} {}", self.message)
+            },
             OutputFacts::Release(
-                ReleasePayload::TargetUnread { .. } | ReleasePayload::TargetUncovered { .. },
-            ) => format!("{failure} {}", self.message),
-            OutputFacts::Release(
-                ReleasePayload::Outstanding { .. } | ReleasePayload::EvidenceRevalidated { .. },
+                ReleasePayload::TargetUncovered { .. }
+                | ReleasePayload::Outstanding { .. }
+                | ReleasePayload::EvidenceRevalidated { .. },
             ) => self.message.clone(),
             _ => {
                 let cause = &self.message;
+                if cause.is_empty() && let Some(missing) = alerts.iter().find(|alert| {
+                    matches!(alert, Alert::TargetMissing { reservation_id, .. } if *reservation_id == id)
+                }) {
+                    return format!("{failure} {missing}");
+                }
                 if cause.contains("`cargo-berth ") || cause.contains("`git ") {
                     format!("{failure} {cause}")
                 } else {
@@ -5224,7 +5414,7 @@ impl OutputEnvelope {
                 message_with_session_mapping_publication(
                     match disposition {
                         ReleaseDisposition::KeptOnBranch(reason) => format!(
-                            "Reservation {reservation_id} released with work kept on its branch: {reason}."
+                            "Reservation {reservation_id} released, and its work kept: {reason}."
                         ),
                         ReleaseDisposition::Integrated
                         | ReleaseDisposition::RewrittenIntegration(_)
@@ -5393,15 +5583,24 @@ impl OutputEnvelope {
         self.with_target_notices(target_upstreams.notices())
     }
 
-    /// State each merge that blocks this request only because the remote did not confirm it.
-    pub(crate) fn with_unconfirmed_merges(self, report: &ReconciliationReport) -> Self {
+    /// Give the next step for an unconfirmed merge or an orphan without a cover.
+    pub(crate) fn with_blocking_holder_notices(self, report: &ReconciliationReport) -> Self {
         let (OutputFacts::Check(CheckPayload::Blocked { conflicts, .. })
         | OutputFacts::Claim(ClaimPayload::Blocked { conflicts, .. })) = &self.payload.facts
         else {
             return self;
         };
         let notices = report.unconfirmed_merges(conflicts);
+        let orphans = report.journal_snapshot.reservations()
+            .iter()
+            .filter(|reservation| report.can_check_orphan_retirement(reservation, conflicts))
+            .map(Reservation::id)
+            .map(|id| format!(
+                "Reservation {id} has no worktree. Run `cargo-berth board` to check whether it can retire."
+            ))
+            .collect();
         self.with_target_notices(notices)
+            .with_notices("An orphan blocks this request.", orphans)
     }
 
     fn with_target_notices(self, notices: Vec<String>) -> Self {
@@ -5503,6 +5702,13 @@ impl OutputEnvelope {
             .alerts
             .retain(|alert| matches!(alert, Alert::HolderUnread { .. }));
         self.payload.alerts.extend(alerts);
+        if let OutputFacts::Check(CheckPayload::Clear { acquisition, .. })
+        | OutputFacts::Claim(ClaimPayload::Acquired { acquisition, .. }) = &self.payload.facts
+        {
+            for &id in &acquisition.transferred_holds {
+                alert::remove_reservation_from_alerts(&mut self.payload.alerts, id, |_| true);
+            }
+        }
         if matches!(self.payload.facts, OutputFacts::Drift(_)) {
             self.refresh_post_tool_use_presentation();
         }
@@ -6928,8 +7134,8 @@ fn checkpoint_release_message(
     session_mapping_publication: &SessionIdentityMappingPublication,
 ) -> String {
     let checkpoint = format!(
-        "Reservation {reservation_id} is outstanding at protected tip {protected_tip}{} The checkpoint is saved.",
-        pending_files.judged_at(trunk_oid)
+        "Reservation {reservation_id} is outstanding at protected tip {protected_tip}.{} The checkpoint is saved.",
+        pending_files.differences(trunk_oid)
     );
     message_with_session_mapping_publication(checkpoint, session_mapping_publication)
 }
@@ -6948,10 +7154,16 @@ fn message_with_session_mapping_publication(
         } => format!(
             "{message} The explicit reservation selection applies only to this invocation because no usable harness session id was supplied; name the reservation again on a later check."
         ),
-        SessionIdentityMappingPublication::Unavailable { diagnostic } => format!(
-            "{message} The harness session mapping could not be published: {diagnostic}. Name the coordination run and reservation explicitly for later drift checks."
-        ),
+        SessionIdentityMappingPublication::Unavailable { diagnostic } => {
+            format!("{message} {}", mapping_failure_notice(diagnostic))
+        },
     }
+}
+
+fn mapping_failure_notice(diagnostic: &str) -> String {
+    format!(
+        "The harness session mapping could not be published: {diagnostic}. Name the coordination run and reservation explicitly for later drift checks."
+    )
 }
 
 fn session_mapping_publication_presentation(
@@ -7912,8 +8124,10 @@ mod tests {
     use serde_json::json;
 
     use super::Alert;
+    use super::CheckpointDetail;
     use super::CommandVerb;
     use super::CoordinationRunMarkerRetirement;
+    use super::CoverCause;
     use super::DeferredMaintenance;
     use super::DriftCheckEnd;
     use super::FeedbackEffect;
@@ -7939,6 +8153,7 @@ mod tests {
     use super::StopCause;
     use super::ToldIncursions;
     use super::UndecidedIncursions;
+    use super::UnlandedAcceptedFiles;
     use super::assert_release_answer;
     use super::untold_incursion_blocks;
     use crate::config::ConfigError;
@@ -8462,43 +8677,83 @@ mod tests {
     fn unlanded_files_name_each_way_out_one_time() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
         let marker = CoordinationRunMarkerRetirement::AlreadyAbsent;
-        let files = super::UnlandedAcceptedFiles::Compared {
+        let files = UnlandedAcceptedFiles::Compared {
             missing:  vec!["missing.rs".parse()?],
             unproved: vec!["changed.rs".parse()?],
         };
-        for open in [
-            OutputEnvelope::release_evidence_revalidated(
-                id,
-                IntegrationEvidenceStatus::NotIntegrated,
-                marker.clone(),
-                &IntegrationTarget::from_branch_argument("main")?,
-                &"2222222222222222222222222222222222222222".parse()?,
-                &ReleaseDiagnostic::Conclusive,
-                ReleaseNextStep::Outcome,
+        let main = IntegrationTarget::from_branch_argument("main")?;
+        let evidence = OutputEnvelope::release_evidence_revalidated(
+            id,
+            IntegrationEvidenceStatus::NotIntegrated,
+            marker.clone(),
+            &main,
+            &"2".repeat(40).parse()?,
+            &ReleaseDiagnostic::Conclusive,
+            ReleaseNextStep::Outcome,
+        );
+        let outstanding = OutputEnvelope::release_outstanding(
+            id,
+            PendingFiles::new("main".to_owned(), vec!["changed.rs".parse()?], |_| true),
+            marker.clone(),
+            &JudgedBranch::RecordedTarget {
+                target: main,
+                commit: "b".repeat(40).parse()?,
+            },
+            OpenReservationReason::Inline("Merge the work.".to_owned()),
+        );
+        let replacement = OutputEnvelope::release_resnapshotted(
+            PendingFiles::new("main".to_owned(), vec!["first.rs".parse()?], |_| true),
+            id,
+            "a".repeat(40).parse()?,
+            "b".repeat(40).parse()?,
+            marker,
+        );
+        let notices = ReleasePassNotices::Complete {
+            unread_targets: Vec::new(),
+            local_only:     Vec::new(),
+            kept_work:      Vec::new(),
+        };
+        for (first, status, original) in [
+            (
+                saved_checkpoint(id, &"a".repeat(40))?,
+                "checkpointed",
+                json!([]),
             ),
-            OutputEnvelope::release_outstanding(
-                id,
-                PendingFiles::new("main".to_owned(), vec!["changed.rs".parse()?], |_| true),
-                marker,
-                &JudgedBranch::RecordedTarget {
-                    target: IntegrationTarget::from_branch_argument("main")?,
-                    commit: "b".repeat(40).parse()?,
-                },
-                OpenReservationReason::Inline("Merge the work.".to_owned()),
-            ),
+            (replacement, "resnapshotted", json!(["first.rs"])),
         ] {
-            let message = open
-                .with_unlanded_accepted_files(id, &files, ReleaseNextStep::Outcome)
-                .message;
-            for text in [
-                "missing.rs",
-                "When the files are there",
-                "Check these files",
-                "--integrated-as",
-                "--abandon",
-                "if later work replaced it and each file of the reservation is on the target with its final content",
+            let unjudged = outstanding
+                .clone()
+                .with_checkpoint_detail(CheckpointDetail::Unjudged(
+                    "Cannot read the commit.".to_owned(),
+                ));
+            let answer = first.clone().after_checkpoint(unjudged, id, &notices);
+            assert_eq!(
+                serde_json::to_value(&answer)?["payload"]["data"]["pending_paths"],
+                original
+            );
+            assert!(!answer.message.contains("changed.rs"));
+            for (open, expected) in [
+                (evidence.clone(), json!(["missing.rs", "changed.rs"])),
+                (outstanding.clone(), json!(["changed.rs"])),
             ] {
-                assert_eq!(message.matches(text).count(), 1, "{text}: {message}");
+                let comparison =
+                    open.with_unlanded_accepted_files(id, &files, ReleaseNextStep::Outcome);
+                let answer = first.clone().after_checkpoint(comparison, id, &notices);
+                assert_release_answer(&answer, BerthExit::ReservationOpen, "open")?;
+                let data = &serde_json::to_value(&answer)?["payload"]["data"];
+                assert_eq!(data["status"], status);
+                assert_eq!(data["pending_paths"], expected);
+                let message = answer.message;
+                for text in [
+                    "missing.rs",
+                    "When the files are there",
+                    "Check these files",
+                    "--integrated-as",
+                    "--abandon",
+                    "if later work replaced it and each file of the reservation is on the target with its final content",
+                ] {
+                    assert_eq!(message.matches(text).count(), 1, "{text}: {message}");
+                }
             }
         }
         Ok(())
@@ -8510,18 +8765,35 @@ mod tests {
         let output = OutputEnvelope::release_target_uncovered(
             id,
             IntegrationTarget::from_branch_argument("main")?,
+            CoverCause::NoCheckout,
+            vec![Alert::TargetMissing {
+                reservation_id: id,
+                target:         IntegrationTarget::from_branch_argument("main")?,
+                commands:       Vec::new(),
+            }],
         );
+        assert!(matches!(output.payload.alerts.as_slice(),
+            [Alert::TargetUncovered { waiting_reservations, .. }] if waiting_reservations.as_slice() == [id]));
         assert_release_answer(&output, BerthExit::ReservationUnjudged, "open")?;
         assert_eq!(
             serde_json::to_value(&output)?["payload"]["cause"],
             serde_json::json!({"kind": "target_uncovered", "target": "refs/heads/main"})
         );
-        assert_recovery(
-            &output,
-            &format!(
-                "Target main is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
-            ),
-        )?;
+        let message = format!(
+            "Target main is uncovered; reservation {id} remains outstanding. The target has no checkout. The target owner must register a worktree. Run `cargo-berth release {id}`."
+        );
+        assert_eq!(serde_json::to_value(&output)?["message"], message);
+        assert_eq!(
+            output.render_text(),
+            format!("{message}\n{}", output.payload.alerts[0])
+        );
+        let answer = saved_checkpoint(id, &"a".repeat(40))?.after_checkpoint(
+            output,
+            id,
+            &ReleasePassNotices::Incomplete,
+        );
+        assert!(answer.message.contains("Target main is uncovered"));
+        assert!(!answer.message.contains("could not find out"));
         Ok(())
     }
 
@@ -8624,13 +8896,21 @@ mod tests {
         id: ReservationId,
         tip: &str,
     ) -> Result<OutputEnvelope, Box<dyn StandardError>> {
+        checkpoint_with_mapping(id, tip, SessionIdentityMappingPublication::Published)
+    }
+
+    fn checkpoint_with_mapping(
+        id: ReservationId,
+        tip: &str,
+        publication: SessionIdentityMappingPublication,
+    ) -> Result<OutputEnvelope, Box<dyn StandardError>> {
         Ok(OutputEnvelope::release_checkpointed(
             PendingFiles::new("main".to_owned(), Vec::new(), |_| true),
             id,
             tip.parse()?,
             "b".repeat(40).parse()?,
             CoordinationRunMarkerRetirement::Removed,
-            SessionIdentityMappingPublication::Published,
+            publication,
         ))
     }
 
@@ -8671,17 +8951,39 @@ mod tests {
             .with_release_reservation_state(ReleaseReservationState::OPEN)
             .with_alerts(vec![alert.clone()]);
         let notices = ReleasePassNotices::Complete {
-            targets:   Vec::new(),
-            kept_work: vec!["Another reservation kept a commit.".to_owned()],
+            unread_targets: vec!["Cannot read integration.".to_owned()],
+            local_only:     vec!["Used the local topic branch.".to_owned()],
+            kept_work:      vec![
+                "Another reservation kept a commit.".to_owned(),
+                "Both passes saw this commit.".to_owned(),
+            ],
         };
         let answer = first.clone().after_checkpoint(second, id, &notices);
-        let answer = ReleasePassNotices::Incomplete.publish(notices, answer);
-        assert!(
-            answer
-                .render_text()
-                .contains("Another reservation kept a commit.")
+        let earlier = || ReleasePassNotices::Complete {
+            unread_targets: vec!["Cannot read main.".to_owned()],
+            local_only:     vec![
+                "Used the local main branch.".to_owned(),
+                "Used the local topic branch.".to_owned(),
+            ],
+            kept_work:      vec![
+                "First reservation kept a commit.".to_owned(),
+                "Both passes saw this commit.".to_owned(),
+            ],
+        };
+        let answer = earlier().publish(notices, answer);
+        let text = answer.render_text();
+        assert!(text.contains("Cannot compare."));
+        assert!(!text.contains("Cannot read main."));
+        assert!(text.contains("Cannot read integration."));
+        assert_eq!(text.matches("Used the local main branch.").count(), 1);
+        assert_eq!(text.matches("Used the local topic branch.").count(), 1);
+        assert_eq!(text.matches("First reservation kept a commit.").count(), 1);
+        assert_eq!(
+            text.matches("Another reservation kept a commit.").count(),
+            1
         );
-        assert_eq!(answer.render_text().matches("TARGET MISSING").count(), 1);
+        assert_eq!(text.matches("Both passes saw this commit.").count(), 1);
+        assert_eq!(text.matches("TARGET MISSING").count(), 1);
         assert_eq!(answer.payload.alerts, vec![alert]);
         assert!(!answer.has_deferred_maintenance());
         let failed = OutputEnvelope::transaction_error(
@@ -8690,6 +8992,8 @@ mod tests {
         )
         .with_release_reservation_state(ReleaseReservationState::OPEN);
         let answer = first.after_checkpoint(failed, id, &ReleasePassNotices::Incomplete);
+        let answer = earlier().publish(ReleasePassNotices::Incomplete, answer);
+        assert!(answer.render_text().contains("Cannot read main."));
         assert!(answer.has_deferred_maintenance());
         Ok(())
     }
@@ -8703,7 +9007,7 @@ mod tests {
         assert_recovery(
             &output,
             &format!(
-                "Reservation {id} is outstanding at protected tip {tip}, judged at main (bbbbbbbb). The checkpoint is saved."
+                "Reservation {id} is outstanding at protected tip {tip}. The checkpoint is saved."
             ),
         )?;
         let before = serde_json::to_value(&output)?;
@@ -8720,7 +9024,9 @@ mod tests {
         assert_release_answer(&saved, BerthExit::ReservationOpen, "open")?;
         assert_eq!(serde_json::to_value(&saved)?["payload"], before["payload"]);
         let text = saved.render_text();
-        assert!(text.contains("could not compare"));
+        assert!(text.contains(
+            "could not find out if the integration target has the work of the checkpoint"
+        ));
         assert!(text.contains("Git cannot read the tree"));
         assert!(text.contains(&format!("cargo-berth release {id}")));
         Ok(())
@@ -8746,6 +9052,37 @@ mod tests {
                 "Reservation {id} was already released. Git could not compare the scoped patches. No Git object is known to be missing. Run `cargo-berth release {id}` again."
             ),
         )?;
+        let other = ReservationId::new();
+        let first = saved_checkpoint(id, &tip)?.with_alerts(vec![Alert::TargetUncovered {
+            target:               IntegrationTarget::from_branch_argument("integration")?,
+            waiting_reservations: vec![id, other],
+            cause:                CoverCause::NoCheckout,
+        }]);
+        let reconciled = OutputEnvelope::release_reconciled_evidence(
+            id,
+            &ReleaseDisposition::Integrated,
+            IntegrationEvidenceStatus::ObjectUnknown,
+            &target,
+            &tip.parse()?,
+            &ReleaseDiagnostic::GitFailure("Git could not compare the scoped patches".to_owned()),
+        );
+        for second in [output, reconciled] {
+            let answer =
+                first
+                    .clone()
+                    .after_checkpoint(second, id, &ReleasePassNotices::Incomplete);
+            assert_release_answer(&answer, BerthExit::Clear, "ended_now")?;
+            assert!(answer.message.contains("ended while this release ran"));
+            assert!(
+                answer
+                    .message
+                    .contains("Git could not compare the scoped patches")
+            );
+            assert!(!answer.message.contains("was already released"));
+            assert!(
+                matches!(answer.payload.alerts.as_slice(), [Alert::TargetUncovered { waiting_reservations, .. }] if waiting_reservations.as_slice() == [other])
+            );
+        }
         Ok(())
     }
 
@@ -8773,8 +9110,9 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let commit = "b".repeat(40);
         let target = IntegrationTarget::from_branch_argument("init/catalyst")?;
+        let id = ReservationId::new();
         let settled = OutputEnvelope::release_already_settled(
-            ReservationId::new(),
+            id,
             ReleaseDisposition::Integrated,
             evidence,
             &target,
@@ -8792,6 +9130,47 @@ mod tests {
         assert!(settled.message.contains("refs/heads/init/catalyst"));
         assert!(settled.message.contains(&commit));
         assert!(settled.message.contains("Restore the commit"));
+        let answer = saved_checkpoint(id, &commit)?.after_checkpoint(
+            settled.clone(),
+            id,
+            &ReleasePassNotices::Incomplete,
+        );
+        assert_eq!(answer, settled);
+        Ok(())
+    }
+
+    fn assert_mapping_failures(
+        id: ReservationId,
+        oid: &str,
+        settled: &OutputEnvelope,
+    ) -> Result<(), Box<dyn StandardError>> {
+        let failure = |text: &str| SessionIdentityMappingPublication::Unavailable {
+            diagnostic: text.to_owned(),
+        };
+        let released = |text| {
+            OutputEnvelope::released(
+                id,
+                ReleaseDisposition::Integrated,
+                CoordinationRunMarkerRetirement::Removed,
+                failure(text),
+            )
+        };
+        let saved = checkpoint_with_mapping(id, oid, failure("first failure"))?;
+        for (first, second, first_count, second_count) in [
+            (saved_checkpoint(id, oid)?, released("second failure"), 0, 1),
+            (saved.clone(), settled.clone(), 1, 0),
+            (saved.clone(), released("first failure"), 1, 0),
+            (saved, released("second failure"), 1, 1),
+        ] {
+            let answer = first.after_checkpoint(second, id, &ReleasePassNotices::Incomplete);
+            assert_release_answer(&answer, BerthExit::Clear, "ended_now")?;
+            assert!(answer.message.contains("ended while this release ran"));
+            assert_eq!(answer.message.matches("first failure").count(), first_count);
+            assert_eq!(
+                answer.message.matches("second failure").count(),
+                second_count
+            );
+        }
         Ok(())
     }
 
@@ -8832,9 +9211,10 @@ mod tests {
         assert_eq!(
             settled.message,
             format!(
-                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition."
+                "Reservation {id} was already released. The release kept the work: later. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition."
             )
         );
+        assert_mapping_failures(id, &oid, &settled)?;
         let unchanged = serde_json::from_value(serde_json::json!({"target_commit":oid}))?;
         for (disposition, outcome) in [
             (

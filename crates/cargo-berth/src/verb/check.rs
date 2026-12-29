@@ -173,35 +173,58 @@ fn execute_at(
     } else {
         Ledger::for_command_check(repository.context())
     };
-    let scopes = check_request.declared_scopes.clone();
-    let mut capacity_recovery = ClaimCapacityRecovery::default();
     let inputs = CheckInputs::read(
         &ledger,
         repository.context(),
         check_request.declared_scopes.clone(),
     );
+    execute_after_read(
+        &repository,
+        &ledger,
+        check_request,
+        recovery_command_line,
+        inputs,
+    )
+}
+
+fn execute_after_read(
+    repository: &RepositorySnapshot,
+    ledger: &Ledger,
+    check_request: CheckRequest,
+    recovery_command_line: &RecoveryCommandLine,
+    mut inputs: Result<CheckInputs, CheckDecisionError>,
+) -> OutputEnvelope {
+    let scopes = check_request.declared_scopes.clone();
     let selection = check_request.reservation_selection;
     if matches!(
         check_request.held_file_policy,
         HeldFilePolicy::AcceptDeclared
     ) && !matches!(selection, CheckReservationSelection::EditHook)
-        && let Ok(inputs) = &inputs
-        && let Some(accepted) = inputs.accept_declared(
-            &ledger,
+        && let Ok(read) = &inputs
+    {
+        match read.accept_declared(
+            ledger,
             repository.context(),
             selection,
             recovery_command_line,
-        )
-    {
-        return OutputEnvelope::accepted_files(accepted.scopes, accepted.acquisition);
+        ) {
+            Ok(accepted) => {
+                return OutputEnvelope::accepted_files(accepted.scopes, accepted.acquisition);
+            },
+            Err(OrdinaryCheck::JournalChanged) => {
+                inputs = CheckInputs::read(ledger, repository.context(), scopes.clone());
+            },
+            Err(OrdinaryCheck::NotEligible) => {},
+        }
     }
+    let mut capacity_recovery = ClaimCapacityRecovery::default();
     let output = match inputs
-        .and_then(|inputs| inputs.decide(&repository, selection, recovery_command_line))
+        .and_then(|inputs| inputs.decide(repository, selection, recovery_command_line))
     {
         Ok(decision) => execute_with_capacity_recovery(
             decision,
-            &ledger,
-            &repository,
+            ledger,
+            repository,
             check_request,
             recovery_command_line,
             &mut capacity_recovery,
@@ -210,7 +233,7 @@ fn execute_at(
     };
     let answer = capacity_recovery.into_output(output);
     if let Some(run) = answer.checked_run() {
-        hook::mark_hooked(&repository, scopes, run);
+        hook::mark_hooked(repository, scopes, run);
     }
     answer
 }
@@ -372,7 +395,7 @@ fn reconcile_and_retry(
             )
         };
     output
-        .with_unconfirmed_merges(&reconciliation_report)
+        .with_blocking_holder_notices(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements)
@@ -441,6 +464,11 @@ fn render_acquisition(
     }
 }
 
+enum OrdinaryCheck {
+    NotEligible,
+    JournalChanged,
+}
+
 struct AcceptedFiles {
     acquisition: ReservationAcquisition,
     scopes:      ReservationScopeSet,
@@ -507,26 +535,41 @@ impl CheckInputs {
         context: &WorktreeContext,
         selection: CheckReservationSelection,
         recovery: &RecoveryCommandLine,
-    ) -> Option<AcceptedFiles> {
+    ) -> Result<AcceptedFiles, OrdinaryCheck> {
+        let result = self.accept_published(context, selection, recovery);
+        // The session check reads the journal again. Another process can add a record before or
+        // during that read, so compare the length after it.
+        if !ReplayPosition::matches_length(ledger.journal_path(), self.replay_position.end_offset())
+        {
+            return Err(OrdinaryCheck::JournalChanged);
+        }
+        result
+    }
+
+    fn accept_published(
+        &self,
+        context: &WorktreeContext,
+        selection: CheckReservationSelection,
+        recovery: &RecoveryCommandLine,
+    ) -> Result<AcceptedFiles, OrdinaryCheck> {
         let held = CheckAcquisitionDecision::accept_declared(
             &self.reservations,
-            &self.configuration.repository_trunk().ok()?,
+            &self
+                .configuration
+                .repository_trunk()
+                .map_err(|_| OrdinaryCheck::NotEligible)?,
             &self.scopes,
             selection,
             self.caller_identity,
             self.path_case,
             context,
-        )?;
+        )
+        .ok_or(OrdinaryCheck::NotEligible)?;
         // The ordinary check reports identity errors in its usual order.
-        validate_caller(&self.reservations, self.caller_identity, context, recovery).ok()?;
-        // The session check reads the journal again. Another process can add a record before or
-        // during that read, so compare the length after it.
-        if !ReplayPosition::matches_length(ledger.journal_path(), self.replay_position.end_offset())
-        {
-            return None;
-        }
+        validate_caller(&self.reservations, self.caller_identity, context, recovery)
+            .map_err(|_| OrdinaryCheck::NotEligible)?;
         let (acquisition, scopes) = held.already_published();
-        Some(AcceptedFiles {
+        Ok(AcceptedFiles {
             acquisition,
             scopes,
         })
@@ -699,10 +742,13 @@ mod cost_tests {
     use serde_json::Value;
     use tempfile::TempDir;
 
+    use super::CheckInputs;
     use super::CheckRequest;
     use super::CheckReservationSelection;
     use super::HeldFilePolicy;
+    use super::OrdinaryCheck;
     use super::check_repository_observation;
+    use super::execute_after_read;
     use super::execute_at;
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
@@ -1165,6 +1211,69 @@ mod cost_tests {
                 Ok(())
             },
         )
+    }
+
+    #[test]
+    fn accept_held_reads_a_foreign_holder_added_after_the_first_read() -> Result<(), Box<dyn Error>>
+    {
+        check_changed_journal(SelectionEligibility::Eligible)
+    }
+
+    #[test]
+    fn accept_held_reads_again_after_an_ineligible_selection() -> Result<(), Box<dyn Error>> {
+        check_changed_journal(SelectionEligibility::Ineligible)
+    }
+
+    #[derive(Clone, Copy)]
+    enum SelectionEligibility {
+        Eligible,
+        Ineligible,
+    }
+
+    fn check_changed_journal(eligibility: SelectionEligibility) -> Result<(), Box<dyn Error>> {
+        let fixture = EditCheckFixture::new()?;
+        let root = fixture.root();
+        session::with_test_harness_session(Some("journal-change".parse()?), || {
+            let selection = CheckReservationSelection::SessionMappingOrNew;
+            if matches!(eligibility, SelectionEligibility::Eligible) {
+                let first = check_with_selection(root, UNRESERVED_PATH, selection)?;
+                assert_eq!(first.exit_code(), BerthExit::Clear, "{first:?}");
+            }
+            let repository = RepositorySnapshot::discover(root)?;
+            let context = repository.context();
+            let ledger = Ledger::for_command_check(context);
+            let request = CheckRequest {
+                held_file_policy:      HeldFilePolicy::AcceptDeclared,
+                declared_scopes:       DeclaredReservationScopeSet::parse(
+                    vec![PathBuf::from(UNRESERVED_PATH)],
+                    ScopeKind::File,
+                )?,
+                reservation_selection: selection,
+            };
+            let recovery = RecoveryCommandLine::try_from(
+                ["cargo-berth", "check", "--accept-held", UNRESERVED_PATH]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<_>>(),
+            )?;
+            let inputs = CheckInputs::read(&ledger, context, request.declared_scopes.clone());
+            assert!(inputs.as_ref().is_ok_and(|read| {
+                read.accept_declared(&ledger, context, selection, &recovery)
+                    .is_ok()
+                    == matches!(eligibility, SelectionEligibility::Eligible)
+            }));
+            fs::write(fixture.foreign.join(UNRESERVED_PATH), "foreign edit\n")?;
+            let _ = board_settlements(root)?;
+            assert!(inputs.as_ref().is_ok_and(|read| matches!(
+                read.accept_declared(&ledger, context, selection, &recovery),
+                Err(OrdinaryCheck::JournalChanged)
+            )));
+            let answer = execute_after_read(&repository, &ledger, request, &recovery, inputs);
+            let answer = serde_json::to_value(answer)?;
+            assert_eq!(answer["status"], "blocked_by_overlap", "{answer}");
+            assert_eq!(answer["blocked_by"], fixture.holder);
+            Ok(())
+        })
     }
 
     #[test]

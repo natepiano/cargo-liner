@@ -1,7 +1,10 @@
 use std::error::Error;
 use std::fs;
+use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
@@ -10,78 +13,134 @@ use std::time::Duration;
 use std::time::Instant;
 
 use nix::errno::Errno;
-use nix::sys::signal::kill;
+use nix::libc::O_NONBLOCK;
 use nix::sys::wait::WaitPidFlag;
 use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
 
 use crate::test_process;
+use crate::test_process::POLL_INTERVAL;
 use crate::test_process::TestProcess;
 
 const INPUT_SIZE: usize = 1024 * 1024;
 const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
-const WAIT_FOR_DESCENDANT: &str = "sleep 5 & echo $! > pid; wait";
 
-fn descendant_pid(directory: &Path) -> Result<Pid, Box<dyn Error>> {
-    let path = directory.join("pid");
-    let start = Instant::now();
+enum FifoRead {
+    Byte(u8),
+    Pending,
+    NoWriter,
+}
+
+fn read_event(events: &mut File) -> io::Result<FifoRead> {
+    let mut byte = [0];
     loop {
-        match fs::read_to_string(&path) {
-            Ok(text) if text.ends_with('\n') => return Ok(Pid::from_raw(text.trim().parse()?)),
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-            _ => {},
+        match events.read(&mut byte) {
+            Ok(0) => return Ok(FifoRead::NoWriter),
+            Ok(_) => return Ok(FifoRead::Byte(byte[0])),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {},
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                return Ok(FifoRead::Pending);
+            },
+            Err(error) => return Err(error),
         }
-        assert!(start.elapsed() < Duration::from_secs(1), "Missing PID");
-        thread::yield_now();
     }
 }
 
-fn assert_stopped(pid: Pid) -> io::Result<()> {
-    let start = Instant::now();
-    while kill(pid, None) != Err(Errno::ESRCH) {
-        // A dead descendant can keep its PID until its new parent reaps it.
-        let state =
-            test_process::output(Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]))?;
-        if state.status.success() && state.stdout.trim_ascii_start().starts_with(b"Z") {
-            return Ok(());
+fn start_group(directory: &Path, leader_action: &str) -> io::Result<(TestProcess, File)> {
+    let path = directory.join("events");
+    let result = test_process::output(Command::new("mkfifo").arg(&path))?;
+    assert!(result.status.success(), "mkfifo failed: {result:?}");
+
+    let mut events = File::options()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(&path)?;
+    // The leader writes s after the fork. Only a surviving descendant writes x.
+    let script =
+        format!(r#"exec 3>"$1"; (sleep 30; printf x >&3) & printf s >&3; {leader_action}"#);
+    let mut child = TestProcess::start(
+        Command::new("/bin/sh")
+            .current_dir(directory)
+            .args(["-c", &script, "sh"])
+            .arg(&path),
+    )?;
+    let event = loop {
+        // Before the first writer opens the FIFO, a read also returns zero.
+        let event = read_event(&mut events)?;
+        if matches!(event, FifoRead::Byte(_)) {
+            break event;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "PID {pid} still runs"
-        );
-    }
+        if child.has_exited()? {
+            // The leader could have written s between the read and the exit check.
+            break read_event(&mut events)?;
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    let FifoRead::Byte(ready) = event else {
+        let result = child.wait_with_output()?;
+        return Err(io::Error::other(format!(
+            "The leader exited before it wrote s ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    };
+    assert_eq!(ready, b's');
+    Ok((child, events))
+}
+
+fn assert_group_stopped(mut events: File, action: &str) -> io::Result<()> {
+    // EOF requires every writer to close its copy of the FIFO.
+    let event = loop {
+        match read_event(&mut events)? {
+            FifoRead::Pending => thread::sleep(POLL_INTERVAL),
+            event => break event,
+        }
+    };
+    assert!(
+        matches!(event, FifoRead::NoWriter),
+        "The descendant survived. {action} should have stopped the group."
+    );
+    Ok(())
+}
+
+#[test]
+fn output_within_uses_the_supplied_limit() -> Result<(), Box<dyn Error>> {
+    let mut command = Command::new("sleep");
+    command.arg("30");
+    let Err(error) = test_process::output_within(&mut command, Duration::from_millis(150)) else {
+        return Err("sleep finished without a timeout".into());
+    };
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    let message = error.to_string();
+    assert!(message.contains("sleep"), "{message}");
+    assert!(message.contains("150ms"), "{message}");
     Ok(())
 }
 
 #[test]
 fn timeout_names_the_program_and_stops_the_group() -> Result<(), Box<dyn Error>> {
     let directory = test_process::private_directory("cargo-style-timeout-");
-    let mut command = Command::new("/bin/sh");
-    command
-        .current_dir(directory.path())
-        .args(["-c", WAIT_FOR_DESCENDANT]);
-    let start = Instant::now();
-    let Err(error) = test_process::output_within(&mut command, Duration::from_millis(150)) else {
+    let (child, events) = start_group(directory.path(), "wait")?;
+    let result = child.collect(Duration::from_millis(150));
+    assert_group_stopped(events, "The timeout")?;
+    let Err(error) = result else {
         return Err("The command exceeded its limit without an error".into());
     };
-    assert!(start.elapsed() < CLEANUP_LIMIT);
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
     assert!(error.to_string().contains("/bin/sh"), "{error}");
-    assert_stopped(descendant_pid(directory.path())?)?;
     Ok(())
 }
 
 #[test]
 fn a_descendant_with_open_output_cannot_delay_collection() -> Result<(), Box<dyn Error>> {
-    let start = Instant::now();
-    let result = test_process::output(
-        Command::new("sh").args(["-c", "sleep 5 & echo $!; printf done >&2"]),
-    )?;
-    assert!(start.elapsed() < CLEANUP_LIMIT);
+    let directory = test_process::private_directory("cargo-style-collection-");
+    let (child, events) = start_group(directory.path(), "printf out; printf done >&2")?;
+    let result = child.wait_with_output();
+    assert_group_stopped(events, "Output collection")?;
+    let result = result?;
     assert!(result.status.success());
+    assert_eq!(result.stdout, b"out");
     assert_eq!(result.stderr, b"done");
-    let pid = std::str::from_utf8(&result.stdout)?.trim().parse()?;
-    assert_stopped(Pid::from_raw(pid))?;
     Ok(())
 }
 
@@ -123,21 +182,14 @@ fn two_children_keep_separate_output_when_collected_in_reverse() -> io::Result<(
 #[test]
 fn drop_stops_the_group_and_reaps_the_child() -> Result<(), Box<dyn Error>> {
     let directory = test_process::private_directory("cargo-style-drop-");
-    let mut command = Command::new("sh");
-    command
-        .current_dir(directory.path())
-        .args(["-c", WAIT_FOR_DESCENDANT]);
-    let child = TestProcess::start(&mut command)?;
+    let (child, events) = start_group(directory.path(), "wait")?;
     let leader = Pid::from_raw(child.id().try_into()?);
-    let descendant = descendant_pid(directory.path())?;
-    let start = Instant::now();
     drop(child);
-    assert!(start.elapsed() < CLEANUP_LIMIT);
     assert_eq!(
         waitpid(leader, Some(WaitPidFlag::WNOHANG)),
         Err(Errno::ECHILD)
     );
-    assert_stopped(descendant)?;
+    assert_group_stopped(events, "Drop")?;
     Ok(())
 }
 
@@ -152,6 +204,6 @@ fn private_directory_restricts_access_and_removes_contents_on_drop() -> io::Resu
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o7777, 0o700);
     fs::write(path.join("child"), b"private")?;
     drop(directory);
-    assert!(matches!(fs::metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound));
+    assert!(matches!(fs::metadata(path), Err(error) if error.kind() == ErrorKind::NotFound));
     Ok(())
 }

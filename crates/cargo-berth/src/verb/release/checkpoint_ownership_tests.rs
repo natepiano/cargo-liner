@@ -10,8 +10,10 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::CheckpointRecovery;
+use super::ObservedIntegration;
 use super::ReleaseError;
 use super::ReleaseLifecycleAdmission;
+use super::ReleaseObservation;
 use super::ReleaseRejection;
 use super::ReleaseSelection;
 use super::ReleaseTransactionContext;
@@ -25,6 +27,7 @@ use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
+use crate::reconcile::TargetCovers;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary;
 use crate::target_upstreams::TargetUpstreams;
@@ -122,7 +125,10 @@ fn check_release_refusal(
             lifecycle_admission:  ReleaseLifecycleAdmission::ActiveCheckpointOnly,
             selection:            &ReleaseSelection::IntegrationCheckpoint,
             target_upstreams:     &TargetUpstreams::default(),
-            observed_integration: None,
+            observation:          &ReleaseObservation {
+                covers:      &TargetCovers::default(),
+                integration: ObservedIntegration::NoHistoricalProof,
+            },
         },
     )
     .err()

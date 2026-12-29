@@ -6,6 +6,7 @@ use ratatui::text::Line;
 use ratatui::text::Text;
 use ratatui::widgets::Paragraph;
 use tui_pane::ColorMode;
+use tui_pane::CpuMonitor;
 use tui_pane::CpuUsage;
 use tui_pane::Hittable;
 use tui_pane::PaneFrameChrome;
@@ -16,18 +17,59 @@ use tui_pane::label_color;
 
 use super::metric_rows;
 use super::metric_rows::CpuRowSelection;
+use crate::channel;
 use crate::channel::Receiver;
 use crate::config::CpuConfig;
 use crate::tui::hit_test::HoverTarget;
 use crate::tui::panes::PaneId;
 use crate::tui::panes::constants::CPU_BREAKDOWN_ROWS;
 use crate::tui::panes::constants::CPU_PINNED_HEAD_ROWS;
-use crate::tui::panes::cpu::monitor_slot::CpuMonitorSlot;
 use crate::tui::panes::cpu::panel_layout;
 use crate::tui::panes::cpu::panel_layout::CpuPanelLayout;
 use crate::tui::panes::cpu::panel_layout::GpuRows;
 use crate::tui::render_context::PaneRenderCtx;
+use crate::tui::startup_services::StartupEffect;
 use crate::tui::startup_services::StartupServices;
+
+enum CpuMonitorSlot {
+    Active(CpuMonitor),
+    Inert(Receiver<CpuUsage>),
+}
+
+impl CpuMonitorSlot {
+    fn new(cpu_config: &CpuConfig, startup_services: &StartupServices) -> Self {
+        let startup_effect = startup_services.cpu_monitor_effect();
+        startup_services.record_cpu_monitor(startup_effect);
+        match startup_effect {
+            StartupEffect::Real => Self::Active(CpuMonitor::new(cpu_config.poll_ms)),
+            StartupEffect::Suppressed => {
+                let (_sample_tx, samples) = channel::unbounded();
+                Self::Inert(samples)
+            },
+        }
+    }
+
+    fn latest(&self) -> Option<CpuUsage> {
+        match self {
+            Self::Active(cpu_monitor) => cpu_monitor.latest(),
+            Self::Inert(samples) => samples.try_iter().last(),
+        }
+    }
+
+    const fn receiver(&self) -> &Receiver<CpuUsage> {
+        match self {
+            Self::Active(cpu_monitor) => cpu_monitor.receiver(),
+            Self::Inert(samples) => samples,
+        }
+    }
+
+    const fn is_sampling(&self) -> bool {
+        match self {
+            Self::Active(cpu_monitor) => cpu_monitor.is_sampling(),
+            Self::Inert(_) => false,
+        }
+    }
+}
 
 /// Whether CPU monitoring has produced a real sample for this pane.
 #[derive(Debug, PartialEq, Eq)]

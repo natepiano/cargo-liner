@@ -157,7 +157,7 @@ The hook starts the waiter for the current staff member.
 
 Only the hook starts `cargo-courier wait`. It runs beside one agent on Linux.
 The Claude form is `cargo-courier wait claude <mailbox ID> <process ID>`.
-The Codex form is `cargo-courier wait codex <mailbox ID> <process ID> <seconds>`. Both forms exit when the agent ends.
+The Codex form is `cargo-courier wait codex <mailbox ID> <process ID> <limit milliseconds> <retry milliseconds>`. Both forms exit when the agent ends.
 Before each signal, the Codex waiter reads the account folder and conversation from the staff row.
 Without a usable row, it records no signal and waits for a staff or mailbox rename.
 After `/clear`, a signal can reach the old conversation before the staff row changes.
@@ -166,6 +166,18 @@ Before it waits for mail, the waiter releases clean pages of the program and its
 It releases the program code last, just before `poll`.
 When mail is due, the waiter wakes a Claude session or queues a message for Codex.
 Quiet time and a pause delay routine signals. Urgent signals ignore both.
+The hook converts `size.short.seconds` to milliseconds for the command limit.
+It sets the retry delay to twice that limit.
+The Codex waiter records the names after the queue command succeeds.
+If the command cannot start or returns an error, the waiter records no names.
+It scans again after the retry delay and retries for unread mail until success or agent exit.
+If the command exceeds its limit, the queue may already have the signal.
+The waiter records the names and skips the retry.
+
+The waiter sends one urgent notice per continuous fault to the holder of `courier.alert.duty`.
+It skips the notice if that holder owns the affected mailbox.
+The `signal-notice` mark in that mailbox prevents duplicate notices. A successful queue command clears the mark.
+
 For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
 
 ### Exit codes for send, read and status
@@ -199,6 +211,7 @@ mailboxes/<staff ID>/
     lock
     full-notice-routine
     full-notice-urgent
+    signal-notice
     damaged/<due>-<priority>-<message ID>
     tmp/<unique ID>
     new/<due>-<priority>-<message ID>
@@ -282,7 +295,7 @@ The program writes `settings-notice` after it stores the notice.
 A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
 The next `send`, `read` or `hook` tries again. `status` never sends a settings notice. A command with valid settings empties the mark under its lock.
 The program never removes a file.
-Both notices use the sender name `cargo-courier, started by <agent>`.
+Settings and full mailbox notices use the sender name `cargo-courier, started by <agent>`.
 The agent name comes from the staff row or the conversation address.
 The caller supplies the native ID. The reply address stays unavailable.
 Without a valid ID, the name ends with `started by an unknown caller` and the identity stays unavailable.

@@ -44,7 +44,11 @@ struct StaffRecord {
 }
 
 pub(super) enum SignalTarget {
-    Ready { home: PathBuf, thread: String },
+    Ready {
+        home:   PathBuf,
+        thread: String,
+        name:   String,
+    },
     Unavailable,
 }
 
@@ -63,6 +67,7 @@ fn target(path: &Path, id: &str) -> SignalTarget {
         return SignalTarget::Ready {
             home:   home.to_owned(),
             thread: thread.to_owned(),
+            name:   row.name.clone(),
         };
     }
     SignalTarget::Unavailable
@@ -99,7 +104,7 @@ pub(super) fn coverage(pid: Pid, holder: Pid) -> Result<Coverage, Problem> {
     };
     let command = String::from_utf8_lossy(&command);
     let args: Vec<_> = command.split_terminator('\0').collect();
-    if let [_, "wait", "codex", _, number, _] = args.as_slice()
+    if let [_, "wait", "codex", _, number, _, _] = args.as_slice()
         && number.parse::<i32>() == Ok(pid.as_raw_nonzero().get())
     {
         return Ok(Coverage::SameProcess);
@@ -130,15 +135,16 @@ fn end_with_parent(command: &mut Command) {
     }
 }
 
-pub(super) fn signal(
-    home: &Path,
-    thread: &str,
-    count: usize,
-    limit: Duration,
-) -> Result<(), Problem> {
+pub(super) enum QueueResult {
+    Queued,
+    Failed(Problem),
+    TimedOut(Problem),
+}
+
+pub(super) fn signal(home: &Path, thread: &str, count: usize, limit: Duration) -> QueueResult {
     let mut command = Command::new("codex");
     end_with_parent(&mut command);
-    let mut child = command
+    let mut child = match command
         .env("CODEX_HOME", home)
         .args(["queue", "--thread", thread, "--message"])
         .arg(waiter::message(count))
@@ -146,31 +152,43 @@ pub(super) fn signal(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| outcome::failed("start command", error))?;
+    {
+        Ok(child) => child,
+        Err(error) => return QueueResult::Failed(outcome::failed("start command", error).into()),
+    };
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
-                    return Ok(());
+                    return QueueResult::Queued;
                 }
-                return Err(io::Error::other(format!("command ended with {status}")).into());
+                let error = io::Error::other(format!("command ended with {status}"));
+                return QueueResult::Failed(error.into());
             },
             Ok(None) if start.elapsed() < limit => {
                 thread::sleep(Duration::from_millis(10));
             },
             result => {
                 let stopped = child.kill();
-                child
-                    .wait()
-                    .map_err(|error| outcome::failed("collect command", error))?;
-                stopped.map_err(|error| outcome::failed("stop command", error))?;
-                result.map_err(|error| outcome::failed("check command", error))?;
-                return Err(io::Error::other(format!(
-                    "command exceeded {} seconds",
-                    limit.as_secs()
-                ))
-                .into());
+                let collected = child.wait();
+                if let Err(error) = result {
+                    return QueueResult::Failed(outcome::failed("check command", error).into());
+                }
+                // The queue may have accepted the signal even if cleanup fails.
+                let error = if let Err(error) = collected {
+                    outcome::failed("collect command", error)
+                } else if let Err(error) = stopped {
+                    outcome::failed("stop command", error)
+                } else if limit.subsec_nanos() == 0 {
+                    io::Error::other(format!("command exceeded {} seconds", limit.as_secs()))
+                } else {
+                    io::Error::other(format!(
+                        "command exceeded {} milliseconds",
+                        limit.as_millis()
+                    ))
+                };
+                return QueueResult::TimedOut(error.into());
             },
         }
     }

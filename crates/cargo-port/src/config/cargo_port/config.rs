@@ -15,17 +15,16 @@ use crate::config::HttpConfig;
 use crate::config::NonRustInclusion;
 use crate::config::ScanConfig;
 use crate::config::WatcherConfig;
-use crate::config::branch_names;
 use crate::config::crates_io;
 use crate::config::crates_io::CratesIoConfig;
 use crate::config::lint::LintConfig;
-use crate::config::lint_command;
 use crate::constants::DEFAULT_CI_RUN_COUNT;
 use crate::constants::DEFAULT_DISCOVERY_SHIMMER_SECS;
 use crate::constants::DEFAULT_EDITOR;
 use crate::constants::DEFAULT_INLINE_DIR;
 use crate::constants::DEFAULT_MAIN_BRANCH;
 use crate::constants::DEFAULT_REMOTE_HOST_URL;
+use crate::support::branch_names;
 
 /// TUI display and behaviour settings.
 #[derive(Clone, Debug, PartialEq, confique::Config, Serialize)]
@@ -165,8 +164,7 @@ impl CargoPortConfig {
     pub(super) fn normalize_config(mut self) -> Result<Self, String> {
         self.scan.validate_storage_thresholds()?;
         crates_io::normalize_crates_io_release_groups(&mut self.crates_io.release_groups)?;
-        self.lint.commands = lint_command::normalize_lint_commands(&self.lint.commands);
-        self.lint.cache_size = self.lint.normalized_cache_size()?;
+        self.lint.normalize()?;
         self.cpu.normalize();
         self.tui.main_branch =
             branch_names::normalize_branch_name(&self.tui.main_branch, "tui.main_branch")?;

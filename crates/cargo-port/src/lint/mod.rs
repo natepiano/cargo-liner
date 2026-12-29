@@ -24,8 +24,6 @@ mod status;
 mod support;
 mod trigger;
 
-use std::path::Path;
-
 pub use archive_sizes::ArchiveSizeLookup;
 pub(crate) use cache_hydration::read_status_from_disk;
 pub use cached_status::CachedLintStatus;
@@ -51,6 +49,7 @@ pub(crate) use persisted_pause::record_paused;
 pub(crate) use persisted_pause::record_project_paused;
 pub(crate) use persisted_pause::record_project_resumed;
 pub(crate) use persisted_pause::record_resumed;
+pub(crate) use reclaim::reclaim_project_cache;
 pub use run::LintRun;
 pub use run::LintRunDuration;
 pub use run::LintRunFinishTime;
@@ -78,7 +77,3 @@ pub(crate) use trigger::LintTriggerDecision;
 pub(crate) use trigger::classify_cargo_metadata_basename;
 pub(crate) use trigger::classify_cargo_metadata_event_path;
 pub(crate) use trigger::classify_event_path;
-
-pub(crate) fn reclaim_project_cache(project_root: &Path) {
-    reclaim::reclaim_project_cache(project_root);
-}

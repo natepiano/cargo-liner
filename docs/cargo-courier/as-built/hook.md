@@ -32,8 +32,9 @@ The deadline counts milliseconds since the Unix epoch. The hook adds the quiet p
 A producer or test producer uses `producer_batch_minutes`. Other members use `session_batch_minutes`.
 
 Claude replaces the hook process with `wait claude <mailbox ID> <process ID>`.
-Codex starts `wait codex <mailbox ID> <process ID> <seconds>` in a separate process group.
-The time limit comes from `size.short.seconds` in `waits.conf`.
+Codex starts `wait codex <mailbox ID> <process ID> <limit milliseconds> <retry milliseconds>` in a separate process group.
+The hook multiplies `size.short.seconds` from `waits.conf` by 1000 to get the limit in milliseconds.
+It sets the retry delay to twice that limit.
 The Codex waiter reads the account folder and conversation from the staff row before each signal.
 Without a usable row, it records nothing and waits for a staff or mailbox rename.
 It uses `/dev/null` for standard input, output and error.

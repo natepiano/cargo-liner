@@ -34,6 +34,7 @@ use cell_summary::set_commits;
 use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
+use fixed::Fixture;
 use rayon::ThreadBuilder;
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::IntoParallelRefIterator as _;
@@ -113,7 +114,7 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
     let fixture = private_directory("cargo-style-coverage-");
     let home = fixture.path().join("home");
     fs::create_dir(&home)?;
-    let cases = oracle_cases(fixture.path(), group)?;
+    let cases = oracle_cases(fixture.path(), group, &[])?;
     // Cases share read-only ledgers. Each child owns a separate state folder.
     ThreadPoolBuilder::new()
         .num_threads(CASE_WORKERS)
@@ -138,11 +139,17 @@ fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
     fs::create_dir(root.join("home"))?;
     let state = root.join("state");
     let database = state.join("repo").join(FACT_DATABASE_NAME);
-    let cases = oracle_cases(root, CoverageGroup::Judgments)?;
-    let replies: Vec<&CoverageCase> = cases
+    let cases: Vec<CoverageCase> =
+        serde_json::from_str(include_str!("fixed/coverage/judgments.json"))?;
+    let names: Vec<_> = cases
         .iter()
         .filter(|case| matches!(case.result, ExpectedCoverage::Reply { .. }))
+        .map(|case| case.name.as_str())
         .collect();
+    if names.is_empty() {
+        return Err("no saved coverage replies".into());
+    }
+    let replies = oracle_cases(root, CoverageGroup::Judgments, &names)?;
     assert!(!replies.is_empty(), "the oracle returned no coverage reply");
     for case in &replies {
         drop_ledger_revision(&root.join(&case.ledger))?;
@@ -406,9 +413,10 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
 }
 
 fn repository_coverage_case(root: &Path) -> TestResult<CoverageCase> {
-    oracle_cases(root, CoverageGroup::Judgments)?
+    let name = "repository coverage";
+    oracle_cases(root, CoverageGroup::Judgments, &[name])?
         .into_iter()
-        .find(|case| case.name == "repository coverage")
+        .find(|case| case.name == name)
         .ok_or_else(|| "no repository coverage case".into())
 }
 
@@ -422,9 +430,17 @@ fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-fn oracle_cases(root: &Path, group: CoverageGroup) -> TestResult<Vec<CoverageCase>> {
+fn oracle_cases(
+    root: &Path,
+    group: CoverageGroup,
+    names: &[&str],
+) -> TestResult<Vec<CoverageCase>> {
     let name = group.name();
-    let output = output(&mut fixed::command(root, &format!("coverage/{name}"))?)?;
+    let fixture = Fixture {
+        group: &format!("coverage/{name}"),
+        names,
+    };
+    let output = output(&mut fixed::command(root, fixture)?)?;
     assert!(
         output.status.success(),
         "Python coverage oracle ({name}): {}",

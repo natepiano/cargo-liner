@@ -287,7 +287,7 @@ pub(crate) enum ReleaseDisposition<K = KeptWorkReason> {
         #[schemars(length(min = 1))]
         RewrittenIntegrationTrunkCommit,
     ),
-    /// The user kept unintegrated work on its branch for a later phase.
+    /// The user kept unintegrated work for a later phase.
     KeptOnBranch(
         #[schemars(with = "String")]
         #[schemars(length(min = 1))]
@@ -433,7 +433,7 @@ macro_rules! nonempty_release_reason {
 nonempty_release_reason!(
     KeptWorkReason,
     EmptyKeptWorkReason,
-    "The required explanation for keeping unintegrated work on its branch.",
+    "The required explanation for keeping unintegrated work.",
     "a kept-work reason cannot be empty"
 );
 nonempty_release_reason!(

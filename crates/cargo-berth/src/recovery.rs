@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::alert;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
@@ -192,16 +193,20 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
             &reconciliation_report.retention_maintenance,
         ),
     };
-    if let Ok(Enrollment::Enrolled(resolve_payload)) = &resolution
-        && !matches!(
-            resolve_payload,
-            ResolvePayload::RecordedNow { .. }
-                | ResolvePayload::AlreadyRecordedBySameCoordinationActor { .. }
-        )
-    {
-        reconciliation_report
-            .alerts
-            .retain(|alert| alert.reservation_id() != resolved_reservation_id);
+    let alerts = &mut reconciliation_report.alerts;
+    match &resolution {
+        Ok(Enrollment::Enrolled(ResolvePayload::Released { .. })) => {
+            alert::remove_reservation_from_alerts(alerts, resolved_reservation_id, |_| true);
+        },
+        Ok(Enrollment::Enrolled(ResolvePayload::Recovered { .. })) => {
+            let target = reconciliation_report
+                .repository_snapshot
+                .holder_extent_target(resolved_reservation_id);
+            alert::remove_reservation_from_alerts(alerts, resolved_reservation_id, |alert| {
+                alert.concerns_holder(target)
+            });
+        },
+        _ => {},
     }
     resolution_output(resolution, resolved_reservation_id)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)

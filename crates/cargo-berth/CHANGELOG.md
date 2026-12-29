@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A disposable replay checkpoint, `replay-checkpoint.json` in the ledger directory, so a command replays only the journal records appended since it was written. The first command after upgrading replays the whole journal once and writes it; a checkpoint from another build, repository, or journal file, or one whose last record no longer matches the journal, is rebuilt the same way. `init --repair-projection` and `init --reinitialize-after-review` delete it.
 - After an upgrade, run `cargo berth init` in each enrolled repository. It verifies or rebuilds `replay-checkpoint.json` for nonempty journals and reports write failures.
 - `cargo-berth` compacts `journal.ndjson`: merge extent observations that later observations replace for every reservation they name are removed, automatically once 16 MiB of them accumulate or on `init --compact-journal [--json]`, which reports status `journal_compacted` with a `journal_compaction` payload of the records and bytes removed and remaining. Surviving records are unchanged and in order. The compacted journal replaces the original only when both replay alike; a refused compaction reports `ledger_unreadable` and leaves the journal unchanged, and a failed automatic one leaves `journal-compaction-refused.json`, which holds the next automatic attempt back until 16 MiB more is appended and which `init --repair-projection` deletes. The first command after upgrading a ledger with a large journal compacts it once, in several seconds.
-- A present non-trunk integration target's worktree holds a cover reservation against its own target. `target_uncovered` reports a present target with waiting reservations and no registered checkout.
+- A present non-trunk integration target's worktree holds a cover reservation against its own target. `target_uncovered` reports a present target with waiting reservations and no current cover at the judged tip.
 
 - Report `target_missing` when an unlanded live reservation's recorded branch disappears; board JSON now includes each row's `target` and a sorted top-level `targets` list.
 - Coordinate exclusive file and tree reservations across a Git repository's
@@ -218,6 +218,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- Automatic orphan retirement and plain `release` wait for a cover at the judged target tip (List 7124).
+  The board explains how to restore the cover. The stale scan also checks accepted files.
+  A release keeps the diagnostic when a reservation ends between passes. It removes that reservation from the alerts.
+  `release` creates no retention ref for a missing protected commit, even when Git reports another missing commit first.
+- `check --accept-held` reads the inputs again if the journal length changes during the early check, including when the selection is ineligible (List 7124).
+- The Bash holder report uses the repository rule for letter case, including during an open merge (List 7124).
+
+- `release` now distinguishes checkpoint differences from the later integration check (List 7124).
+  It reports the latest comparison and the release notices from both passes.
+  It reports a successful end after a checkpoint in the same command.
+
+- A stale reservation stays open when its uncovered target has changes in the reserved files that the trunk lacks (List 7124).
+  Without a registered checkout, the board keeps the `target_uncovered` alert. The cover protects the files when it exists.
+
+- When `release` confirms a missing saved commit, it names the commit and keeps the reservation open (List 7124).
+  It creates no ref for the missing commit.
+  A live holder with pending files gets exit 8 if Git can read the selected branch tip.
+  An unreadable tip or no pending files gives exit 9 with `object_missing` and `object_unknown`.
+  A corrupt target ref can stop the earlier branch lookup with exit 4.
 
 - When Git loses a saved predecessor commit after a negative integration check, the board now asks the user to repair the object. The merge gate gives the `release` command that checks the cause (List 6851).
 

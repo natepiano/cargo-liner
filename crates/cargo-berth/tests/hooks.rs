@@ -5902,17 +5902,77 @@ impl MismatchedWorktree {
     }
 }
 
-#[test]
-fn post_tool_use_reports_the_release_time_after_a_later_write() -> TestResult {
-    let mismatched = MismatchedWorktree::new()?;
-    let root = mismatched.worktree.repository.path();
-    let id = claim_path(root, "released.rs", WIDENING_SESSION)?;
+fn release_local_file(root: &Path, path: &str) -> TestResult<String> {
+    let id = claim_path(root, path, WIDENING_SESSION)?;
     let release = run_berth_with_session(
         root,
         &["release", &id, "--abandon", "--why", "finished", "--json"],
         WIDENING_SESSION,
     )?;
     require_success(&release, "release the file")?;
+    Ok(id)
+}
+
+#[test]
+fn post_tool_use_matches_local_and_foreign_holders_with_the_repository_case_rule() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let repository = &mismatched.worktree.repository;
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(repository, "case-holder")?;
+    let released = release_local_file(root, "src/Old.rs")?;
+    claim_path(root, "src/Lib.rs", WIDENING_SESSION)?;
+    let foreign = claim_path(&holder, "src/Lib.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "src/Lib.rs")?;
+    dirty_source(root, "src/lib.rs")?;
+    dirty_source(root, "src/old.rs")?;
+    commit_nothing(&mismatched.holder);
+    let merge_head = git_revision(&mismatched.holder, "HEAD")?;
+    for ignore_case in ["true", "false"] {
+        run_git(root, &["config", "core.ignorecase", ignore_case])?;
+        let output = mismatched.worktree.answer()?;
+        let report = changed_file_holders(&output)?;
+        if ignore_case == "false" {
+            assert_foreign_files(&output, &[])?;
+            assert_no_file_holders(&output)?;
+        } else {
+            assert_foreign_files(&output, &["src/lib.rs"])?;
+            assert_eq!(
+                report["files"],
+                json!([{
+                    "path": "src/lib.rs", "reservation_ids": [foreign], "held_here": true
+                }])
+            );
+            let board = json_output(&run_berth(root, &["board", "--json"])?)?;
+            let time = &reservation_row(&board, &released)["freshness"]["last_activity_at"];
+            assert!(time.is_string());
+            assert_eq!(
+                report["released_here"],
+                json!([{
+                    "path": "src/old.rs", "last_activity_at": time
+                }])
+            );
+        }
+        GIT.run_without_hooks(root, ["merge", "--no-ff", "--no-commit", "mismatch-holder"]);
+        assert_eq!(git_revision(root, "MERGE_HEAD")?, merge_head);
+        let merging = mismatched.worktree.answer()?;
+        assert!(
+            json_output(&merging)?["hookSpecificOutput"]["berth"]
+                .get("foreign_held_files")
+                .is_none()
+        );
+        assert_eq!(changed_file_holders(&merging)?, report);
+        if ignore_case == "true" {
+            GIT.run_without_hooks(root, ["merge", "--quit"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn post_tool_use_reports_the_release_time_after_a_later_write() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let root = mismatched.worktree.repository.path();
+    let id = release_local_file(root, "released.rs")?;
     claim_path(root, "active.rs", WIDENING_SESSION)?;
     dirty_source(root, "released.rs")?;
     dirty_source(root, "active.rs")?;
@@ -15183,27 +15243,83 @@ fn the_small_state_agrees_on_a_missing_target_of_another_worktree() -> TestResul
     assert_board_alert(root, "target_missing", &subject)
 }
 
-/// Both worktrees wait for the target, so the reader's alert also names the other reservation.
+fn checkpoint_for_integration(peer: &Path) -> TestResult<String> {
+    let subject = claim_for_integration(peer, "incoming.rs", HOLDER_SESSION)?;
+    commit_fixture_file(peer, "incoming.rs")?;
+    assert_reservation_open(&run_berth_with_session(
+        peer,
+        &["release", &subject, "--json"],
+        HOLDER_SESSION,
+    )?);
+    Ok(subject)
+}
+
 #[test]
-fn the_small_state_reports_an_uncovered_target_of_two_worktrees() -> TestResult {
+fn the_small_state_reports_only_the_landed_lane_without_a_checkout() -> TestResult {
     let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
     let root = repository.path();
     let (_directory, peer) = add_worktree(&repository, "peer")?;
     GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
-    let subject = claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)?;
+    let subject = checkpoint_for_integration(&peer)?;
     let own = claim_for_integration(root, "seed.rs", "reader")?;
     save_state(root)?;
-
-    // `begin_bash` runs this hook, which gives each reader an alert one time only.
-    let payload = bash_payload(root, "reader");
-    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    GIT.run_without_hooks(root, ["branch", "-f", "integration", "peer"]);
+    let payload = bash_payload(&peer, HOLDER_SESSION);
+    let output = answer_from_both_states(root, &peer, &payload, FirstAnswer::SmallStateAlone)?;
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "uncovered target")?;
-    for reservation_id in [&own, &subject] {
-        assert!(
-            feedback.additional_context.contains(reservation_id),
-            "{feedback:?}"
-        );
-    }
+    assert!(
+        feedback.additional_context.contains(&subject),
+        "{feedback:?}"
+    );
+    assert!(!feedback.additional_context.contains(&own), "{feedback:?}");
+    Ok(())
+}
+
+#[test]
+fn only_the_landed_lane_waits_when_the_checkout_is_ahead() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, peer) = add_worktree(&repository, "peer")?;
+    let (_checkout, integration) = add_worktree(&repository, "integration")?;
+    let landed = checkpoint_for_integration(&peer)?;
+    let unfinished = claim_for_integration(root, "seed.rs", "reader")?;
+    dirty_source(root, "seed.rs")?;
+    GIT.run_without_hooks(&integration, ["branch", "--set-upstream-to=peer"]);
+    GIT.run_without_hooks(&integration, ["merge", "--quiet", "--ff-only", "peer"]);
+    commit_nothing(&integration);
+
+    let reader = run_post_tool_use(root, &bash_payload(root, "reader"))?;
+    require_success(&reader, "unfinished lane")?;
+    assert!(
+        !str::from_utf8(&reader.stdout)?.contains("Target integration"),
+        "{reader:?}"
+    );
+    let holder = run_post_tool_use(&peer, &bash_payload(&peer, HOLDER_SESSION))?;
+    require_success(&holder, "landed lane")?;
+    let feedback = hook_feedback(&holder, HookResponseEvent::PostToolUse, "landed lane")?;
+    assert!(
+        feedback.additional_context.contains(&landed),
+        "{feedback:?}"
+    );
+    assert!(
+        feedback.additional_context.contains("judged tip"),
+        "{feedback:?}"
+    );
+    assert!(
+        !feedback.additional_context.contains(&unfinished),
+        "{feedback:?}"
+    );
+
+    let output = run_berth(root, &["board", "--json"])?;
+    require_success(&output, "board")?;
+    let board = json_output(&output)?;
+    let alerts = required_array(&board, "/payload/data/alerts/entries", "board")?;
+    let waiting = alerts
+        .iter()
+        .filter(|entry| entry["kind"] == "target_uncovered")
+        .map(|entry| &entry["waiting_reservations"])
+        .collect::<Vec<_>>();
+    assert_eq!(waiting, [&json!([landed])], "{board}");
     Ok(())
 }
 

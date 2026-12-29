@@ -304,7 +304,20 @@ reservation's target. If the session has no mapped reservation, drift uses
 each reporting reservation's target. Drift reports commits on that target as
 upstream history.
 
-A present non-trunk target needs coverage in its checkout. Any live reservation there aimed at the target's parent serves as the cover. Otherwise reconciliation observes the target's committed changes and dirty paths. If the observation finds work, reconciliation claims those paths. If it finds no work, the empty observation supplies coverage without a reservation. Both forms of coverage require a fresh observation at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target. Explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. Its text gives two steps: register a worktree for the target, then run `cargo-berth release <id>` when the target has the work. That command ends the reservation, or it tells why the reservation stays open. For a deleted target, reconciliation raises `target_missing` and judges the lane at the repository trunk.
+A present target other than the trunk needs a cover at the tip that cargo-berth judges.
+A live reservation in the target checkout can supply the cover if it targets the parent branch.
+Otherwise reconciliation claims the changed paths or confirms that the checkout has no changes.
+Both cases require a fresh observation at the judged tip.
+Plain `release` checks the cover again before it records integration in the transaction.
+If the proof uses a different tip, run `cargo-berth release <id>` again to check the new tip.
+The alert `target_uncovered` lists only reservations that a missing cover prevents this pass or release from ending.
+The alert omits unfinished reservations that only share the target.
+The board, `claim` and a full `check` can show waits of other worktrees.
+The Bash hook shows an alert only if the invoking worktree holds a listed reservation.
+A session opening can also show alerts for locked holders or reservations without a live holder.
+When a full ledger forces a command to end old reservations first, the answer shows only the reconciliation alerts from that pass.
+The next full pass gives the complete list.
+For a deleted target, cargo-berth reports `target_missing` and judges the work against the trunk.
 
 ### Migrate a uniform integration trunk to per-branch targets
 
@@ -523,14 +536,25 @@ reservation and the number of other files that differ. Then it gives the reason 
 ([Open release](diagnostics.md#open-release-list-6298)). In the JSON answer,
 `pending_paths` lists all these files.
 
-An active orphan ends by itself only if its last observation found no work and
-its claim branch has no unmerged path. If the branch is gone, the last recorded
+Automatic retirement requires a clean observation with the same commit at the holder HEAD and the judged target tip.
+The claim branch must have no unmerged path. If the branch is gone, the last recorded
 head takes its place. If the branch or that head has unmerged paths, the
 reservation keeps protecting them. If no head is recorded, or Git no longer has
-that commit, the reservation stays open until one of the commands below ends it. Its alert names the three ways to
-end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
-that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
-branch other than the claim branch is not found.
+that commit, the reservation stays open.
+Without a cover, the target must add no change to the trunk in the reserved files.
+If the target and trunk tips match, any pass can retire an eligible orphan.
+Otherwise, only a direct `board`, a board refresh or recovery of a full ledger compares the tips.
+Other passes keep the orphan open without a `target_uncovered` alert for this wait.
+If an orphan with a clean, empty observation blocks a claim, check or edit, the refusal names `cargo-berth board`.
+The board checks whether the orphan can retire. Unmerged work keeps its protection.
+A failed comparison keeps the orphan open.
+Even an orphan without commits waits if another commit changed its reserved file on the target and the trunk lacks that change.
+For an active orphan without a checkpoint, `release <id>` after a merge requires the trunk as the target.
+Use `resolve <id> --retire-orphan --why <reason>` after you confirm that the work landed or is unnecessary.
+Use `resolve <id> --recovered` in a new worktree to recover the work.
+After successful recovery, a target failure in `MergeExtentUnavailable` can still include instructions to recover or retire the former orphan.
+Ignore those instructions and check the target failure.
+The check misses work on a branch other than the claim branch.
 
 After its release, a reservation can also stay open for a file that it does not
 hold. The released commit can have such a file. If the release accepts the file, the
@@ -607,10 +631,9 @@ path.
 Its notice names the dispositions that fit it and the observed tip of the
 branch it is judged at.
 
-A stale reservation with no change left against its target also needs no
-command. A reservation is stale after 24 hours with no owner activity. When no
-path in its scopes differs between its live holder worktree and its judged
-target, reconciliation releases it with disposition `unchanged_scopes`. Commits
+A reservation is stale after 24 hours with no owner activity. Reconciliation can
+release it as `unchanged_scopes` when the live holder and the target have no
+differences in the reserved paths. Commits
 since the merge base, staged, unstaged, and untracked paths (both sides of a
 rename) count as differences. A failed Git read keeps the reservation. An
 unmerged path in these scopes on the claim branch also keeps it. An outstanding
@@ -629,24 +652,59 @@ empty when Git shows no unmerged work of the reservation in the holder worktree
 or on the claim branch. Hook-driven boards do not scan. The disposition cancels
 the reservation's ordering constraints and claims no integration.
 
-When this scan keeps an outstanding reservation for its released work, the answer of
-`board`, `claim` or `check` has this notice:
+When the scan cannot verify the saved work on the target, `board`, `claim` and `check` give this notice.
 
 ```text
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
 
-`release` also records two explicit decisions for a reservation that is active
-or outstanding:
+### Stale work on an uncovered target
 
-- `release <id> --keep-work --why <text>` records `kept_on_branch` for work that
-  stays on its branch for a later phase. The branch and files stay unchanged.
-  The ref `refs/cargo-berth/kept-work/<id>` keeps the kept tip. The protected
-  commit and each recorded commit also keep a ref until the kept tip contains
-  them or the target has them.
-  If the claim branch can have other work of the
-  reservation, the message names the branch. Do not delete that branch until the
-  integration target has the work.
+Here the trunk is `main`. The stale scan checks the reserved files and the files that the checkpoint accepted.
+A partial merge keeps the reservation open if the target still adds a change to any of these files.
+A holder reset does not change this check. A failed comparison keeps the reservation open.
+An outstanding reservation with an empty merge extent lets other worktrees claim the files.
+
+The board lists the waiting reservations in `target_uncovered`. Use the step for the cause that the board gives.
+
+- The target owner must register a worktree if the target has none.
+- The checkout owner must publish or update the branch if its HEAD differs from the judged tip.
+- The repository owner must correct the reported setting or comparison error.
+- The repository owner must fetch the missing upstream ref or correct the upstream setting.
+
+Run `cargo-berth board --json` again. A complete observation can supply the cover.
+An active orphan can retire without a cover when the target adds no change to the trunk in its reserved files.
+The last complete observation must show a clean holder at the same commit as its target.
+The branch must have no unmerged work.
+An orphan with a checkpoint needs `release` or an explicit decision.
+For a removed holder, `release` checks later commits and retained work before it reports a missing cover.
+
+Other ways to end the wait include these actions.
+
+- Merge the remaining work into `main`. The stale scan can end a live reservation without a cover when no change remains in those files.
+- If you delete or rename the target, cargo-berth uses `main` when the old
+  name is absent. The reservation can end when `main` has the work.
+- Use `cargo-berth retarget <id> --target <branch>` to select another branch.
+  You cannot select the original claim branch, even when it is `main`.
+  Run `cargo-berth release <id>` when the target has the work and any required cover.
+
+These explicit decisions need no cover.
+
+- Use `cargo-berth resolve <id> --integrated-as <commit>` when the commit proves integration.
+- Use `cargo-berth resolve <id> --abandon --why <text>` for work that the owner discarded.
+- Use `cargo-berth resolve <id> --retire-orphan --why <text>` after you confirm that the orphan can retire.
+
+Two explicit forms of `release` end an active or outstanding reservation without a cover.
+
+- `release <id> --keep-work --why <text>` records `kept_on_branch` for work
+  that the owner keeps for a later phase. The claim branch can be absent.
+  When cargo-berth knows the holder's HEAD, `refs/cargo-berth/kept-work/<id>` keeps the tip.
+  With an unknown HEAD, cargo-berth creates no such ref.
+  The protected commit and each recorded commit keep a ref until the kept tip
+  contains them or the target has them.
+  When cargo-berth knows the holder's HEAD, it warns if the claim branch can have other work of the reservation.
+  With an unknown HEAD, it gives no branch warning.
+  Keep the claim branch until the integration target has the work.
 - `release <id> --abandon --why <text>` records `abandoned` for work that the owner
   dropped. It is also for work that later work replaced, when each file of the
   reservation is on the target with its final content.

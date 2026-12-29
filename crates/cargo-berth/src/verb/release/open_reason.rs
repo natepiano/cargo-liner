@@ -11,7 +11,6 @@ use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationJudgingBranch;
 use crate::output;
-use crate::output::CheckpointDetail;
 use crate::output::PendingFiles;
 use crate::reservation;
 use crate::reservation::IntegrationEvidenceStatus;
@@ -23,27 +22,23 @@ use crate::unconfirmed_merge;
 /// Why the reservation is open, and the command that ends it.
 ///
 /// `evidence` says whether the branch that judges the reservation has the protected tip.
+/// The sole caller in `release` passes `None` for `recovery` when Git gives a conclusive answer.
 pub(super) fn open_reason(
     context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
     protected_tip: &ProtectedReservationTip,
     evidence: &IntegrationEvidenceStatus,
     pending_files: &PendingFiles,
-    checkpoint_detail: &CheckpointDetail,
+    recovery: Option<&str>,
 ) -> String {
     let id = reservation.id();
     let target = context.judging_branch.target().short_name();
     match evidence {
-        IntegrationEvidenceStatus::ObjectUnknown => {
-            missing_copy(context, id).unwrap_or_else(|| match checkpoint_detail {
-                CheckpointDetail::Unjudged(cause) => cause.clone(),
-                CheckpointDetail::None
-                | CheckpointDetail::BusyLedger
-                | CheckpointDetail::AcceptedFiles(_) => {
-                    format!("Integrate the pending changes. Run `cargo-berth release {id}`.")
-                },
-            })
-        },
+        IntegrationEvidenceStatus::ObjectUnknown => missing_copy(context, id)
+            .or_else(|| recovery.map(str::to_owned))
+            .unwrap_or_else(|| {
+                format!("Integrate the pending changes. Run `cargo-berth release {id}`.")
+            }),
         IntegrationEvidenceStatus::Integrated { .. } => {
             saved_commit_step(id, target, protected_tip, pending_files)
         },
@@ -54,7 +49,7 @@ pub(super) fn open_reason(
     }
 }
 
-/// Say which files differ although `target` has the saved commit, and give the next step.
+/// Name the differences that remain after the saved work reaches `target`.
 fn saved_commit_step(
     id: ReservationId,
     target: &str,
@@ -64,11 +59,11 @@ fn saved_commit_step(
     let tip = output::short_object_id(protected_tip.as_ref());
     if pending_files.has_own() {
         format!(
-            "{target} has the saved commit {tip}, but not the later work. Commit and merge the later work into {target}. Then run `cargo-berth release {id}`."
+            "{target} has the work of the saved commit {tip}, but not the later work. Commit and merge the later work into {target}. Then run `cargo-berth release {id}`."
         )
     } else {
         format!(
-            "{target} has the saved commit {tip}. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When {target} and the holder worktree agree on these files, run `cargo-berth release {id}`."
+            "{target} has the work of the saved commit {tip}. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When {target} and the holder worktree agree on these files, run `cargo-berth release {id}`."
         )
     }
 }
@@ -293,7 +288,7 @@ mod tests {
                 &pending_files
             ),
             format!(
-                "main has the saved commit bbbbbbbb. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When main and the holder worktree agree on these files, run `cargo-berth release {id}`."
+                "main has the work of the saved commit bbbbbbbb. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When main and the holder worktree agree on these files, run `cargo-berth release {id}`."
             )
         );
         Ok(())
