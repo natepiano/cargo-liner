@@ -663,9 +663,9 @@ Two explicit forms of `release` end an active or outstanding reservation without
   With an unknown HEAD, cargo-berth creates no such ref.
   The protected commit and each recorded commit keep a ref until the kept tip
   contains them or the target has them.
-  If the claim branch can have other work of the
-  reservation, the message names the branch. Do not delete that branch until the
-  integration target has the work.
+  When cargo-berth knows the holder's HEAD, it warns if the claim branch can have other work of the reservation.
+  With an unknown HEAD, it gives no branch warning.
+  Keep the claim branch until the integration target has the work.
 - `release <id> --abandon --why <text>` records `abandoned` for work that the owner
   dropped. It is also for work that later work replaced, when each file of the
   reservation is on the target with its final content.

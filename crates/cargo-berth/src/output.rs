@@ -4520,6 +4520,18 @@ impl OutputEnvelope {
         )
     }
 
+    /// Select notices after either path can report a failed remote read.
+    pub(crate) fn unread_target_notices(&self, upstreams: &TargetUpstreams) -> Vec<String> {
+        match &self.payload.facts {
+            OutputFacts::Release(ReleasePayload::TargetUnread {
+                reservation_id,
+                target,
+                ..
+            }) => upstreams.remaining_unread_notices(target, *reservation_id),
+            _ => upstreams.unread_notices().collect(),
+        }
+    }
+
     /// Keep a reservation open when no remote read confirmed its merge.
     pub(crate) fn release_target_unread(
         reservation_id: ReservationId,
@@ -4849,6 +4861,32 @@ impl OutputEnvelope {
         }
     }
 
+    const fn release_mapping_failure(&self) -> Option<&str> {
+        let publication = match &self.payload.facts {
+            OutputFacts::Release(
+                ReleasePayload::Checkpointed {
+                    session_mapping_publication,
+                    ..
+                }
+                | ReleasePayload::CheckpointedPendingPathsUnavailable {
+                    session_mapping_publication,
+                    ..
+                }
+                | ReleasePayload::Released {
+                    session_mapping_publication,
+                    ..
+                },
+            ) => session_mapping_publication,
+            _ => return None,
+        };
+        match publication {
+            SessionIdentityMappingPublication::Unavailable { diagnostic } => {
+                Some(diagnostic.as_str())
+            },
+            _ => None,
+        }
+    }
+
     /// Use the alerts and maintenance result of the last complete reconciliation.
     pub(crate) fn after_checkpoint(
         mut self,
@@ -4877,7 +4915,16 @@ impl OutputEnvelope {
             .release_marker_mut()
             .filter(|marker| !matches!(marker, CoordinationRunMarkerRetirement::AlreadyAbsent))
             .cloned();
+        let first_failure = self.release_mapping_failure().map(str::to_owned);
         let mut answer = self.checkpoint_answer(second, id, &alerts);
+        if let Some(diagnostic) = first_failure
+            && answer.release_mapping_failure() != Some(diagnostic.as_str())
+        {
+            answer = answer.with_notices(
+                "The first pass could not publish the session mapping.",
+                vec![mapping_failure_notice(&diagnostic)],
+            );
+        }
         if let Some(field) = answer.release_marker_mut()
             && let Some(marker) = later.or_else(|| first.clone())
         {
@@ -6981,10 +7028,16 @@ fn message_with_session_mapping_publication(
         } => format!(
             "{message} The explicit reservation selection applies only to this invocation because no usable harness session id was supplied; name the reservation again on a later check."
         ),
-        SessionIdentityMappingPublication::Unavailable { diagnostic } => format!(
-            "{message} The harness session mapping could not be published: {diagnostic}. Name the coordination run and reservation explicitly for later drift checks."
-        ),
+        SessionIdentityMappingPublication::Unavailable { diagnostic } => {
+            format!("{message} {}", mapping_failure_notice(diagnostic))
+        },
     }
+}
+
+fn mapping_failure_notice(diagnostic: &str) -> String {
+    format!(
+        "The harness session mapping could not be published: {diagnostic}. Name the coordination run and reservation explicitly for later drift checks."
+    )
 }
 
 fn session_mapping_publication_presentation(
@@ -8706,13 +8759,21 @@ mod tests {
         id: ReservationId,
         tip: &str,
     ) -> Result<OutputEnvelope, Box<dyn StandardError>> {
+        checkpoint_with_mapping(id, tip, SessionIdentityMappingPublication::Published)
+    }
+
+    fn checkpoint_with_mapping(
+        id: ReservationId,
+        tip: &str,
+        publication: SessionIdentityMappingPublication,
+    ) -> Result<OutputEnvelope, Box<dyn StandardError>> {
         Ok(OutputEnvelope::release_checkpointed(
             PendingFiles::new("main".to_owned(), Vec::new(), |_| true),
             id,
             tip.parse()?,
             "b".repeat(40).parse()?,
             CoordinationRunMarkerRetirement::Removed,
-            SessionIdentityMappingPublication::Published,
+            publication,
         ))
     }
 
@@ -8910,6 +8971,41 @@ mod tests {
         Ok(())
     }
 
+    fn assert_mapping_failures(
+        id: ReservationId,
+        oid: &str,
+        settled: &OutputEnvelope,
+    ) -> Result<(), Box<dyn StandardError>> {
+        let failure = |text: &str| SessionIdentityMappingPublication::Unavailable {
+            diagnostic: text.to_owned(),
+        };
+        let released = |text| {
+            OutputEnvelope::released(
+                id,
+                ReleaseDisposition::Integrated,
+                CoordinationRunMarkerRetirement::Removed,
+                failure(text),
+            )
+        };
+        let saved = checkpoint_with_mapping(id, oid, failure("first failure"))?;
+        for (first, second, first_count, second_count) in [
+            (saved_checkpoint(id, oid)?, released("second failure"), 0, 1),
+            (saved.clone(), settled.clone(), 1, 0),
+            (saved.clone(), released("first failure"), 1, 0),
+            (saved, released("second failure"), 1, 1),
+        ] {
+            let answer = first.after_checkpoint(second, id, &ReleasePassNotices::Incomplete);
+            assert_release_answer(&answer, BerthExit::Clear, "ended_now")?;
+            assert!(answer.message.contains("ended while this release ran"));
+            assert_eq!(answer.message.matches("first failure").count(), first_count);
+            assert_eq!(
+                answer.message.matches("second failure").count(),
+                second_count
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn release_messages_describe_the_outcome() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
@@ -8950,22 +9046,7 @@ mod tests {
                 "Reservation {id} was already released. The release kept the work: later. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition."
             )
         );
-        let failed_mapping = OutputEnvelope::released(
-            id,
-            ReleaseDisposition::Integrated,
-            CoordinationRunMarkerRetirement::Removed,
-            SessionIdentityMappingPublication::Unavailable {
-                diagnostic: "mapping error".to_owned(),
-            },
-        );
-        let answer = saved_checkpoint(id, &oid)?.after_checkpoint(
-            failed_mapping,
-            id,
-            &ReleasePassNotices::Incomplete,
-        );
-        assert_release_answer(&answer, BerthExit::Clear, "ended_now")?;
-        assert!(answer.message.contains("ended while this release ran"));
-        assert!(answer.message.contains("mapping error"));
+        assert_mapping_failures(id, &oid, &settled)?;
         let unchanged = serde_json::from_value(serde_json::json!({"target_commit":oid}))?;
         for (disposition, outcome) in [
             (

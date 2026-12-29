@@ -310,7 +310,7 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
         .ended()
         .chain([release_request.reservation_id])
         .collect::<Vec<_>>();
-    let (output, unread_targets) = if let (ReleaseSelection::IntegrationCheckpoint, Some(unread)) = (
+    let output = if let (ReleaseSelection::IntegrationCheckpoint, Some(unread)) = (
         &release_request.selection,
         target_upstreams.unread_for(release_request.reservation_id),
     ) {
@@ -328,25 +328,19 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
         } else {
             output
         };
-        (
-            output.with_alerts(reconciliation_report.alerts),
-            target_upstreams
-                .unread_notices(Some(&unread.target))
-                .collect(),
-        )
+        output.with_alerts(reconciliation_report.alerts)
     } else {
-        let output = release_reconciled_request(
+        release_reconciled_request(
             &invocation_directory,
             release_request,
             reconciliation_report,
             &mut target_upstreams,
-        );
-        (output, target_upstreams.unread_notices(None).collect())
+        )
     };
     let notices = ReleasePassNotices::Complete {
-        unread_targets,
-        local_only: target_upstreams.local_notices().collect(),
-        kept_work: kept_work::review(&invocation_directory, &ended, &observed),
+        unread_targets: output.unread_target_notices(&target_upstreams),
+        local_only:     target_upstreams.local_notices().collect(),
+        kept_work:      kept_work::review(&invocation_directory, &ended, &observed),
     };
     (output.with_retention_maintenance(&maintenance), notices)
 }
@@ -1904,6 +1898,14 @@ fn outstanding_operation(
     let current_trunk = match release_repository_context.current_trunk() {
         Ok(trunk) => trunk,
         Err(diagnostic) => {
+            let diagnostic = match diagnostic {
+                ReleaseDiagnostic::GitFailure(error) => git_diagnostic(
+                    &release_repository_context.repository.object_reader(),
+                    &[protected_tip.as_ref()],
+                    error,
+                ),
+                other => other,
+            };
             return evidence_operation(
                 release_repository_context.judging_branch.target(),
                 reservation,

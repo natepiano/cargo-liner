@@ -11475,23 +11475,50 @@ mod merge_extent {
         assert_no_checkpoint_or_release_after(root, events_before);
     }
 
+    fn berth_refs(root: &Path) -> String { GIT.stdout(root, ["for-each-ref", "refs/cargo-berth/"]) }
+
+    fn remove_saved_commit(fixture: &Repository) -> (String, String) {
+        let id = save_checkpoint(fixture);
+        let missing = head_of(&fixture.holder);
+        reset_claim_branch(&fixture.holder);
+        GIT.run(&fixture.holder, ["update-ref", "-d", "ORIG_HEAD"]);
+        prune_commit(fixture.trunk(), &missing);
+        (id, missing)
+    }
+
+    #[test]
+    fn an_unreadable_trunk_keeps_a_missing_checkpoint_open_without_a_ref() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        let (id, missing) = remove_saved_commit(&fixture);
+        remove_trunk(&fixture);
+        let observed = assert_board_stage(&fixture, &id, "outstanding");
+        assert_eq!(
+            snapshot(&observed, &id)["integration_evidence"]["status"]["status"],
+            "object_unknown"
+        );
+        let before = berth_refs(root);
+        let release = berth(&fixture.outsider, &["release", &id, "--json"], THIRD_RUN);
+        let answer = assert_release_answer(&release, RESERVATION_UNJUDGED_EXIT_CODE, "open");
+        assert_eq!(answer["status"], "object_unknown");
+        assert_eq!(answer["payload"]["cause"]["kind"], "object_missing");
+        assert_eq!(answer["payload"]["cause"]["object_id"], missing);
+        assert_eq!(berth_refs(root), before);
+        assert_board_stage(&fixture, &id, "outstanding");
+    }
+
     #[test]
     fn a_live_holder_with_pending_files_keeps_its_missing_checkpoint_open() {
         let fixture = Repository::new();
         let root = fixture.trunk();
-        let id = save_checkpoint(&fixture);
-        let missing = head_of(&fixture.holder);
-        reset_claim_branch(&fixture.holder);
-        GIT.run(&fixture.holder, ["update-ref", "-d", "ORIG_HEAD"]);
-        prune_commit(root, &missing);
+        let (id, missing) = remove_saved_commit(&fixture);
         write(&fixture.holder, "branch.rs", "pending work\n");
 
-        let refs = || GIT.stdout(root, ["for-each-ref", "refs/cargo-berth/"]);
-        let before = refs();
+        let before = berth_refs(root);
         let release = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
         let answer = assert_release_answer(&release, RESERVATION_OPEN_EXIT_CODE, "open");
         assert_message_names(&answer, &[&missing]);
-        assert_eq!(refs(), before);
+        assert_eq!(berth_refs(root), before);
         assert_board_stage(&fixture, &id, "outstanding");
     }
 
@@ -13191,6 +13218,14 @@ mod merge_extent {
         assert_eq!(
             snapshot(&released, &id)["lifecycle"]["disposition"]["kind"],
             "unchanged_scopes"
+        );
+        assert!(
+            released["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("board alerts")
+                .iter()
+                .all(|alert| alert["kind"] != "target_uncovered"),
+            "{released}"
         );
     }
 
@@ -15178,6 +15213,11 @@ mod merge_extent {
         json(&output)
     }
 
+    fn remove_trunk(fixture: &Repository) {
+        GIT.run(fixture.trunk(), ["switch", "--quiet", "--detach"]);
+        GIT.run(fixture.trunk(), ["update-ref", "-d", "refs/heads/main"]);
+    }
+
     fn release_outstanding_with_unreadable_trunk(
         fixture: &Repository,
         id: &str,
@@ -15185,8 +15225,7 @@ mod merge_extent {
     ) -> Value {
         assert_eq!(reservation["lifecycle"]["stage"], "outstanding");
         assert_eq!(reservation["race_extent"]["status"], "ended");
-        GIT.run(fixture.trunk(), ["switch", "--quiet", "--detach"]);
-        GIT.run(fixture.trunk(), ["update-ref", "-d", "refs/heads/main"]);
+        remove_trunk(fixture);
 
         // Materialize object_unknown first: otherwise release returns the reconciliation
         // result before it reaches outstanding_operation's unreadable-trunk branch.

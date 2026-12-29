@@ -223,8 +223,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Without a registered checkout, the board keeps the `target_uncovered` alert. The cover protects the files when it exists.
 
 - When Git lacks the saved commit, `release` names it and keeps the reservation open (List 7124).
-  It creates no ref for the missing commit. A live holder with pending files gets exit 8.
-  Without pending files, the missing commit gives exit 9 with `object_missing` and `object_unknown`.
+  It creates no ref for the missing commit.
+  A live holder with pending files gets exit 8 when Git can read the target.
+  An unreadable target or trunk, or no pending files, gives exit 9 with `object_missing` and `object_unknown`.
 
 - When Git loses a saved predecessor commit after a negative integration check, the board now asks the user to repair the object. The merge gate gives the `release` command that checks the cause (List 6851).
 

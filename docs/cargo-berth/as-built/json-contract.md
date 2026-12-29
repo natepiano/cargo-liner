@@ -1260,7 +1260,7 @@ values:
 For `checkpointed` and `resnapshotted`, `pending_paths` uses the second comparison when the message gives it.
 Otherwise, the first list stays.
 Statuses ending in `_pending_paths_unavailable` omit `pending_paths`.
-If the second pass compares files, the message names them.
+When Git cannot judge the checkpoint, the message gives the cause and omits the second list.
 The checkpoint status and exit code 8 stay the same while the reservation stays open.
 
 A completed `release` response carries `payload.kind = "release"`.
@@ -1311,7 +1311,8 @@ returns exit 2. The message names the recorded target and the missing commit.
 Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
-For an open reservation, a missing saved commit gives exit 8 when its live holder has pending files and exit 9 otherwise.
+For an open reservation with a missing saved commit, an unreadable target or trunk gives exit 9 with `object_missing`.
+If Git can read the target, a live holder with pending files gets exit 8. Otherwise, the missing commit gives exit 9.
 For a reservation that ended, `object_unknown` returns exit 0. For an open
 reservation, it returns exit 9 with `cause` if the command saved no new
 checkpoint. The `message` names the unavailable holder worktree or describes the failed check. Only a confirmed

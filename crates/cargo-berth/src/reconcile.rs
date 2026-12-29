@@ -5609,6 +5609,13 @@ fn append_cover_claims(
     }
 }
 
+const fn can_wait_for_cover(reservation: &Reservation) -> bool {
+    !matches!(
+        reservation.lifecycle(),
+        ReservationLifecycle::Released { .. }
+    )
+}
+
 fn waiting_cover_targets(
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
@@ -5616,10 +5623,7 @@ fn waiting_cover_targets(
     let repository_trunk = snapshot.repository_trunk_target();
     let mut waiting: BTreeMap<IntegrationTarget, Vec<ReservationId>> = BTreeMap::new();
     for reservation in reservations.iter() {
-        if matches!(
-            reservation.lifecycle(),
-            ReservationLifecycle::Released { .. }
-        ) {
+        if !can_wait_for_cover(reservation) {
             continue;
         }
         let target = snapshot.recorded_target(reservation.id());
@@ -9080,14 +9084,16 @@ impl ReconciliationAction {
             &self.repository_snapshot,
             &self.confirmed_lost_evidence,
         )?;
-        alerts.extend(
-            self.uncovered_targets
-                .into_iter()
-                .map(|(target, waiting_reservations)| Alert::TargetUncovered {
+        for (target, mut waiting_reservations) in self.uncovered_targets {
+            waiting_reservations
+                .retain(|id| reservations.reservation(*id).is_ok_and(can_wait_for_cover));
+            if !waiting_reservations.is_empty() {
+                alerts.push(Alert::TargetUncovered {
                     target,
                     waiting_reservations,
-                }),
-        );
+                });
+            }
+        }
         for alert_subject in self.alert_subjects {
             alerts.extend(alert::for_orphaned_outstanding(
                 &self.repository_root,

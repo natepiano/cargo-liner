@@ -22,6 +22,7 @@ use crate::unconfirmed_merge;
 /// Why the reservation is open, and the command that ends it.
 ///
 /// `evidence` says whether the branch that judges the reservation has the protected tip.
+/// The sole caller in `release` passes `None` for `recovery` when Git gives a conclusive answer.
 pub(super) fn open_reason(
     context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,

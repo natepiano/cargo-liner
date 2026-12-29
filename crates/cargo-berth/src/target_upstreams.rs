@@ -355,25 +355,42 @@ impl TargetUpstreams {
 
     /// One line for each failed read and for each branch that has no upstream.
     pub(crate) fn notices(&self) -> Vec<String> {
-        self.unread_notices(None)
-            .chain(self.local_notices())
-            .collect()
+        self.unread_notices().chain(self.local_notices()).collect()
     }
 
-    /// Omit the failure that the release answer already explains.
-    pub(crate) fn unread_notices(
+    fn unread_notice(&self, unread: &UnreadTargetUpstream) -> String {
+        format!(
+            "{unread} {}",
+            unread.board_step(self.awaiting.get(&unread.target))
+        )
+    }
+
+    pub(crate) fn unread_notices(&self) -> impl Iterator<Item = String> {
+        self.unread.iter().map(|unread| self.unread_notice(unread))
+    }
+
+    /// The answer explains this failure. Other reservations still need their own commands.
+    pub(crate) fn remaining_unread_notices(
         &self,
-        explained: Option<&IntegrationTarget>,
-    ) -> impl Iterator<Item = String> {
-        self.unread
-            .iter()
-            .filter(move |unread| Some(&unread.target) != explained)
-            .map(|unread| {
-                format!(
-                    "{unread} {}",
-                    unread.board_step(self.awaiting.get(&unread.target))
-                )
-            })
+        target: &IntegrationTarget,
+        reservation_id: ReservationId,
+    ) -> Vec<String> {
+        let mut notices = Vec::new();
+        for unread in &self.unread {
+            if &unread.target != target {
+                notices.push(self.unread_notice(unread));
+            } else if matches!(unread.reason, UnreadTargetReason::BranchMissing)
+                && let Some(waiting) = self.awaiting.get(target)
+            {
+                notices.extend(
+                    waiting
+                        .iter()
+                        .filter(|&&id| id != reservation_id)
+                        .map(|&id| unread.release_step(id)),
+                );
+            }
+        }
+        notices
     }
 
     /// Name the local branches that supplied the proof for a release.
