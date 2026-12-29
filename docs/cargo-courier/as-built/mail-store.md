@@ -104,7 +104,7 @@ The signal can fail, or the waiter can stop before it signals Codex.
 If no waiter holds the lock at the check, the direct scan finds no new mail from that batch.
 Then `send` omits `, not live` if the scan finds no other new due mail.
 This can affect every message in the batch.
-Later scans do not signal those names again until a user prompt or `SessionStart` empties the list.
+Later scans do not signal those names again until a user prompt, a generated prompt or `SessionStart` empties the list.
 The mail stays in `new/` until the recipient reads it.
 
 A failed direct signal leaves the mail in `new/` and records no names.
@@ -157,6 +157,7 @@ The archive uses the local read date and the original file name.
 It scans all mailboxes in three passes to include files that move during the search.
 The file name alone identifies the message.
 It checks `new/`, then `read/`, then `damaged/`. It creates no folder and opens no message.
+It changes no mailbox. With valid settings, it empties the existing `settings-notice` mark.
 It skips archive dates more than one day before the local date of the ID.
 Waiting and archived mail give `WAITS` with the due time and `READ` with the archive date.
 Both return 0. Missing and damaged mail give `UNKNOWN` and return 2.
@@ -164,8 +165,10 @@ The damaged result names the damage. A malformed ID gives `REFUSED`.
 
 ## Settings faults
 
-The first error stops the command.
-`send` and `status` report the fault once on standard output. `read` reports it once on standard error. Only `send` and `read` send fault notices. The program locks `settings-notice` under the state root.
+The first settings error stops `send`, `read` and `status`.
+`send` and `status` report the fault once on standard output. `read` reports it once on standard error.
+`send`, `read` and `hook` send fault notices. The hook uses the agent family and the session ID in the event.
+The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
 All marks keep their original files.
 Both notices use `cargo-courier, started by <agent>` and the conversation identity with no reply address.

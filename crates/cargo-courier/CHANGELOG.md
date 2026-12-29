@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Add `hook` on Linux to record prompt time and start the waiter.
+- Add `hook` on Linux to start the waiter. Only a user prompt starts quiet time.
+  Generated prompts reset signals. Waiter signals preserve quiet time and signal records.
+- Identify the agent in hook settings notices by its family and the session ID in the event.
+- Release clean pages just before the waiter calls `poll`. Release the program code last.
 - Explain the limits of agent requests once before each batch of mail from `read`.
 - Require `wait claude <mailbox ID> <process ID>`. The waiter exits with status 0 when the agent ends.
 - Signal Codex directly on Linux only for urgent mail without a waiter. Require `size.short.seconds` in `waits.conf`.

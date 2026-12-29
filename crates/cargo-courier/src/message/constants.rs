@@ -1,5 +1,7 @@
 //! The words of a notice and the urgent prefixes.
 
+use crate::constants::NATIVE_ID_LABEL;
+
 // notice
 pub(super) const DELIVERY_LABEL: &str = "Delivery ID:";
 pub(super) const ENTRY_INDENT: &str = "   ";
@@ -13,8 +15,6 @@ pub(super) const LINE_LABELS: [&str; 5] = [
 ];
 /// The mark before a body line that starts with one of `LINE_LABELS`.
 pub(super) const LINE_QUOTE: &str = "> ";
-/// Other readers match this spelling.
-pub(super) const NATIVE_ID_LABEL: &str = "Sender native id:";
 pub(super) const REPLY_LABEL: &str = "Reply to:";
 pub(super) const SENDER_LABEL: &str = "Sender:";
 pub(super) const SENT_LABEL: &str = "Sent:";

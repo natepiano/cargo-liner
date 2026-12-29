@@ -44,6 +44,7 @@ use super::mail;
 use super::mail::Deadline;
 use super::mail::Pause;
 use super::pages;
+use super::pages::CleanRanges;
 use crate::constants;
 use crate::constants::FAILURE_STATUS;
 use crate::constants::NEW;
@@ -269,6 +270,14 @@ pub(super) fn watch(events: &OwnedFd, path: &Path) -> Result<i32, Problem> {
 }
 
 pub(super) fn poll(fds: &mut [PollFd<'_>], deadline: Deadline) -> Result<usize, Problem> {
+    poll_with_release(fds, deadline, CleanRanges::default())
+}
+
+fn poll_with_release(
+    fds: &mut [PollFd<'_>],
+    deadline: Deadline,
+    mut ranges: CleanRanges,
+) -> Result<usize, Problem> {
     loop {
         let timeout = match deadline {
             Deadline::At(due) => Some(
@@ -278,6 +287,7 @@ pub(super) fn poll(fds: &mut [PollFd<'_>], deadline: Deadline) -> Result<usize, 
             ),
             Deadline::OnChange => None,
         };
+        ranges.release();
         match event::poll(fds, timeout.as_ref()) {
             Err(Errno::INTR) => {},
             Err(error) => return Err(outcome::failed("poll descriptors", error).into()),
@@ -291,8 +301,7 @@ fn wait_for_mail(events: &OwnedFd, pidfd: &OwnedFd, deadline: Deadline) -> Resul
         PollFd::new(events, PollFlags::IN),
         PollFd::new(pidfd, PollFlags::IN),
     ];
-    pages::release();
-    poll(&mut fds, deadline)?;
+    poll_with_release(&mut fds, deadline, pages::clean_ranges())?;
     if let Some(fd) = fds.first()
         && fd.revents().contains(PollFlags::IN)
     {

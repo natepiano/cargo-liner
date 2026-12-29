@@ -40,6 +40,7 @@ use serde_json::json;
 const SIGNAL: &str =
     "1 message waits for you from other agents of your user. Read them now: cargo-courier read\n";
 const CODEX_INBOX: &str = "s00000000001";
+const DUTY: &str = "s00000000005";
 const URGENT: &str = "1-urgent-01900000-0000-7000-8000-00000000000b";
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -57,7 +58,11 @@ impl<'a> Agent<'a> {
         symlink("/bin/sh", &shell)?;
         symlink("/bin/sh", root.join("codex-code-mode"))?;
         fs::write(root.join("input"), input.to_string())?;
-        let hook = machine.command(&[]);
+        let mut hook = machine.command(&[]);
+        // Claude has no ID in the environment. Codex inherits the Claude ID.
+        if name == "claude" {
+            hook.env_remove("CLAUDE_CODE_SESSION_ID");
+        }
         let child = Command::new(shell)
             .current_dir(root)
             .env_clear()
@@ -233,25 +238,38 @@ fn real_prompts_reset_signals_and_delay_routine_mail_by_role() -> io::Result<()>
 }
 
 #[test]
-fn only_session_start_resets_signals_without_a_user_prompt() -> io::Result<()> {
-    for input in [
-        json!({"hook_event_name":"SessionStart","session_id":READER}),
-        json!({"hook_event_name":"Stop","session_id":READER}),
-        json!({"hook_event_name":"UserPromptSubmit","session_id":READER,"prompt":format!("prefix {SIGNAL}suffix")}),
+fn hook_events_control_quiet_time_and_signal_resets() -> io::Result<()> {
+    let submit = |text: &str| {
+        let mut input = prompt(READER);
+        input["prompt"] = json!(text);
+        input
+    };
+    let start = json!({"hook_event_name":"SessionStart","session_id":READER});
+    let stop = json!({"hook_event_name":"Stop","session_id":READER});
+    let past = "1";
+    for (input, expected, starts_quiet_time) in [
+        (start, "", false),
+        (stop, "old\n", false),
+        (submit(&format!("prefix {SIGNAL}suffix")), "old\n", false),
+        (submit("<task-notification>"), "", false),
+        (prompt(READER), "", true),
     ] {
         let machine = Machine::new(&[])?;
         let folder = mailbox(&machine, INBOX);
         fs::create_dir_all(&folder)?;
         fs::write(folder.join("signaled"), "old\n")?;
+        let deadline = folder.join("quiet-until");
+        fs::write(&deadline, past)?;
         let agent = Agent::start(&machine, "claude", &input)?;
         agent.verify_claude()?;
-        let expected = if input["hook_event_name"] == "SessionStart" {
-            ""
+        let signals = fs::read_to_string(folder.join("signaled"))?;
+        assert_eq!(signals, expected, "{input}");
+        let current = fs::read_to_string(deadline)?;
+        if starts_quiet_time {
+            assert_ne!(current, past, "{input}");
         } else {
-            "old\n"
-        };
-        assert_eq!(fs::read_to_string(folder.join("signaled"))?, expected);
-        assert!(!folder.join("quiet-until").try_exists()?);
+            assert_eq!(current, past, "{input}");
+        }
     }
     Ok(())
 }
@@ -405,7 +423,10 @@ fn invalid_json_and_extra_arguments_report_the_cause_once() -> io::Result<()> {
 
 #[test]
 fn only_claude_can_wait_without_settings() -> io::Result<()> {
-    for (name, session, id) in [("claude", READER, INBOX), ("codex", SENDER, CODEX_INBOX)] {
+    for (name, session, id, family, caller) in [
+        ("claude", READER, INBOX, "session", "reader"),
+        ("codex", SENDER, CODEX_INBOX, "codex", "writer"),
+    ] {
         let machine = Machine::new(&[("size.short.seconds=30\n", "")])?;
         let folder = mailbox(&machine, id);
         fs::create_dir_all(&folder)?;
@@ -428,6 +449,14 @@ fn only_claude_can_wait_without_settings() -> io::Result<()> {
                 .join("state/cargo-courier/settings-notice")
                 .try_exists()?
         );
+        let notices =
+            fs::read_dir(mailbox(&machine, DUTY).join("new"))?.collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(notices.len(), 1);
+        let mail: Value = serde_json::from_slice(&fs::read(notices[0].path())?)?;
+        let sender = format!("cargo-courier, started by {caller}");
+        let native = format!("{family}:{session}");
+        assert_eq!(mail["from"]["name"], sender);
+        assert_eq!(mail["from"]["identity"]["native_id"], native);
     }
     Ok(())
 }

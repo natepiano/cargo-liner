@@ -11,16 +11,20 @@ use std::process::Stdio;
 use serde::Deserialize;
 
 use super::agent;
+use super::constants::GENERATED_PREFIXES;
 use super::prompt;
 use super::prompt::QuietTime;
 use crate::cli::arguments::Arguments;
 use crate::cli::output;
+use crate::config::SettingFault;
 use crate::config::Settings;
 use crate::constants::FAILURE_STATUS;
+use crate::constants::NATIVE_ID_LABEL;
 use crate::constants::PROGRAM;
 use crate::constants::WAIT;
 use crate::identity::Family;
 use crate::identity::NativeId;
+use crate::notice;
 use crate::outcome;
 use crate::outcome::Problem;
 use crate::routing::Staff;
@@ -42,11 +46,35 @@ enum Event {
     Stop,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum PromptOrigin {
+    Waiter,
+    Program,
+    User,
+}
+
+impl From<&str> for PromptOrigin {
+    fn from(prompt: &str) -> Self {
+        let prompt = prompt.trim_start();
+        if prompt.contains(SIGNAL_END) {
+            Self::Waiter
+        } else if GENERATED_PREFIXES
+            .iter()
+            .any(|prefix| prompt.starts_with(prefix))
+            || prompt.lines().any(|line| line.starts_with(NATIVE_ID_LABEL))
+        {
+            Self::Program
+        } else {
+            Self::User
+        }
+    }
+}
+
 pub(super) fn report(error: &Problem) {
     output::error(outcome::one_line(&format!("{PROGRAM} hook: {error}")));
 }
 
-pub(crate) fn run(args: &Arguments, settings: Result<Settings, Problem>) -> ExitCode {
+pub(crate) fn run(args: &Arguments, settings: Result<Settings, SettingFault>) -> ExitCode {
     match start(args, settings) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -56,7 +84,7 @@ pub(crate) fn run(args: &Arguments, settings: Result<Settings, Problem>) -> Exit
     }
 }
 
-fn start(args: &Arguments, settings: Result<Settings, Problem>) -> Result<(), Problem> {
+fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(), Problem> {
     args.read(&[])?.no_words()?;
     let mut input = Vec::new();
     io::stdin()
@@ -69,6 +97,10 @@ fn start(args: &Arguments, settings: Result<Settings, Problem>) -> Result<(), Pr
         rustix::process::getppid().ok_or_else(|| Problem::refuse("missing parent process"))?;
     let (family, pid) = agent::caller(parent.as_raw_nonzero().get())?;
     let conversation = NativeId::new(family, &input.session_id).map_err(Problem::refuse)?;
+    let settings = settings.map_err(|fault| {
+        notice::settings(&fault, Ok(conversation.clone()));
+        Problem::refuse(fault)
+    });
     let staff = Staff::load()?;
     let StaffMatch::Unique(row) = staff.member(&conversation)? else {
         return Ok(());
@@ -80,14 +112,17 @@ fn start(args: &Arguments, settings: Result<Settings, Problem>) -> Result<(), Pr
     waiter.args([WAIT, &family.to_string(), &id]);
     let reset = match input.event {
         Event::SessionStart => prompt::reset(&id, QuietTime::Keep),
-        Event::UserPromptSubmit { prompt } if !prompt.contains(SIGNAL_END) => {
-            // A settings fault still permits the reset. Each agent reports the fault below.
-            let quiet = settings.as_ref().map_or(QuietTime::Keep, |settings| {
-                QuietTime::Start(row.delay_ms(settings))
-            });
-            prompt::reset(&id, quiet)
+        Event::UserPromptSubmit { prompt } => match PromptOrigin::from(prompt.as_str()) {
+            PromptOrigin::Waiter => Ok(()),
+            PromptOrigin::Program => prompt::reset(&id, QuietTime::Keep),
+            PromptOrigin::User => {
+                let quiet = settings.as_ref().map_or(QuietTime::Keep, |settings| {
+                    QuietTime::Start(row.delay_ms(settings))
+                });
+                prompt::reset(&id, quiet)
+            },
         },
-        Event::Stop | Event::UserPromptSubmit { .. } => Ok(()),
+        Event::Stop => Ok(()),
     };
     if let Err(error) = reset {
         report(&error);
@@ -110,4 +145,41 @@ fn start(args: &Arguments, settings: Result<Settings, Problem>) -> Result<(), Pr
         .spawn();
     drop(outcome::at("start Codex waiter", &program, child)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PromptOrigin;
+    use crate::constants::NATIVE_ID_LABEL;
+    use crate::wait::constants::SIGNAL_END;
+
+    #[test]
+    fn prompt_origin_distinguishes_waiter_signals_programs_and_users() {
+        let codex = format!("Test\n{NATIVE_ID_LABEL} session:5798\nShown sender: relay\nSent: now");
+        let claude = format!(
+            "<cross-session-message from=\"uds:/run/relay\" from-name=\"relay/mercury\" \
+             from-mode=\"prompting\">\nURGENT: {codex}\n</cross-session-message>"
+        );
+        let reminder = format!("<system-reminder>1 message waits {SIGNAL_END}</system-reminder>");
+        let question = format!("Explain {NATIVE_ID_LABEL} please");
+        for (text, expected) in [
+            (claude.as_str(), PromptOrigin::Program),
+            (codex.as_str(), PromptOrigin::Program),
+            ("  \n\t<cross-session-message>", PromptOrigin::Program),
+            ("<task-notification>", PromptOrigin::Program),
+            ("<system-reminder>", PromptOrigin::Program),
+            ("<agent-message>", PromptOrigin::Program),
+            ("<teammate-message>", PromptOrigin::Program),
+            (
+                "Another Claude session sent a message",
+                PromptOrigin::Program,
+            ),
+            ("[Cross-session delivery notice]", PromptOrigin::Program),
+            ("[SYSTEM NOTIFICATION]", PromptOrigin::Program),
+            (question.as_str(), PromptOrigin::User),
+            (reminder.as_str(), PromptOrigin::Waiter),
+        ] {
+            assert_eq!(PromptOrigin::from(text), expected, "{text}");
+        }
+    }
 }
