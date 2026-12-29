@@ -20,6 +20,7 @@ use std::process::Output;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
+use cell_summary::StoredSummary;
 use cell_summary::clear_summaries;
 use cell_summary::drop_ledger_revision;
 use cell_summary::set_commits;
@@ -27,6 +28,7 @@ use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
 use ledger_revision::observed_revision;
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -319,21 +321,63 @@ fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
         case.name
     );
 
-    // A ledger write changes the revision, so the stored key no longer matches.
+    // The reply observes the new revision while the projection keeps the same row.
+    let row_id = || {
+        Connection::open(&database)?.query_row("SELECT rowid FROM cell_summaries", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let original = row_id()?;
     set_ledger_revision(&ledger, 2)?;
     observe_revision(&mut case.reply, &json!({ "revision": 2 }));
     compare_case(root, &state, &case)?;
-    let rekeyed = stored_summaries(&database)?;
+    assert_eq!(row_id()?, original, "{}", case.name);
+    assert_eq!(stored_summaries(&database)?, filled, "{}", case.name);
+
+    compare_changed_judgment(root, &state, &ledger, &case, &filled)
+}
+
+fn compare_changed_judgment(
+    root: &Path,
+    state: &Path,
+    ledger: &Path,
+    case: &QueueCase,
+    filled: &[StoredSummary],
+) -> TestResult<()> {
+    // Change a current judgment and restore the revision to isolate the content key.
+    Connection::open(ledger)?.execute_batch(
+        "UPDATE judgments SET input_fingerprint='changed'
+         WHERE rule='local:docs/style/structure.md' AND path='crates/delta/src/lib.rs'",
+    )?;
+    set_ledger_revision(ledger, 2)?;
+    let empty = root.join("empty-store");
+    let warm = run_case(root, state, &case.name)?;
+    let cold = run_case(root, &empty, &case.name)?;
+    assert_eq!(warm.status.code(), Some(case.exit_code));
+    assert_eq!(warm.status, cold.status);
+    assert_eq!(warm.stderr, cold.stderr);
+    assert_eq!(
+        sorted(serde_json::from_slice(&warm.stdout)?),
+        sorted(serde_json::from_slice(&cold.stdout)?),
+        "{}",
+        case.name
+    );
+    let rekeyed = stored_summaries(&state.join("repo").join(FACT_DATABASE_NAME))?;
     assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
-    for (after, before) in rekeyed.iter().zip(&filled) {
+    for (after, before) in rekeyed.iter().zip(filled) {
         assert_eq!(after.request, before.request, "{}", case.name);
         assert_ne!(
             after.key, before.key,
-            "{}: the revision is not in the key",
+            "{}: the changed judgment kept the same key",
             case.name
         );
-        assert_eq!(after.summary, before.summary, "{}", case.name);
     }
+    assert_eq!(
+        rekeyed,
+        stored_summaries(&empty.join("repo").join(FACT_DATABASE_NAME))?,
+        "{}",
+        case.name
+    );
     Ok(())
 }
 

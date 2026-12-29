@@ -11,7 +11,7 @@ use crate::ledger_read::LedgerReadFailure;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 
-const ACTIVE_JUDGMENTS: &str = "active_judgments";
+pub(super) const ACTIVE_JUDGMENTS: &str = "active_judgments";
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
