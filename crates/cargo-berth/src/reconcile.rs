@@ -315,6 +315,32 @@ impl ReconciliationReport {
             .with_stale_unlanded_work(&self.stale_unlanded)
     }
 
+    pub(crate) fn into_capacity_output(mut self, mut output: OutputEnvelope) -> OutputEnvelope {
+        let routing = self.alert_routing(EngineAnswerOccasion::current());
+        let reservations = self.journal_snapshot.reservations();
+        let snapshot = &self.repository_snapshot;
+        self.alerts = routing.after_capacity(
+            output.take_alerts(),
+            self.alerts,
+            |id| {
+                reservations
+                    .reservation(id)
+                    .is_ok_and(Reservation::is_unreleased)
+            },
+            |id, target| {
+                let reservation = reservations.reservation(id).ok()?;
+                if !matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                    || snapshot.recorded_target(id) != target
+                    || !matches!(reservation.merge_extent(), MergeExtent::Empty { .. })
+                {
+                    return None;
+                }
+                self.covers.decision(target).check().err().cloned()
+            },
+        );
+        self.into_output(output)
+    }
+
     /// Route this report's alerts for a response that answers on `occasion`.
     ///
     /// Each retained reservation's holder is its journal actor's worktree, judged by the
@@ -4576,6 +4602,7 @@ impl MergeExtentReconciliation {
         &self,
         holder: &(WorktreeId, IntegrationTarget),
         snapshot: &RepositorySnapshot,
+        objects: &OperationObjectReader,
     ) -> String {
         let mut reason = self
             .unavailable_by_holder
@@ -4587,18 +4614,34 @@ impl MergeExtentReconciliation {
             snapshot.extent_target(&holder.1),
             TargetObservation::ExtentOnly(_)
         ) {
+            let target = match snapshot.targets().get(&holder.1) {
+                Some(TargetObservation::Missing) | None => snapshot.repository_trunk_target(),
+                Some(_) => &holder.1,
+            };
             reason.push(' ');
-            reason.push_str(&missing_upstream_step(&holder.1));
+            reason.push_str(&missing_upstream_step(objects, target));
         }
         reason
     }
 }
 
-fn missing_upstream_step(target: &IntegrationTarget) -> String {
-    format!(
-        "The local copy of the upstream of {} is missing. The repository owner must run `git fetch`.",
-        target.short_name()
-    )
+fn missing_upstream_step(objects: &OperationObjectReader, target: &IntegrationTarget) -> String {
+    let Some(upstream) = objects.observed_upstream(target.reference()) else {
+        return format!(
+            "The repository owner must check the upstream setting of {}.",
+            target.short_name()
+        );
+    };
+    let name = upstream.reference().as_str();
+    if upstream.is_tracking_ref() {
+        format!(
+            "The remote-tracking ref {name} is missing. The repository owner must run `git fetch`."
+        )
+    } else {
+        format!(
+            "The upstream ref {name} is missing. The repository owner must restore it or correct the upstream setting."
+        )
+    }
 }
 
 /// The unreleased reservations sharing one holder worktree and target, the reservation included.
@@ -5224,9 +5267,11 @@ fn complete_reconciliation_plan(
         context.holder_status_read,
         &mut plan.action.merge_extent_git_cost,
     )?;
-    plan.action
-        .covers
-        .confirm(&extents, &plan.action.repository_snapshot);
+    plan.action.covers.confirm(
+        &extents,
+        &plan.action.repository_snapshot,
+        &plan.action.object_reader,
+    );
     list_unrecorded_heads(context.repository, reservations, &extents, plan);
     list_rewritten_commits(context, &mut plan.action);
     plan.action
@@ -5716,7 +5761,12 @@ impl TargetCovers {
             .map_or(&CoverState::NotRequired, |cover| &cover.state)
     }
 
-    fn confirm(&mut self, extents: &MergeExtentReconciliation, snapshot: &RepositorySnapshot) {
+    fn confirm(
+        &mut self,
+        extents: &MergeExtentReconciliation,
+        snapshot: &RepositorySnapshot,
+        objects: &OperationObjectReader,
+    ) {
         for (branch, cover) in &mut self.branches {
             let CoverState::Observe { checkout, holder } = &cover.state else {
                 continue;
@@ -5727,7 +5777,9 @@ impl TargetCovers {
                 },
                 _ => CoverState::Missing(CoverCause::Claim {
                     checkout: checkout.clone(),
-                    failure:  CoverFailure::Observation(extents.cover_failure(holder, snapshot)),
+                    failure:  CoverFailure::Observation(
+                        extents.cover_failure(holder, snapshot, objects),
+                    ),
                 }),
             };
         }
@@ -8163,6 +8215,7 @@ fn append_orphan_retirements(
             OrphanBranchWork::NoCommit | OrphanBranchWork::Landed => {
                 if uncovered.keeps_open(
                     &mut action.covers,
+                    &action.object_reader,
                     &action.repository_snapshot,
                     target,
                     reservation,
@@ -8198,17 +8251,7 @@ fn append_orphan_retirements(
     reconciliation.operations.extend(retained);
     for reservation_id in retired {
         let disposition = ReleaseDisposition::RetiredOrphan(OrphanRetirementReason::derived());
-        reconciliation.operations.push(JournalOperation::Release {
-            reservation_id,
-            release: JournalRelease::reconciled(disposition.clone()),
-        });
-        reconciliation
-            .action
-            .settlements
-            .push(ReconciledSettlement {
-                reservation_id,
-                disposition,
-            });
+        record_settlement(reconciliation, reservation_id, disposition);
     }
 }
 
@@ -8273,6 +8316,7 @@ impl UncoveredTargetChanges<'_> {
     fn keeps_open(
         &mut self,
         covers: &mut TargetCovers,
+        objects: &OperationObjectReader,
         snapshot: &RepositorySnapshot,
         target: &GitObjectId,
         reservation: &Reservation,
@@ -8299,7 +8343,11 @@ impl UncoveredTargetChanges<'_> {
                     )
                 },
                 Some(TargetObservation::ExtentOnly(_)) => {
-                    format!("{}. {}", name.short_name(), missing_upstream_step(name))
+                    format!(
+                        "{}. {}",
+                        name.short_name(),
+                        missing_upstream_step(objects, name)
+                    )
                 },
                 _ => format!(
                     "{}. The repository owner must restore the trunk.",
@@ -8413,7 +8461,8 @@ fn append_stale_unchanged_releases(
             continue;
         }
         let covers = &mut plan.action.covers;
-        if uncovered.keeps_open(covers, snapshot, target, reservation) {
+        let objects = &plan.action.object_reader;
+        if uncovered.keeps_open(covers, objects, snapshot, target, reservation) {
             continue;
         }
         if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
@@ -9062,8 +9111,15 @@ fn merge_extent_failure(
             .reservation(id)
             .is_ok_and(|holder| holder.worktree_liveness == WorktreeLiveness::Orphaned)
     {
+        let merged = if repository_snapshot.recorded_target(id)
+            == repository_snapshot.repository_trunk_target()
+        {
+            format!("If the work is merged, run `cargo-berth release {id}`.")
+        } else {
+            "Before retirement, confirm that the target has all the work or that you no longer need it.".to_owned()
+        };
         return format!(
-            "{failure}. If the work is merged, run `cargo-berth release {id}`. If the work is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`. If the work must continue, run `cargo-berth resolve {id} --recovered` in a new worktree of its branch"
+            "{failure}. {merged} To retire the orphan when you no longer need its protection, run `cargo-berth resolve {id} --retire-orphan --why <reason>`. To continue the work, run `cargo-berth resolve {id} --recovered` in a new worktree of its branch"
         );
     }
     observed_holder_head(reservation, repository_snapshot)

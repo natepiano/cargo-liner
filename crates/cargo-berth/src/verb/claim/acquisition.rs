@@ -148,7 +148,7 @@ impl ClaimCapacityRecovery {
     pub(crate) fn into_output(self, output: OutputEnvelope) -> OutputEnvelope {
         self.reports
             .into_iter()
-            .fold(output, |output, report| report.into_output(output))
+            .fold(output, |output, report| report.into_capacity_output(output))
     }
 }
 

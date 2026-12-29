@@ -13666,11 +13666,13 @@ mod merge_extent {
         let fixture = Repository::new();
         let root = fixture.trunk();
         GIT.run_without_hooks(root, ["branch", "integration"]);
-        let empty = claim_on_integration(&fixture.outsider, SECOND_RUN, "empty.rs");
         let landed = claim_on_integration(&fixture.holder, FIRST_RUN, "branch.rs");
         save_cover_files(&fixture.holder, &["branch.rs"]);
         move_integration_to_holder(&fixture);
-        GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "integration"]);
+        for checkout in [root, fixture.outsider.as_path()] {
+            GIT.run_without_hooks(checkout, ["merge", "--quiet", "--ff-only", "integration"]);
+        }
+        let empty = claim_on_integration(&fixture.outsider, SECOND_RUN, "empty.rs");
         assert_board_stage(&fixture, &landed, "active");
         remove_holder(&fixture);
         GIT.run_without_hooks(
@@ -13693,6 +13695,29 @@ mod merge_extent {
     }
 
     #[test]
+    fn a_removed_holder_reports_later_work_before_a_missing_cover() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        write(&fixture.holder, "branch.rs", "later work\n");
+        GIT.run_without_hooks(&fixture.holder, ["commit", "-qam", "later work"]);
+        remove_holder(&fixture);
+        let open = release_orphan(&fixture, &id, RESERVATION_OPEN_EXIT_CODE, "open");
+        assert_eq!(
+            open["payload"]["data"]["pending_paths"],
+            json!(["branch.rs"]),
+            "{open}"
+        );
+        assert!(
+            open["payload"]["alerts"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .all(|alert| alert["kind"] != "target_uncovered"),
+            "{open}"
+        );
+    }
+
+    #[test]
     fn a_removed_checkout_keeps_its_registration_in_the_cover_alert() {
         let fixture = Repository::new();
         let id = land_stale_checkpoint(&fixture);
@@ -13703,6 +13728,10 @@ mod merge_extent {
         let detail = observed["presentation"].to_string();
         assert!(
             detail.contains(fixture.outsider.to_str().expect("registered path")),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("repair or prune the registration"),
             "{detail}"
         );
         assert!(!detail.contains("must register a worktree"), "{detail}");

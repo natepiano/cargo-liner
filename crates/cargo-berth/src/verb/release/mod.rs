@@ -406,13 +406,19 @@ fn release_reconciled_request(
     let target = reconciliation_report
         .repository_snapshot
         .recorded_target(id);
+    // An orphan's proof covers the checkpoint only. The transaction checks later and retained work
+    // first.
     if matches!(
         evidence,
         Some(RepositoryReservationEvidence::Outstanding {
             integration_status: IntegrationEvidenceStatus::Integrated { .. },
             ..
         })
-    ) && let Err(cause) = observation.covers.decision(target).check()
+    ) && reconciliation_report
+        .repository_snapshot
+        .reservation(id)
+        .is_ok_and(|row| row.worktree_liveness != WorktreeLiveness::Orphaned)
+        && let Err(cause) = observation.covers.decision(target).check()
     {
         return OutputEnvelope::release_target_uncovered(
             id,

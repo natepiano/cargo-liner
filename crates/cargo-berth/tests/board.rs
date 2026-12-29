@@ -242,6 +242,11 @@ fn target_without_a_registered_checkout_alerts_and_keeps_merged_lane_outstanding
 fn assert_shared_alert_after_release(repo: &IntegrationRepository, waiting: &str) {
     let other = repo.lane("second-uncovered-lane", "integration");
     let id = reservation_id(&repo.claim(&other, "file:other.txt", SECOND_RUN, None));
+    repo.commit_file(&other, "other.txt", "second lane\n", "second lane");
+    repo.git_without_hooks(
+        repo.root(),
+        &["branch", "-f", "integration", "second-uncovered-lane"],
+    );
     let before = repo.board();
     assert!(
         before["payload"]["data"]["alerts"]["entries"]
@@ -252,14 +257,21 @@ fn assert_shared_alert_after_release(repo: &IntegrationRepository, waiting: &str
                 alert["kind"] == "target_uncovered"
                     && alert["waiting_reservations"].as_array().is_some_and(|ids| {
                         ids.iter().any(|value| value == waiting)
-                            && !ids.iter().any(|value| value == &id)
+                            && ids.iter().any(|value| value == &id)
                     })
             }),
         "{before}"
     );
     let release = run_berth_with_run(
         &other,
-        &["release", &id, "--abandon", "--why", "no work", "--json"],
+        &[
+            "release",
+            &id,
+            "--abandon",
+            "--why",
+            "work landed",
+            "--json",
+        ],
         SECOND_RUN,
     );
     assert_success(&release);

@@ -509,6 +509,41 @@ impl AlertRouting {
             .collect()
     }
 
+    /// Capacity recovery defers merged runs. Keep their waits unless the new pass has a decision.
+    pub(crate) fn after_capacity(
+        &self,
+        earlier: Vec<Alert>,
+        mut current: Vec<Alert>,
+        still_open: impl Fn(ReservationId) -> bool,
+        deferred: impl Fn(ReservationId, &IntegrationTarget) -> Option<CoverCause>,
+    ) -> Vec<Alert> {
+        for mut alert in earlier {
+            match &alert {
+                Alert::TargetUncovered {
+                    target,
+                    waiting_reservations,
+                    ..
+                } => {
+                    for &id in waiting_reservations {
+                        if still_open(id)
+                            && let Some(cause) = deferred(id, target)
+                        {
+                            record_missing_cover(&mut current, target, id, cause);
+                        }
+                    }
+                },
+                Alert::HolderUnread { .. } => {
+                    if alert.retain_reservations(&still_open) {
+                        current.push(alert);
+                    }
+                },
+                // The capacity pass observes the other conditions again.
+                _ => {},
+            }
+        }
+        self.route(current)
+    }
+
     /// Whether an alert naming these reservations reaches this response's reader.
     pub(crate) fn delivers(&self, reservation_ids: &[ReservationId]) -> bool {
         matches!(self.delivery(reservation_ids), AlertDelivery::Delivered(_))
@@ -1675,6 +1710,43 @@ mod tests {
             by_hand.delivery(&[routed_reservations.held_elsewhere]),
             AlertDelivery::Delivered(IncursionStatement::Stop)
         );
+    }
+
+    #[test]
+    fn capacity_recovery_keeps_deferred_waits_and_routes_the_latest_alerts()
+    -> Result<(), Box<dyn Error>> {
+        let holders = RoutedReservations::new();
+        let local = holders.held_here;
+        let ended = holders.held_by_locked;
+        let foreign = holders.held_elsewhere;
+        let target = IntegrationTarget::from_branch_argument("integration")?;
+        let wait = |ids| Alert::TargetUncovered {
+            target:               target.clone(),
+            waiting_reservations: ids,
+            cause:                CoverCause::NoCheckout,
+        };
+        let other = Alert::TargetUncovered {
+            target:               IntegrationTarget::from_branch_argument("other")?,
+            waiting_reservations: vec![foreign],
+            cause:                CoverCause::NoCheckout,
+        };
+        let answer = |occasion| {
+            holders.routing(occasion).after_capacity(
+                vec![wait(vec![local, ended])],
+                vec![other.clone()],
+                |id| id != ended,
+                |_, _| Some(CoverCause::NoCheckout),
+            )
+        };
+        assert_eq!(
+            answer(EngineAnswerOccasion::CompletedBashCall),
+            vec![wait(vec![local])]
+        );
+        assert_eq!(
+            answer(EngineAnswerOccasion::DirectInvocation),
+            vec![other, wait(vec![local])]
+        );
+        Ok(())
     }
 
     #[test]
