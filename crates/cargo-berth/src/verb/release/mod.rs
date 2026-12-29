@@ -158,7 +158,7 @@ pub(crate) struct ReleaseRequest {
 pub(crate) enum ReleaseSelection {
     /// Checkpoint the work and release only with verified integration evidence.
     IntegrationCheckpoint,
-    /// End coordination while leaving unintegrated work on its branch.
+    /// End coordination and keep the work for a later phase.
     KeepWork(KeptWorkReason),
     /// End coordination because the caller deliberately discarded the work.
     Abandon(AbandonmentReason),
@@ -2966,7 +2966,7 @@ enum ReleasePayloadSeed {
         judged_branch:      JudgedBranch,
         reason:             OpenReservationReason,
     },
-    /// The target has the saved commit, but not the later work of the holder.
+    /// The target has the work of the saved commit, but not the later work of the holder.
     LaterWork {
         reservation_id: ReservationId,
         source:         LaterWorkSource,
@@ -4272,12 +4272,12 @@ mod tests {
                 let suffix = if expected_paths == serde_json::json!([]) {
                     "."
                 } else {
-                    "; pending paths: pending.rs."
+                    ". Files that differ from main (aaaaaaaa): pending.rs."
                 };
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, judged at main (aaaaaaaa){suffix} The checkpoint is saved."
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix} The checkpoint is saved."
                     )
                 );
             }

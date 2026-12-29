@@ -54,7 +54,7 @@ pub(super) fn open_reason(
     }
 }
 
-/// Say which files differ although `target` has the saved commit, and give the next step.
+/// Name the differences that remain after the saved work reaches `target`.
 fn saved_commit_step(
     id: ReservationId,
     target: &str,
@@ -64,11 +64,11 @@ fn saved_commit_step(
     let tip = output::short_object_id(protected_tip.as_ref());
     if pending_files.has_own() {
         format!(
-            "{target} has the saved commit {tip}, but not the later work. Commit and merge the later work into {target}. Then run `cargo-berth release {id}`."
+            "{target} has the work of the saved commit {tip}, but not the later work. Commit and merge the later work into {target}. Then run `cargo-berth release {id}`."
         )
     } else {
         format!(
-            "{target} has the saved commit {tip}. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When {target} and the holder worktree agree on these files, run `cargo-berth release {id}`."
+            "{target} has the work of the saved commit {tip}. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When {target} and the holder worktree agree on these files, run `cargo-berth release {id}`."
         )
     }
 }
@@ -293,7 +293,7 @@ mod tests {
                 &pending_files
             ),
             format!(
-                "main has the saved commit bbbbbbbb. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When main and the holder worktree agree on these files, run `cargo-berth release {id}`."
+                "main has the work of the saved commit bbbbbbbb. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release {id} --json` to list them in `pending_paths`. When main and the holder worktree agree on these files, run `cargo-berth release {id}`."
             )
         );
         Ok(())

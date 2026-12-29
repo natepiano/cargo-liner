@@ -5691,7 +5691,7 @@ mod merge_extent {
         assert_eq!(
             open["message"],
             format!(
-                "Reservation {id} remains outstanding: its recorded target is main, judged at main ({}). Pending paths: merged.rs. main has the saved commit {}, but not the later work. Commit and merge the later work into main. Then run `cargo-berth release {id}`.",
+                "Reservation {id} remains outstanding: its recorded target is main, judged at main ({}). Pending paths: merged.rs. main has the work of the saved commit {}, but not the later work. Commit and merge the later work into main. Then run `cargo-berth release {id}`.",
                 short_commit(trunk, "main"),
                 short_commit(&fixture.holder, "HEAD")
             )
@@ -5712,7 +5712,7 @@ mod merge_extent {
         assert_eq!(
             open_release(&fixture.holder, &id)["message"],
             format!(
-                "Reservation {id} is outstanding at protected tip {tip}, judged at main ({judged}); pending paths: merged.rs. The checkpoint is saved.\n{comparison}"
+                "Reservation {id} is outstanding at protected tip {tip}. Files that differ from main ({judged}): merged.rs. The checkpoint is saved.\n{comparison}"
             )
         );
         assert_eq!(open_release(&fixture.holder, &id)["message"], comparison);
@@ -8400,7 +8400,7 @@ mod merge_extent {
         let release = berth(holder, &["release", &id, "--json"], FIRST_RUN);
         let answer = assert_release_answer(&release, 0, "ended_now");
         assert_eq!(answer["payload"]["data"]["status"], "released");
-        assert_message_names(&answer, &["released.", "additional.rs"]);
+        assert_message_names(&answer, &["ended while this release ran.", "additional.rs"]);
     }
 
     fn merge_work(fixture: &Repository, branch: &str) {
@@ -8460,7 +8460,7 @@ mod merge_extent {
             &saved,
             &[
                 "The checkpoint is saved.",
-                "could not compare",
+                "could not find out if the integration target has the work of the checkpoint",
                 UNREAD_MAIN,
                 &format!("cargo-berth release {id}"),
             ],
@@ -8486,10 +8486,25 @@ mod merge_extent {
             &saved,
             &[
                 "The checkpoint is saved.",
-                "could not compare",
-                "integration",
-                &format!("cargo-berth retarget {id}"),
+                &format!(
+                    "integration does not exist, so main at {} judges it.",
+                    short_commit(trunk, "main")
+                ),
+                "Pending paths: merged.rs.",
             ],
+        );
+        assert!(
+            saved["payload"]["alerts"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .any(|alert| {
+                    alert["kind"] == "target_missing"
+                        && alert["data"]["reservation_id"] == id
+                        && alert["data"]["commands"][0]
+                            == format!("cargo-berth retarget {id} --target <branch>")
+                }),
+            "{saved}"
         );
     }
 
@@ -8621,8 +8636,17 @@ mod merge_extent {
                     .status
                     .success()
             );
-            merge_work(&fixture, "holder");
-            let later = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+            let trunk = fixture.trunk();
+            assert_eq!(
+                recorded_checkpoint_tip(trunk, &id),
+                commit_of(trunk, &format!("refs/cargo-berth/reservations/{id}"))
+            );
+            assert_release_after_merge(&fixture, &id);
+        }
+
+        fn assert_release_after_merge(fixture: &Repository, id: &str) {
+            merge_work(fixture, "holder");
+            let later = berth(&fixture.holder, &["release", id, "--json"], FIRST_RUN);
             assert_release_answer(&later, 0, "ended_now");
         }
 
@@ -8641,11 +8665,21 @@ mod merge_extent {
             );
         }
 
+        fn assert_ended_during_release(release: TestProcessGroup, id: &str) {
+            let answer = assert_release_answer(&finish(release), 0, "ended_now");
+            assert_message_names(
+                &answer,
+                &[&format!(
+                    "Reservation {id} ended while this release ran. The work reached its integration target."
+                )],
+            );
+        }
+
         #[test]
-        fn a_hook_can_end_the_reservation_between_passes() {
+        fn a_release_reports_the_end_that_a_hook_recorded_between_passes() {
             let (fixture, id, release) = paused_release();
             end_with_hook(&fixture, &id);
-            assert_release_answer(&finish(release), 0, "already_ended");
+            assert_ended_during_release(release, &id);
         }
 
         #[test]
@@ -8662,17 +8696,16 @@ mod merge_extent {
             let (fixture, id, release) = paused_release();
             end_with_hook(&fixture, &id);
             let _lock = hold_ledger(fixture.trunk());
-            let answer = assert_release_answer(&finish(release), 0, "already_ended");
-            assert_message_names(&answer, &["was already released"]);
+            assert_ended_during_release(release, &id);
         }
 
         #[test]
-        fn two_releases_report_the_busy_ledger() {
+        fn a_held_lock_blocks_two_releases_and_a_retry_compares_the_only_checkpoint() {
             let (fixture, id) = pending_work();
             let mut command = traced_release(&fixture.holder, &id);
             command.env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "25");
             let release = start_release_until_first_pass(&fixture, &id, &mut command);
-            let _lock = hold_ledger(fixture.trunk());
+            let lock = hold_ledger(fixture.trunk());
             let other = TestProcessGroup::spawn(
                 fixtures::berth_command(BERTH)
                     .current_dir(&fixture.holder)
@@ -8686,6 +8719,17 @@ mod merge_extent {
             assert_message_names(&saved, &["ledger lock"]);
             let failed = other.wait_with_output().expect("other release");
             assert_eq!(failed.status.code(), Some(6), "{failed:?}");
+            drop(lock);
+            let retry = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+            let answer = assert_release_answer(&retry, RESERVATION_OPEN_EXIT_CODE, "open");
+            assert_eq!(answer["payload"]["data"]["status"], "outstanding");
+            assert_eq!(
+                fixtures::read_journal(fixture.trunk())
+                    .iter()
+                    .filter(|event| event["op"] == "checkpoint" && event["reservation_id"] == id)
+                    .count(),
+                1
+            );
         }
 
         #[test]
@@ -8700,13 +8744,13 @@ mod merge_extent {
                 .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "25");
             let release = start_release_until_first_pass(&fixture, &id, &mut command);
             fs::write(&attempts, "").expect("clear first pass attempts");
-            let _lock = hold_ledger(fixture.trunk());
+            let lock = hold_ledger(fixture.trunk());
             let saved = assert_release_answer(&finish(release), RESERVATION_OPEN_EXIT_CODE, "open");
             assert_eq!(saved["payload"]["data"]["status"], "checkpointed");
             assert_message_names(
                 &saved,
                 &[
-                    "could not compare",
+                    "could not find out if the integration target has the work of the checkpoint",
                     "ledger lock",
                     &format!("cargo-berth release {id}"),
                 ],
@@ -8719,6 +8763,8 @@ mod merge_extent {
                 fs::read_to_string(attempts).expect("lock attempts"),
                 "acquire\n"
             );
+            drop(lock);
+            assert_release_after_merge(&fixture, &id);
         }
 
         #[test]

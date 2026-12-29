@@ -9079,7 +9079,7 @@
             {
               "oneOf": [
                 {
-                  "description": "This release ended the reservation.",
+                  "description": "The reservation was open when this command started and has now ended.",
                   "properties": {
                     "reservation_state": {
                       "const": "ended_now",

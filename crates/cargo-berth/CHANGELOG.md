@@ -215,6 +215,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `release` now distinguishes checkpoint differences from the later integration check (List 7124).
+  It reports the latest comparison, pending paths and target notices. It identifies reservations
+  that ended during the command. It no longer assumes that a branch or an original commit still exists.
+
 - A stale reservation now protects committed changes until its integration target has a cover (List 7124).
 
 - When Git lacks the saved commit, `release` now names it in `object_missing` and returns exit 9 with `object_unknown`. The reservation stays open (List 7124).

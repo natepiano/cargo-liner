@@ -461,7 +461,7 @@ The sections mean:
   rows; a `released` reservation is always resolved audit history.
 - `resolved`: released reservation audit history. Its six dispositions are
   `integrated`, `rewritten_integration`, `kept_on_branch`, `abandoned`,
-  `retired_orphan`, and `unchanged_scopes`. Work kept on its branch, orphan
+  `retired_orphan`, and `unchanged_scopes`. Work kept for later, orphan
   retirement, and deliberate abandonment stay distinct. `unchanged_scopes`
   marks a stale reservation that reconciliation released by itself because no
   path in its scopes differed from its target.
@@ -1225,8 +1225,8 @@ exit code 5 and no JSON.
 
 | `reservation_state` | Meaning | `exit_code` |
 |---|---|---|
-| `ended_now` | This release ended the reservation. | 0 |
-| `already_ended` | The reservation ended before this release. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
+| `ended_now` | The reservation was open when the command started and has now ended. | 0 |
+| `already_ended` | The reservation ended before the command started. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
 | `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
 | `open` with `cause` | Berth cannot judge the open reservation. | 9 |
 | `not_found` | No reservation has this ID. | 5 |
@@ -1257,27 +1257,27 @@ values:
   If the holder is gone and the target contains the checkpoint, `kept` scopes can still prevent release.
   In this case, `detail` names the paths that the recorded commits cannot explain.
 
-A checkpoint that cannot list its pending paths has exit code 8. Its status
-ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent
-list is not an empty list.
+For `checkpointed` and `resnapshotted`, `pending_paths` lists the files that differ in the latest comparison.
+Statuses ending in `_pending_paths_unavailable` omit `pending_paths`.
+If the second pass compares files, the message names them.
+The checkpoint status and exit code 8 stay the same while the reservation stays open.
 
 A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
 
 - `checkpointed`: an active reservation recorded its checkpoint. It carries
   `protected_tip`, `trunk_oid`, `marker`, `session_mapping_publication`, and
-  `pending_paths`, the paths in the reservation's freshly observed merge
-  extent (`[]` when that extent is empty).
+  `pending_paths`.
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
-  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
+  first pass cannot observe the extent. The message gives the holder worktree path and the cause.
 - `outstanding`: the reservation's own merge extent still holds work, or its
   worktree is removed and its holder has work after the saved commit that the
   target does not have. It carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
-  and `pending_paths` (`[]` when the observed extent is empty).
+  and `pending_paths`.
 - `resnapshotted_pending_paths_unavailable`: the same resnapshot when the
-  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
+  first pass cannot observe the extent. The message gives the holder worktree path and the cause.
 - `target_uncovered`: integration is proved but the present non-trunk target
   has no fresh cover. It carries `target`.
 - `target_unread`: the target must confirm the merge, but no read of its

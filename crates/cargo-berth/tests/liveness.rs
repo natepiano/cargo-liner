@@ -3656,6 +3656,10 @@ fn release_reports_later_claim_branch_work_before_kept_paths() {
     let answer = json_output(&release);
     assert_eq!(answer["status"], "outstanding", "{answer}");
     let message = answer["message"].as_str().expect("release message");
+    assert!(
+        message.contains("has the work of the saved commit"),
+        "{message}"
+    );
     assert!(message.contains(HOLDER_WORK_PATH), "{message}");
     assert!(
         message.contains("later work of refs/heads/absent-holder"),

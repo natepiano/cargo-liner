@@ -389,7 +389,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
             "dir-sid.phase-2",
             "b.rs",
             format!(
-                "main has the saved commit {tip:.8}, but not the later work. Commit and merge the later work into main."
+                "main has the work of the saved commit {tip:.8}, but not the later work. Commit and merge the later work into main."
             ),
         ),
     ] {
@@ -406,7 +406,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
             checkpoint["message"]
                 .as_str()
                 .expect("checkpoint message")
-                .ends_with(&format!("; pending paths: {path}. The checkpoint is saved.\nReservation {id} remains outstanding: its recorded target is main, judged at main ({judged:.8}). Pending paths: {path}. {step} Then run `cargo-berth release {id}`.")),
+                .ends_with(&format!("Files that differ from main ({judged:.8}): {path}. The checkpoint is saved.\nReservation {id} remains outstanding: its recorded target is main, judged at main ({judged:.8}). Pending paths: {path}. {step} Then run `cargo-berth release {id}`.")),
             "{checkpoint}"
         );
     }

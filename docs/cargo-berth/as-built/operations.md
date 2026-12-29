@@ -656,8 +656,8 @@ A claim with no work can still end.
 
 Two explicit forms of `release` end an active or outstanding reservation without a cover.
 
-- `release <id> --keep-work --why <text>` records `kept_on_branch` for work that
-  stays on its branch for a later phase. The branch and files stay unchanged.
+- `release <id> --keep-work --why <text>` records `kept_on_branch` for work
+  that the owner keeps for a later phase. The claim branch can be absent.
   The ref `refs/cargo-berth/kept-work/<id>` keeps the kept tip. The protected
   commit and each recorded commit also keep a ref until the kept tip contains
   them or the target has them.

@@ -205,9 +205,9 @@ const WHY_ARGUMENT: &str = "why";
 const WHY_VALUE_NAME: &str = "WHY";
 
 const ABANDON_LONG_ABOUT: &str = "Release work that the caller deliberately discarded; --why is required. Use this only when the reservation's work is intentionally discarded. It records an irreversible abandonment and releases its coordination hold; choosing it for recoverable work loses the trail that identifies where the work went. --why is required so later readers can distinguish a deliberate decision from a lost worktree.";
-const RELEASE_LONG_ABOUT: &str = "Checkpoint work for release when merged into its target; use --abandon for discarded work, or --keep-work for work kept on its branch for a later phase.";
+const RELEASE_LONG_ABOUT: &str = "Checkpoint work for release when merged into its target. Use --abandon for discarded work or --keep-work for a later phase.";
 const KEEP_WORK_LONG_ABOUT: &str =
-    "Release work kept on its branch for a later phase; --why is required.";
+    "Keep the work for a later phase and end the reservation. Supply --why.";
 const BOARD_LONG_ABOUT: &str = "Inspect current reservations and integration constraints. With both standard input and standard output attached to terminals, bare board opens the full-screen view; otherwise it prints a pointer to board --json. Use --json to emit board facts.";
 const CHECK_LONG_ABOUT: &str = "Check proposed paths against foreign reservations. When the paths are clear, this command acquires them for this session; use cargo-berth board to read who holds a path without acquiring it. An unprefixed path means one exact file; prefix a path with file: to state that explicitly or tree: to include all component descendants.";
 const CLAIM_LONG_ABOUT: &str = "Reserve repository paths for a reservation. An unprefixed path means one exact file; prefix a path with file: to state that explicitly or tree: to include all component descendants. This is the spelling check reports against, so a path that reads clear from check reserves the same extent here.";
@@ -697,13 +697,13 @@ struct ReservationArguments {
 struct ReleaseArguments {
     #[command(flatten)]
     reservation: ReservationArguments,
-    /// Release work kept on its branch for a later phase.
+    /// Keep the work for a later phase and end the reservation.
     #[arg(long, group = "release-disposition", requires = "why", long_help = KEEP_WORK_LONG_ABOUT)]
     keep_work:   bool,
     /// Release work the caller deliberately discarded.
     #[arg(long, group = "release-disposition", requires = "why", long_help = ABANDON_LONG_ABOUT)]
     abandon:     bool,
-    /// Explain why the work is kept on its branch or discarded.
+    /// Explain why you keep or discard the work.
     #[arg(long, requires = "release-disposition", value_name = WHY_VALUE_NAME)]
     why:         Option<String>,
 }
@@ -3551,7 +3551,7 @@ mod tests {
         for phrase in [
             "when merged",
             "discarded",
-            "kept on its branch",
+            "for a later phase",
             "--keep-work",
             "--why",
         ] {
