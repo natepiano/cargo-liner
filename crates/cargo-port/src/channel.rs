@@ -10,13 +10,11 @@
 //! `use crate::channel::X` (the type names are identical) and
 //! `mpsc::channel()` for [`unbounded`].
 //!
-//! Std-only internal channels that never reach the loop deliberately
-//! stay on `std::sync::mpsc` (imported as `StdSender`/`StdReceiver`
-//! alongside this module where they coexist): the lint supervisor and
-//! trigger channels in `src/lint/runtime/` (`handle.rs` and
-//! `supervisor.rs`), and the watcher's notify /
-//! disk-done / git-done channels in `src/watcher/`. Keeping them on std
-//! marks, at the type level, that they are not `Select` sources.
+//! The lint supervisor and trigger channels in `src/lint/runtime/supervisor.rs`
+//! and the watcher's notify, disk-done and git-done channels in `src/watcher/`
+//! never reach the render loop. They deliberately stay on `std::sync::mpsc`.
+//! Modules that also use this module import `StdSender`, `StdReceiver` or both
+//! as needed. The std types show that these channels are not `Select` sources.
 
 pub(crate) use crossbeam_channel::Receiver;
 pub(crate) use crossbeam_channel::RecvTimeoutError;

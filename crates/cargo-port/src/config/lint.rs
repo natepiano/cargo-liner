@@ -118,8 +118,11 @@ impl LintConfig {
         commands
     }
 
-    pub(super) fn normalized_cache_size(&self) -> Result<String, String> {
-        parse_cache_size(&self.cache_size).map(CacheRetentionPolicy::into_normalized)
+    pub(super) fn normalize(&mut self) -> Result<(), String> {
+        self.commands = lint_command::normalize_lint_commands(&self.commands);
+        self.cache_size =
+            parse_cache_size(&self.cache_size).map(CacheRetentionPolicy::into_normalized)?;
+        Ok(())
     }
 }
 

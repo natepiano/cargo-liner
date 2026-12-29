@@ -21,10 +21,10 @@ use tui_pane::DiskReadBytes;
 use tui_pane::DiskReadMeasurement;
 use tui_pane::PERF_LOG_TARGET;
 
+#[cfg(test)]
+pub(super) use self::tests::git_ceiling;
 use super::constants::GIT_BINARY;
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
-#[cfg(test)]
-use crate::test_support;
 
 /// Standard output of a git command that exited 0.
 #[derive(Debug)]
@@ -104,10 +104,7 @@ fn git_command(repo_root: &Path) -> Command {
         .arg(GIT_NO_OPTIONAL_LOCKS_ARG)
         .current_dir(repo_root);
     #[cfg(test)]
-    command.env(
-        "GIT_CEILING_DIRECTORIES",
-        test_support::git_ceiling(repo_root),
-    );
+    command.env("GIT_CEILING_DIRECTORIES", git_ceiling(repo_root));
     command
 }
 
@@ -210,7 +207,24 @@ pub(in crate::project) fn git_answer_logged(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
     use super::*;
+
+    /// Stop Git discovery at the temporary directory, even when a test resolves symlinks.
+    pub(in crate::project::git) fn git_ceiling(directory: &Path) -> &'static Path {
+        static TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+        static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
+        let temp = TEMP_DIR.get_or_init(std::env::temp_dir);
+        if directory.starts_with(temp) {
+            return temp;
+        }
+        RESOLVED.get_or_init(|| {
+            temp.canonicalize()
+                .expect("resolve the temporary directory")
+        })
+    }
 
     #[test]
     fn git_output_logged_fails_on_a_non_zero_exit() -> Result<(), &'static str> {
