@@ -11824,7 +11824,9 @@ mod merge_extent {
         let (id, missing) = remove_saved_commit(&fixture);
         write(&fixture.holder, "branch.rs", "pending work\n");
 
+        assert_board_stage(&fixture, &id, "outstanding");
         let before = berth_refs(root);
+        assert!(!before.contains(&missing));
         let release = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
         let answer = assert_release_answer(&release, RESERVATION_OPEN_EXIT_CODE, "open");
         assert_message_names(&answer, &[&missing]);
