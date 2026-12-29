@@ -477,7 +477,7 @@ pub(crate) struct ReservationAcquisition {
     pub(crate) session_mapping_publication: SessionIdentityMappingPublication,
     /// Remove waits for plan holds that this transaction ended.
     #[serde(skip)]
-    pub(crate) transferred_holds:           Vec<ReservationId>,
+    pub(crate) transferred_holds:           Box<[ReservationId]>,
     /// Other exact paths protected by the same transaction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) additional_acquisitions:     Vec<ExactPathAcquisition>,
@@ -1939,7 +1939,6 @@ fn first_touch_acquisition(
     } = committed;
     (
         ReservationAcquisition {
-            transferred_holds,
             kind,
             reservation_id,
             target,
@@ -1947,6 +1946,7 @@ fn first_touch_acquisition(
             phase_start_head,
             marker_publication,
             session_mapping_publication,
+            transferred_holds: transferred_holds.into_boxed_slice(),
             additional_acquisitions,
             already_held,
         },
@@ -3849,7 +3849,7 @@ fn consume_named(
                     ),
                     session_mapping_publication: publication,
                     already_held,
-                    transferred_holds,
+                    transferred_holds: transferred_holds.into_boxed_slice(),
                     additional_acquisitions: Vec::new(),
                 },
                 scopes,
