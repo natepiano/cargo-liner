@@ -13,6 +13,7 @@ use super::rows::BoardReservationVisibility;
 use crate::alert;
 use crate::alert::Alert;
 use crate::alert::BranchRefStatus;
+use crate::alert::CoverCause;
 use crate::alert::IncursionStatement;
 use crate::alert::LostEvidenceRecovery;
 use crate::alert::LostIntegrationEvidenceStatus;
@@ -154,6 +155,8 @@ pub(super) enum BoardAlert {
     TargetUncovered {
         target:               IntegrationTarget,
         waiting_reservations: Vec<ReservationId>,
+        #[serde(skip)]
+        cause:                CoverCause,
     },
     /// A failed branch observation retains the preceding protection evidence.
     MergeExtentUnavailable {
@@ -339,7 +342,8 @@ pub(super) fn board_alert_detail(alert: &BoardAlert) -> String {
         BoardAlert::TargetUncovered {
             target,
             waiting_reservations,
-        } => alert::target_uncovered_detail(target, waiting_reservations),
+            cause,
+        } => alert::target_uncovered_detail(target, waiting_reservations, cause),
         BoardAlert::MergeExtentUnavailable {
             reservation_id,
             failure,
@@ -680,7 +684,9 @@ fn board_alert(
         Alert::TargetUncovered {
             target,
             waiting_reservations,
+            cause,
         } => BoardAlert::TargetUncovered {
+            cause:                cause.clone(),
             target:               target.clone(),
             waiting_reservations: waiting_reservations.clone(),
         },
@@ -841,6 +847,7 @@ mod tests {
     use super::board_alert_detail;
     use super::board_alerts;
     use crate::alert::Alert;
+    use crate::alert::CoverCause;
     use crate::answer::ConflictAuthorization;
     use crate::board::test_support;
     use crate::board::test_support::BoardFixture;
@@ -875,13 +882,14 @@ mod tests {
         let target = IntegrationTarget::from_branch_argument("integration")?;
         let [first, second] = [ReservationId::new(), ReservationId::new()];
         let expected = format!(
-            "Target integration has no registered worktree cover; reservations {first}, {second} remain outstanding. Register a worktree for the target. When the target has the work of a listed reservation, run `cargo-berth release <id>`. That command ends the reservation, or it tells why the reservation stays open."
+            "Target integration has no current cover. Reservations {first}, {second} remain open. The target has no checkout. The target owner must register a worktree. Run `cargo-berth board` again. For your outstanding reservation, run `cargo-berth release <id>`. That command ends the reservation, or it tells why the reservation stays open."
         );
 
         assert_eq!(
             board_alert_detail(&BoardAlert::TargetUncovered {
                 target:               target.clone(),
                 waiting_reservations: vec![first, second],
+                cause:                CoverCause::NoCheckout,
             }),
             expected
         );
@@ -889,6 +897,7 @@ mod tests {
             Alert::TargetUncovered {
                 target,
                 waiting_reservations: vec![first, second],
+                cause: CoverCause::NoCheckout,
             }
             .to_string(),
             expected

@@ -1574,7 +1574,7 @@
               "type": "object"
             },
             {
-              "description": "The user kept unintegrated work on its branch for a later phase.",
+              "description": "The user kept unintegrated work for a later phase.",
               "properties": {
                 "evidence": {
                   "minLength": 1,
@@ -7137,7 +7137,7 @@
               "type": "object"
             },
             {
-              "description": "A present integration branch has waiting reservations but no registered checkout.",
+              "description": "A present integration branch has waiting reservations without a current cover.",
               "properties": {
                 "data": {
                   "properties": {
@@ -9079,7 +9079,7 @@
             {
               "oneOf": [
                 {
-                  "description": "This release ended the reservation.",
+                  "description": "This command ended the reservation, or the reservation ended after this command saved a\ncheckpoint.",
                   "properties": {
                     "reservation_state": {
                       "const": "ended_now",
@@ -9092,7 +9092,7 @@
                   "type": "object"
                 },
                 {
-                  "description": "The reservation ended before this release.",
+                  "description": "The command found a recorded release.",
                   "properties": {
                     "reservation_state": {
                       "const": "already_ended",
@@ -9840,7 +9840,7 @@
               "type": "object"
             },
             {
-              "description": "The user kept unintegrated work on its branch for a later phase.",
+              "description": "The user kept unintegrated work for a later phase.",
               "properties": {
                 "evidence": {
                   "minLength": 1,
@@ -17587,7 +17587,7 @@
               "type": "object"
             },
             {
-              "description": "The user kept unintegrated work on its branch for a later phase.",
+              "description": "The user kept unintegrated work for a later phase.",
               "properties": {
                 "evidence": {
                   "minLength": 1,
@@ -19141,7 +19141,7 @@
           "type": "object"
         },
         {
-          "description": "The user kept unintegrated work on its branch for a later phase.",
+          "description": "The user kept unintegrated work for a later phase.",
           "properties": {
             "evidence": {
               "minLength": 1,
@@ -19400,7 +19400,7 @@
               "type": "object"
             },
             {
-              "description": "The user kept unintegrated work on its branch for a later phase.",
+              "description": "The user kept unintegrated work for a later phase.",
               "properties": {
                 "evidence": {
                   "minLength": 1,
@@ -20764,7 +20764,7 @@
               "type": "object"
             },
             {
-              "description": "The user kept unintegrated work on its branch for a later phase.",
+              "description": "The user kept unintegrated work for a later phase.",
               "properties": {
                 "evidence": {
                   "minLength": 1,
@@ -21085,7 +21085,7 @@
               "type": "object"
             },
             {
-              "description": "The user kept unintegrated work on its branch for a later phase.",
+              "description": "The user kept unintegrated work for a later phase.",
               "properties": {
                 "evidence": {
                   "minLength": 1,

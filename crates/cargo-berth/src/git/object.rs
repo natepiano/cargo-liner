@@ -53,6 +53,7 @@ use super::read::CommitRepositoryReader;
 use super::read::GitReadRequirement;
 use super::read::RepositoryRead;
 use super::refs::GIT_SHOW_REF_COMMAND;
+use super::refs::IntegrationProofRef;
 use crate::ids::GitObjectId;
 use crate::ledger::FullRefName;
 
@@ -373,6 +374,15 @@ impl OperationObjectReader {
     }
 
     pub(crate) fn root(&self) -> &Path { &self.repository_root }
+
+    /// Read only the upstream that the pass already selected.
+    pub(crate) fn observed_upstream(&self, branch: &FullRefName) -> Option<IntegrationProofRef> {
+        let upstream = self.upstreams.get()?.as_ref().ok()?.get(branch.as_str())?;
+        upstream
+            .proof_reference()
+            .cloned()
+            .map(IntegrationProofRef::Upstream)
+    }
 
     /// Resolve includes, remote fetch mappings and packed references once per operation.
     /// Optional upstream selectors must never enter the persistent batch protocol:

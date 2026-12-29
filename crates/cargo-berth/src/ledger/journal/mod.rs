@@ -117,6 +117,7 @@ use crate::reservation::ScopedPatchEvaluatorVersion;
 use crate::reservation::ScopedPatchPositionRules;
 use crate::reservation::SuccessorScopedPatchEquivalenceVerdict;
 use crate::reservation::WorktreeRecoveryReason;
+use crate::scope::PathCase;
 use crate::session;
 use crate::session::HarnessSessionId;
 use crate::session::HarnessSessionIdentity;
@@ -1691,6 +1692,13 @@ impl ReservationScopeSet {
             }
         }
         Self(scopes)
+    }
+
+    /// Check the file against each scope with the repository case rule.
+    pub(crate) fn contains_file_path(&self, path: &[u8], path_case: PathCase) -> bool {
+        self.as_slice()
+            .iter()
+            .any(|scope| scope.contains_file_path(path, path_case))
     }
 
     /// Return whether any scope covers a case-sensitive raw repository path.

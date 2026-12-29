@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositoryReservationEvidence;
+use crate::edge::TargetObservation;
 use crate::git;
 use crate::git::GitError;
 use crate::git::OperationObjectReader;
@@ -34,6 +35,102 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
 use crate::worktree::WorktreeLiveness;
 
+/// The JSON gives the target and the reservations only.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CoverCause {
+    #[default]
+    AbsentFromJson,
+    NoCheckout,
+    UnavailableCheckout(String),
+    NewClaim,
+    WrongTip {
+        checkout: String,
+        tip:      GitObjectId,
+    },
+    Claim {
+        checkout: String,
+        failure:  CoverFailure,
+    },
+    TrunkUnread(String),
+    Comparison(String),
+    TargetChanged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CoverFailure {
+    Identity(String),
+    Parent(String),
+    ParentCommit(String),
+    PathCase(String),
+    Claim(String),
+    UnexpectedOperation,
+    RunMarker(String),
+    Observation(String),
+}
+
+impl Display for CoverFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Identity(error) => {
+                write!(formatter, "Cannot read the worktree identity. {error}")
+            },
+            Self::Parent(error) => write!(formatter, "Cannot select the parent branch. {error}"),
+            Self::ParentCommit(error) => {
+                write!(formatter, "Cannot read the parent commit. {error}")
+            },
+            Self::PathCase(error) => {
+                write!(formatter, "Cannot read the letter case setting. {error}")
+            },
+            Self::Claim(error) => write!(formatter, "Cannot claim the cover. {error}"),
+            Self::UnexpectedOperation => {
+                formatter.write_str("The cover operation did not produce a claim.")
+            },
+            Self::RunMarker(error) => write!(formatter, "Cannot read the run marker. {error}"),
+            Self::Observation(error) => write!(formatter, "Cannot confirm the cover. {error}"),
+        }
+    }
+}
+
+impl CoverCause {
+    pub(crate) fn step(&self) -> String {
+        match self {
+            Self::AbsentFromJson => "The JSON does not give the cause.".to_owned(),
+            Self::NoCheckout => {
+                "The target has no checkout. The target owner must register a worktree.".to_owned()
+            },
+            Self::UnavailableCheckout(path) => format!(
+                "The registration at {path} is prunable or its checkout is unavailable. The checkout owner must repair or prune the registration."
+            ),
+            Self::NewClaim => {
+                "This pass claimed the cover. The next pass must confirm it.".to_owned()
+            },
+            Self::WrongTip { checkout, tip } => format!(
+                "The commit of the checkout at {checkout} differs from the judged tip {tip}. The checkout owner must preserve local commits and publish or update the branch."
+            ),
+            Self::Claim { checkout, failure } => {
+                let step = match failure {
+                    CoverFailure::Parent(_) | CoverFailure::PathCase(_) => {
+                        "The repository owner must correct the named file or setting."
+                    },
+                    CoverFailure::Observation(_) => {
+                        "The checkout owner must check the reported cause."
+                    },
+                    _ => "The checkout owner must correct the reported error.",
+                };
+                format!("The checkout at {checkout} has no confirmed cover. {failure} {step}")
+            },
+            Self::TrunkUnread(trunk) => format!("Cannot read the trunk {trunk}"),
+            Self::Comparison(error) => format!(
+                "Cannot compare the target with the trunk. {error} The repository owner must correct the comparison error."
+            ),
+            Self::TargetChanged => {
+                "The target changed after the cover check. The next pass must check the new tip."
+                    .to_owned()
+            },
+        }
+    }
+}
+
 /// A persistent coordination condition that remains until journal state resolves it.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "alert")]
@@ -48,10 +145,12 @@ pub(crate) enum Alert {
         /// The retarget command that restores a resolvable integration branch.
         commands:       Vec<String>,
     },
-    /// A present integration branch has waiting reservations but no registered checkout.
+    /// A present integration branch has waiting reservations without a current cover.
     TargetUncovered {
         target:               IntegrationTarget,
         waiting_reservations: Vec<ReservationId>,
+        #[serde(skip)]
+        cause:                CoverCause,
     },
     /// A failed branch observation retains protection until the repository can answer again.
     MergeExtentUnavailable {
@@ -79,8 +178,42 @@ pub(crate) enum Alert {
 }
 
 impl Alert {
+    /// A failed target read takes precedence over a failed holder read.
+    pub(crate) const fn concerns_holder(&self, target: &TargetObservation) -> bool {
+        match self {
+            Self::OrphanedOutstanding(_) | Self::HolderUnread { .. } => true,
+            Self::MergeExtentUnavailable { .. } => matches!(target, TargetObservation::Resolved(_)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn retain_after_retarget(
+        &mut self,
+        id: ReservationId,
+        previous: &IntegrationTarget,
+        observation: &TargetObservation,
+        current: &IntegrationTarget,
+    ) -> bool {
+        if matches!(self, Self::MergeExtentUnavailable { reservation_id, .. } if *reservation_id == id)
+        {
+            return previous == current || self.concerns_holder(observation);
+        }
+        self.retain_current_target(id, current)
+    }
+
+    /// Keep the alerts that still apply after a target change.
+    fn retain_current_target(&mut self, id: ReservationId, current: &IntegrationTarget) -> bool {
+        match self {
+            Self::TargetMissing { .. } => self.reservation_id() != id,
+            Self::TargetUncovered { target, .. } if target != current => {
+                self.retain_reservations(|waiting| waiting != id)
+            },
+            _ => true,
+        }
+    }
+
     /// Return the reservation whose retained state keeps this alert active.
-    pub(crate) fn reservation_id(&self) -> ReservationId {
+    fn reservation_id(&self) -> ReservationId {
         match self {
             Self::TargetMissing { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => *reservation_id,
@@ -95,6 +228,24 @@ impl Alert {
             Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
                 orphaned_outstanding_alert.reservation_id
             },
+        }
+    }
+
+    /// Keep a shared alert while at least one reservation still waits.
+    pub(crate) fn retain_reservations(&mut self, keep: impl Fn(ReservationId) -> bool) -> bool {
+        if let Self::TargetUncovered {
+            waiting_reservations,
+            ..
+        }
+        | Self::HolderUnread {
+            reservations: waiting_reservations,
+            ..
+        } = self
+        {
+            waiting_reservations.retain(|id| keep(*id));
+            !waiting_reservations.is_empty()
+        } else {
+            keep(self.reservation_id())
         }
     }
 
@@ -151,8 +302,16 @@ impl Alert {
                 "cargo-berth found integration target {} missing for reservation {reservation_id}",
                 target.short_name()
             ),
-            Self::TargetUncovered { target, .. } => format!(
+            Self::TargetUncovered {
+                target,
+                cause: CoverCause::NoCheckout,
+                ..
+            } => format!(
                 "cargo-berth found no registered worktree cover for integration target {}",
+                target.short_name()
+            ),
+            Self::TargetUncovered { target, .. } => format!(
+                "Integration target {} lacks a current cover",
                 target.short_name()
             ),
             Self::MergeExtentUnavailable { reservation_id, .. } => format!(
@@ -184,7 +343,12 @@ impl Display for Alert {
             Self::TargetUncovered {
                 target,
                 waiting_reservations,
-            } => formatter.write_str(&target_uncovered_detail(target, waiting_reservations)),
+                cause,
+            } => formatter.write_str(&target_uncovered_detail(
+                target,
+                waiting_reservations,
+                cause,
+            )),
             Self::MergeExtentUnavailable {
                 reservation_id,
                 failure,
@@ -389,6 +553,80 @@ impl AlertRouting {
     }
 }
 
+/// The transaction can find a new branch or tip. Keep separate failures of the stale comparison.
+pub(crate) fn record_missing_cover(
+    alerts: &mut Vec<Alert>,
+    target: &IntegrationTarget,
+    id: ReservationId,
+    cause: CoverCause,
+) {
+    alerts.retain_mut(|alert| {
+        if !alert.retain_current_target(id, target) {
+            return false;
+        }
+        if let Alert::TargetUncovered {
+            target: branch,
+            cause: old,
+            ..
+        } = alert
+            && branch == target
+            && !matches!(old, CoverCause::TrunkUnread(_) | CoverCause::Comparison(_))
+            && *old != cause
+        {
+            // The latest cover decision applies to the whole branch.
+            old.clone_from(&cause);
+        }
+        true
+    });
+    let has_comparison = alerts.iter().any(|alert| {
+        matches!(alert, Alert::TargetUncovered {
+            target: branch,
+            cause: CoverCause::TrunkUnread(_) | CoverCause::Comparison(_),
+            waiting_reservations,
+        } if branch == target && waiting_reservations.contains(&id))
+    });
+    if !has_comparison {
+        add_uncovered(alerts, target, id, cause);
+    }
+}
+
+pub(crate) fn add_uncovered(
+    alerts: &mut Vec<Alert>,
+    target: &IntegrationTarget,
+    id: ReservationId,
+    cause: CoverCause,
+) {
+    for alert in alerts.iter_mut() {
+        if let Alert::TargetUncovered {
+            target: branch,
+            waiting_reservations,
+            cause: reason,
+        } = alert
+            && branch == target
+            && *reason == cause
+        {
+            if !waiting_reservations.contains(&id) {
+                waiting_reservations.push(id);
+            }
+            return;
+        }
+    }
+    alerts.push(Alert::TargetUncovered {
+        target: target.clone(),
+        waiting_reservations: vec![id],
+        cause,
+    });
+}
+
+pub(crate) fn remove_reservation_from_alerts(
+    alerts: &mut Vec<Alert>,
+    id: ReservationId,
+    obsolete: impl Fn(&Alert) -> bool,
+) {
+    alerts
+        .retain_mut(|alert| !obsolete(alert) || alert.retain_reservations(|waiting| waiting != id));
+}
+
 /// Render the shared human guidance for a missing recorded integration branch.
 pub(crate) fn target_missing_detail(
     reservation_id: ReservationId,
@@ -400,23 +638,21 @@ pub(crate) fn target_missing_detail(
     )
 }
 
-/// Render the shared human guidance for a present integration branch without a registered checkout.
-///
-/// `release` first runs the reconciliation that covers the new worktree, so one command is
-/// sufficient. It can also end an `Outstanding` reservation whose holder worktree is removed, which
-/// the reconciliation of `board` keeps.
+/// Give the next command for an integration branch without a current cover.
 pub(crate) fn target_uncovered_detail(
     target: &IntegrationTarget,
     waiting_reservations: &[ReservationId],
+    cause: &CoverCause,
 ) -> String {
+    let ids = waiting_reservations
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. When the target has the work of a listed reservation, {}",
+        "Target {} has no current cover. Reservations {ids} remain open. {} Run `cargo-berth board` again. For your outstanding reservation, {}",
         target.short_name(),
-        waiting_reservations
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", "),
+        cause.step(),
         waiting_proof_step("<id>")
     )
 }
@@ -977,6 +1213,7 @@ mod tests {
     use super::AlertHolder;
     use super::AlertRouting;
     use super::BranchRefStatus;
+    use super::CoverCause;
     use super::IncursionStatement;
     use super::LostEvidenceRecovery;
     use super::LostEvidenceRecoveryCommand;
@@ -987,8 +1224,10 @@ mod tests {
     use super::OrphanedOutstandingAlert;
     use super::RecoverabilityVerdict;
     use super::RetentionRefStatus;
+    use super::remove_reservation_from_alerts;
     use crate::edge::JudgedTargetTip;
     use crate::edge::RepositoryReservationEvidence;
+    use crate::edge::TargetObservation;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
@@ -1446,6 +1685,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let routed_reservations = RoutedReservations::new();
         let uncovered = Alert::TargetUncovered {
+            cause:                CoverCause::NoCheckout,
             target:               IntegrationTarget::from_branch_argument("integration")?,
             waiting_reservations: vec![
                 routed_reservations.held_elsewhere,
@@ -1456,6 +1696,32 @@ mod tests {
             reservation_id: routed_reservations.held_elsewhere,
             failure:        "status failed".to_owned(),
         };
+        let main = IntegrationTarget::from_branch_argument("main")?;
+        let previous = IntegrationTarget::from_branch_argument("integration")?;
+        let id = routed_reservations.held_elsewhere;
+        for (observation, after_recovery, after_retarget) in [
+            (
+                TargetObservation::Resolved(TRUNK_TIP.parse()?),
+                vec![],
+                vec![elsewhere.clone()],
+            ),
+            (
+                TargetObservation::ExtentOnly(TRUNK_TIP.parse()?),
+                vec![elsewhere.clone()],
+                vec![],
+            ),
+        ] {
+            let mut recovered = vec![elsewhere.clone()];
+            remove_reservation_from_alerts(&mut recovered, id, |alert| {
+                alert.concerns_holder(&observation)
+            });
+            assert_eq!(recovered, after_recovery);
+            let mut retargeted = vec![elsewhere.clone()];
+            retargeted.retain_mut(|alert| {
+                alert.retain_after_retarget(id, &previous, &observation, &main)
+            });
+            assert_eq!(retargeted, after_retarget);
+        }
         let alerts = vec![uncovered.clone(), elsewhere.clone()];
         assert_eq!(
             routed_reservations

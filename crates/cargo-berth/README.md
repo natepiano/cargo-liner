@@ -109,7 +109,7 @@ Claimed 2 reservation scope(s) as 01a0371f-ff36-75a3-ad13-b1dee3820f97.
 $ cargo berth board
 The reservation board was read. Use `cargo-berth board --json` to inspect it.
 $ cargo berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97
-Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip 292471ef2254a985665228c46355571f54e4148a, judged at main (5d1c0a7e); pending paths: crates/parser/src/lib.rs, src/main.rs. The checkpoint is saved.
+Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip 292471ef2254a985665228c46355571f54e4148a. Files that differ from main (5d1c0a7e): crates/parser/src/lib.rs, src/main.rs. The checkpoint is saved.
 Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 remains outstanding: its recorded target is main, judged at main (5d1c0a7e). Pending paths: crates/parser/src/lib.rs, src/main.rs. Merge the work into main. Then run `cargo-berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97`.
 $ cargo berth integrate 01a0371f-ff36-75a3-ad13-b1dee3820f97
 Integrated reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97; the ordering gate was clear.
