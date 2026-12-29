@@ -6662,6 +6662,58 @@
           ],
           "type": "object"
         },
+        "UncoveredComparison": {
+          "description": "The comparison of saved work with the trunk.",
+          "oneOf": [
+            {
+              "description": "The target and the trunk differ in the requested files.",
+              "properties": {
+                "files": {
+                  "description": "The paths of the files that can conflict.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScopePath"
+                  },
+                  "type": "array"
+                },
+                "status": {
+                  "const": "changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "files"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The comparison failed before it could identify the changed files.",
+              "properties": {
+                "error": {
+                  "description": "The comparison error in one line.",
+                  "type": "string"
+                },
+                "scopes": {
+                  "description": "The holder scopes that overlap the request.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScope"
+                  },
+                  "type": "array"
+                },
+                "status": {
+                  "const": "failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "scopes",
+                "error"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "UnintegratedPredecessorEvidence": {
           "description": "Why the edge's ordering target does not prove a predecessor's protected evidence.",
           "oneOf": [
@@ -7243,19 +7295,9 @@
               "properties": {
                 "data": {
                   "properties": {
-                    "failure": {
-                      "description": "The comparison error in one line.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "files": {
-                      "description": "The files that can conflict, or the overlapping holder scopes if the comparison fails.",
-                      "items": {
-                        "$ref": "#/$defs/ReservationScope"
-                      },
-                      "type": "array"
+                    "comparison": {
+                      "$ref": "#/$defs/UncoveredComparison",
+                      "description": "The result of comparing the target with the trunk."
                     },
                     "reservation_id": {
                       "$ref": "#/$defs/uuid_v7_identifier",
@@ -7279,7 +7321,7 @@
                     "worktree",
                     "target",
                     "trunk",
-                    "files"
+                    "comparison"
                   ],
                   "type": "object"
                 },

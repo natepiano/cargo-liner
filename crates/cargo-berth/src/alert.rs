@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::constants::NAMED_UNREAD_HOLDER_FILES;
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositoryReservationEvidence;
 use crate::edge::TargetObservation;
@@ -20,6 +21,7 @@ use crate::git::Reachability;
 use crate::git::ReferenceLookup;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
@@ -34,7 +36,6 @@ use crate::reservation::ReservationEvidenceState;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
-use crate::unread_holder;
 use crate::worktree::WorktreeLiveness;
 
 /// The JSON gives the target and the reservations only.
@@ -133,6 +134,39 @@ impl CoverCause {
     }
 }
 
+/// The comparison of saved work with the trunk.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum UncoveredComparison {
+    /// The target and the trunk differ in the requested files.
+    Changed {
+        /// The paths of the files that can conflict.
+        files: Vec<ReservationScopePath>,
+    },
+    /// The comparison failed before it could identify the changed files.
+    Failed {
+        /// The holder scopes that overlap the request.
+        scopes: Vec<ReservationScope>,
+        /// The comparison error in one line.
+        error:  String,
+    },
+}
+
+impl UncoveredComparison {
+    fn warning_parts(&self, target: &str, trunk: &str) -> (String, String) {
+        match self {
+            Self::Changed { files } => (
+                named_files(files.iter()),
+                format!(", and {trunk} does not have it."),
+            ),
+            Self::Failed { scopes, error } => (
+                named_scopes(scopes),
+                format!(". cargo-berth cannot compare {target} with {trunk}: {error}."),
+            ),
+        }
+    }
+}
+
 /// A persistent coordination condition that remains until journal state resolves it.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "alert")]
@@ -183,11 +217,8 @@ pub(crate) enum Alert {
         target:         IntegrationTarget,
         /// The repository trunk.
         trunk:          IntegrationTarget,
-        /// The files that can conflict, or the overlapping holder scopes if the comparison fails.
-        files:          Vec<ReservationScope>,
-        /// The comparison error in one line.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        failure:        Option<String>,
+        /// The result of comparing the target with the trunk.
+        comparison:     UncoveredComparison,
     },
     /// A released reservation no longer has affirmative integration evidence.
     LostIntegrationEvidence(LostIntegrationEvidenceAlert),
@@ -196,6 +227,25 @@ pub(crate) enum Alert {
 }
 
 impl Alert {
+    pub(crate) fn uncovered_key(
+        acting: WorktreeId,
+        id: ReservationId,
+        target: &IntegrationTarget,
+    ) -> String {
+        format!("uncovered_work {acting} {id} {}", target.reference())
+    }
+
+    pub(crate) fn told_line(&self, acting: WorktreeId) -> String {
+        match self {
+            Self::UncoveredWork {
+                reservation_id,
+                target,
+                ..
+            } => Self::uncovered_key(acting, *reservation_id, target),
+            _ => self.to_string(),
+        }
+    }
+
     /// These alerts address the caller that can change the files.
     pub(crate) const fn for_caller(&self) -> bool {
         matches!(self, Self::HolderUnread { .. } | Self::UncoveredWork { .. })
@@ -391,18 +441,11 @@ impl Display for Alert {
                 worktree,
                 target,
                 trunk,
-                files,
-                failure,
+                comparison,
             } => {
                 let target = target.short_name();
                 let trunk = trunk.short_name();
-                let names = unread_holder::named_files(files);
-                let comparison = match failure {
-                    Some(error) => {
-                        format!(". cargo-berth cannot compare {target} with {trunk}: {error}.")
-                    },
-                    None => format!(", and {trunk} does not have it."),
-                };
+                let (names, comparison) = comparison.warning_parts(target, trunk);
                 write!(
                     formatter,
                     "WARNING: {names} also changed in reservation {reservation_id} of {worktree}. That work is on {target}{comparison} No reservation protects it. Your change can conflict with it when {target} merges. For the other files of that reservation, run `cargo-berth board --reservation {reservation_id} --json`."
@@ -456,6 +499,24 @@ impl Display for Alert {
                 orphaned_outstanding_alert.recoverability,
             ),
         }
+    }
+}
+
+pub(crate) fn named_scopes(scopes: &[ReservationScope]) -> String {
+    named_files(scopes.iter().map(|scope| &scope.path))
+}
+
+/// Limit the number of file names in a warning.
+fn named_files<'a>(paths: impl ExactSizeIterator<Item = &'a ReservationScopePath>) -> String {
+    let others = paths.len().saturating_sub(NAMED_UNREAD_HOLDER_FILES);
+    let names = paths
+        .take(NAMED_UNREAD_HOLDER_FILES)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match others {
+        0 => names,
+        _ => format!("{names} and {others} more"),
     }
 }
 

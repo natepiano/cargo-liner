@@ -232,7 +232,7 @@ pub(crate) struct ReconciliationReport {
     /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
     pub(crate) covers:                        TargetCovers,
-    pub(crate) uncovered:                     RefCell<UncoveredPaths>,
+    pub(crate) uncovered_paths:               RefCell<UncoveredPaths>,
     /// The holders whose files this pass did not observe.
     pub(crate) unread_holders:                UnreadHolders,
     /// Mapping publication returned by the requesting reconciliation transaction.
@@ -1887,7 +1887,7 @@ struct ReconciliationAction {
     active_holders:                Vec<ActiveHolder>,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
     covers:                        TargetCovers,
-    uncovered:                     UncoveredPaths,
+    uncovered_paths:               UncoveredPaths,
     unread_holders:                UnreadHolders,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
     repository_root:               PathBuf,
@@ -5187,7 +5187,7 @@ fn build_plan_from_observations(
             active_holders: active_reservation_holders(reservations),
             cover_marker_publications: Vec::new(),
             covers: TargetCovers::default(),
-            uncovered: UncoveredPaths::default(),
+            uncovered_paths: UncoveredPaths::default(),
             unread_holders: UnreadHolders::new(),
             marker_contexts: worktree_registry.marker_sweep_contexts(common_git_directory),
             repository_root: worktree_context.repository_root().to_path_buf(),
@@ -5313,7 +5313,7 @@ fn complete_reconciliation_plan(
             &mut uncovered,
         )?;
     }
-    plan.action.uncovered = uncovered.paths;
+    plan.action.uncovered_paths = uncovered.paths;
     end_planned_releases(&mut snapshots, &plan.operations, &merged_runs);
     let successors = successor_incorporation_evidence(
         &plan.action.repository_root,
@@ -9379,7 +9379,7 @@ impl ReconciliationAction {
             stale_unlanded: self.stale_unlanded,
             target_upstreams: self.target_upstreams,
             covers: self.covers,
-            uncovered: RefCell::new(self.uncovered),
+            uncovered_paths: RefCell::new(self.uncovered_paths),
             unread_holders: self.unread_holders,
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,

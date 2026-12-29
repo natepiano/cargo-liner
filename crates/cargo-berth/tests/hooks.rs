@@ -270,6 +270,7 @@ const RECHECK_NOTICE: &str =
     "The next check compares them again. Do not release a reservation before that check.";
 const REPLAY_CHECKPOINT_PATH: &str = ".git/cargo-berth/replay-checkpoint.json";
 const REPOSITORY_FIXTURE_ROOT: &str = "{FIXTURE_ROOT}/repository";
+const REPOSITORY_TOLD_RECORD_PATH: &str = ".git/cargo-berth/hook-told-repository.json";
 const RESERVATION_LIMIT_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
 const RETIRED_MISSING_PRESENTATION_DIAGNOSTIC: &str =
@@ -15366,10 +15367,9 @@ fn a_claim_warns_once_per_acting_worktree() -> TestResult {
     assert_eq!(first[0]["reservation_id"], lane.id);
     assert_eq!(first[0]["target"], "refs/heads/integration");
     assert_eq!(
-        first[0]["files"],
-        json!([{"path":"src/a.rs","kind":"file"}])
+        first[0]["comparison"],
+        json!({"status":"changed","files":["src/a.rs"]})
     );
-    assert!(first[0].get("failure").is_none());
     let again = run_berth_with_session(
         root,
         &["claim", "--reservation", &id, "src/b.rs", "--json"],
@@ -15383,8 +15383,8 @@ fn a_claim_warns_once_per_acting_worktree() -> TestResult {
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["reservation_id"], lane.id);
     assert_eq!(
-        warnings[0]["files"],
-        json!([{"path":"src/b.rs","kind":"file"}])
+        warnings[0]["comparison"],
+        json!({"status":"changed","files":["src/b.rs"]})
     );
     Ok(())
 }
@@ -15399,8 +15399,8 @@ fn a_folder_claim_names_only_the_changed_files_of_the_holder() -> TestResult {
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["reservation_id"], lane.id);
     assert_eq!(
-        warnings[0]["files"],
-        json!([{"path":"src/a.rs","kind":"file"}])
+        warnings[0]["comparison"],
+        json!({"status":"changed","files":["src/a.rs"]})
     );
     let answer = json_output(&output)?;
     let blocks = required_array(&answer, "/presentation/blocks", "folder claim")?;
@@ -15481,7 +15481,7 @@ fn a_managed_commit_leaves_the_warning_for_bash() -> TestResult {
     );
     require_success(&committed, "managed commit")?;
     assert_single_widen(root, "extra.rs");
-    let record = root.join(".git/cargo-berth/hook-told-repository.json");
+    let record = root.join(REPOSITORY_TOLD_RECORD_PATH);
     if record.try_exists()? {
         assert!(!fs::read_to_string(&record)?.contains("uncovered_work "));
     }
@@ -15639,7 +15639,13 @@ fn a_failed_target_comparison_warns_with_its_error() -> TestResult {
     GIT.run_without_hooks(root, ["reset", "--hard", TRUNK_BRANCH]);
     let warnings = saved_warnings(&claim_incoming(root, "reader")?)?;
     assert_eq!(warnings[0]["reservation_id"], lane.id);
-    let error = required_string(&warnings[0], "/failure", "comparison")?;
+    let comparison = &warnings[0]["comparison"];
+    assert_eq!(comparison["status"], "failed");
+    assert_eq!(
+        comparison["scopes"],
+        json!([{"path":"incoming.rs","kind":"file"}])
+    );
+    let error = required_string(comparison, "/error", "comparison")?;
     assert!(!error.is_empty() && error.lines().count() == 1, "{error}");
     Ok(())
 }
@@ -15798,7 +15804,7 @@ fn a_claim_reuses_the_comparison_that_kept_a_stale_checkpoint_open() -> TestResu
     }
     fs::write(
         root.join(CONFIGURATION_PATH),
-        "trunk = \"main\"\nmaximum_reservations = 1\n",
+        format!("trunk = \"{TRUNK_BRANCH}\"\nmaximum_reservations = 1\n"),
     )?;
     let (warnings, commands) = trace_saved_work(root, &["claim", "incoming.rs", "--json"])?;
     assert!(

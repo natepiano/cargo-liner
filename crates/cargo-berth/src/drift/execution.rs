@@ -618,20 +618,19 @@ pub(crate) fn execute(
     };
     let ReconciledDriftPreflight {
         repository,
-        report,
+        report: reconciliation_report,
         ledger,
         mut observation,
     } = reconciled_drift_preflight;
-    // A Git operation can start after an earlier observation saved the Bash baseline.
-    // `CompletedUnchanged` then compares nothing, so the next call must check these files again.
-    if matches!(
-        observation,
-        Ok(PreparedDriftExecution::CompletedUnchanged(_))
-    ) {
-        prior_baseline.restore_for_retry(&invocation_directory);
-    }
-    *foreign_held_files = check_bash_files(&repository, &report, dirty_files, &mut observation);
-    let mut recovery = claim::ClaimCapacityRecovery::default();
+    *foreign_held_files = check_bash_files(
+        &repository,
+        &reconciliation_report,
+        dirty_files,
+        &mut observation,
+        prior_baseline,
+        &invocation_directory,
+    );
+    let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
     let mut replay = DriftReplay {
         ledger: &ledger,
         foreign_held_files,
@@ -643,22 +642,28 @@ pub(crate) fn execute(
             &repository,
             &mut replay,
             prepared,
-            &report,
+            &reconciliation_report,
             recovery_command_line,
-            &mut recovery,
+            &mut capacity_recovery,
         )
     });
-    replay.include_holders(&report.journal_snapshot);
+    replay.include_holders(&reconciliation_report.journal_snapshot);
     restore_after_drift(
         &result,
         prior_baseline,
         &invocation_directory,
         failure_fingerprint,
         &repository,
-        &report,
+        &reconciliation_report,
     );
-    let output = drift_result(result, &ledger, &repository, &report);
-    finish_drift_output(output, report, recovery, &repository, request.reservation)
+    let output = drift_result(result, &ledger, &repository, &reconciliation_report);
+    finish_drift_output(
+        output,
+        reconciliation_report,
+        capacity_recovery,
+        &repository,
+        request.reservation,
+    )
 }
 
 fn restore_after_drift(
@@ -988,13 +993,19 @@ fn check_bash_files(
     report: &ReconciliationReport,
     bash_observation: BashObservation,
     prepared: &mut Result<PreparedDriftExecution, DriftExecutionError>,
+    prior_baseline: &mut PriorBaseline,
+    invocation_directory: &Path,
 ) -> ForeignHeldFiles {
-    if completed_bash_call()
-        && matches!(prepared, Ok(PreparedDriftExecution::CompletedUnchanged(_)))
-        && WorktreeOperation::observe(repository.context().administrative_directory())
-            == WorktreeOperation::Merge
-    {
-        return ForeignHeldFiles::during_merge(repository, report);
+    // A Git operation can start after an earlier observation saved the Bash baseline.
+    // `CompletedUnchanged` compares nothing. The next call must check these files again.
+    if matches!(prepared, Ok(PreparedDriftExecution::CompletedUnchanged(_))) {
+        prior_baseline.restore_for_retry(invocation_directory);
+        if completed_bash_call()
+            && WorktreeOperation::observe(repository.context().administrative_directory())
+                == WorktreeOperation::Merge
+        {
+            return ForeignHeldFiles::during_merge(repository, report);
+        }
     }
     let BashObservation::Observed {
         authorization,

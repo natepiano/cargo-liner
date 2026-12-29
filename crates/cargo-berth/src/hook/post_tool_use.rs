@@ -15,6 +15,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::PriorBaseline;
+use super::constants::HOLDER_UNREAD_NOTICE_HEADING;
+use super::constants::UNCOVERED_WORK_NOTICE_HEADING;
 use super::constants::UNFINISHED_CHECK_DETAIL;
 use super::constants::UNFINISHED_CHECK_SUMMARY;
 use super::constants::UNSAVED_STATE_DETAIL;
@@ -417,14 +419,14 @@ impl PostToolUseAnswer {
     /// Add caller alerts after the hook removes repeated lines and before it saves a quiet answer.
     fn with_holder_notice(self, output: &OutputEnvelope) -> Self {
         let answer = if let Some(text) = output.caller_alert_text() {
-            self.with_notice("cargo-berth found work in another worktree.", &text)
+            self.with_notice(UNCOVERED_WORK_NOTICE_HEADING, &text)
         } else {
             self
         };
         let Some(message) = output.drift_holder_notice() else {
             return answer;
         };
-        answer.with_notice("cargo-berth could not check another worktree.", message)
+        answer.with_notice(HOLDER_UNREAD_NOTICE_HEADING, message)
     }
 
     fn with_notice(self, heading: &str, message: &str) -> Self {

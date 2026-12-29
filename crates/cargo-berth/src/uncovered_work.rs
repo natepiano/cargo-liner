@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cell::LazyCell;
 
 use crate::alert::Alert;
+use crate::alert::UncoveredComparison;
 use crate::edge::TargetObservation;
 use crate::git;
 use crate::git::CommitCandidateReachability;
@@ -12,8 +13,6 @@ use crate::git::EnrollmentMerges;
 use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::GitObjectId;
-use crate::ids::ReservationId;
-use crate::ids::WorktreeId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationScope;
 use crate::ledger::ScopeKind;
@@ -26,11 +25,7 @@ use crate::reservation::ReservationProtection;
 use crate::scope::PathCase;
 use crate::unread_holder;
 
-pub(crate) fn key(acting: WorktreeId, id: ReservationId, target: &IntegrationTarget) -> String {
-    format!("uncovered_work {acting} {id} {}", target.reference())
-}
-
-struct SavedWork<'a> {
+struct UncoveredWork<'a> {
     holder:   &'a Reservation,
     target:   &'a IntegrationTarget,
     commit:   &'a GitObjectId,
@@ -43,7 +38,7 @@ fn pending<'a, 'files>(
     repository: &RepositorySnapshot,
     case: PathCase,
     requested: impl Fn() -> &'files [ReservationScope],
-) -> Vec<SavedWork<'a>> {
+) -> Vec<UncoveredWork<'a>> {
     let acting = report.invoking_worktree();
     let snapshot = &report.repository_snapshot;
     let told = LazyCell::new(|| hook::repository_lines(&repository.context().ledger_directory()));
@@ -87,11 +82,11 @@ fn pending<'a, 'files>(
                 Some(TargetObservation::Missing)
             )
             || matches!(report.covers.decision(target), CoverState::Confirmed(_))
-            || told.contains(&key(acting, holder.id(), target))
+            || told.contains(&Alert::uncovered_key(acting, holder.id(), target))
         {
             continue;
         }
-        work.push(SavedWork {
+        work.push(UncoveredWork {
             holder,
             target,
             commit: protected_tip.as_ref(),
@@ -153,7 +148,7 @@ pub(crate) fn judge<'files>(
             _ => Vec::new(),
         };
     let mut merges = EnrollmentMerges::new(repository.repository_root());
-    let mut comparisons = report.uncovered.borrow_mut();
+    let mut uncovered_paths = report.uncovered_paths.borrow_mut();
     let tip = |branch: &IntegrationTarget| match snapshot.targets().get(branch) {
         Some(TargetObservation::Resolved(id)) => Ok(id),
         Some(TargetObservation::ExtentOnly(id)) if branch != trunk => Ok(id),
@@ -177,18 +172,18 @@ pub(crate) fn judge<'files>(
         ) {
             continue;
         }
-        let SavedWork {
+        let UncoveredWork {
             holder,
             target,
             overlaps,
             ..
         } = saved;
         let result = tip(trunk).and_then(|base| {
-            comparisons
+            uncovered_paths
                 .compare(&mut merges, base, tip(target)?)
                 .map_err(ToString::to_string)
         });
-        let (files, failure) = match result {
+        let comparison = match result {
             Ok(paths) => {
                 let files = paths
                     .iter()
@@ -207,22 +202,23 @@ pub(crate) fn judge<'files>(
                             )
                     })
                     .cloned()
-                    .map(ReservationScope::file)
                     .collect::<Vec<_>>();
                 if files.is_empty() {
                     continue;
                 }
-                (files, None)
+                UncoveredComparison::Changed { files }
             },
-            Err(error) => (overlaps, Some(unread_holder::one_line(&error))),
+            Err(error) => UncoveredComparison::Failed {
+                scopes: overlaps,
+                error:  unread_holder::one_line(&error),
+            },
         };
         alerts.push(Alert::UncoveredWork {
             reservation_id: holder.id(),
             worktree: holder.worktree_root().clone(),
             target: target.clone(),
             trunk: trunk.clone(),
-            files,
-            failure,
+            comparison,
         });
     }
     alerts

@@ -5715,7 +5715,7 @@ impl OutputEnvelope {
 
     /// Attach alerts derived by the reconciliation that preceded this command.
     ///
-    /// Keep the alerts that this command shows once.
+    /// `Alert::for_caller` keeps `Alert::HolderUnread` and `Alert::UncoveredWork` for this request.
     pub(crate) fn with_alerts(mut self, alerts: Vec<Alert>) -> Self {
         self.payload.alerts.retain(Alert::for_caller);
         self.payload.alerts.extend(alerts);

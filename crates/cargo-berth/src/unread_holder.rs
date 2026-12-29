@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::alert;
 use crate::alert::Alert;
-use crate::constants::NAMED_UNREAD_HOLDER_FILES;
 use crate::edge::TargetObservation;
 use crate::exit::BerthExit;
 use crate::git::FailedGitRead;
@@ -26,7 +26,6 @@ use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
 use crate::scope::PathCase;
 use crate::scope::ScopeContainmentIndex;
-use crate::uncovered_work;
 
 /// A change that stops because of a holder worktree.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,14 +140,7 @@ impl CallerAlerts {
             return answer;
         }
         self.alerts.retain(|alert| {
-            let line = match alert {
-                Alert::UncoveredWork {
-                    reservation_id,
-                    target,
-                    ..
-                } => uncovered_work::key(self.acting, *reservation_id, target),
-                _ => alert.to_string(),
-            };
+            let line = alert.told_line(self.acting);
             matches!(
                 hook::tell_repository_once(&self.ledger_directory, &line),
                 UntoldDetail::Untold(_)
@@ -373,7 +365,7 @@ fn judge_holder(
     let error = match read {
         HolderFilesRead::Clean | HolderFilesRead::Absent => return Ok(None),
         HolderFilesRead::Changed => {
-            let names = named_files(&files.scopes);
+            let names = alert::named_scopes(&files.scopes);
             let affected = if files.scopes.len() == 1 {
                 names
             } else {
@@ -400,7 +392,7 @@ fn judge_holder(
             };
             return Err(files.refusal(RefusalCause::HeadMoved, format!(
                 "The worktree {worktree} changed its HEAD while cargo-berth checked {}.{failed_read} {outcome} Try again.",
-                named_files(&files.scopes)
+                alert::named_scopes(&files.scopes)
             )));
         },
         HolderFilesRead::NotReadable(error) if &error == failure => one_line(&failure.to_string()),
@@ -414,7 +406,7 @@ fn judge_holder(
             failure:      error,
         }));
     }
-    let names = named_files(&declared);
+    let names = alert::named_scopes(&declared);
     let message = match target_tip {
         TargetObservation::Missing
         | TargetObservation::ObjectUnknown
@@ -458,7 +450,7 @@ pub(crate) fn judge_writes(
         {
             notices.push(format!(
                 "cargo-berth cannot verify the shared files {} in {}. {}.",
-                named_files(&files.shared),
+                alert::named_scopes(&files.shared),
                 holder.worktree_root(),
                 one_line(&failure.to_string())
             ));
@@ -522,20 +514,6 @@ pub(crate) fn judge_writes(
             message: notices.join("\n"),
             alerts,
         }
-    }
-}
-
-/// Name some of the files, so that a large request gives a short text.
-pub(crate) fn named_files(scopes: &[ReservationScope]) -> String {
-    let names = scopes
-        .iter()
-        .take(NAMED_UNREAD_HOLDER_FILES)
-        .map(|scope| scope.path.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    match scopes.len().saturating_sub(NAMED_UNREAD_HOLDER_FILES) {
-        0 => names,
-        others => format!("{names} and {others} more"),
     }
 }
 
