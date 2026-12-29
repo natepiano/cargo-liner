@@ -13729,6 +13729,7 @@ mod merge_extent {
         move_integration_to_holder(&fixture);
         let observed = assert_board_stage(&fixture, &id, "active");
         assert_eq!(snapshot(&observed, &id)["merge_extent"]["status"], "empty");
+        claim(root, "file:drift.rs", THIRD_RUN);
         remove_holder(&fixture);
         let drift = traced_orphan_pass(&fixture, "drift", 0);
         assert!(
@@ -13766,6 +13767,7 @@ mod merge_extent {
         );
         save_cover_files(&fixture.holder, &["branch.rs", "tracked.rs"]);
         move_integration_to_holder(&fixture);
+        claim(root, "file:drift.rs", THIRD_RUN);
         traced_orphan_pass(&fixture, "drift", 0);
         let before = assert_board_stage(&fixture, &waiting, "active");
         assert_eq!(
