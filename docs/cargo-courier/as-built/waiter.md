@@ -23,6 +23,10 @@ The waiter creates missing folders with mode `0700` under the state folder. Each
 | `quiet-until` | One decimal time in milliseconds. A missing or damaged file gives no delay. |
 | `signaled` | One name per line. Before each signal, the waiter writes `.signaled` and renames it to `signaled`. |
 
+If another waiter holds the lock, a Claude waiter exits immediately.
+A Codex waiter checks the holder's command line. It exits if the holder watches the same Codex process.
+Otherwise, it retries every 100 ms for up to 60 seconds. It exits immediately if its own Codex process ends.
+
 The waiter watches renames into the mailbox and `new/` before it scans. It lists `new/` before it reads `quiet-until`.
 
 - Urgent mail uses the time in its name.
@@ -31,7 +35,7 @@ The waiter watches renames into the mailbox and `new/` before it scans. It lists
 - A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The staff folder watch ends with the hold.
 
 The waiter polls inotify until the next due time. For Codex, it also polls the process descriptor. Without a deadline, it waits for an event.
-After an interruption, it resumes the wait. Before a wait, it releases clean private pages of read-only program and library files.
+After an interruption, it resumes the wait. Before a wait for mail, it releases clean private pages of read-only program and library files. The short retry wait for `waiter.lock` does not.
 
 ### Signals
 
@@ -41,7 +45,7 @@ The count includes only messages in this signal. For example, two messages give 
 2 messages wait for you from other agents of your user. Read them now: cargo-courier read
 ```
 
-Claude receives the line on standard error. The kernel sends the waiter SIGTERM when its parent ends.
+Claude receives the line on standard error. The kernel sends the waiter SIGKILL when its parent ends.
 
 The Codex waiter opens the process descriptor before it reads the process environment.
 It uses `CODEX_HOME` or, for an empty or absent value, `$HOME/.codex` from that process.
@@ -53,7 +57,7 @@ It uses `CODEX_HOME` or, for an empty or absent value, `$HOME/.codex` from that 
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Another waiter holds the lock, the Claude parent changed during startup, or the Codex process ended. |
+| 0 | Claude found the lock busy or its parent changed during startup. Codex already has a waiter for this process, the process ended, or the 60-second limit expired. |
 | 2 | Claude has due mail. |
 | The failure status of the program | An argument or waiter error. Standard error gives one line if the pipe remains open. |
 
@@ -62,6 +66,7 @@ It uses `CODEX_HOME` or, for an empty or absent value, `$HOME/.codex` from that 
 - The waiter never reads, moves or removes message bodies. It keeps earlier signaled names still in `new/`.
 - A pause check error leaves routine mail pending. It cannot block due urgent mail.
 - Another program can query `waiter.lock` with `F_GETLK` without taking the lock. Do not use `flock` on this file.
+- The waiter avoids symbolic links at `quiet-until`, `signaled` and `.signaled` because closing another descriptor for `waiter.lock` releases the lock.
 - No child inherits the waiter lock. The Codex child does not inherit the signal lock. It has no input or output. The kernel sends it SIGKILL if the waiter ends.
 
 ## Limits and gotchas

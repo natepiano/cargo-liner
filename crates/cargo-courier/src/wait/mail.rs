@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
+use std::io;
 use std::io::BufReader;
 use std::io::ErrorKind;
 use std::io::Write;
@@ -15,7 +16,11 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use anyhow::Result;
+use rustix::fs as unix_fs;
+use rustix::fs::Mode;
+use rustix::fs::OFlags;
 use rustix::fs::inotify;
+use rustix::io::Errno;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
@@ -90,6 +95,7 @@ impl Batch {
             .create(true)
             .truncate(true)
             .mode(PRIVATE_FILE_MODE)
+            .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
             .open(&temporary)
             .and_then(|mut file| file.write_all(self.names.as_bytes()))
             .and_then(|()| fs::rename(temporary, folder.join(SIGNALED)))
@@ -125,8 +131,18 @@ pub(super) fn now() -> Duration {
         .unwrap_or_default()
 }
 
+fn read_state(path: &Path) -> io::Result<String> {
+    // Closing another descriptor for waiter.lock would release the process lock.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match unix_fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => io::read_to_string(File::from(fd)),
+        Err(Errno::LOOP) => Err(ErrorKind::NotFound.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn scan(folder: &Path, id: &str, events: &OwnedFd, pause: &mut Pause) -> Result<Batch> {
-    let previous = match fs::read_to_string(folder.join(SIGNALED)) {
+    let previous = match read_state(&folder.join(SIGNALED)) {
         Ok(names) => names,
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
@@ -145,7 +161,7 @@ pub(super) fn scan(folder: &Path, id: &str, events: &OwnedFd, pause: &mut Pause)
         }
     }
     // An absent, unreadable or damaged quiet time imposes no delay.
-    let quiet = fs::read_to_string(folder.join(QUIET_UNTIL))
+    let quiet = read_state(&folder.join(QUIET_UNTIL))
         .ok()
         .filter(|text| !text.trim().starts_with('+'))
         .and_then(|text| text.trim().parse().ok())

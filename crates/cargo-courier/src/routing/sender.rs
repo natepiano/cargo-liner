@@ -1,6 +1,7 @@
 use std::env;
 
 use super::Staff;
+use super::staff::StaffMatch;
 use super::staff_row::StaffRow;
 use crate::constants::STAFF_PREFIX;
 use crate::identity::Family;
@@ -47,14 +48,14 @@ pub(crate) fn sender_id() -> Result<NativeId, Problem> {
 impl Staff {
     pub(crate) fn sender(&self, native_id: NativeId) -> Result<Sender, Problem> {
         Ok(match self.conversation(&native_id)? {
-            Some(row) => Sender {
+            StaffMatch::Unique(row) => Sender {
                 name:     row.name.clone(),
                 identity: SenderIdentity::Staff {
                     staff_id: row.id.clone(),
                     native_id,
                 },
             },
-            None => Sender {
+            StaffMatch::NoMatch => Sender {
                 name:     native_id.to_string(),
                 identity: SenderIdentity::Session { native_id },
             },
@@ -65,8 +66,12 @@ impl Staff {
         let member = |caller: Result<NativeId, ConversationError>, key: &str| {
             let id =
                 caller.map_err(|_| Problem::Refused(format!("no valid conversation in {key}")))?;
-            self.unique(key, |row| row.owns(&id))?
-                .ok_or_else(|| Problem::Refused(format!("no staff row for {key} ({id})")))
+            match self.unique(key, |row| row.owns(&id))? {
+                StaffMatch::Unique(row) => Ok(row),
+                StaffMatch::NoMatch => {
+                    Err(Problem::Refused(format!("no staff row for {key} ({id})")))
+                },
+            }
         };
         let first = match conversation(Family::Codex) {
             Err(ConversationError::NoSession) => {
@@ -75,7 +80,7 @@ impl Staff {
             caller => member(caller, CODEX)?,
         };
         if let Ok(id) = conversation(Family::Claude)
-            && let Some(second) = self.conversation(&id)?
+            && let StaffMatch::Unique(second) = self.conversation(&id)?
             && first.id != second.id
         {
             return Err(Problem::Refused(format!(

@@ -11,6 +11,7 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
+use std::os::unix;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -99,10 +100,10 @@ printf 'end %s\n' "$3" >> "$HOME/log"
             .map(Running)
     }
 
-    fn owner(&self) -> io::Result<Running> {
+    fn owner(&self, account: &str) -> io::Result<Running> {
         self.command("/bin/sh")
             .args(["-c", "read -r done"])
-            .env("CODEX_HOME", self.0.path().join("account"))
+            .env("CODEX_HOME", self.0.path().join(account))
             .spawn()
             .map(Running)
     }
@@ -252,8 +253,13 @@ fn existing_mail_counts_only_new_names_and_prunes_old_names() -> io::Result<()> 
 #[test]
 fn only_the_first_waiter_receives_the_rename() -> io::Result<()> {
     let mail = Mail::new()?;
+    let folder = mail.mailbox("box");
+    fs::create_dir_all(&folder)?;
+    unix::fs::symlink("waiter.lock", folder.join("quiet-until"))?;
+    unix::fs::symlink("waiter.lock", folder.join("signaled"))?;
     let first = mail.claude()?;
     watches(first.0.id(), 2)?;
+    first.idle()?;
     let lock = fs::File::open(mail.mailbox("box").join("waiter.lock"))?;
     let query = Flock::from(FlockType::WriteLock);
     let holder = process::fcntl_getlk(&lock, &query)?;
@@ -310,18 +316,17 @@ fn pause_or_damage_holds_routine_mail_until_a_staff_rename() -> io::Result<()> {
 #[test]
 fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     let mail = Mail::new()?;
-    let owner = mail.owner()?;
+    let owner = mail.owner("account")?;
     let waiter = mail.codex("box", &owner)?;
     mail.deliver("box", URGENT)?;
     mail.log(2)?;
     mail.deliver("box", ROUTINE)?;
     let log = mail.log(4)?;
-    let account = mail.0.path().join("account");
-    let prefix = format!(
-        "start {}|queue|--thread|thread-box|--message|",
-        account.display()
-    );
-    let check_log = |text: &str, count: usize| {
+    let check_log = |text: &str, count: usize, account: &str| {
+        let prefix = format!(
+            "start {}|queue|--thread|thread-box|--message|",
+            mail.0.path().join(account).display()
+        );
         assert_eq!(text.lines().count(), 2 * count);
         for (index, line) in text.lines().enumerate() {
             if index.is_multiple_of(2) {
@@ -332,7 +337,7 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
             }
         }
     };
-    check_log(&log, 2);
+    check_log(&log, 2, "account");
     waiter.idle()?;
     drop(owner);
     assert_eq!(waiter.finish(0)?, "");
@@ -340,23 +345,30 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
     lock.lock()?;
     mail.deliver("box", PENDING)?;
-    let owner = mail.owner()?;
+    let owner = mail.owner("account")?;
     let blocked = mail.codex("box", &owner)?;
     blocked_on_lock(blocked.0.id())?;
-    drop(owner);
-    drop(lock);
-    assert_eq!(blocked.finish(0)?, "");
+    let replacement = mail.owner("replacement")?;
+    let next = mail.codex("box", &replacement)?;
+    next.idle()?;
     let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
     assert!(!names.lines().any(|name| name == PENDING));
     assert_eq!(mail.log(4)?, log);
 
-    let owner = mail.owner()?;
-    let next = mail.codex("box", &owner)?;
+    drop(owner);
+    drop(lock);
+    assert_eq!(blocked.finish(0)?, "");
     mail.log(6)?;
     next.idle()?;
-    drop(owner);
+    drop(replacement);
     assert_eq!(next.finish(0)?, "");
-    check_log(&mail.log(6)?, 3);
+    let complete = mail.log(6)?;
+    let added = complete
+        .strip_prefix(&log)
+        .ok_or_else(|| io::Error::other("earlier signals changed"))?;
+    check_log(added, 1, "replacement");
+    let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
+    assert!(names.lines().any(|name| name == PENDING));
     Ok(())
 }
 
@@ -365,7 +377,7 @@ fn queue_commands_share_one_lock() -> io::Result<()> {
     let mail = Mail::new()?;
     let gate = mail.0.path().join("gate");
     rustix::fs::mkfifoat(CWD, &gate, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
-    let owner = mail.owner()?;
+    let owner = mail.owner("account")?;
     let first = mail.codex("one", &owner)?;
     let second = mail.codex("two", &owner)?;
     // Opening both ends lets a failing test release a blocked reader on close.
@@ -411,7 +423,7 @@ fn claude_exits_with_its_parent() -> io::Result<()> {
         mail.command("/bin/sh")
             .args([
                 "-c",
-                r#""$0" wait claude box & echo $!; read -r done"#,
+                r#"trap '' TERM; "$0" wait claude box & echo $!; read -r done"#,
                 PROGRAM,
             ])
             .spawn()?,

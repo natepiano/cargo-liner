@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -35,7 +36,13 @@ pub(super) enum Owner<'a> {
     Ended,
 }
 
+pub(super) enum Coverage {
+    SameProcess,
+    Retry,
+}
+
 pub(super) struct Session<'a> {
+    pid:               Pid,
     pub(super) pidfd:  OwnedFd,
     pub(super) home:   PathBuf,
     pub(super) thread: &'a str,
@@ -69,11 +76,35 @@ impl<'a> Session<'a> {
             .or_else(|| variable(b"HOME=").map(|path| path.join(".codex")))
             .context("Codex process has no CODEX_HOME or HOME")?;
         Ok(Owner::Live(Self {
+            pid,
             pidfd,
             home,
             thread,
             limit,
         }))
+    }
+
+    pub(super) fn coverage(&self, holder: Pid) -> Result<Coverage> {
+        let id = holder.as_raw_nonzero();
+        let command = match fs::read(format!("/proc/{id}/cmdline")) {
+            Ok(command) => command,
+            // The holder can exit after the kernel reports its lock.
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    || error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) =>
+            {
+                return Ok(Coverage::Retry);
+            },
+            Err(error) => return Err(error).context("read waiter command line"),
+        };
+        let command = String::from_utf8_lossy(&command);
+        let args: Vec<_> = command.split_terminator('\0').collect();
+        if let [_, "wait", "codex", _, _, number, _] = args.as_slice()
+            && number.parse::<i32>() == Ok(self.pid.as_raw_nonzero().get())
+        {
+            return Ok(Coverage::SameProcess);
+        }
+        Ok(Coverage::Retry)
     }
 }
 

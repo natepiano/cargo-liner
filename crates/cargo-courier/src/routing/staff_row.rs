@@ -89,20 +89,78 @@ impl StaffRow {
         }
     }
 
-    pub(super) fn check_local(&self, settings: &Settings) -> Result<(), Problem> {
-        let name = &self.name;
-        let refuse = |reason| Problem::Refused(format!("{reason}. {SEND_HINT}"));
-        let machine = self
-            .launch_folder
+    fn machine(&self) -> Result<&MachineName, Problem> {
+        self.launch_folder
             .as_ref()
             .and_then(|folder| folder.machine.as_ref())
             .or_else(|| self.worktree.as_ref()?.machine.as_ref())
             .or_else(|| self.doc.as_ref()?.machine.as_ref())
-            .ok_or_else(|| refuse(format!("no machine for {name}")))?;
+            .ok_or_else(|| Problem::Refused(format!("no machine for {}. {SEND_HINT}", self.name)))
+    }
+
+    pub(super) fn check_local(&self, settings: &Settings) -> Result<(), Problem> {
+        let machine = self.machine()?;
         if !settings.is_local(machine) {
-            return Err(refuse(format!(
-                "{name} is on {machine}, not on this machine"
+            return Err(Problem::Refused(format!(
+                "{} is on {machine}, not on this machine. {SEND_HINT}",
+                self.name
             )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::StaffRow;
+    use crate::message::RecipientRole;
+    use crate::outcome::Problem;
+
+    #[test]
+    fn the_kind_gives_the_role() -> serde_json::Result<()> {
+        for (kind, role) in [
+            ("producer", RecipientRole::Director),
+            ("test_producer", RecipientRole::Director),
+            ("showrunner", RecipientRole::Director),
+            ("test_showrunner", RecipientRole::Director),
+            ("unit", RecipientRole::Director),
+            ("test_unit", RecipientRole::Director),
+            ("session", RecipientRole::Other),
+            ("worker", RecipientRole::Other),
+            ("unknown", RecipientRole::Other),
+        ] {
+            let row: StaffRow = serde_json::from_value(json!({
+                "id": "s00000000001", "name": "reader", "kind": kind
+            }))?;
+            assert_eq!(row.role(), role, "{kind}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_launch_folder_precedes_the_worktree_and_the_document() -> serde_json::Result<()> {
+        let launch = json!({"machine": "launch"});
+        let tree = json!({"machine": "tree"});
+        let doc = json!({"machine": "document"});
+        for (folder, worktree, document, expected) in [
+            (launch, tree.clone(), doc.clone(), Some("launch")),
+            (json!({}), tree, doc.clone(), Some("tree")),
+            (json!(null), json!({}), doc, Some("document")),
+            (json!(null), json!(null), json!(null), None),
+        ] {
+            let row: StaffRow = serde_json::from_value(json!({
+                "id": "s00000000001", "name": "reader", "kind": "session",
+                "launch_folder": folder, "worktree": worktree, "doc": document
+            }))?;
+            match expected {
+                Some(name) => assert!(
+                    matches!(row.machine(), Ok(machine) if machine.to_string() == name),
+                    "{name}"
+                ),
+                None => assert!(matches!(row.machine(), Err(Problem::Refused(_)))),
+            }
         }
         Ok(())
     }

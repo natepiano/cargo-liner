@@ -11,6 +11,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -27,16 +28,21 @@ use rustix::fs::inotify::CreateFlags;
 use rustix::fs::inotify::WatchFlags;
 use rustix::io::Errno;
 use rustix::process;
+use rustix::process::Flock;
+use rustix::process::FlockType;
 use rustix::process::Pid;
 use rustix::process::Signal;
 
 use super::codex;
+use super::codex::Coverage;
 use super::codex::Owner;
 use super::codex::Session;
 use super::constants::EVENT_BYTES;
+use super::constants::LOCK_RETRY;
 use super::constants::MAIL_DUE;
 use super::constants::PRIVATE_FILE_MODE;
 use super::constants::SIGNAL_END;
+use super::constants::TAKEOVER_LIMIT;
 use super::constants::WAITER_LOCK;
 use super::mail;
 use super::mail::Deadline;
@@ -52,6 +58,11 @@ use crate::mailbox::MAILBOXES_FOLDER;
 enum Agent<'a> {
     Claude,
     Codex(Session<'a>),
+}
+
+enum Acquisition {
+    Acquired,
+    Exit,
 }
 
 pub(super) fn message(count: usize) -> String {
@@ -93,8 +104,8 @@ fn start(parent: Option<Pid>, args: &[String]) -> Result<ExitCode> {
     );
     let agent = match args {
         [kind, _] if kind == "claude" => {
-            process::set_parent_process_death_signal(Some(Signal::TERM))
-                .context("request SIGTERM on parent exit")?;
+            process::set_parent_process_death_signal(Some(Signal::KILL))
+                .context("request SIGKILL on parent exit")?;
             if process::getppid() != parent {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -111,6 +122,36 @@ fn start(parent: Option<Pid>, args: &[String]) -> Result<ExitCode> {
     listen(&agent, id)
 }
 
+fn acquire(lock: &File, agent: &Agent<'_>) -> Result<Acquisition> {
+    let start = Instant::now();
+    loop {
+        match fs::fcntl_lock(lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(Acquisition::Acquired),
+            Err(Errno::AGAIN | Errno::ACCESS) => {},
+            Err(error) => return Err(error).context("lock mailbox waiter"),
+        }
+        let Agent::Codex(session) = agent else {
+            return Ok(Acquisition::Exit);
+        };
+        let query = Flock::from(FlockType::WriteLock);
+        let holder = process::fcntl_getlk(lock, &query).context("find mailbox waiter")?;
+        if let Some(pid) = holder.and_then(|held| held.pid)
+            && matches!(session.coverage(pid)?, Coverage::SameProcess)
+        {
+            return Ok(Acquisition::Exit);
+        }
+        let remaining = TAKEOVER_LIMIT.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(Acquisition::Exit);
+        }
+        let mut owner = [PollFd::new(&session.pidfd, PollFlags::IN)];
+        let deadline = Deadline::At(mail::now() + LOCK_RETRY.min(remaining));
+        if poll(&mut owner, deadline)? != 0 {
+            return Ok(Acquisition::Exit);
+        }
+    }
+}
+
 fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode> {
     let root = constants::state_root()?;
     let folder = root.join(MAILBOXES_FOLDER).join(id);
@@ -122,10 +163,8 @@ fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode> {
         .context("create mailbox")?;
     // Keep one descriptor open until exit. Closing any descriptor for this file releases the lock.
     let lock = lock_file(&folder.join(WAITER_LOCK))?;
-    match fs::fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {},
-        Err(Errno::AGAIN | Errno::ACCESS) => return Ok(ExitCode::SUCCESS),
-        Err(error) => return Err(error).context("lock mailbox waiter"),
+    if matches!(acquire(&lock, agent)?, Acquisition::Exit) {
+        return Ok(ExitCode::SUCCESS);
     }
 
     let events = inotify::init(CreateFlags::CLOEXEC).context("start inotify")?;
