@@ -2108,10 +2108,10 @@ fn ordinary_check_result(
     }
     match case {
         OrdinaryCheck::MissingMarker => {
-            fs::remove_file(root.join(MARKER_PATH)).expect("remove the run marker")
+            fs::remove_file(root.join(MARKER_PATH)).expect("remove the run marker");
         },
         OrdinaryCheck::DamagedIndex => {
-            fs::write(root.join(SESSION_MAPPING_PATH), b"{").expect("damage the session index")
+            fs::write(root.join(SESSION_MAPPING_PATH), b"{").expect("damage the session index");
         },
         OrdinaryCheck::PartlyDeclared => arguments.push("file:other"),
         _ => {},
