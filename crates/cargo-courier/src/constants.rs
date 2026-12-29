@@ -17,6 +17,7 @@ pub(crate) const USER: &str = "user";
 // Commands and output
 pub(crate) const FAILURE_STATUS: u8 = 1;
 pub(crate) const HELP_OPTION: &str = "--help";
+pub(crate) const HOOK: &str = "hook";
 /// Each character that a reader can take as a line break.
 pub(crate) const LINE_BREAKS: [char; 10] = [
     '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',

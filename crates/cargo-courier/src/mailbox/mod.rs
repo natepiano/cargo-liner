@@ -3,6 +3,7 @@ mod durable;
 mod listing;
 mod lock;
 mod name;
+mod quiet;
 mod repeat_guard;
 mod store;
 
@@ -20,6 +21,9 @@ pub(crate) use listing::files;
 pub(crate) use lock::LockMode;
 pub(crate) use lock::lock;
 pub(crate) use name::MailName;
+#[cfg(target_os = "linux")]
+pub(crate) use quiet::QUIET_UNTIL;
+pub(crate) use quiet::QuietPeriod;
 pub(crate) use store::Delivery;
 use store::MailError;
 pub(crate) use store::StoreResult;
@@ -76,11 +80,12 @@ impl Mailbox {
 
     pub(crate) fn due(&self, now: u64) -> io::Result<Vec<MailName>> {
         let guard = lock(&self.root.join(LOCK), LockMode::Create)?;
+        let quiet = QuietPeriod::read(&self.root);
         let mut names = Vec::new();
         let mut errors = Vec::new();
         for item in files(&self.root.join(NEW))? {
             let (name, entry) = item?;
-            if name.due <= now {
+            if quiet.due(&name) <= now {
                 match outcome::at("inspect", &entry.path(), entry.file_type()) {
                     Ok(kind) if kind.is_file() => names.push(name),
                     Ok(_) => {},

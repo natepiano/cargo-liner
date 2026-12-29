@@ -95,7 +95,11 @@ If `CODEX_THREAD_ID` is absent or empty, `read` uses `CLAUDE_CODE_SESSION_ID`.
 If the variables identify different members, the error names both.
 An identity error stops the command before it prints or moves mail.
 
-The command selects due mail by due time, then by message ID.
+During quiet time, `read` prints due urgent mail and leaves routine mail in `new/`.
+If only routine mail waits, it prints `No due mail.`
+The command orders due mail by the time in the file name, then by message ID.
+Before the first message, it explains that agent requests carry no user approval.
+This introduction does not count toward the byte limit.
 It prints one message or a group. The group heading names each staff ID once, even across conversations.
 Each entry shows the sender and the local send time.
 `Delivery ID:` gives the message ID.
@@ -130,9 +134,17 @@ The command checks file names without opening messages or creating folders.
 
 A malformed ID gives `REFUSED`.
 
+### Hook
+
+Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from standard input.
+A user prompt starts quiet time before the hook resets mail signals.
+`SessionStart` resets signals without changing quiet time so unread mail can signal again after a restart.
+The hook starts the waiter for the current staff member.
+
 ### Wait
 
 Only the hook starts `cargo-courier wait`. It runs beside one agent on Linux.
+The Claude form is `cargo-courier wait claude <mailbox ID> <process ID>`. Both forms exit when the agent ends.
 When mail is due, the waiter wakes a Claude session or queues a message for Codex.
 Quiet time and a pause delay routine signals. Urgent signals ignore both.
 For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
@@ -200,6 +212,7 @@ Only a service notice uses the `unavailable` identity. Its `reason` is `service_
 ## Settings
 
 The commands `send`, `read` and `status` require the settings below.
+`hook` reports a settings fault. It still starts the waiter of Claude, but not the waiter of Codex.
 The `wait` command starts before the program loads settings and uses none of them.
 
 Put the five UTF-8 files in `$CONF_DIR` or `~/.claude/config`.
@@ -226,7 +239,7 @@ Use whole numbers for counts and sizes. A positive integer can be at most 18,446
 | | `session_batch_minutes` | Same range as for producers |
 | `send_repeat_guard.conf` | `window_seconds` | Whole seconds, at least 1 |
 | | `repeat_count` | Whole number, at least 3 |
-| `waits.conf` | `size.short.seconds` | Whole seconds for a direct Codex signal, at least 1 |
+| `waits.conf` | `size.short.seconds` | Whole seconds for one Codex signal, at least 1 |
 | `user_zone.conf` | `zone` | Name of an available zone file, such as `UTC` |
 | `machines.conf` | `aliases` | One or more machine aliases separated by spaces |
 | | `<alias>.hosts` | One or more host names for each alias, separated by spaces |
@@ -240,7 +253,7 @@ The two priorities have independent limits. Each file in `new/` counts at its fu
 `send` or `status` writes the fault once on standard output in the `REFUSED` line.
 `read` writes the fault once on standard error.
 For a missing or invalid setting, the error names the key.
-For `send` and `read`, the program also sends one urgent notice to the holder of `courier.alert.duty`.
+For `send`, `read` and `hook`, the program also sends one urgent notice to the holder of `courier.alert.duty`.
 Duty selection skips rows with `worktree.state` equal to `removed` or `doc.state` equal to `wrapped`.
 Other state values and missing states do not exclude a row.
 If it cannot read that duty, it uses `message-owner-notices`.
@@ -248,7 +261,7 @@ Only this notice uses built-in limits of 8 urgent messages and 262,144 bytes.
 
 The program writes `settings-notice` after it stores the notice.
 A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
-The next `send` or `read` tries again. `status` never sends a settings notice. A command with valid settings empties the mark under its lock.
+The next `send`, `read` or `hook` tries again. `status` never sends a settings notice. A command with valid settings empties the mark under its lock.
 The program never removes a file.
 Both notices use the sender name `cargo-courier, started by <agent>`.
 The agent name comes from the staff row or the conversation address.

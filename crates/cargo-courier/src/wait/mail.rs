@@ -14,8 +14,6 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use anyhow::Context;
-use anyhow::Result;
 use rustix::fs as unix_fs;
 use rustix::fs::Mode;
 use rustix::fs::OFlags;
@@ -25,7 +23,6 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use super::constants::PRIVATE_FILE_MODE;
-use super::constants::QUIET_UNTIL;
 use super::constants::SIGNALED;
 use super::constants::TEMPORARY;
 use super::waiter;
@@ -33,6 +30,9 @@ use crate::constants;
 use crate::constants::NEW;
 use crate::identity::Priority;
 use crate::mailbox::MailName;
+use crate::mailbox::QuietPeriod;
+use crate::outcome;
+use crate::outcome::Problem;
 
 #[derive(Deserialize)]
 struct Staff {
@@ -51,9 +51,9 @@ pub(super) enum Pause {
 }
 
 impl Pause {
-    fn holds(&mut self, events: &OwnedFd, id: &str, routine_due: bool) -> Result<bool> {
+    fn holds(&mut self, events: &OwnedFd, id: &str, routine_due: bool) -> Result<bool, Problem> {
         if routine_due {
-            let path = constants::staff_record()?;
+            let path = constants::staff_record().map_err(Problem::refuse)?;
             if matches!(self, Self::Inactive) && paused(&path, id) {
                 let folder = path
                     .parent()
@@ -67,7 +67,8 @@ impl Pause {
             }
         }
         if let Self::Watching(descriptor) = *self {
-            inotify::remove_watch(events, descriptor).context("stop watching staff folder")?;
+            inotify::remove_watch(events, descriptor)
+                .map_err(|error| outcome::failed("stop watching staff folder", error))?;
         }
         *self = Self::Inactive;
         Ok(false)
@@ -88,18 +89,24 @@ pub(super) struct Batch {
 }
 
 impl Batch {
-    pub(super) fn record(&self, folder: &Path) -> Result<()> {
+    pub(super) fn record(&self, folder: &Path) -> Result<(), Problem> {
         let temporary = folder.join(TEMPORARY);
-        File::options()
+        let written = File::options()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(PRIVATE_FILE_MODE)
             .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
             .open(&temporary)
-            .and_then(|mut file| file.write_all(self.names.as_bytes()))
-            .and_then(|()| fs::rename(temporary, folder.join(SIGNALED)))
-            .context("save signaled names")
+            .and_then(|mut file| file.write_all(self.names.as_bytes()));
+        outcome::at("save signaled names in", &temporary, written)?;
+        let target = folder.join(SIGNALED);
+        outcome::at(
+            "publish signaled names in",
+            &target,
+            fs::rename(temporary, &target),
+        )?;
+        Ok(())
     }
 
     fn keep(&mut self, name: &str) {
@@ -131,41 +138,45 @@ pub(super) fn now() -> Duration {
         .unwrap_or_default()
 }
 
-fn read_state(path: &Path) -> io::Result<String> {
+fn read_state(path: &Path) -> Result<String, Problem> {
     // Closing another descriptor for waiter.lock would release the process lock.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match unix_fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => io::read_to_string(File::from(fd)),
-        Err(Errno::LOOP) => Err(ErrorKind::NotFound.into()),
-        Err(error) => Err(error.into()),
+    let file = unix_fs::open(path, flags, Mode::empty()).map_err(io::Error::from);
+    match file.and_then(|fd| io::read_to_string(File::from(fd))) {
+        // A missing file or a symbolic link holds no prior signals.
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                || error.raw_os_error() == Some(Errno::LOOP.raw_os_error()) =>
+        {
+            Ok(String::new())
+        },
+        names => outcome::at("read signaled names from", path, names).map_err(Into::into),
     }
 }
 
-pub(super) fn scan(folder: &Path, id: &str, events: &OwnedFd, pause: &mut Pause) -> Result<Batch> {
-    let previous = match read_state(&folder.join(SIGNALED)) {
-        Ok(names) => names,
-        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
+pub(super) fn scan(
+    folder: &Path,
+    id: &str,
+    events: &OwnedFd,
+    pause: &mut Pause,
+) -> Result<Batch, Problem> {
+    let previous = read_state(&folder.join(SIGNALED))?;
     let known: HashSet<_> = previous.lines().collect();
     // The hook writes the quiet time before the sender publishes later mail.
     let mut entries = Vec::new();
-    for entry in fs::read_dir(folder.join(NEW))? {
-        let entry = entry?;
+    let new = folder.join(NEW);
+    for entry in outcome::at("list", &new, fs::read_dir(&new))? {
+        let entry = outcome::at("list", &new, entry)?;
         match entry.file_type() {
             Ok(kind) if kind.is_file() => entries.push(entry.file_name()),
             Ok(_) => {},
             // The reader can move mail between the list and the type check.
             Err(error) if error.kind() == ErrorKind::NotFound => {},
-            Err(error) => return Err(error).context("inspect mailbox entry"),
+            Err(error) => outcome::at("inspect mailbox entry", &entry.path(), Err(error))?,
         }
     }
-    // An absent, unreadable or damaged quiet time imposes no delay.
-    let quiet = read_state(&folder.join(QUIET_UNTIL))
-        .ok()
-        .filter(|text| !text.trim().starts_with('+'))
-        .and_then(|text| text.trim().parse().ok())
-        .map_or_default(Duration::from_millis);
+    drop(new);
+    let quiet = QuietPeriod::read(folder);
     let mut batch = Batch {
         names:    String::new(),
         count:    0,
@@ -181,11 +192,7 @@ pub(super) fn scan(folder: &Path, id: &str, events: &OwnedFd, pause: &mut Pause)
         let Ok(mail) = MailName::try_from(name.as_str()) else {
             continue;
         };
-        let due = Duration::from_millis(mail.due);
-        let due = match mail.priority {
-            Priority::Routine => due.max(quiet),
-            Priority::Urgent => due,
-        };
+        let due = Duration::from_millis(quiet.due(&mail));
         if known.contains(name.as_str()) {
             batch.keep(&name);
         } else if due > current {

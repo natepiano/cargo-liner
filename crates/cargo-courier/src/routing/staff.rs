@@ -14,7 +14,7 @@ use crate::support::regular_file;
 
 const RECORD_BYTES: usize = 16_777_216;
 
-pub(super) enum StaffMatch<'a> {
+pub(crate) enum StaffMatch<'a> {
     NoMatch,
     Unique(&'a StaffRow),
 }
@@ -74,6 +74,14 @@ impl Staff {
 
     pub(super) fn conversation(&self, id: &NativeId) -> Result<StaffMatch<'_>, Problem> {
         self.unique(&id.to_string(), |row| row.owns(id))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn member(&self, id: &NativeId) -> Result<StaffMatch<'_>, Problem> {
+        match self.conversation(id)? {
+            StaffMatch::Unique(row) if row.is_worker() => Ok(StaffMatch::NoMatch),
+            member => Ok(member),
+        }
     }
 
     pub(crate) fn duty(&self, duty: &str) -> Result<&StaffRow, Problem> {

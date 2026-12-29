@@ -495,7 +495,6 @@ dependencies = [
 name = "cargo-courier"
 version = "0.1.0-dev"
 dependencies = [
- "anyhow",
  "jiff",
  "rustix",
  "serde",

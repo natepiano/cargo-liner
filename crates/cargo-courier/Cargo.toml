@@ -15,7 +15,6 @@ version              = "0.1.0-dev"
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 jiff = { workspace = true, features = ["std"] }
 rustix = { workspace = true, features = [
   "event",
