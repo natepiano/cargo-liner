@@ -1216,20 +1216,26 @@ mod cost_tests {
     #[test]
     fn accept_held_reads_a_foreign_holder_added_after_the_first_read() -> Result<(), Box<dyn Error>>
     {
-        check_changed_journal(true)
+        check_changed_journal(SelectionEligibility::Eligible)
     }
 
     #[test]
     fn accept_held_reads_again_after_an_ineligible_selection() -> Result<(), Box<dyn Error>> {
-        check_changed_journal(false)
+        check_changed_journal(SelectionEligibility::Ineligible)
     }
 
-    fn check_changed_journal(eligible: bool) -> Result<(), Box<dyn Error>> {
+    #[derive(Clone, Copy)]
+    enum SelectionEligibility {
+        Eligible,
+        Ineligible,
+    }
+
+    fn check_changed_journal(eligibility: SelectionEligibility) -> Result<(), Box<dyn Error>> {
         let fixture = EditCheckFixture::new()?;
         let root = fixture.root();
         session::with_test_harness_session(Some("journal-change".parse()?), || {
             let selection = CheckReservationSelection::SessionMappingOrNew;
-            if eligible {
+            if matches!(eligibility, SelectionEligibility::Eligible) {
                 let first = check_with_selection(root, UNRESERVED_PATH, selection)?;
                 assert_eq!(first.exit_code(), BerthExit::Clear, "{first:?}");
             }
@@ -1254,7 +1260,7 @@ mod cost_tests {
             assert!(inputs.as_ref().is_ok_and(|read| {
                 read.accept_declared(&ledger, context, selection, &recovery)
                     .is_ok()
-                    == eligible
+                    == matches!(eligibility, SelectionEligibility::Eligible)
             }));
             fs::write(fixture.foreign.join(UNRESERVED_PATH), "foreign edit\n")?;
             let _ = board_settlements(root)?;

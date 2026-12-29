@@ -4872,6 +4872,22 @@ impl OutputEnvelope {
         )
     }
 
+    /// A transaction can find an end after reconciliation listed the reservation as waiting.
+    pub(crate) fn without_ended_waits(mut self, id: ReservationId) -> Self {
+        match self.payload.release_reservation_state {
+            Some(ReleaseReservationState::EndedNow) => {
+                alert::remove_reservation_from_alerts(&mut self.payload.alerts, id, |_| true);
+            },
+            Some(ReleaseReservationState::AlreadyEnded) => {
+                alert::remove_reservation_from_alerts(&mut self.payload.alerts, id, |alert| {
+                    !matches!(alert, Alert::LostIntegrationEvidence(_))
+                });
+            },
+            _ => {},
+        }
+        self
+    }
+
     /// Only a new or replacement checkpoint needs another pass.
     pub(crate) const fn saved_checkpoint(&self) -> bool {
         matches!(
@@ -4966,7 +4982,7 @@ impl OutputEnvelope {
             ReleasePassNotices::Complete { .. } => &mut second,
             ReleasePassNotices::Incomplete => &mut self,
         };
-        let mut alerts = take(&mut latest.payload.alerts);
+        let alerts = take(&mut latest.payload.alerts);
         let maintenance = take(&mut latest.maintenance_notice);
         let first = self.release_marker_mut().cloned();
         // A reconciliation settlement supplies `AlreadyAbsent` without checking the marker.
@@ -4996,15 +5012,9 @@ impl OutputEnvelope {
             let summary = "The first pass reported an error for the coordination-run marker.";
             answer = answer.with_notices(summary, vec![format!("{summary} {diagnostic}")]);
         }
-        if matches!(
-            answer.payload.release_reservation_state,
-            Some(ReleaseReservationState::EndedNow | ReleaseReservationState::AlreadyEnded)
-        ) {
-            alert::remove_released_reservation(&mut alerts, id);
-        }
         answer.payload.alerts = alerts;
         answer.maintenance_notice = maintenance;
-        answer.with_notices(
+        answer.without_ended_waits(id).with_notices(
             "The checkpoint contains files that its reservation does not hold.",
             notices,
         )

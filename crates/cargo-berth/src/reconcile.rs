@@ -5611,11 +5611,6 @@ fn replace_completed_repository_snapshot(
     Ok(())
 }
 
-#[derive(Default)]
-struct TargetCovers {
-    branches: BTreeMap<IntegrationTarget, BranchCover>,
-}
-
 struct BranchCover {
     waiting:     Vec<ReservationId>,
     state:       CoverState,
@@ -5657,6 +5652,11 @@ impl CoverState {
             },
         }
     }
+}
+
+#[derive(Default)]
+struct TargetCovers {
+    branches: BTreeMap<IntegrationTarget, BranchCover>,
 }
 
 impl TargetCovers {

@@ -5,7 +5,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::alert;
-use crate::alert::Alert;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
@@ -197,16 +196,14 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
     let alerts = &mut reconciliation_report.alerts;
     match &resolution {
         Ok(Enrollment::Enrolled(ResolvePayload::Released { .. })) => {
-            alert::remove_released_reservation(alerts, resolved_reservation_id);
+            alert::remove_reservation_from_alerts(alerts, resolved_reservation_id, |_| true);
         },
         Ok(Enrollment::Enrolled(ResolvePayload::Recovered { .. })) => {
-            alerts.retain_mut(|alert| match alert {
-                Alert::OrphanedOutstanding(_)
-                | Alert::HolderUnread { .. }
-                | Alert::MergeExtentUnavailable { .. } => {
-                    alert.retain_reservations(|id| id != resolved_reservation_id)
-                },
-                _ => true,
+            let target = reconciliation_report
+                .repository_snapshot
+                .holder_extent_target(resolved_reservation_id);
+            alert::remove_reservation_from_alerts(alerts, resolved_reservation_id, |alert| {
+                alert.concerns_holder(target)
             });
         },
         _ => {},

@@ -1,7 +1,6 @@
 //! Replace a live reservation's durable integration branch.
 
 use super::claim;
-use crate::alert::Alert;
 use crate::config::Enrollment;
 use crate::ids::ReservationId;
 use crate::ledger;
@@ -18,6 +17,7 @@ use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::output::TargetView;
 use crate::reconcile;
+use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
@@ -49,15 +49,14 @@ pub(crate) fn execute(reservation_id: ReservationId, target_argument: &str) -> O
             },
             Err(error) => return error.into_output(CommandVerb::Retarget),
         };
-    let response =
-        execute_after_reconciliation(reservation_id, target_argument, &mut report.alerts);
+    let response = execute_after_reconciliation(reservation_id, target_argument, &mut report);
     report.into_output(response)
 }
 
 fn execute_after_reconciliation(
     reservation_id: ReservationId,
     target_argument: &str,
-    alerts: &mut Vec<Alert>,
+    report: &mut ReconciliationReport,
 ) -> OutputEnvelope {
     let target = match IntegrationTarget::from_branch_argument(target_argument) {
         Ok(target) => target,
@@ -130,7 +129,12 @@ fn execute_after_reconciliation(
     });
     match outcome {
         Ok(LedgerTransactionOutcome::Appended { .. }) => {
-            alerts.retain_mut(|alert| alert.retain_current_target(reservation_id, &target));
+            let snapshot = &report.repository_snapshot;
+            let previous = snapshot.recorded_target(reservation_id);
+            let observation = snapshot.holder_extent_target(reservation_id);
+            report.alerts.retain_mut(|alert| {
+                alert.retain_after_retarget(reservation_id, previous, observation, &target)
+            });
             OutputEnvelope::retargeted(
                 reservation_id,
                 TargetView::retargeted(&target, &target_commit),

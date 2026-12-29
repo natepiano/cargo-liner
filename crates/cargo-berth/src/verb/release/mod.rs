@@ -30,7 +30,6 @@ use removed_holder::removed_holder_evidence;
 use removed_holder::removed_holder_operation;
 
 use crate::alert::CoverCause;
-use crate::alert::remove_released_reservation;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
@@ -45,7 +44,6 @@ use crate::edge::EdgeReplayError;
 use crate::edge::JudgedTargetTip;
 use crate::edge::OrderingGraph;
 use crate::edge::RepositoryReservationEvidence;
-use crate::exit::BerthExit;
 use crate::git;
 use crate::git::BlockingCheckpointClaim;
 use crate::git::CheckpointEvidenceStep;
@@ -253,7 +251,9 @@ pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
         (first.after_checkpoint(second, id, &notices), notices)
     } else {
         (
-            first.with_release_reservation_state_or_unknown(),
+            first
+                .with_release_reservation_state_or_unknown()
+                .without_ended_waits(release_request.reservation_id),
             ReleasePassNotices::Incomplete,
         )
     };
@@ -368,13 +368,12 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
 fn release_reconciled_request(
     invocation_directory: &Path,
     release_request: &ReleaseRequest,
-    mut reconciliation_report: ReconciliationReport,
+    reconciliation_report: ReconciliationReport,
     target_upstreams: &mut TargetUpstreams,
 ) -> OutputEnvelope {
     let id = release_request.reservation_id;
     for settlement in &reconciliation_report.settlements {
         if settlement.reservation_id == id {
-            remove_released_reservation(&mut reconciliation_report.alerts, id);
             return OutputEnvelope::released(
                 id,
                 settlement.disposition.clone(),
@@ -397,9 +396,6 @@ fn release_reconciled_request(
     ) {
         let output =
             explicit_release_output(release_request, target_upstreams, &reconciliation_report);
-        if output.exit_code == BerthExit::Clear {
-            remove_released_reservation(&mut reconciliation_report.alerts, id);
-        }
         return output.with_alerts(reconciliation_report.alerts);
     }
     let evidence = match observed_evidence(
@@ -451,12 +447,11 @@ fn release_reconciled_request(
     checkpoint_release_output(release_result, id, reconciliation_report, target_upstreams)
 }
 
-/// Answer with the result of the checkpoint release. A recorded release drops the alerts of its
-/// reservation.
+/// Only a release that this transaction records changes the upstream accounting.
 fn checkpoint_release_output(
     release_result: Result<Enrollment<OutputEnvelope>, ReleaseError>,
     reservation_id: ReservationId,
-    mut reconciliation_report: ReconciliationReport,
+    reconciliation_report: ReconciliationReport,
     target_upstreams: &mut TargetUpstreams,
 ) -> OutputEnvelope {
     let output_envelope = match release_result {
@@ -467,7 +462,6 @@ fn checkpoint_release_output(
                     &reconciliation_report.repository_snapshot,
                     reservation_id,
                 );
-                remove_released_reservation(&mut reconciliation_report.alerts, reservation_id);
             }
             release_output
         },
@@ -3566,10 +3560,8 @@ mod tests {
     use serde_json::Value;
     use serde_json::json;
 
-    use super::BerthExit;
     use super::OutputEnvelope;
     use super::PendingFiles;
-    use super::ReleaseAppend;
     use super::ReleaseError;
     use super::ReleasePayloadSeed;
     use super::ReleasePendingPaths;
@@ -3578,8 +3570,12 @@ mod tests {
     use super::Reservation;
     use super::evidence_operation;
     use super::integrated_release_operation;
+    use super::release_error_output;
     use super::revalidate_integrated_evidence;
+    use crate::alert::Alert;
+    use crate::alert::CoverCause;
     use crate::edge::CrossTargetPredecessorEvidence;
+    use crate::exit::BerthExit;
     use crate::fixtures;
     use crate::git::BlockingCheckpointClaim;
     use crate::git::CheckpointEvidenceStep;
@@ -3806,12 +3802,37 @@ mod tests {
             tip.clone(),
             ReleaseDiagnostic::MissingObject(witness.clone()),
         );
-        assert!(matches!(append, ReleaseAppend {
-            retention_plan: ReleaseRetentionPlan::Preserve,
-            payload_seed: ReleasePayloadSeed::EvidenceRevalidated {
-                diagnostic: ReleaseDiagnostic::MissingWitnessWithUnreadTip { witness: missing, failure }, ..
-            }, ..
-        } if missing == witness && !failure.is_empty()));
+        assert!(matches!(
+            append.retention_plan,
+            ReleaseRetentionPlan::Preserve
+        ));
+        assert!(
+            matches!(&append.payload_seed, ReleasePayloadSeed::EvidenceRevalidated {
+            diagnostic: ReleaseDiagnostic::MissingWitnessWithUnreadTip { witness: missing, failure }, ..
+        } if *missing == witness && !failure.is_empty())
+        );
+        let output = append.payload_seed.into_output(
+            CoordinationRunMarkerRetirement::AlreadyAbsent,
+            SessionIdentityMappingPublication::Published,
+        );
+        assert_unjudged_evidence_answer(
+            &output,
+            EvidenceCase::MissingTip,
+            ReservationProgress::Open,
+        )?;
+        let text = output.render_text();
+        assert!(
+            text.contains(&format!("Git object {witness} is missing")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Cannot read the protected commit {}",
+                tip.as_ref()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("resolves to a tree object"), "{text}");
         Ok(())
     }
 
@@ -4049,9 +4070,27 @@ mod tests {
     #[test]
     fn a_second_disposition_is_refused_for_a_reservation_that_ended() -> Result<(), Box<dyn Error>>
     {
-        let output =
-            super::release_error_output(ReleaseError::AlreadyReleased(ReservationId::new()));
-        output::assert_release_answer(&output, BerthExit::UsageError, "already_ended")?;
+        let id = ReservationId::new();
+        let other = ReservationId::new();
+        let alerts = vec![Alert::TargetUncovered {
+            target:               IntegrationTarget::from_branch_argument("integration")?,
+            waiting_reservations: vec![id, other],
+            cause:                CoverCause::NoCheckout,
+        }];
+        let plain = OutputEnvelope::release_ended_without_evidence(
+            id,
+            ReleaseDisposition::Abandoned("discarded work".parse()?),
+        );
+        let explicit = release_error_output(ReleaseError::AlreadyReleased(id));
+        for (output, exit) in [(plain, BerthExit::Clear), (explicit, BerthExit::UsageError)] {
+            let answer = output.with_alerts(alerts.clone()).without_ended_waits(id);
+            output::assert_release_answer(&answer, exit, "already_ended")?;
+            let payload = serde_json::to_value(answer)?;
+            assert_eq!(
+                payload["payload"]["alerts"][0]["data"]["waiting_reservations"],
+                json!([other])
+            );
+        }
         Ok(())
     }
 
