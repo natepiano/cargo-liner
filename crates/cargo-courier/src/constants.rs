@@ -36,6 +36,7 @@ pub(crate) const NEW: &str = "new";
 pub(crate) const PRIVATE_FOLDER_MODE: u32 = 0o700;
 pub(crate) const READ: &str = "read";
 pub(crate) const TMP: &str = "tmp";
+pub(crate) const WAIT: &str = "wait";
 
 // Environment variables
 const HOME: &str = "HOME";

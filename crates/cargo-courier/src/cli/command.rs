@@ -11,6 +11,7 @@ use crate::constants::HELP_OPTION;
 use crate::constants::PROGRAM;
 use crate::constants::READ;
 use crate::constants::VERSION_OPTION;
+use crate::constants::WAIT;
 use crate::identity::NativeId;
 use crate::notice;
 use crate::outcome;
@@ -30,7 +31,8 @@ fn usage() -> String {
     format!(
         "Usage: {PROGRAM} <command> [options]
   {SEND} {TO} NAME [{URGENT}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
-  {READ}   Prints the due messages of the calling agent and moves them to {READ}/."
+  {READ}   Prints the due messages of the calling agent and moves them to {READ}/.
+  {WAIT}   Only for hook: waits beside the agent and wakes it when mail is due."
     )
 }
 

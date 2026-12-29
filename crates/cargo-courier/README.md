@@ -92,7 +92,14 @@ An error in one mail file alone gives exit code 0. A mailbox error stops the com
 
 The command moves only the messages it printed, after a successful output write and flush.
 
-### Exit codes
+### Wait
+
+Only the hook starts `cargo-courier wait`. It runs beside one agent on Linux.
+When mail is due, the waiter wakes a Claude session or queues a message for Codex.
+Quiet time and a pause delay routine signals. Urgent signals ignore both.
+For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
+
+### Exit codes for send and read
 
 | Code | Meaning |
 | --- | --- |

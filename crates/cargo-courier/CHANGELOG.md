@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `wait` for Linux. Only the hook starts it beside one agent.
+  It wakes Claude or queues a message for Codex when mail is due.
+  Quiet time and a pause delay routine signals. Urgent signals ignore both.
 - Add `send` to save one message from standard input or `--text` and report its ID, recipient and due time.
 - Require an agent ID for `send`. Use the staff name or the conversation address as the sender name.
 - Report `SAVED` with exit code 0, `FAILED` with 1 and `REFUSED` with 2.

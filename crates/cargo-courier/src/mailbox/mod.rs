@@ -11,7 +11,7 @@ use std::path::PathBuf;
 pub(crate) use durable::folder;
 pub(crate) use lock::LockMode;
 pub(crate) use lock::lock;
-use name::MailName;
+pub(crate) use name::MailName;
 
 use crate::cli::output;
 use crate::config::Limits;
@@ -26,7 +26,7 @@ use crate::outcome;
 use crate::outcome::Problem;
 use crate::support::regular_file;
 
-const MAILBOXES_FOLDER: &str = "mailboxes";
+pub(crate) const MAILBOXES_FOLDER: &str = "mailboxes";
 
 pub(crate) struct Mailbox {
     root:  PathBuf,
