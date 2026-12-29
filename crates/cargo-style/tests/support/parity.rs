@@ -16,6 +16,7 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 
+pub(crate) use fixed::Fixture;
 pub(crate) use state_directory::STATE_DIRECTORY;
 use test_process::TestProcess;
 use test_process::private_directory;
@@ -27,6 +28,6 @@ pub(crate) fn output_with_input(command: &mut Command, input: &[u8]) -> TestResu
     Ok(TestProcess::start(command.env(STATE_DIRECTORY, state.path()))?.output_with_input(input)?)
 }
 
-pub(crate) fn restore(root: &Path, group: &str) -> TestResult<Output> {
-    output_with_input(&mut fixed::command(root, group)?, &[])
+pub(crate) fn restore<'a>(root: &Path, fixture: impl Into<Fixture<'a>>) -> TestResult<Output> {
+    output_with_input(&mut fixed::command(root, fixture)?, &[])
 }
