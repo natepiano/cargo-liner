@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::SettingFault;
+use super::constants::MIN_REPEAT_COUNT;
 use super::rule;
 use super::setting_reader::SettingReader;
 use crate::constants;
@@ -18,13 +19,18 @@ pub(crate) struct Limits {
 }
 
 pub(crate) struct Settings {
-    pub(crate) body_bytes: u64,
-    pub(crate) batch:      Limits,
-    pub(crate) zone:       Zone,
-    routine:               Limits,
-    urgent:                Limits,
-    aliases:               HashMap<MachineName, bool>,
-    hosts:                 Vec<String>,
+    pub(crate) body_bytes:        u64,
+    pub(crate) batch:             Limits,
+    pub(crate) zone:              Zone,
+    pub(crate) producer_delay_ms: u64,
+    pub(crate) session_delay_ms:  u64,
+    pub(crate) window_seconds:    u64,
+    pub(crate) repeat_count:      u64,
+    pub(crate) duty:              String,
+    routine:                      Limits,
+    urgent:                       Limits,
+    aliases:                      HashMap<MachineName, bool>,
+    hosts:                        Vec<String>,
 }
 
 fn host_key(host: &str) -> String { host.split('.').next().unwrap_or(host).to_ascii_lowercase() }
@@ -66,7 +72,18 @@ impl Settings {
         };
         let routine = limits(Priority::Routine)?;
         let urgent = limits(Priority::Urgent)?;
-        send.duty()?;
+        let duty = send.duty()?;
+        let producer_delay_ms = send.parse("producer_batch_minutes", rule::delay_ms)?;
+        let session_delay_ms = send.parse("session_batch_minutes", rule::delay_ms)?;
+        let guard = SettingReader::open(&folder, "send_repeat_guard.conf", &host)?;
+        let window_seconds = guard.count("window_seconds", u64::MAX)?;
+        let repeat_count = guard.parse("repeat_count", |text| {
+            let n = rule::count(text, u64::MAX)?;
+            if n < MIN_REPEAT_COUNT {
+                return Err(format!("expected at least {MIN_REPEAT_COUNT}"));
+            }
+            Ok(n)
+        })?;
         let zone = SettingReader::open(&folder, "user_zone.conf", &host)?
             .parse("zone", |name| {
                 Zone::read(name, &constants::zone_folders()).map_err(|error| error.to_string())
@@ -83,6 +100,11 @@ impl Settings {
             }
         }
         Ok(Self {
+            producer_delay_ms,
+            session_delay_ms,
+            window_seconds,
+            repeat_count,
+            duty,
             body_bytes,
             batch,
             routine,

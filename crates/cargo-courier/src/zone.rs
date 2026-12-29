@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use jiff::Error;
 use jiff::Timestamp;
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use crate::constants::ZONE_FILE_BYTES;
@@ -21,6 +22,13 @@ use crate::support::regular_file;
 /// A time zone with the rules of its zone file. Each label is a text that one line can show.
 #[derive(Debug)]
 pub(crate) struct Zone(TimeZone);
+
+fn instant(millis: u64) -> Timestamp {
+    i64::try_from(millis)
+        .ok()
+        .and_then(|n| Timestamp::from_millisecond(n).ok())
+        .unwrap_or(Timestamp::MAX)
+}
 
 impl Zone {
     #[cfg(test)]
@@ -74,6 +82,12 @@ impl Zone {
 
     /// The text `YYYY-MM-DD HH:MM <zone label>` of `time` in this zone.
     pub(crate) fn minute(&self, time: Timestamp) -> String { self.text(time, ZONE_TIME_FORMAT) }
+
+    pub(crate) fn date(&self, millis: u64) -> Date {
+        instant(millis).to_zoned(self.0.clone()).date()
+    }
+
+    pub(crate) fn due(&self, millis: u64) -> String { self.minute(instant(millis)) }
 
     pub(crate) fn today(&self) -> String {
         jiff::Timestamp::now()

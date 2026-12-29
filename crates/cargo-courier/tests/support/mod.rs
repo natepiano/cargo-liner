@@ -1,6 +1,7 @@
 //! Mailbox checks for the executable.
 
 pub(crate) mod machine;
+mod snapshot;
 use std::fs;
 use std::io;
 use std::io::Write;

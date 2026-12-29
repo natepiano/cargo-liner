@@ -5,12 +5,18 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cli::arguments::ArgumentError;
+use crate::cli::arguments::HUMAN;
+use crate::config::Settings;
 use crate::constants::FAILURE_STATUS;
 use crate::constants::USAGE_STATUS;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Outcome {
     Saved,
+    Held,
+    Waits,
+    Read,
+    Unknown,
     Refused,
     Failed,
 }
@@ -18,6 +24,10 @@ pub(crate) enum Outcome {
 impl Outcome {
     const fn result(self) -> (&'static str, u8) {
         match self {
+            Self::Held => ("HELD", 3),
+            Self::Waits => ("WAITS", 0),
+            Self::Read => ("READ", 0),
+            Self::Unknown => ("UNKNOWN", USAGE_STATUS),
             Self::Saved => ("SAVED", 0),
             Self::Refused => ("REFUSED", USAGE_STATUS),
             Self::Failed => ("FAILED", FAILURE_STATUS),
@@ -30,6 +40,19 @@ impl Outcome {
     }
 
     pub(crate) fn exit(self) -> ExitCode { ExitCode::from(self.result().1) }
+}
+
+pub(crate) fn held(name: &str, settings: &Settings) -> String {
+    let seconds = settings.window_seconds;
+    let window = if seconds.is_multiple_of(60) {
+        format!("{} minutes", seconds / 60)
+    } else {
+        format!("{seconds} seconds")
+    };
+    let copies = settings.repeat_count - 1;
+    format!(
+        "the same urgent message went to {name} at least {copies} times in {window}. Add {HUMAN} if a person asked for this copy."
+    )
 }
 
 #[derive(Debug, thiserror::Error)]

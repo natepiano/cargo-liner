@@ -28,6 +28,7 @@ pub(crate) const USAGE_STATUS: u8 = 2;
 pub(crate) const VERSION_OPTION: &str = "--version";
 
 // Files and folders
+pub(crate) const DAMAGED: &str = "damaged";
 const HOME_SETTINGS: &str = ".claude/config";
 const HOME_STAFF_RECORD: &str = ".local/state/staff/staff.json";
 const HOME_STATE: &str = ".local/state";

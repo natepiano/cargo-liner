@@ -15,6 +15,7 @@ mod routing;
 mod send;
 #[cfg(test)]
 mod shared_fixture;
+mod status;
 mod support;
 mod zone;
 

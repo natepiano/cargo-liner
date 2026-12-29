@@ -1,22 +1,23 @@
-//! One urgent message for a continuous settings fault.
-use std::fs;
-use std::fs::File;
-use std::io;
+//! One notice for each continuous fault.
 use std::io::ErrorKind;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::cli::output;
 use crate::config;
 use crate::config::Limits;
 use crate::config::SettingFault;
+use crate::config::Settings;
 use crate::constants;
 use crate::identity::MessageId;
+use crate::identity::NativeId;
 use crate::identity::Priority;
+use crate::identity::StaffId;
 use crate::mailbox;
+use crate::mailbox::Delivery;
 use crate::mailbox::LockMode;
 use crate::mailbox::Mailbox;
+use crate::mailbox::StoreResult;
 use crate::message::Sender;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
@@ -32,51 +33,116 @@ const LIMITS: Limits = Limits {
     bytes:    262_144,
 };
 
-// A command with valid settings can remove the mark while another command waits for its lock.
-fn locked_mark(path: &Path, mode: LockMode) -> io::Result<File> {
-    loop {
-        let file = mailbox::lock(path, mode)?;
-        if outcome::at("inspect", path, file.metadata())?.nlink() != 0 {
-            return Ok(file);
-        }
+pub(crate) fn settings(
+    fault: &SettingFault,
+    caller: Result<NativeId, Problem>,
+) -> Result<(), Problem> {
+    let root = constants::state_root().map_err(Problem::refuse)?;
+    mailbox::folder(&root)?;
+    let duty = config::notice_duty().unwrap_or_else(|_| DUTY.to_owned());
+    store(&root.join(MARK), || {
+        let staff = Staff::load()?;
+        let holder = staff.duty(&duty)?;
+        let from = caller.map_or_else(
+            |_| Sender::delivery_service(),
+            |native_id| {
+                let agent = staff
+                    .sender(native_id.clone())
+                    .unwrap_or_else(|_| Sender::from(native_id));
+                Sender::notice(agent)
+            },
+        );
+        Ok((
+            urgent(
+                from,
+                duty,
+                holder.id.clone(),
+                format!("Settings error: {fault}"),
+            ),
+            LIMITS,
+        ))
+    })
+}
+
+pub(crate) fn full(
+    mailbox: &Mailbox,
+    staff: &Staff,
+    settings: &Settings,
+    original: &StoredMessage,
+    detail: &str,
+) -> Result<(), Problem> {
+    let holder = staff.duty(&settings.duty)?;
+    if holder.id == original.recipient {
+        return Ok(());
+    }
+    store(&mailbox.full_mark(original.priority), || {
+        Ok((
+            urgent(
+                Sender::notice(original.from.clone()),
+                settings.duty.clone(),
+                holder.id.clone(),
+                detail.to_owned(),
+            ),
+            settings.limits(Priority::Urgent),
+        ))
+    })
+}
+
+fn urgent(from: Sender, to: String, recipient: StaffId, body: String) -> StoredMessage {
+    StoredMessage {
+        id: MessageId::new(),
+        from,
+        to,
+        recipient,
+        priority: Priority::Urgent,
+        body,
+        sent_at: Timestamp::now(),
     }
 }
 
-pub(crate) fn store(fault: &SettingFault) -> Result<(), Problem> {
-    let root = constants::state_root().map_err(Problem::refuse)?;
-    mailbox::folder(&root)?;
-    let path = root.join(MARK);
-    let mut mark = locked_mark(&path, LockMode::Create)?;
-    if outcome::at("inspect", &path, mark.metadata())?.len() != 0 {
+fn store(
+    path: &Path,
+    make: impl FnOnce() -> Result<(StoredMessage, Limits), Problem>,
+) -> Result<(), Problem> {
+    let mut mark = mailbox::lock(path, LockMode::Create)?;
+    if outcome::at("inspect", path, mark.metadata())?.len() != 0 {
         return Ok(());
     }
-    let duty = config::notice_duty().unwrap_or_else(|_| DUTY.to_owned());
-    let staff = Staff::load()?;
-    let holder = staff.duty(&duty)?;
-    let message = StoredMessage {
-        id:        MessageId::new(),
-        from:      Sender::delivery_service(),
-        to:        duty,
-        recipient: holder.id.clone(),
-        priority:  Priority::Urgent,
-        body:      format!("Settings error: {fault}"),
-        sent_at:   Timestamp::now(),
-    };
-    Mailbox::open(&holder.id)?.store(&message, message.sent_at.unix_millis(), LIMITS)?;
-    let marked = outcome::at("write", &path, writeln!(mark, "{}", message.id));
+    let (message, limits) = make()?;
+    let mailbox = Mailbox::open(&message.recipient)?;
+    if let StoreResult::Full(limit) = mailbox.store(&message, Delivery::Immediate, limits)? {
+        return Err(Problem::Refused(format!(
+            "the urgent mailbox for {} is full ({limit})",
+            message.recipient
+        )));
+    }
+    let marked = outcome::at("write", path, writeln!(mark, "{}", message.id));
     drop(mark);
+    clear_full(&mailbox, message.priority);
     if let Err(error) = marked {
         output::error(format_args!("{}. {error}", Outcome::Saved.line(message.id)));
     }
     Ok(())
 }
 
-pub(crate) fn clear() -> Result<(), Problem> {
-    let path = constants::state_root().map_err(Problem::refuse)?.join(MARK);
-    match locked_mark(&path, LockMode::Existing) {
+pub(crate) fn clear_full(mailbox: &Mailbox, priority: Priority) {
+    if let Err(error) = clear(&mailbox.full_mark(priority)) {
+        output::error(format_args!(
+            "cannot clear the full mailbox notice: {error}"
+        ));
+    }
+}
+
+pub(crate) fn clear_settings() -> Result<(), Problem> {
+    clear(&constants::state_root().map_err(Problem::refuse)?.join(MARK))
+}
+
+fn clear(path: &Path) -> Result<(), Problem> {
+    match mailbox::lock(path, LockMode::Existing) {
         Ok(mark) => {
-            outcome::at("remove", &path, fs::remove_file(&path))?;
-            drop(mark);
+            if outcome::at("inspect", path, mark.metadata())?.len() != 0 {
+                outcome::at("empty", path, mark.set_len(0))?;
+            }
         },
         Err(error) if error.kind() == ErrorKind::NotFound => {},
         Err(error) => return Err(error.into()),

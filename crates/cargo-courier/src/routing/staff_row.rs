@@ -82,6 +82,14 @@ impl StaffRow {
 
     pub(super) fn is_worker(&self) -> bool { self.base_kind() == "worker" }
 
+    pub(crate) fn delay_ms(&self, settings: &Settings) -> u64 {
+        if self.base_kind() == "producer" {
+            settings.producer_delay_ms
+        } else {
+            settings.session_delay_ms
+        }
+    }
+
     pub(crate) fn role(&self) -> RecipientRole {
         match self.base_kind() {
             "producer" | "showrunner" | "unit" => RecipientRole::Director,

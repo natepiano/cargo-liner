@@ -3,11 +3,15 @@
 use std::ffi::OsString;
 
 use crate::constants::OPTION_PREFIX;
+use crate::identity::MessageId;
+use crate::outcome::Problem;
 
 pub(crate) const TO: &str = "--to";
 pub(crate) const URGENT: &str = "--urgent";
 pub(crate) const TEXT: &str = "--text";
-pub(crate) const SEND_OPTIONS: [(&str, OptionForm); 3] = [
+pub(crate) const HUMAN: &str = "--human";
+pub(crate) const SEND_OPTIONS: [(&str, OptionForm); 4] = [
+    (HUMAN, OptionForm::Flag),
     (TO, OptionForm::Value),
     (URGENT, OptionForm::Flag),
     (TEXT, OptionForm::Text),
@@ -149,6 +153,13 @@ impl ReadArguments {
         } else {
             Flag::Absent
         }
+    }
+
+    pub(crate) fn message_id(&self) -> Result<MessageId, Problem> {
+        let [id] = self.words.as_slice() else {
+            return Err(Problem::refuse("expected one message ID"));
+        };
+        MessageId::try_from(id.as_str()).map_err(Problem::refuse)
     }
 
     /// Refuses the first word of a command that takes options only.

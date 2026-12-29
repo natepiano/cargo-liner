@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use super::constants::MIN_BATCH_MINUTES;
 use crate::identity::MachineName;
 
 pub(super) fn count(text: &str, max: u64) -> Result<u64, String> {
@@ -8,6 +11,21 @@ pub(super) fn count(text: &str, max: u64) -> Result<u64, String> {
         return Err(format!("expected 1 through {max}"));
     }
     Ok(value)
+}
+
+pub(super) fn delay_ms(text: &str) -> Result<u64, String> {
+    let invalid = || format!("expected at least {MIN_BATCH_MINUTES} minutes within the time range");
+    let minutes = text.parse::<f64>().map_err(|_| invalid())?;
+    if minutes < MIN_BATCH_MINUTES {
+        return Err(invalid());
+    }
+    let delay = Duration::try_from_secs_f64(minutes * 60.0).map_err(|_| invalid())?;
+    let millis = u64::try_from(delay.as_millis()).map_err(|_| invalid())?;
+    // Reserve half the range for the send time without reading the clock.
+    if millis > jiff::Timestamp::MAX.as_millisecond().unsigned_abs() / 2 {
+        return Err(invalid());
+    }
+    Ok(millis)
 }
 
 pub(super) fn names(text: &str) -> Result<Vec<MachineName>, String> {

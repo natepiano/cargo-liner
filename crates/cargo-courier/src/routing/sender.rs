@@ -55,10 +55,7 @@ impl Staff {
                     native_id,
                 },
             },
-            StaffMatch::NoMatch => Sender {
-                name:     native_id.to_string(),
-                identity: SenderIdentity::Session { native_id },
-            },
+            StaffMatch::NoMatch => Sender::from(native_id),
         })
     }
 

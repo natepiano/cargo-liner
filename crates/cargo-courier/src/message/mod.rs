@@ -16,7 +16,7 @@ use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
 pub(crate) use urgency::priority;
 
-use self::constants::SERVICE_NAME;
+use crate::constants::PROGRAM;
 use crate::identity::MessageId;
 use crate::identity::NativeId;
 use crate::identity::Priority;
@@ -44,11 +44,34 @@ pub(crate) struct Sender {
     pub(crate) identity: SenderIdentity,
 }
 
+impl From<NativeId> for Sender {
+    fn from(native_id: NativeId) -> Self {
+        Self {
+            name:     native_id.to_string(),
+            identity: SenderIdentity::Session { native_id },
+        }
+    }
+}
+
 impl Sender {
-    /// The sender of each notice of this program.
+    fn service_name(caller: &str) -> String { format!("{PROGRAM}, started by {caller}") }
+
+    pub(crate) fn notice(agent: Self) -> Self {
+        let identity = match agent.identity {
+            SenderIdentity::Staff { native_id, .. } | SenderIdentity::Session { native_id } => {
+                SenderIdentity::Session { native_id }
+            },
+            SenderIdentity::Unavailable { .. } => return Self::delivery_service(),
+        };
+        Self {
+            name: Self::service_name(&agent.name),
+            identity,
+        }
+    }
+
     pub(crate) fn delivery_service() -> Self {
         Self {
-            name:     SERVICE_NAME.to_owned(),
+            name:     Self::service_name("an unknown caller"),
             identity: SenderIdentity::Unavailable {
                 reason: UnavailableReason::ServiceNotice,
             },

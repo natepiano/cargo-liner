@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::json;
@@ -20,6 +21,12 @@ impl Machine {
         let conf = root.join("conf");
         fs::create_dir(&conf)?;
         fs::create_dir(root.join("state"))?;
+        Self::write_settings(&conf, changes)?;
+        Self::write_staff(root)?;
+        Ok(Self(home))
+    }
+
+    fn write_settings(conf: &Path, changes: &[(&str, &str)]) -> io::Result<()> {
         let host = rustix::system::uname();
         let host = host.nodename().to_string_lossy();
         let files = [
@@ -31,6 +38,10 @@ impl Machine {
             ),
             ("user_zone.conf", "zone=UTC\n".to_owned()),
             (
+                "send_repeat_guard.conf",
+                "window_seconds=1800\nrepeat_count=3\n".to_owned(),
+            ),
+            (
                 "send.conf",
                 "courier.message.body_bytes=4096
 courier.batch.messages=8
@@ -40,6 +51,8 @@ courier.mailbox.routine_bytes=131072
 courier.mailbox.urgent_messages=8
 courier.mailbox.urgent_bytes=65536
 courier.alert.duty=mail-alerts
+producer_batch_minutes=15
+session_batch_minutes=15
 "
                 .to_owned(),
             ),
@@ -50,7 +63,10 @@ courier.alert.duty=mail-alerts
             }
             fs::write(conf.join(file), text)?;
         }
+        Ok(())
+    }
 
+    fn write_staff(root: &Path) -> io::Result<()> {
         let member = |id: &str, name: &str, session: &str, machine: &str| {
             json!({
                 "id": id, "kind": "unit", "name": name, "former_names": [],
@@ -109,8 +125,7 @@ courier.alert.duty=mail-alerts
             "schema": 2,
             "rows": [sender, reader, worker, remote, removed, duty, fallback, test_worker]
         });
-        fs::write(root.join("staff.json"), staff.to_string())?;
-        Ok(Self(home))
+        fs::write(root.join("staff.json"), staff.to_string())
     }
 
     pub(crate) fn command(&self, words: &[&str]) -> Command {

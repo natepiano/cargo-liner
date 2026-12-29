@@ -3,6 +3,7 @@
 mod support;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use support::entries;
@@ -55,6 +56,11 @@ fn notices(machine: &Machine, recipient: &str, count: usize) -> io::Result<Vec<P
 fn both_commands_name_each_missing_or_invalid_setting() -> io::Result<()> {
     for (file, key, value, invalid) in [
         ("send.conf", "courier.batch.messages", "8", "zero"),
+        ("send.conf", "producer_batch_minutes", "15", "0.0009"),
+        ("send.conf", "session_batch_minutes", "15", "0"),
+        ("send.conf", "session_batch_minutes", "15", "5000000000"),
+        ("send_repeat_guard.conf", "window_seconds", "1800", "0"),
+        ("send_repeat_guard.conf", "repeat_count", "3", "2"),
         ("send.conf", "courier.batch.bytes", "32768", "4095"),
         ("user_zone.conf", "zone", "UTC", "Invalid/Zone"),
         ("machines.conf", "remote.hosts", "elsewhere.invalid", ""),
@@ -62,9 +68,10 @@ fn both_commands_name_each_missing_or_invalid_setting() -> io::Result<()> {
         let line = format!("{key}={value}\n");
         for replacement in [String::new(), format!("{key}={invalid}\n")] {
             let machine = Machine::new(&[(&line, &replacement)])?;
-            for command in [machine.send("reader", "draft"), machine.command(&["read"])] {
-                fault(&machine, command, file, key)?;
-            }
+            fault(&machine, machine.send("reader", "draft"), file, key)?;
+            let before = machine.snapshot()?;
+            fault(&machine, machine.command(&["read"]), file, key)?;
+            assert_eq!(machine.snapshot()?, before);
         }
     }
     Ok(())
@@ -82,8 +89,10 @@ fn valid_settings_clear_the_mark_and_allow_a_second_notice() -> io::Result<()> {
         "user_zone.conf",
         "zone",
     )?;
-    assert!(fs::metadata(&mark)?.len() > 0);
+    let original = fs::File::open(&mark)?;
+    assert!(original.metadata()?.len() > 0);
     let first = notices(&machine, DUTY, 1)?;
+    let before = machine.snapshot()?;
     fault(
         &machine,
         machine.command(&["read"]),
@@ -91,6 +100,7 @@ fn valid_settings_clear_the_mark_and_allow_a_second_notice() -> io::Result<()> {
         "zone",
     )?;
     assert_eq!(notices(&machine, DUTY, 1)?, first);
+    assert_eq!(machine.snapshot()?, before);
 
     fs::write(&zone, "zone=UTC\n")?;
     saved(
@@ -99,7 +109,8 @@ fn valid_settings_clear_the_mark_and_allow_a_second_notice() -> io::Result<()> {
             .stdin(support::body_pipe(b"draft")?)
             .output()?,
     )?;
-    assert!(!mark.try_exists()?);
+    assert_eq!(fs::metadata(&mark)?.len(), 0);
+    assert_eq!(fs::metadata(&mark)?.ino(), original.metadata()?.ino());
     fs::write(zone, "zone=Invalid/Zone\n")?;
     fault(
         &machine,
@@ -108,6 +119,7 @@ fn valid_settings_clear_the_mark_and_allow_a_second_notice() -> io::Result<()> {
         "zone",
     )?;
     assert!(notices(&machine, DUTY, 2)?.contains(&first[0]));
+    assert!(original.metadata()?.len() > 0);
     Ok(())
 }
 
@@ -124,5 +136,53 @@ fn an_unreadable_duty_uses_the_builtin_duty() -> io::Result<()> {
     )?;
     notices(&machine, FALLBACK, 1)?;
     assert!(!machine.mailbox(DUTY).try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn settings_notice_identifies_the_caller_without_a_reply_address() -> io::Result<()> {
+    let unknown = "00000000-0000-4000-8000-000000000099";
+    let address = format!("session:{unknown}");
+    for (session, caller) in [
+        (support::machine::READER, "reader"),
+        (unknown, address.as_str()),
+        ("", "an unknown caller"),
+    ] {
+        let machine = Machine::new(&[("zone=UTC", "zone=Invalid/Zone")])?;
+        let mut read = machine.command(&["read"]);
+        read.env("CLAUDE_CODE_SESSION_ID", session);
+        fault(&machine, read, "user_zone.conf", "zone")?;
+        let paths = notices(&machine, DUTY, 1)?;
+        let mail: serde_json::Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
+        let native = format!("session:{session}");
+        let sender = format!("cargo-courier, started by {caller}");
+        assert_eq!(mail["from"]["name"], sender);
+        if session.is_empty() {
+            assert_eq!(mail["from"]["identity"]["kind"], "unavailable");
+            assert_eq!(mail["from"]["identity"]["reason"], "service_notice");
+        } else {
+            assert_eq!(mail["from"]["identity"]["native_id"], native);
+        }
+        fs::write(machine.0.path().join("conf/user_zone.conf"), "zone=UTC\n")?;
+        let output = machine
+            .command(&["read"])
+            .env(
+                "CLAUDE_CODE_SESSION_ID",
+                "00000000-0000-4000-8000-000000000005",
+            )
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let identity = if session.is_empty() {
+            "unavailable"
+        } else {
+            &native
+        };
+        assert!(
+            text.contains(&format!("Sender native id: {identity}")),
+            "{text}"
+        );
+        assert!(text.contains("Reply to: unavailable"), "{text}");
+    }
     Ok(())
 }

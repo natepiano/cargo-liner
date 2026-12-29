@@ -33,7 +33,7 @@ fn deliver(machine: &Machine, body: &str, due: u64) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::Result<()> {
+fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::Result<String> {
     let archive = machine.mailbox(INBOX).join("read");
     let mut originals = Vec::new();
     for &path in expected {
@@ -84,7 +84,7 @@ fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::R
             .or_else(|_| fs::read(archive.join(&after).join(name)))?;
         assert_eq!(saved, bytes);
     }
-    Ok(())
+    Ok(errors.into_owned())
 }
 
 #[test]
@@ -122,14 +122,18 @@ fn read_stops_at_each_batch_limit() -> io::Result<()> {
 }
 
 #[test]
-fn read_reports_damage_each_time_without_using_a_batch_place() -> io::Result<()> {
+fn read_moves_damage_and_retries_unreadable_mail_without_using_a_batch_place() -> io::Result<()> {
     enum Damage {
         Contents(&'static [u8]),
+        WrongRecipient,
+        Oversized,
         Unreadable,
     }
     for damage in [
         Damage::Contents(b"{"),
         Damage::Contents(b""),
+        Damage::WrongRecipient,
+        Damage::Oversized,
         Damage::Unreadable,
     ] {
         let unreadable = matches!(damage, Damage::Unreadable);
@@ -138,29 +142,54 @@ fn read_reports_damage_each_time_without_using_a_batch_place() -> io::Result<()>
             continue;
         }
         let bad = deliver(&machine, "broken", 1_000_000_000_001)?;
-        if let Damage::Contents(bytes) = damage {
-            fs::write(&bad, bytes)?;
-        }
-        let original = fs::read(&bad)?;
-        if unreadable {
-            fs::set_permissions(&bad, fs::Permissions::from_mode(0o000))?;
-        }
         let good = deliver(&machine, "intact", 1_000_000_000_002)?;
-        for batch in [&[good.as_path()][..], &[]] {
-            read_batch(&machine, batch, &[&bad])?;
-            assert_eq!(
-                entries(&machine.mailbox(INBOX).join("new"))?,
-                std::slice::from_ref(&bad)
-            );
-            match damage {
-                Damage::Contents(bytes) => assert_eq!(fs::read(&bad)?, bytes),
-                Damage::Unreadable => assert_eq!(bad.metadata()?.mode() & 0o777, 0),
-            }
+        match damage {
+            Damage::Contents(bytes) => fs::write(&bad, bytes)?,
+            Damage::WrongRecipient => {
+                let mut mail: serde_json::Value = serde_json::from_slice(&fs::read(&bad)?)?;
+                mail["recipient"] = serde_json::json!("s00000000001");
+                fs::write(&bad, serde_json::to_vec(&mail)?)?;
+            },
+            Damage::Oversized => fs::File::options()
+                .write(true)
+                .open(&bad)?
+                .set_len(1 << 30)?,
+            Damage::Unreadable => {
+                let original = fs::read(&bad)?;
+                fs::set_permissions(&bad, fs::Permissions::from_mode(0o000))?;
+                for batch in [&[good.as_path()][..], &[]] {
+                    read_batch(&machine, batch, &[&bad])?;
+                    assert_eq!(
+                        entries(&machine.mailbox(INBOX).join("new"))?,
+                        std::slice::from_ref(&bad)
+                    );
+                    assert_eq!(bad.metadata()?.mode() & 0o777, 0);
+                }
+                fs::set_permissions(&bad, fs::Permissions::from_mode(0o600))?;
+                assert_eq!(fs::read(&bad)?, original);
+                continue;
+            },
         }
-        if unreadable {
-            fs::set_permissions(&bad, fs::Permissions::from_mode(0o600))?;
-            assert_eq!(fs::read(&bad)?, original);
+        let original = bad.metadata()?;
+        let folder = machine.mailbox(INBOX).join("damaged");
+        let target = folder.join(
+            bad.file_name()
+                .ok_or_else(|| io::Error::other("missing name"))?,
+        );
+        let errors = read_batch(&machine, &[&good], &[&target])?;
+        if matches!(damage, Damage::Oversized) {
+            assert!(errors.contains("exceeds"), "{errors}");
         }
+        assert_eq!(
+            entries(&machine.mailbox(INBOX).join("new"))?,
+            [] as [std::path::PathBuf; 0]
+        );
+        assert_eq!(target.metadata()?.ino(), original.ino());
+        assert_eq!(target.metadata()?.len(), original.len());
+        if let Damage::Contents(bytes) = damage {
+            assert_eq!(fs::read(&target)?, bytes);
+        }
+        read_batch(&machine, &[], &[])?;
     }
     Ok(())
 }
@@ -169,7 +198,7 @@ fn read_reports_damage_each_time_without_using_a_batch_place() -> io::Result<()>
 fn read_refuses_conflicting_or_unknown_codex_identities_without_moving_mail() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     for name in ["reader", "writer"] {
-        saved(&machine.send(name, "draft").output()?)?;
+        saved(&machine.send(name, "draft").arg("--urgent").output()?)?;
     }
     let mut pending = Vec::new();
     for id in [INBOX, "s00000000001"] {
@@ -178,12 +207,14 @@ fn read_refuses_conflicting_or_unknown_codex_identities_without_moving_mail() ->
         assert_eq!(files.len(), 1);
         pending.push((folder, fs::read(&files[0])?, files));
     }
+    let before = machine.snapshot()?;
     for thread in [SENDER, "00000000-0000-4000-8000-000000000099"] {
         let output = machine
             .command(&["read"])
             .env("CODEX_THREAD_ID", thread)
             .output()?;
         assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(machine.snapshot()?, before);
         assert!(output.stdout.is_empty(), "{output:?}");
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.starts_with("REFUSED: "), "{error}");
