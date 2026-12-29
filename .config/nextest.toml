@@ -131,3 +131,18 @@ threads-required = 2
 [[profile.default.overrides]]
 filter           = 'binary_id(cargo-mend::cli_smoke)'
 threads-required = 2
+
+[scripts.setup.cargo-style-ticket-extension]
+command      = { command-line = "crates/cargo-style/tests/setup-ticket-extension.sh", relative-to = "workspace-root" }
+slow-timeout = { period = "180s", terminate-after = 1 }
+
+[[profile.default.scripts]]
+filter = """
+binary_id(=cargo-style::ticket) & (
+    test(=ticket_extension_clippy) |
+    test(=ticket_install_faults_leave_no_files) |
+    test(=ticket_install_faults_restore_previous_files) |
+    test(=installed_extension_respects_host_transactions)
+)
+"""
+setup = 'cargo-style-ticket-extension'
