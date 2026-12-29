@@ -203,7 +203,7 @@ impl Alert {
     }
 
     /// Return the reservation whose retained state keeps this alert active.
-    pub(crate) fn reservation_id(&self) -> ReservationId {
+    fn reservation_id(&self) -> ReservationId {
         match self {
             Self::TargetMissing { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => *reservation_id,
