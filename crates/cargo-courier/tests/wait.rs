@@ -25,9 +25,13 @@ use rustix::process;
 use rustix::process::Flock;
 use rustix::process::FlockType;
 use rustix::process::Pid;
+use serde_json::json;
 use tempfile::TempDir;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
+const BOX: &str = "s00000000001";
+const ONE: &str = "s00000000002";
+const TWO: &str = "s00000000003";
 const ROUTINE: &str = "1-routine-01900000-0000-7000-8000-00000000000a";
 const URGENT: &str = "2-urgent-01900000-0000-7000-8000-00000000000b";
 const OTHER: &str = "1-urgent-01900000-0000-7000-8000-00000000000c";
@@ -102,20 +106,23 @@ printf 'end %s\n' "$3" >> "$HOME/log"
             .map(Running)
     }
 
-    fn codex(&self, id: &str, owner: &Running, account: &str) -> io::Result<Running> {
-        let mut waiter = self.command(PROGRAM);
-        if !account.is_empty() {
-            waiter.env("CODEX_HOME", self.0.path().join(account));
-        }
-        waiter
-            .args([
-                "wait",
-                "codex",
-                id,
-                &format!("thread-{id}"),
-                &owner.0.id().to_string(),
-                "5",
-            ])
+    fn accounts(&self, accounts: &[(&str, &str, &str)]) -> io::Result<()> {
+        let rows: Vec<_> = accounts
+            .iter()
+            .map(|&(id, thread, account)| {
+                json!({
+                    "id": id, "name": id, "kind": "unit", "family": "codex",
+                    "current_session": thread, "home": self.0.path().join(account)
+                })
+            })
+            .collect();
+        let staff = json!({"schema": 2, "rows": rows});
+        self.publish(&self.0.path().join("staff"), &staff.to_string())
+    }
+
+    fn codex(&self, id: &str, owner: &Running) -> io::Result<Running> {
+        self.command(PROGRAM)
+            .args(["wait", "codex", id, &owner.0.id().to_string(), "5"])
             .spawn()
             .map(Running)
     }
@@ -239,6 +246,10 @@ fn existing_mail_counts_only_new_names_and_prunes_old_names() -> io::Result<()> 
     fs::create_dir(mail.mailbox("box").join("new").join(PENDING))?;
     mail.claude()?.signal(2)?;
     let folder = mail.mailbox("box");
+    fs::File::options()
+        .append(true)
+        .open(folder.join("signaled"))?
+        .write_all(b"1-urgent-\xff\n")?;
     fs::remove_file(folder.join("new").join(URGENT))?;
     mail.deliver("box", ROUTINE)?;
     mail.claude()?.signal(1)?;
@@ -294,19 +305,34 @@ fn quiet_time_delays_only_routine_mail() -> io::Result<()> {
 
 #[test]
 fn pause_or_damage_holds_routine_mail_until_a_staff_rename() -> io::Result<()> {
-    for record in [r#"{"rows":[{"id":"box","paused":{}}]}"#, "{"] {
+    let paused = r#"{"rows":[{"id":"box","paused":{}}]}"#;
+    for (record, again) in [(paused, false), ("{", false), (paused, true)] {
         let mail = Mail::new()?;
         let staff = mail.0.path().join("staff");
         mail.publish(&staff, record)?;
         mail.deliver("box", ROUTINE)?;
+        let signaled = mail.mailbox("box").join("signaled");
+        let pending = format!("{ROUTINE} again");
+        if again {
+            mail.publish(&signaled, &pending)?;
+        }
         let first = mail.claude()?;
         watches(first.0.id(), 3)?;
         mail.deliver("box", URGENT)?;
         first.signal(1)?;
+        if again {
+            let names = fs::read_to_string(&signaled)?;
+            assert!(names.lines().any(|line| line == pending));
+        }
         let second = mail.claude()?;
         watches(second.0.id(), 3)?;
         mail.publish(&staff, r#"{"rows":[{"id":"box","paused":null}]}"#)?;
         second.signal(1)?;
+        if again {
+            let twice = format!("{ROUTINE} twice");
+            let names = fs::read_to_string(&signaled)?;
+            assert!(names.lines().any(|line| line == twice));
+        }
     }
     Ok(())
 }
@@ -315,10 +341,11 @@ fn pause_or_damage_holds_routine_mail_until_a_staff_rename() -> io::Result<()> {
 fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     let mail = Mail::new()?;
     let owner = mail.owner()?;
-    let waiter = mail.codex("box", &owner, "account")?;
-    mail.deliver("box", URGENT)?;
+    mail.accounts(&[(BOX, "thread-box", "account")])?;
+    let waiter = mail.codex(BOX, &owner)?;
+    mail.deliver(BOX, URGENT)?;
     mail.log(2)?;
-    mail.deliver("box", ROUTINE)?;
+    mail.deliver(BOX, ROUTINE)?;
     let log = mail.log(4)?;
     let check_log = |text: &str, count: usize, account: &str| {
         let prefix = format!(
@@ -342,14 +369,15 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
 
     let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
     lock.lock()?;
-    mail.deliver("box", PENDING)?;
+    mail.deliver(BOX, PENDING)?;
     let owner = mail.owner()?;
-    let blocked = mail.codex("box", &owner, "account")?;
+    let blocked = mail.codex(BOX, &owner)?;
     blocked_on_lock(blocked.0.id())?;
     let replacement = mail.owner()?;
-    let next = mail.codex("box", &replacement, "replacement")?;
+    mail.accounts(&[(BOX, "thread-box", "replacement")])?;
+    let next = mail.codex(BOX, &replacement)?;
     next.idle()?;
-    let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
+    let names = fs::read_to_string(mail.mailbox(BOX).join("signaled"))?;
     assert!(!names.lines().any(|name| name == PENDING));
     assert_eq!(mail.log(4)?, log);
 
@@ -365,12 +393,13 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
         .strip_prefix(&log)
         .ok_or_else(|| io::Error::other("earlier signals changed"))?;
     check_log(added, 1, "replacement");
-    let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
+    let names = fs::read_to_string(mail.mailbox(BOX).join("signaled"))?;
     assert!(names.lines().any(|name| name == PENDING));
 
     let owner = mail.owner()?;
-    let fallback = mail.codex("box", &owner, "")?;
-    mail.deliver("box", OTHER)?;
+    mail.accounts(&[(BOX, "thread-box", ".codex")])?;
+    let fallback = mail.codex(BOX, &owner)?;
+    mail.deliver(BOX, OTHER)?;
     let all = mail.log(8)?;
     let added = all
         .strip_prefix(&complete)
@@ -382,21 +411,72 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
 }
 
 #[test]
+fn codex_follows_conversation_changes_and_waits_for_a_missing_row() -> io::Result<()> {
+    let mail = Mail::new()?;
+    let owner = mail.owner()?;
+    mail.accounts(&[(BOX, "old", "original")])?;
+    let waiter = mail.codex(BOX, &owner)?;
+    watches(waiter.0.id(), 2)?;
+    mail.accounts(&[(BOX, "new", "current")])?;
+    mail.deliver(BOX, URGENT)?;
+    let first = mail.log(2)?;
+    let home = mail.0.path().join("current");
+    let expected = |thread: &str| {
+        format!(
+            "start {}|queue|--thread|{thread}|--message|1 message waits for you from other agents of your user. Read them now: cargo-courier read\nend {thread}\n",
+            home.display()
+        )
+    };
+    assert_eq!(first, expected("new"));
+
+    mail.accounts(&[])?;
+    mail.deliver(BOX, OTHER)?;
+    watches(waiter.0.id(), 3)?;
+    // The signal lock covers the second account check after the watch starts.
+    let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
+    lock.lock()?;
+    let folder = mail.mailbox(BOX);
+    let names = fs::read_to_string(folder.join("signaled"))?;
+    assert_eq!(names, format!("{URGENT}\n"));
+    assert_eq!(mail.log(2)?, first);
+    drop(lock);
+
+    mail.accounts(&[(BOX, "restored", "current")])?;
+    let log = mail.log(4)?;
+    let query = Flock::from(FlockType::WriteLock);
+    let file = fs::File::open(folder.join("waiter.lock"))?;
+    let holder = process::fcntl_getlk(&file, &query)?;
+    assert_eq!(
+        holder.and_then(|held| held.pid),
+        Some(Pid::from_child(&waiter.0))
+    );
+    drop(owner);
+    assert_eq!(waiter.finish(0)?, "");
+    assert_eq!(log, format!("{first}{}", expected("restored")));
+    assert_eq!(mail.log(4)?, log);
+    Ok(())
+}
+
+#[test]
 fn queue_commands_share_one_lock() -> io::Result<()> {
     let mail = Mail::new()?;
     let gate = mail.0.path().join("gate");
     rustix::fs::mkfifoat(CWD, &gate, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
     let owner = mail.owner()?;
-    let first = mail.codex("one", &owner, "account")?;
-    let second = mail.codex("two", &owner, "account")?;
+    mail.accounts(&[
+        (ONE, "thread-one", "account"),
+        (TWO, "thread-two", "account"),
+    ])?;
+    let first = mail.codex(ONE, &owner)?;
+    let second = mail.codex(TWO, &owner)?;
     // Opening both ends lets a failing test release a blocked reader on close.
     let mut release = fs::OpenOptions::new().read(true).write(true).open(&gate)?;
     watches(first.0.id(), 2)?;
     watches(second.0.id(), 2)?;
-    mail.deliver("one", URGENT)?;
-    mail.deliver("two", URGENT)?;
+    mail.deliver(ONE, URGENT)?;
+    mail.deliver(TWO, URGENT)?;
     mail.log(1)?;
-    let blocked = if mail.mailbox("one").join("signaled").exists() {
+    let blocked = if mail.mailbox(ONE).join("signaled").exists() {
         &second
     } else {
         &first
@@ -407,7 +487,7 @@ fn queue_commands_share_one_lock() -> io::Result<()> {
     release.write_all(b"release\n")?;
     mail.log(3)?;
     until(|| {
-        ["one", "two"]
+        [ONE, TWO]
             .iter()
             .all(|id| mail.mailbox(id).join("signaled").exists())
             .then_some(())

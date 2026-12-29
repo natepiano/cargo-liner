@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::process::Stdio;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::agent;
 use super::constants::GENERATED_PREFIXES;
@@ -41,9 +42,35 @@ struct HookEvent {
 #[derive(Deserialize)]
 #[serde(tag = "hook_event_name")]
 enum Event {
-    SessionStart,
-    UserPromptSubmit { prompt: String },
+    SessionStart {
+        #[serde(default)]
+        source: StartSource,
+    },
+    UserPromptSubmit {
+        prompt: String,
+    },
     Stop,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(from = "Value")]
+enum StartSource {
+    Startup,
+    Resume,
+    Clear,
+    #[default]
+    Other,
+}
+
+impl From<Value> for StartSource {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::String(source) if source == "startup" => Self::Startup,
+            Value::String(source) if source == "resume" => Self::Resume,
+            Value::String(source) if source == "clear" => Self::Clear,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -101,6 +128,14 @@ fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(
         notice::settings(&fault, Ok(conversation.clone()));
         Problem::refuse(fault)
     });
+    // Codex submits the first prompt immediately. Two resets can signal the same mail twice.
+    if family == Family::Codex
+        && let Event::SessionStart {
+            source: StartSource::Startup | StartSource::Resume | StartSource::Clear,
+        } = input.event
+    {
+        return Ok(());
+    }
     let staff = Staff::load()?;
     let StaffMatch::Unique(row) = staff.member(&conversation)? else {
         return Ok(());
@@ -110,8 +145,8 @@ fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(
         env::current_exe().map_err(|error| outcome::failed("find the program path", error))?;
     let mut waiter = Command::new(&program);
     waiter.args([WAIT, &family.to_string(), &id]);
-    let reset = match input.event {
-        Event::SessionStart => prompt::reset(&id, QuietTime::Keep),
+    let update = match input.event {
+        Event::SessionStart { .. } => prompt::reset(&id, QuietTime::Keep),
         Event::UserPromptSubmit { prompt } => match PromptOrigin::from(prompt.as_str()) {
             PromptOrigin::Waiter => Ok(()),
             PromptOrigin::Program => prompt::reset(&id, QuietTime::Keep),
@@ -122,9 +157,13 @@ fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(
                 prompt::reset(&id, quiet)
             },
         },
-        Event::Stop => Ok(()),
+        Event::Stop => match family {
+            Family::Claude => prompt::stop(&id),
+            // Codex can still have the first signal in its queue.
+            Family::Codex => Ok(()),
+        },
     };
-    if let Err(error) = reset {
+    if let Err(error) = update {
         report(&error);
     }
     if family == Family::Claude {
@@ -135,7 +174,7 @@ fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(
         return outcome::at("start Claude waiter", &program, Err(error)).map_err(Into::into);
     }
     let seconds = settings?.signal_seconds;
-    waiter.args([input.session_id, pid.to_string(), seconds.to_string()]);
+    waiter.args([pid.to_string(), seconds.to_string()]);
     // The hook exits immediately. The waiter follows the agent in its own group.
     let child = waiter
         .process_group(0)

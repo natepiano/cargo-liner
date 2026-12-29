@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+- At Claude `Stop`, permit one more signal for unread mail that received one signal during the turn.
 - Add `hook` on Linux to start the waiter. Only a user prompt starts quiet time.
+  For Codex `SessionStart` with source `startup`, `resume` or `clear`, defer the reset and waiter start to the next prompt.
   Generated prompts reset signals. Waiter signals preserve quiet time and signal records.
+- On Linux, reset signals after `read` archives mail if a batch limit leaves names on the due list.
+- Use `wait codex <mailbox ID> <process ID> <seconds>`. Read the current staff account and conversation before each signal.
+  Without a usable row, wait for a staff or mailbox rename without recording a signal.
+  A signal after `/clear` can reach the old conversation until the row changes. The next user prompt permits another signal.
+  Codex `Stop` only starts a missing waiter.
 - Identify the agent in hook settings notices by its family and the session ID in the event.
 - Release clean pages just before the waiter calls `poll`. Release the program code last.
 - Explain the limits of agent requests once before each batch of mail from `read`.

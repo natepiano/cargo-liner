@@ -118,6 +118,7 @@ A later read can print a message again if the move failed.
 An error in one mail file alone gives exit code 0. A mailbox error stops the command.
 
 The command archives the messages it printed after it writes and flushes the output.
+On Linux, `read` resets signals after archiving mail if a batch limit leaves names on the due list.
 It moves invalid or oversized mail to `damaged/` under the original name.
 The same rule applies when the ID, priority or recipient does not match.
 The error gives the new path and cause. A successful move frees mailbox capacity.
@@ -142,14 +143,22 @@ A malformed ID gives `REFUSED`.
 Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from standard input.
 Only a user prompt starts quiet time. The hook then resets mail signals.
 Generated prompts and `SessionStart` reset signals and preserve quiet time.
-A waiter signal or `Stop` leaves both unchanged.
+A waiter signal preserves both.
+For Codex `SessionStart` with source `startup`, `resume` or `clear`, the next prompt handles signals and starts the waiter.
+A Claude agent that did not read its mail during its turn gets one more signal after the turn.
+For Codex, `Stop` only starts a missing waiter. It preserves the signal record.
 The hook uses the agent family and the event session ID for settings notices.
 The hook starts the waiter for the current staff member.
 
 ### Wait
 
 Only the hook starts `cargo-courier wait`. It runs beside one agent on Linux.
-The Claude form is `cargo-courier wait claude <mailbox ID> <process ID>`. Both forms exit when the agent ends.
+The Claude form is `cargo-courier wait claude <mailbox ID> <process ID>`.
+The Codex form is `cargo-courier wait codex <mailbox ID> <process ID> <seconds>`. Both forms exit when the agent ends.
+Before each signal, the Codex waiter reads the account folder and conversation from the staff row.
+Without a usable row, it records no signal and waits for a staff or mailbox rename.
+After `/clear`, a signal can reach the old conversation before the staff row changes.
+The next user prompt lets the waiter signal unread mail again.
 Before it waits for mail, the waiter releases clean pages of the program and its libraries.
 It releases the program code last, just before `poll`.
 When mail is due, the waiter wakes a Claude session or queues a message for Codex.
