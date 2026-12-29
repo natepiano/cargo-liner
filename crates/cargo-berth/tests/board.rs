@@ -221,7 +221,7 @@ fn target_without_a_registered_checkout_alerts_and_keeps_merged_lane_outstanding
     assert_shared_alert_after_release(&repo, &id);
 
     // The alert names these two steps, and they end the wait.
-    let steps = "Register a worktree for the target. When the target has the work of a listed reservation, run `cargo-berth release <id>`.";
+    let steps = "The target has no checkout. The target owner must register a worktree. Run `cargo-berth board` again. For your outstanding reservation, run `cargo-berth release <id>`.";
     assert!(board["presentation"].to_string().contains(steps), "{board}");
     repo.git(
         repo.root(),
@@ -252,7 +252,7 @@ fn assert_shared_alert_after_release(repo: &IntegrationRepository, waiting: &str
                 alert["kind"] == "target_uncovered"
                     && alert["waiting_reservations"].as_array().is_some_and(|ids| {
                         ids.iter().any(|value| value == waiting)
-                            && ids.iter().any(|value| value == &id)
+                            && !ids.iter().any(|value| value == &id)
                     })
             }),
         "{before}"

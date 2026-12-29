@@ -95,27 +95,37 @@ impl CoverCause {
     pub(crate) fn step(&self) -> String {
         match self {
             Self::AbsentFromJson => "The JSON does not give the cause.".to_owned(),
-            Self::NoCheckout => "Register a worktree for the target.".to_owned(),
+            Self::NoCheckout => {
+                "The target has no checkout. The target owner must register a worktree.".to_owned()
+            },
             Self::UnavailableCheckout(path) => format!(
-                "The registered worktree at {path} is prunable or its checkout is unavailable. Repair or prune that registration."
+                "The registration at {path} is prunable or its checkout is unavailable. The checkout owner must repair or prune the registration."
             ),
             Self::NewClaim => {
-                "This pass claimed the cover. Run `cargo-berth board` again.".to_owned()
+                "This pass claimed the cover. The next pass must confirm it.".to_owned()
             },
             Self::WrongTip { checkout, tip } => format!(
-                "The checkout at {checkout} differs from the judged tip {tip}. Preserve local commits. Publish the branch if it is ahead. Advance it if it is behind. Reconcile divergent histories."
+                "The commit of the checkout at {checkout} differs from the judged tip {tip}. The checkout owner must preserve local commits and publish or update the branch."
             ),
-            Self::Claim { checkout, failure } => format!(
-                "The checkout at {checkout} has no confirmed cover. {failure} Correct the checkout and retry."
-            ),
-            Self::TrunkUnread(trunk) => {
-                format!("Cannot read the trunk {trunk}. Restore the trunk and retry.")
+            Self::Claim { checkout, failure } => {
+                let step = match failure {
+                    CoverFailure::Parent(_) | CoverFailure::PathCase(_) => {
+                        "The repository owner must correct the named file or setting."
+                    },
+                    CoverFailure::Observation(_) => {
+                        "The checkout owner must check the reported cause."
+                    },
+                    _ => "The checkout owner must correct the reported error.",
+                };
+                format!("The checkout at {checkout} has no confirmed cover. {failure} {step}")
             },
+            Self::TrunkUnread(trunk) => format!("Cannot read the trunk {trunk}"),
             Self::Comparison(error) => format!(
-                "Cannot compare the target with the trunk. {error} Correct the comparison error and retry."
+                "Cannot compare the target with the trunk. {error} The repository owner must correct the comparison error."
             ),
             Self::TargetChanged => {
-                "The target changed after the cover check. Check the new tip and retry.".to_owned()
+                "The target changed after the cover check. The next pass must check the new tip."
+                    .to_owned()
             },
         }
     }
@@ -550,18 +560,30 @@ pub(crate) fn record_missing_cover(
     id: ReservationId,
     cause: CoverCause,
 ) {
+    let mut comparison = false;
     alerts.retain_mut(|alert| {
         if !alert.retain_current_target(id, target) {
             return false;
         }
-        if let Alert::TargetUncovered { cause: old, .. } = alert
-            && *old != cause
-            && !matches!(old, CoverCause::TrunkUnread(_) | CoverCause::Comparison(_))
+        if let Alert::TargetUncovered {
+            target: branch,
+            cause: old,
+            waiting_reservations,
+        } = alert
+            && branch == target
         {
-            return alert.retain_reservations(|waiting| waiting != id);
+            if matches!(old, CoverCause::TrunkUnread(_) | CoverCause::Comparison(_)) {
+                comparison |= waiting_reservations.contains(&id);
+            } else if *old != cause {
+                // The latest cover decision applies to the whole branch.
+                old.clone_from(&cause);
+            }
         }
         true
     });
+    if comparison {
+        return;
+    }
     add_uncovered(alerts, target, id, cause);
 }
 
@@ -624,30 +646,12 @@ pub(crate) fn target_uncovered_detail(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    match cause {
-        CoverCause::NewClaim => format!(
-            "Target {} awaits a cover check for reservations {ids}. {}",
-            target.short_name(),
-            cause.step()
-        ),
-        CoverCause::NoCheckout => format!(
-            "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. When the target has the work of a listed reservation, {}",
-            target.short_name(),
-            ids,
-            waiting_proof_step("<id>")
-        ),
-        CoverCause::AbsentFromJson
-        | CoverCause::UnavailableCheckout(_)
-        | CoverCause::WrongTip { .. }
-        | CoverCause::Claim { .. }
-        | CoverCause::TrunkUnread(_)
-        | CoverCause::Comparison(_)
-        | CoverCause::TargetChanged => format!(
-            "Target {} has no current cover. Reservations {ids} remain open. {} Run `cargo-berth board`.",
-            target.short_name(),
-            cause.step()
-        ),
-    }
+    format!(
+        "Target {} has no current cover. Reservations {ids} remain open. {} Run `cargo-berth board` again. For your outstanding reservation, {}",
+        target.short_name(),
+        cause.step(),
+        waiting_proof_step("<id>")
+    )
 }
 
 /// Name the command that ends `reservation` after its proof, or tells why it stays open.

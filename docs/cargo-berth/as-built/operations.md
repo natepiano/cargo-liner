@@ -310,7 +310,8 @@ Otherwise reconciliation claims the changed paths or confirms that the checkout 
 Both cases require a fresh observation at the judged tip.
 Plain `release` checks the cover again before it records integration in the transaction.
 If the proof uses a different tip, run `cargo-berth release <id>` again to check the new tip.
-The alert `target_uncovered` lists reservations that still wait for a cover.
+The alert `target_uncovered` lists only reservations that a missing cover prevents this pass or release from ending.
+An unfinished lane receives no cover alert just because it uses the same target.
 For a deleted target, cargo-berth reports `target_missing` and judges the work against the trunk.
 
 ### Migrate a uniform integration trunk to per-branch targets
@@ -534,10 +535,15 @@ An active orphan ends by itself only if its last observation found no work and
 its claim branch has no unmerged path. If the branch is gone, the last recorded
 head takes its place. If the branch or that head has unmerged paths, the
 reservation keeps protecting them. If no head is recorded, or Git no longer has
-that commit, the reservation stays open until one of the commands below ends it. Its alert names the three ways to
-end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
-that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
-branch other than the claim branch is not found.
+that commit, the reservation stays open.
+Without a cover, the target must add no change to the trunk in the reserved files.
+A failed comparison keeps the orphan open.
+For an active orphan without a checkpoint, `release <id>` after a merge requires the trunk as the target.
+Use `resolve <id> --retire-orphan --why <reason>` for work that you no longer need.
+Use `resolve <id> --recovered` in a new worktree to recover the work.
+After successful recovery, a target failure in `MergeExtentUnavailable` can still include instructions to recover or retire the former orphan.
+Ignore those instructions and check the target failure.
+The check misses work on a branch other than the claim branch.
 
 After its release, a reservation can also stay open for a file that it does not
 hold. The released commit can have such a file. If the release accepts the file, the
@@ -650,13 +656,13 @@ An outstanding reservation with an empty merge extent lets other worktrees claim
 
 The board lists the waiting reservations in `target_uncovered`. Use the step for the cause that the board gives.
 
-- Register a worktree if the target has none.
-- Update the named checkout to the judged tip if its HEAD differs.
-- Correct the reported error if cargo-berth cannot claim or observe the cover.
-- Restore the trunk or correct the comparison error if the stale scan cannot compare the branches.
+- The target owner must register a worktree if the target has none.
+- The checkout owner must publish or update the branch if its HEAD differs from the judged tip.
+- The repository owner must correct the reported setting or comparison error.
+- The repository owner must run `git fetch` if the local copy of the upstream is missing.
 
 Run `cargo-berth board --json` again. A complete observation can supply the cover.
-An active orphan also waits for this cover before automatic retirement.
+An active orphan can retire without a cover when the target adds no change to the trunk in its reserved files.
 The last observation must prove an empty extent. The branch must have no unmerged work.
 An orphan with a checkpoint needs `release` or an explicit decision.
 

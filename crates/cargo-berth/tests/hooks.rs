@@ -15150,27 +15150,83 @@ fn the_small_state_agrees_on_a_missing_target_of_another_worktree() -> TestResul
     assert_board_alert(root, "target_missing", &subject)
 }
 
-/// Both worktrees wait for the target, so the reader's alert also names the other reservation.
+fn checkpoint_for_integration(peer: &Path) -> TestResult<String> {
+    let subject = claim_for_integration(peer, "incoming.rs", HOLDER_SESSION)?;
+    commit_fixture_file(peer, "incoming.rs")?;
+    assert_reservation_open(&run_berth_with_session(
+        peer,
+        &["release", &subject, "--json"],
+        HOLDER_SESSION,
+    )?);
+    Ok(subject)
+}
+
 #[test]
-fn the_small_state_reports_an_uncovered_target_of_two_worktrees() -> TestResult {
+fn the_small_state_reports_only_the_landed_lane_without_a_checkout() -> TestResult {
     let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
     let root = repository.path();
     let (_directory, peer) = add_worktree(&repository, "peer")?;
     GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
-    let subject = claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)?;
+    let subject = checkpoint_for_integration(&peer)?;
     let own = claim_for_integration(root, "seed.rs", "reader")?;
     save_state(root)?;
-
-    // `begin_bash` runs this hook, which gives each reader an alert one time only.
-    let payload = bash_payload(root, "reader");
-    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    GIT.run_without_hooks(root, ["branch", "-f", "integration", "peer"]);
+    let payload = bash_payload(&peer, HOLDER_SESSION);
+    let output = answer_from_both_states(root, &peer, &payload, FirstAnswer::SmallStateAlone)?;
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "uncovered target")?;
-    for reservation_id in [&own, &subject] {
-        assert!(
-            feedback.additional_context.contains(reservation_id),
-            "{feedback:?}"
-        );
-    }
+    assert!(
+        feedback.additional_context.contains(&subject),
+        "{feedback:?}"
+    );
+    assert!(!feedback.additional_context.contains(&own), "{feedback:?}");
+    Ok(())
+}
+
+#[test]
+fn only_the_landed_lane_waits_when_the_checkout_is_ahead() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, peer) = add_worktree(&repository, "peer")?;
+    let (_checkout, integration) = add_worktree(&repository, "integration")?;
+    let landed = checkpoint_for_integration(&peer)?;
+    let unfinished = claim_for_integration(root, "seed.rs", "reader")?;
+    dirty_source(root, "seed.rs")?;
+    GIT.run_without_hooks(&integration, ["branch", "--set-upstream-to=peer"]);
+    GIT.run_without_hooks(&integration, ["merge", "--quiet", "--ff-only", "peer"]);
+    commit_nothing(&integration);
+
+    let reader = run_post_tool_use(root, &bash_payload(root, "reader"))?;
+    require_success(&reader, "unfinished lane")?;
+    assert!(
+        !str::from_utf8(&reader.stdout)?.contains("Target integration"),
+        "{reader:?}"
+    );
+    let holder = run_post_tool_use(&peer, &bash_payload(&peer, HOLDER_SESSION))?;
+    require_success(&holder, "landed lane")?;
+    let feedback = hook_feedback(&holder, HookResponseEvent::PostToolUse, "landed lane")?;
+    assert!(
+        feedback.additional_context.contains(&landed),
+        "{feedback:?}"
+    );
+    assert!(
+        feedback.additional_context.contains("judged tip"),
+        "{feedback:?}"
+    );
+    assert!(
+        !feedback.additional_context.contains(&unfinished),
+        "{feedback:?}"
+    );
+
+    let output = run_berth(root, &["board", "--json"])?;
+    require_success(&output, "board")?;
+    let board = json_output(&output)?;
+    let alerts = required_array(&board, "/payload/data/alerts/entries", "board")?;
+    let waiting = alerts
+        .iter()
+        .filter(|entry| entry["kind"] == "target_uncovered")
+        .map(|entry| &entry["waiting_reservations"])
+        .collect::<Vec<_>>();
+    assert_eq!(waiting, [&json!([landed])], "{board}");
     Ok(())
 }
 

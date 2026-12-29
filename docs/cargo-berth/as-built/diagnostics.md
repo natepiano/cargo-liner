@@ -63,9 +63,10 @@ The last complete reconciliation supplies the alerts, including `target_missing`
 The answer includes each distinct notice about kept work and local releases from both passes.
 The last complete reconciliation supplies failed remote reads, alerts and the maintenance result.
 When the target has the work but lacks a cover, the answer gives the cause and the next command.
-Register a checkout only if none exists. Update a checkout that differs from the judged tip.
-Correct any reported claim or comparison error before you repeat the command.
-If the answer reports an end, the alerts omit that reservation even when the second pass fails.
+The target owner must register a missing checkout. The checkout owner must publish or update a branch at a different tip.
+After the owner corrects the problem, run `cargo-berth release <id>` for your outstanding reservation.
+The answer removes the ID of an ended reservation from waiting alerts, even when the second pass fails.
+An alert for lost integration evidence can still name a reservation that ended before the command.
 For a shared upstream failure, the notice for the other reservations names the branch.
 If the second pass fails without a reservation state, `release` reads the journal without the mutation lock.
 A successful end after the checkpoint gives `ended_now` and exit 0.

@@ -13518,7 +13518,7 @@ mod merge_extent {
         GIT.run(root, ["branch", "integration"]);
         let checkpoint = |lane: &Path, run: &str, file: &str| {
             let id = claim_on_integration(lane, run, file);
-            commit(lane, file, "saved work\n");
+            save_cover_files(lane, &[file]);
             fixtures::assert_reservation_open(&berth(lane, &["release", &id, "--json"], run));
             id
         };
@@ -13527,10 +13527,7 @@ mod merge_extent {
         // Only the release must see the new tip. A hook could use the first comparison.
         GIT.run_without_hooks(root, ["switch", "--quiet", "integration"]);
         GIT.run_without_hooks(root, ["checkout", "holder", "--", "a.rs"]);
-        GIT.run_without_hooks(
-            root,
-            ["checkout", &head_of(&fixture.outsider), "--", "b.rs"],
-        );
+        GIT.run_without_hooks(root, ["checkout", "outsider", "--", "b.rs"]);
         GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "squash both checkpoints"]);
         GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
 
@@ -13544,7 +13541,7 @@ mod merge_extent {
         assert_eq!(
             answer["message"],
             format!(
-                "Target integration is uncovered; reservation {second} remains outstanding. Register a worktree for the target. Run `cargo-berth release {second}`."
+                "Target integration is uncovered; reservation {second} remains outstanding. The target has no checkout. The target owner must register a worktree. Run `cargo-berth release {second}`."
             )
         );
         // A board would run another pass and could supply the deferred proof.
@@ -13605,9 +13602,28 @@ mod merge_extent {
         );
     }
 
+    fn save_cover_files(lane: &Path, files: &[&str]) {
+        for file in files {
+            write(lane, file, "saved work\n");
+        }
+        let mut add = vec!["add", "--"];
+        add.extend_from_slice(files);
+        GIT.run_without_hooks(lane, add);
+        GIT.run_without_hooks(lane, ["commit", "-qm", "saved work"]);
+    }
+
+    fn stale_integration_checkpoint(fixture: &Repository, scope: &str, files: &[&str]) -> String {
+        GIT.run_without_hooks(fixture.trunk(), ["branch", "integration"]);
+        let id = claim_integration_scope(&fixture.holder, FIRST_RUN, scope);
+        save_cover_files(&fixture.holder, files);
+        let saved = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_answer(&saved, RESERVATION_OPEN_EXIT_CODE, "open");
+        age_claims(fixture.trunk());
+        id
+    }
+
     fn land_stale_checkpoint(fixture: &Repository) -> String {
-        let id = save_checkpoint(fixture);
-        age_on_uncovered_target(fixture, &id);
+        let id = stale_integration_checkpoint(fixture, "file:branch.rs", &["branch.rs"]);
         move_integration_to_holder(fixture);
         id
     }
@@ -13633,20 +13649,47 @@ mod merge_extent {
     fn a_merged_active_orphan_waits_for_the_target_checkout() {
         let fixture = Repository::new();
         let root = fixture.trunk();
-        GIT.run(root, ["branch", "integration"]);
-        GIT.run(
-            root,
-            ["config", "branch.holder.cargoBerthTarget", "integration"],
-        );
-        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
-        commit(&fixture.holder, "branch.rs", "work\n");
+        GIT.run_without_hooks(root, ["branch", "integration"]);
+        let id = claim_on_integration(&fixture.holder, FIRST_RUN, "branch.rs");
+        save_cover_files(&fixture.holder, &["branch.rs"]);
         move_integration_to_holder(&fixture);
         let observed = assert_board_stage(&fixture, &id, "active");
         assert_eq!(snapshot(&observed, &id)["merge_extent"]["status"], "empty");
         remove_holder(&fixture);
         assert_waiting_for_cover(&assert_board_stage(&fixture, &id, "active"), &id);
-        GIT.run(&fixture.outsider, ["switch", "--quiet", "integration"]);
+        GIT.run_without_hooks(&fixture.outsider, ["switch", "--quiet", "integration"]);
         assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
+    fn an_uncovered_target_permits_retirement_without_work_or_after_landing_on_main() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        GIT.run_without_hooks(root, ["branch", "integration"]);
+        let empty = claim_on_integration(&fixture.outsider, SECOND_RUN, "empty.rs");
+        let landed = claim_on_integration(&fixture.holder, FIRST_RUN, "branch.rs");
+        save_cover_files(&fixture.holder, &["branch.rs"]);
+        move_integration_to_holder(&fixture);
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "integration"]);
+        assert_board_stage(&fixture, &landed, "active");
+        remove_holder(&fixture);
+        GIT.run_without_hooks(
+            root,
+            [
+                "worktree",
+                "remove",
+                "--force",
+                fixture.outsider.to_str().expect("outsider"),
+            ],
+        );
+        let observed = assert_board_stage(&fixture, &landed, "released");
+        for id in [empty, landed] {
+            assert_eq!(
+                snapshot(&observed, &id)["lifecycle"]["disposition"]["kind"],
+                "retired_orphan",
+                "{observed}"
+            );
+        }
     }
 
     #[test]
@@ -13662,15 +13705,19 @@ mod merge_extent {
             detail.contains(fixture.outsider.to_str().expect("registered path")),
             "{detail}"
         );
-        assert!(!detail.contains("Register a worktree"), "{detail}");
+        assert!(!detail.contains("must register a worktree"), "{detail}");
     }
 
     fn claim_on_integration(lane: &Path, run: &str, file: &str) -> String {
+        claim_integration_scope(lane, run, &format!("file:{file}"))
+    }
+
+    fn claim_integration_scope(lane: &Path, run: &str, scope: &str) -> String {
         let claimed = berth(
             lane,
             &[
                 "claim",
-                &format!("file:{file}"),
+                scope,
                 "--target",
                 "integration",
                 "--run",
@@ -13686,11 +13733,22 @@ mod merge_extent {
             .to_owned()
     }
 
+    fn land_other_lane(fixture: &Repository) -> String {
+        GIT.run_without_hooks(
+            &fixture.outsider,
+            ["merge", "--quiet", "--ff-only", "holder"],
+        );
+        let other = claim_on_integration(&fixture.outsider, SECOND_RUN, "other.rs");
+        save_cover_files(&fixture.outsider, &["other.rs"]);
+        GIT.run_without_hooks(fixture.trunk(), ["branch", "-f", "integration", "outsider"]);
+        other
+    }
+
     #[test]
     fn resolve_abandon_keeps_the_other_reservation_in_the_cover_alert() {
         let fixture = Repository::new();
         let id = land_stale_checkpoint(&fixture);
-        let other = claim_on_integration(&fixture.outsider, SECOND_RUN, "other.rs");
+        let other = land_other_lane(&fixture);
         let resolved = berth(
             fixture.trunk(),
             &[
@@ -13718,15 +13776,9 @@ mod merge_extent {
     fn a_cover_checkout_behind_the_upstream_needs_an_update() {
         let fixture = Repository::new();
         let root = fixture.trunk();
-        let id = save_checkpoint(&fixture);
-        age_on_uncovered_target(&fixture, &id);
-        let _origin = new_origin(root);
-        GIT.run(
-            root,
-            ["push", "--quiet", "--set-upstream", "origin", "integration"],
-        );
-        GIT.run(root, ["push", "--quiet", "origin", "holder:integration"]);
-        GIT.run(&fixture.outsider, ["switch", "--quiet", "integration"]);
+        let id = stale_integration_checkpoint(&fixture, "file:branch.rs", &["branch.rs"]);
+        GIT.run_without_hooks(root, ["branch", "--set-upstream-to=holder", "integration"]);
+        GIT.run_without_hooks(&fixture.outsider, ["switch", "--quiet", "integration"]);
         let observed = assert_board_stage(&fixture, &id, "outstanding");
         assert_waiting_for_cover(&observed, &id);
         let tip = head_of(&fixture.holder);
@@ -13739,14 +13791,17 @@ mod merge_extent {
         ] {
             assert!(message.contains(checkout), "{message}");
             assert!(message.contains(&tip), "{message}");
-            assert!(message.contains("Preserve local commits"), "{message}");
-            assert!(message.contains("Publish"), "{message}");
-            assert!(message.contains("Advance"), "{message}");
-            assert!(!message.contains("Register a worktree"), "{message}");
+            assert!(
+                message.contains("checkout owner must preserve local commits"),
+                "{message}"
+            );
+            assert!(message.contains("publish"), "{message}");
+            assert!(message.contains("update"), "{message}");
+            assert!(!message.contains("must register a worktree"), "{message}");
         }
-        GIT.run(
+        GIT.run_without_hooks(
             &fixture.outsider,
-            ["merge", "--quiet", "--ff-only", "origin/integration"],
+            ["merge", "--quiet", "--ff-only", "holder"],
         );
         assert_board_stage(&fixture, &id, "released");
     }
@@ -13755,7 +13810,7 @@ mod merge_extent {
     fn an_unreadable_trunk_explains_the_wait_for_cover() {
         let fixture = Repository::new();
         let id = land_stale_checkpoint(&fixture);
-        let other = claim_on_integration(&fixture.outsider, SECOND_RUN, "other.rs");
+        let other = land_other_lane(&fixture);
         remove_trunk(&fixture);
         let observed = assert_board_stage(&fixture, &id, "outstanding");
         assert_waiting_for_cover(&observed, &id);
@@ -13775,9 +13830,9 @@ mod merge_extent {
             "{observed}"
         );
         assert!(
-            groups
-                .iter()
-                .any(|ids| ids.as_array().is_some_and(|ids| ids.len() == 2)),
+            groups.iter().any(|ids| ids
+                .as_array()
+                .is_some_and(|ids| matches!(ids.as_slice(), [only] if only == &other))),
             "{observed}"
         );
         let text = observed["presentation"].to_string();
@@ -13788,7 +13843,7 @@ mod merge_extent {
     #[test]
     fn a_partial_merge_into_main_keeps_the_stale_checkpoint() {
         let fixture = Repository::new();
-        let id = save_checkpoint_of(&fixture, "tree:src", &["src/a.rs", "src/b.rs"]);
+        let id = stale_integration_checkpoint(&fixture, "tree:src", &["src/a.rs", "src/b.rs"]);
         assert_partial_merge(&fixture, &id, "src/a.rs", "src/b.rs");
     }
 
@@ -13796,26 +13851,26 @@ mod merge_extent {
     fn a_stale_checkpoint_waits_for_its_accepted_file_on_main() {
         let fixture = Repository::new();
         claim(&fixture.outsider, "file:other.rs", SECOND_RUN);
-        let id = save_checkpoint_of(&fixture, "file:branch.rs", &["branch.rs", "other.rs"]);
+        let id =
+            stale_integration_checkpoint(&fixture, "file:branch.rs", &["branch.rs", "other.rs"]);
         assert_partial_merge(&fixture, &id, "branch.rs", "other.rs");
     }
 
     fn assert_partial_merge(fixture: &Repository, id: &str, first: &str, last: &str) {
-        age_on_uncovered_target(fixture, id);
         move_integration_to_holder(fixture);
-        commit(fixture.trunk(), first, "saved work\n");
+        save_cover_files(fixture.trunk(), &[first]);
         assert_waiting_for_cover(&assert_board_stage(fixture, id, "outstanding"), id);
-        commit(fixture.trunk(), last, "saved work\n");
+        save_cover_files(fixture.trunk(), &[last]);
         assert_board_stage(fixture, id, "released");
     }
 
     #[test]
     fn main_judges_a_stale_checkpoint_after_target_deletion() {
         let fixture = Repository::new();
-        let id = land_stale_checkpoint(&fixture);
-        GIT.run(fixture.trunk(), ["branch", "-D", "integration"]);
+        let id = stale_integration_checkpoint(&fixture, "file:branch.rs", &["branch.rs"]);
+        GIT.run_without_hooks(fixture.trunk(), ["branch", "-D", "integration"]);
         assert_board_stage(&fixture, &id, "outstanding");
-        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
+        GIT.run_without_hooks(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
         assert_board_stage(&fixture, &id, "released");
     }
 
@@ -13840,7 +13895,7 @@ mod merge_extent {
                     && alert["kind"] != "target_missing"),
             "{answer}"
         );
-        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
+        GIT.run_without_hooks(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
         assert_board_stage(&fixture, &id, "released");
     }
 

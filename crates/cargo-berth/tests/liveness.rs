@@ -631,7 +631,7 @@ fn direct_release_waits_for_a_cover_at_a_present_integration_target() {
             assert_eq!(
                 response["message"],
                 format!(
-                    "Target integration is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+                    "Target integration is uncovered; reservation {id} remains outstanding. The target has no checkout. The target owner must register a worktree. Run `cargo-berth release {id}`."
                 ),
                 "{response}"
             );
@@ -711,7 +711,7 @@ fn direct_release_waits_when_the_integration_checkout_switches_branch() {
     assert_eq!(
         response["message"],
         format!(
-            "Target integration is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+            "Target integration is uncovered; reservation {id} remains outstanding. The target has no checkout. The target owner must register a worktree. Run `cargo-berth release {id}`."
         ),
         "{response}"
     );

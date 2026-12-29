@@ -8739,7 +8739,7 @@ mod tests {
             serde_json::json!({"kind": "target_uncovered", "target": "refs/heads/main"})
         );
         let message = format!(
-            "Target main is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+            "Target main is uncovered; reservation {id} remains outstanding. The target has no checkout. The target owner must register a worktree. Run `cargo-berth release {id}`."
         );
         assert_eq!(serde_json::to_value(&output)?["message"], message);
         assert_eq!(
