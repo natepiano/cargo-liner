@@ -93,24 +93,31 @@ It uses the same family rule as the conversation lookup.
 4. Scan the mailbox with a separate inotify descriptor and `StaffWatch::Inactive`.
 5. Skip the signal if the scan finds no new due mail.
 6. Signal the thread with the count and the time limit from `waits.conf` (`size.short.seconds`).
-7. Record the names only after the signal succeeds.
+7. After success, clear the mailbox's `signal-notice` mark.
+8. Record the names even if the program cannot clear the mark.
 
-If `read` reaches a batch limit before the queue command of `send` ends, `send` can overwrite the reset.
+If `read` reaches a batch limit before the queue command ends, the waiter or `send` can overwrite the reset.
 The remaining mail can then miss a signal until the next reset.
 
 A waiter at the second check counts as live.
 A pause or quiet time cannot delay urgent mail.
 An empty scan counts as live. Usually another process already read the urgent message or sent its signal.
 
-The hook starts `wait codex <mailbox ID> <process ID> <seconds>`.
+The hook starts `wait codex <mailbox ID> <process ID> <limit milliseconds> <retry milliseconds>`.
+The hook converts `size.short.seconds` to milliseconds for the command limit.
+It sets the retry delay to twice that limit.
 Under the signal lock, the waiter reads the staff row for the current account folder and conversation.
 Without a usable row, it records nothing and waits for a staff or mailbox rename.
 A signal after `/clear` can reach the old conversation before the row changes. The next user prompt permits another signal.
-A waiter records the names in a batch before it signals Codex.
-The signal can fail, or the waiter can stop before it signals Codex.
-If no waiter holds the lock at the check, the direct scan finds no new mail from that batch.
-Then `send` omits `, not live` if the scan finds no other new due mail.
-This can affect every message in the batch.
+The waiter records the names after the queue command succeeds or exceeds its time limit.
+After a start error or an unsuccessful exit, it records no names and scans again after the retry delay.
+
+The waiter uses `signal-notice` in the affected mailbox for both errors and timeouts.
+It stores one urgent notice for the holder of `courier.alert.duty` unless the holder owns that mailbox.
+The notice uses the delivery service identity and the configured urgent limits.
+The waiter writes the notice ID under the mark lock. A successful queue command empties only that mailbox's signal mark.
+Neither write renames a file, so the mark cannot wake the waiter.
+
 Codex `Stop` only starts a missing waiter. For Claude, `Stop` changes each plain name for unread mail in `signaled` to `NAME again`.
 A later scan can signal that mail once more and record `NAME twice`. Routine mail still respects quiet time and a pause.
 A user prompt, a generated prompt or `SessionStart` clears all signal states, except for Codex `SessionStart` with source `startup`, `resume` or `clear`.
@@ -124,7 +131,7 @@ A waiter query or signal error produces one line on standard error.
 The command keeps `SAVED` and exit code 0.
 On Linux, `send` omits `, not live` when it finds a waiter, finds no new due mail in the direct scan, or signals Codex.
 In all other cases, including on other systems, `send` adds the suffix.
-Settings and full mailbox notices never request a direct signal.
+Service notices never request a direct signal.
 
 ## Names and reading
 
@@ -184,7 +191,7 @@ The first settings error stops `send`, `read` and `status`.
 The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
 All marks keep their original files.
-Both notices use `cargo-courier, started by <agent>` and the conversation identity with no reply address.
+Settings and full mailbox notices use `cargo-courier, started by <agent>` and the conversation identity with no reply address.
 The agent name comes from the staff row or the conversation address.
 Without a valid ID, the sender name ends with `started by an unknown caller`.
 

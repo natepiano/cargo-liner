@@ -6,6 +6,7 @@ use std::fs::DirBuilder;
 use std::fs::File;
 use std::io;
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -32,6 +33,7 @@ use rustix::process::PidfdFlags;
 
 use super::codex;
 use super::codex::Coverage;
+use super::codex::QueueResult;
 use super::codex::SignalTarget;
 use super::constants::EVENT_BYTES;
 use super::constants::LOCK_RETRY;
@@ -51,6 +53,7 @@ use crate::constants::NEW;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::constants::PROGRAM;
 use crate::mailbox::MAILBOXES_FOLDER;
+use crate::notice;
 use crate::outcome;
 use crate::outcome::Problem;
 
@@ -62,7 +65,10 @@ struct Agent {
 
 enum Delivery {
     Claude,
-    Codex(Duration),
+    Codex {
+        limit:       Duration,
+        retry_delay: Duration,
+    },
 }
 
 enum Acquisition {
@@ -109,20 +115,24 @@ fn start(args: &[String]) -> Result<ExitCode, Problem> {
     }
     match args {
         [kind, _, pid] if kind == "claude" => follow(pid, id, Delivery::Claude),
-        [kind, _, pid, seconds] if kind == "codex" => {
-            let seconds = seconds.parse::<u64>().map_err(|error| {
-                Problem::Refused(format!("invalid time limit in seconds: {error}"))
-            })?;
-            if seconds == 0 {
-                return Err(Problem::refuse("time limit must be positive"));
-            }
-            let limit = Duration::from_secs(seconds);
-            follow(pid, id, Delivery::Codex(limit))
+        [kind, _, pid, limit, retry] if kind == "codex" => {
+            let delivery = Delivery::Codex {
+                limit:       milliseconds("command limit", limit)?,
+                retry_delay: milliseconds("retry delay", retry)?,
+            };
+            follow(pid, id, delivery)
         },
         _ => Err(Problem::refuse(
-            "expected claude <mailbox> <pid> or codex <mailbox> <pid> <seconds>",
+            "expected claude <mailbox> <pid> or codex <mailbox> <pid> <limit milliseconds> <retry milliseconds>",
         )),
     }
+}
+
+fn milliseconds(name: &str, text: &str) -> Result<Duration, Problem> {
+    let value = text
+        .parse::<NonZeroU64>()
+        .map_err(|error| Problem::Refused(format!("invalid {name} in milliseconds: {error}")))?;
+    Ok(Duration::from_millis(value.get()))
 }
 
 fn follow(number: &str, id: &str, delivery: Delivery) -> Result<ExitCode, Problem> {
@@ -161,7 +171,7 @@ fn acquire(lock: &File, path: &Path, agent: &Agent) -> Result<Acquisition, Probl
             Err(Errno::AGAIN | Errno::ACCESS) => {},
             Err(error) => outcome::at("lock mailbox waiter", path, Err(error.into()))?,
         }
-        let Delivery::Codex(_) = &agent.delivery else {
+        let Delivery::Codex { .. } = &agent.delivery else {
             return Ok(Acquisition::Exit);
         };
         let query = Flock::from(FlockType::WriteLock);
@@ -226,7 +236,11 @@ fn listen(agent: &Agent, id: &str) -> Result<ExitCode, Problem> {
             wait_for_mail(&events, &agent.pidfd, deadline)?;
             continue;
         }
-        let Delivery::Codex(limit) = agent.delivery else {
+        let Delivery::Codex {
+            limit,
+            retry_delay: delay,
+        } = agent.delivery
+        else {
             if ended(&agent.pidfd)? {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -242,23 +256,59 @@ fn listen(agent: &Agent, id: &str) -> Result<ExitCode, Problem> {
         // Check the pause after the account lookup in case a paused row just returned.
         let target = codex::current_target(id, &events, &mut staff)?;
         let due = scan(&mut staff)?;
-        if due.count > 0 {
-            let SignalTarget::Ready { home, thread } = target else {
-                drop(due);
-                drop(lock);
-                wait_for_mail(&events, &agent.pidfd, Deadline::OnChange)?;
-                continue;
-            };
-            if ended(&agent.pidfd)? {
-                return Ok(ExitCode::SUCCESS);
-            }
-            due.record(&folder)?;
-            if let Err(error) = codex::signal(&home, &thread, due.count, limit) {
-                report(format_args!("{PROGRAM} wait: codex queue: {error}"));
-            }
+        if due.count == 0 {
+            continue;
         }
+        let SignalTarget::Ready { home, thread, name } = &target else {
+            drop(due);
+            drop(lock);
+            wait_for_mail(&events, &agent.pidfd, Deadline::OnChange)?;
+            continue;
+        };
+        if ended(&agent.pidfd)? {
+            return Ok(ExitCode::SUCCESS);
+        }
+        let result = codex::signal(home, thread, due.count, limit);
+        let record = match result {
+            QueueResult::Queued | QueueResult::TimedOut(_) => due.record(&folder),
+            QueueResult::Failed(_) => Ok(()),
+        };
         drop(lock);
+        drop(due);
+        let retry = matches!(result, QueueResult::Failed(_));
+        report_signal(&folder, id, name, result);
+        record?;
+        if retry {
+            drop(target);
+            retry_delay(&agent.pidfd, delay)?;
+        }
     }
+}
+
+fn report_signal(folder: &Path, id: &str, name: &str, result: QueueResult) {
+    let (error, next) = match result {
+        QueueResult::Queued => {
+            notice::clear_signal(folder);
+            return;
+        },
+        QueueResult::Failed(error) => (error, "The waiter will try again."),
+        QueueResult::TimedOut(error) => (error, "The waiter will not try again."),
+    };
+    report(format_args!("{PROGRAM} wait: codex queue: {error}"));
+    let detail = format!("{error}. {next}");
+    if let Err(error) = notice::signal(folder, id, name, &detail) {
+        let line = outcome::one_line(&format!("cannot store the signal notice: {error}"));
+        report(format_args!("{line}"));
+    }
+}
+
+/// Only agent exit can interrupt the retry delay.
+/// The next scan covers all renames. The normal mail wait drains the events.
+fn retry_delay(pidfd: &OwnedFd, delay: Duration) -> Result<(), Problem> {
+    let deadline = Deadline::At(mail::now() + delay);
+    let mut owner = [PollFd::new(pidfd, PollFlags::IN)];
+    poll_with_release(&mut owner, deadline, pages::clean_ranges())?;
+    Ok(())
 }
 
 pub(super) fn lock_file(path: &Path) -> Result<File, Problem> {

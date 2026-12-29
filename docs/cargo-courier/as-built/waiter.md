@@ -6,11 +6,13 @@ One waiter signals due mail for one mailbox. It starts before the settings reade
 
 ```text
 cargo-courier wait claude <mailbox ID> <process ID>
-cargo-courier wait codex <mailbox ID> <process ID> <seconds>
+cargo-courier wait codex <mailbox ID> <process ID> <limit milliseconds> <retry milliseconds>
 ```
 
 Use a nonempty mailbox ID without a slash. The names `.` and `..` are invalid.
-Give the Codex command a time limit in whole seconds above zero.
+Specify the command limit and retry delay in whole milliseconds above zero.
+The hook converts `size.short.seconds` to milliseconds for the command limit.
+It sets the retry delay to twice that limit.
 
 ## How it works
 
@@ -21,7 +23,8 @@ The waiter creates missing folders with mode `0700` under the state folder. Each
 | `waiter.lock` | The waiter uses `F_SETLK` for an exclusive POSIX lock on the whole file without waiting. The file stays in place. |
 | `new/<time>-<priority>-<ID>` | Time in milliseconds since 1970. The message ID is a version 7 UUID. The waiter ignores names that `read` rejects. |
 | `quiet-until` | One decimal time in milliseconds. A missing, unreadable or damaged file gives no delay. The waiter ignores symbolic links. |
-| `signaled` | One name per line with an optional signal state. Before each signal, the waiter writes `.signaled` and renames it to `signaled`. |
+| `signaled` | One name per line with an optional signal state. The waiter writes `.signaled` and renames it to `signaled`. |
+| `signal-notice` | The ID of the urgent notice for a continuous Codex queue fault. Success empties this file. |
 
 If another waiter holds the lock, a Claude waiter exits immediately.
 A Codex waiter checks the holder's command line. It exits if the holder watches the same Codex process.
@@ -66,16 +69,30 @@ The count includes first and second signals in this batch. For example, two mess
 2 messages wait for you from other agents of your user. Run this shell command now: cargo-courier read
 ```
 
-Claude receives the line on standard error. Both waiters check the agent before they record a signal.
+Claude receives the line on standard error. The Claude waiter records names before it writes the line.
 
 Codex Stop starts a missing waiter and preserves the signal record.
 
 1. The waiter takes the exclusive lock on `codex-signal.lock` in the state folder.
 2. It checks the owner and reads the current staff row through a buffered reader.
 3. It scans again under the lock to check the pause after the account lookup.
-4. It checks the owner again before it records the due mail.
+4. It checks the owner again before it signals Codex.
 5. It sets `CODEX_HOME` for the child to the `home` of the row.
 6. It runs `codex queue --thread <current_session> --message <line>` from `PATH` under the same lock.
+7. On success or timeout, it records the names under the lock.
+8. It releases the lock before it sends a notice or waits.
+
+A successful command clears the notice mark for this mailbox. A failed record ends the waiter with an error.
+If the command fails to start or exits with an error, the waiter records no names.
+It waits for the specified retry delay before the next scan. For a 30-second limit, the hook sets a 60-second delay.
+During the delay it releases clean pages and polls only the agent descriptor. New mail cannot shorten the delay.
+The next scan excludes mail that the agent read. Retries end when the command succeeds, the mail leaves or the agent ends.
+If the command exceeds its limit, the queue may already have accepted the signal. The waiter records the names without a retry.
+
+A command error or timeout causes one urgent notice per continuous fault.
+The waiter loads the settings and staff for the notice only if the mark has no notice ID.
+The holder of the alert duty (`courier.alert.duty`) gets no notice about its own mailbox.
+A notice error goes to standard error. The waiter continues.
 
 The waiter needs a unique Codex row with a home folder and a conversation in a valid staff file.
 Without that row, it records no names and sends no signal.
@@ -101,7 +118,7 @@ It releases the signal lock before it waits for a staff or mailbox rename.
 A signal after `/clear` can reach the old conversation before the staff row changes.
 The next user prompt permits another signal for unread mail.
 The waiter needs Linux and inotify. It stops and collects a command that exceeds its limit.
-A failed command gives one error line. The waiter continues without a retry. The mail stays in `new/`.
+If the waiter stops after the queue accepts the signal but before the record write, a later waiter can repeat the signal.
 
 ## Why it is this way
 

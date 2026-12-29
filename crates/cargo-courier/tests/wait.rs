@@ -4,6 +4,8 @@
 
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/machine.rs"]
+mod machine;
 
 use std::fs;
 use std::io;
@@ -20,6 +22,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use machine::Machine;
+use machine::SENDER;
 use rustix::fs::CWD;
 use rustix::process;
 use rustix::process::Flock;
@@ -37,6 +41,8 @@ const URGENT: &str = "2-urgent-01900000-0000-7000-8000-00000000000b";
 const OTHER: &str = "1-urgent-01900000-0000-7000-8000-00000000000c";
 const PENDING: &str = "3-urgent-01900000-0000-7000-8000-00000000000d";
 const LIMIT: Duration = Duration::from_secs(5);
+const UNREACHABLE_COMMAND_LIMIT_MS: u64 = 3_600_000;
+const RETRY_DELAY_MS: u64 = 75;
 
 struct Mail(TempDir);
 
@@ -122,7 +128,14 @@ printf 'end %s\n' "$3" >> "$HOME/log"
 
     fn codex(&self, id: &str, owner: &Running) -> io::Result<Running> {
         self.command(PROGRAM)
-            .args(["wait", "codex", id, &owner.0.id().to_string(), "5"])
+            .args([
+                "wait",
+                "codex",
+                id,
+                &owner.0.id().to_string(),
+                &UNREACHABLE_COMMAND_LIMIT_MS.to_string(),
+                &RETRY_DELAY_MS.to_string(),
+            ])
             .spawn()
             .map(Running)
     }
@@ -457,6 +470,200 @@ fn codex_follows_conversation_changes_and_waits_for_a_missing_row() -> io::Resul
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum QueueFault {
+    Twice,
+    Missing,
+    Timeout,
+    ReadDuringDelay,
+}
+
+fn fault_recorder(root: &Path, fault: QueueFault) -> io::Result<()> {
+    match fault {
+        QueueFault::Missing => return Ok(()),
+        QueueFault::Timeout => {
+            rustix::fs::mkfifoat(CWD, root.join("gate"), rustix::fs::Mode::RUSR)?;
+        },
+        QueueFault::Twice | QueueFault::ReadDuringDelay => fs::write(root.join("fail"), "")?,
+    }
+    let script = root.join("codex");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+printf x >> "$HOME/starts"
+if [ -p "$HOME/gate" ]; then
+    read -r release < "$HOME/gate"
+fi
+if [ -e "$HOME/fail" ]; then
+    exit 1
+fi
+exit 0
+"#,
+    )?;
+    fs::set_permissions(script, fs::Permissions::from_mode(0o700))
+}
+
+fn check_next_scan(machine: &Machine, waiter: &Running, new: &Path) -> io::Result<()> {
+    // A paused routine message adds a third watch only when the waiter scans again.
+    let root = machine.0.path();
+    let path = root.join("staff.json");
+    let mut staff: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    staff["rows"][0]["paused"] = json!({});
+    let pending = root.join("pending");
+    fs::write(&pending, staff.to_string())?;
+    fs::rename(&pending, path)?;
+    fs::write(&pending, "")?;
+    fs::rename(pending, new.join(ROUTINE))?;
+    watches(waiter.0.id(), 3)?;
+    waiter.idle()
+}
+
+#[test]
+fn codex_retries_two_failures_sends_one_notice_and_clears_the_mark_on_success() -> io::Result<()> {
+    check_queue_fault(QueueFault::Twice)
+}
+
+#[test]
+fn missing_codex_program_causes_one_notice_and_no_signal_record() -> io::Result<()> {
+    check_queue_fault(QueueFault::Missing)
+}
+
+#[test]
+fn codex_timeout_records_the_signal_and_sends_one_notice_without_retrying() -> io::Result<()> {
+    check_queue_fault(QueueFault::Timeout)
+}
+
+#[test]
+fn codex_skips_the_retry_for_mail_read_during_the_delay() -> io::Result<()> {
+    check_queue_fault(QueueFault::ReadDuringDelay)
+}
+
+fn check_queue_fault(fault: QueueFault) -> io::Result<()> {
+    let limit_ms = if matches!(fault, QueueFault::Timeout) {
+        60
+    } else {
+        UNREACHABLE_COMMAND_LIMIT_MS
+    };
+    let machine = Machine::new(&[])?;
+    let root = machine.0.path();
+    fault_recorder(root, fault)?;
+    let state = root.join("state/cargo-courier");
+    let boxes = state.join("mailboxes");
+    let folder = boxes.join(BOX);
+    let new = folder.join("new");
+    let mark = folder.join("signal-notice");
+    let signaled = folder.join("signaled");
+    let starts = root.join("starts");
+    let owner = Running(
+        Command::new("/bin/sh")
+            .args(["-c", "read -r done"])
+            .stdin(Stdio::piped())
+            .spawn()?,
+    );
+    let waiter = Running(
+        machine
+            .command(&[
+                "wait",
+                "codex",
+                BOX,
+                &owner.0.id().to_string(),
+                &limit_ms.to_string(),
+                &RETRY_DELAY_MS.to_string(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    watches(waiter.0.id(), 2)?;
+    let start = Instant::now();
+    let sent = machine
+        .command(&["send", "--to", "writer", "--urgent", "--text", "check"])
+        .env_remove("CODEX_THREAD_ID")
+        .output()?;
+    assert!(sent.status.success(), "{sent:?}");
+    let name = fs::read_dir(&new)?
+        .next()
+        .ok_or_else(|| io::Error::other("missing mail"))??
+        .file_name();
+    until(|| (mark.metadata().ok()?.len() > 0).then_some(()))?;
+    let notices = boxes.join("s00000000005/new");
+    assert_eq!(fs::read_dir(&notices)?.count(), 1, "{fault:?}");
+    if !matches!(fault, QueueFault::Timeout) {
+        assert!(!signaled.try_exists()?, "{fault:?}");
+    }
+    let signal_lock = || -> io::Result<fs::File> {
+        let lock = fs::File::open(state.join("codex-signal.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    };
+    match fault {
+        QueueFault::Twice => {
+            until(|| (starts.metadata().ok()?.len() >= 2).then_some(()))?;
+            // Let the recorder finish its failure before we permit success.
+            let lock = signal_lock()?;
+            assert!(mark.metadata()?.len() > 0);
+            assert!(!signaled.try_exists()?);
+            fs::remove_file(root.join("fail"))?;
+            drop(lock);
+            until(|| (mark.metadata().ok()?.len() == 0).then_some(()))?;
+        },
+        QueueFault::ReadDuringDelay => {
+            let lock = signal_lock()?;
+            let read = machine
+                .command(&["read"])
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env("CODEX_THREAD_ID", SENDER)
+                .output()?;
+            assert!(read.status.success(), "{read:?}");
+            assert!(!new.join(&name).try_exists()?);
+            let before = fs::read(&starts)?;
+            drop(lock);
+            check_next_scan(&machine, &waiter, &new)?;
+            assert_eq!(fs::read(&starts)?, before);
+            assert!(start.elapsed() >= Duration::from_millis(RETRY_DELAY_MS));
+        },
+        QueueFault::Timeout => check_next_scan(&machine, &waiter, &new)?,
+        QueueFault::Missing => {},
+    }
+    drop(owner);
+    let error = waiter.finish(0)?;
+    assert_eq!(fs::read_dir(notices)?.count(), 1, "{fault:?}");
+    check_attempts(fault, &starts, &error)?;
+    if matches!(fault, QueueFault::Missing | QueueFault::ReadDuringDelay) {
+        assert!(!signaled.try_exists()?);
+    } else {
+        assert_eq!(
+            fs::read_to_string(signaled)?,
+            format!("{}\n", name.to_string_lossy())
+        );
+    }
+    Ok(())
+}
+
+fn check_attempts(fault: QueueFault, starts: &Path, error: &str) -> io::Result<()> {
+    let failures = error.lines().count();
+    assert!(failures > 0, "{fault:?}");
+    match fault {
+        QueueFault::Twice => {
+            assert!(failures >= 2, "{error}");
+            assert_eq!(fs::read_to_string(starts)?, "x".repeat(failures + 1));
+        },
+        QueueFault::Missing => assert!(!starts.try_exists()?),
+        QueueFault::Timeout => {
+            assert_eq!(failures, 1, "{error}");
+            // The timeout can stop the shell before its first write.
+            if starts.try_exists()? {
+                assert!(matches!(fs::read_to_string(starts)?.as_str(), "" | "x"));
+            }
+        },
+        QueueFault::ReadDuringDelay => {
+            assert_eq!(fs::read_to_string(starts)?, "x".repeat(failures));
+        },
+    }
+    Ok(())
+}
+
 #[test]
 fn queue_commands_share_one_lock() -> io::Result<()> {
     let mail = Mail::new()?;
@@ -475,25 +682,32 @@ fn queue_commands_share_one_lock() -> io::Result<()> {
     watches(second.0.id(), 2)?;
     mail.deliver(ONE, URGENT)?;
     mail.deliver(TWO, URGENT)?;
-    mail.log(1)?;
-    let blocked = if mail.mailbox(ONE).join("signaled").exists() {
-        &second
+    let start = mail.log(1)?;
+    let (active, blocked) = if start.contains("|thread-one|") {
+        (ONE, &second)
     } else {
-        &first
+        (TWO, &first)
     };
+    for id in [ONE, TWO] {
+        assert!(!mail.mailbox(id).join("signaled").try_exists()?);
+    }
     blocked_on_lock(blocked.0.id())?;
     let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
     assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
     release.write_all(b"release\n")?;
     mail.log(3)?;
+    assert_eq!(
+        fs::read_to_string(mail.mailbox(active).join("signaled"))?,
+        format!("{URGENT}\n")
+    );
+    release.write_all(b"release\n")?;
+    let log = mail.log(4)?;
     until(|| {
         [ONE, TWO]
             .iter()
             .all(|id| mail.mailbox(id).join("signaled").exists())
             .then_some(())
     })?;
-    release.write_all(b"release\n")?;
-    let log = mail.log(4)?;
     let events: Vec<_> = log
         .lines()
         .filter_map(|line| line.split_once(' ').map(|pair| pair.0))

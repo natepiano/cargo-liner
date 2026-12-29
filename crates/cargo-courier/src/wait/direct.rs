@@ -14,6 +14,7 @@ use rustix::process::Flock;
 use rustix::process::FlockType;
 
 use super::codex;
+use super::codex::QueueResult;
 use super::constants::WAITER_LOCK;
 use super::mail;
 use super::mail::StaffWatch;
@@ -21,6 +22,7 @@ use crate::constants;
 use crate::identity::Priority;
 use crate::identity::StaffId;
 use crate::mailbox::MAILBOXES_FOLDER;
+use crate::notice;
 use crate::outcome;
 use crate::outcome::Problem;
 use crate::routing::CodexAccount;
@@ -78,7 +80,10 @@ pub(crate) fn notify(
     }
     let batch = mail::scan(&folder, &id, &events, &mut StaffWatch::Inactive)?;
     if batch.count > 0 {
-        codex::signal(home, thread, batch.count, Duration::from_secs(seconds))?;
+        match codex::signal(home, thread, batch.count, Duration::from_secs(seconds)) {
+            QueueResult::Queued => notice::clear_signal(&folder),
+            QueueResult::Failed(error) | QueueResult::TimedOut(error) => return Err(error),
+        }
         if let Err(error) = batch.record(&folder) {
             return Ok(RecipientState::LiveUnrecorded(error));
         }
