@@ -65,6 +65,8 @@ use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestInfoAccess;
 use crate::project::RepoInfo;
+use crate::project::RootCiDisplayStatus;
+use crate::project::RootCiPathStatus;
 use crate::project::RootItem;
 use crate::project::RustInfo;
 use crate::project::RustProject;
@@ -73,6 +75,7 @@ use crate::project::VendoredPackage;
 use crate::project::Visibility;
 use crate::project::Workspace;
 use crate::project::WorkspaceMetadata;
+use crate::project::WorktreeBadgeSuffix;
 use crate::project::WorktreeGroup;
 use crate::project::WorktreeStatus;
 use crate::scan::ProjectStorage;
@@ -548,7 +551,7 @@ impl ProjectList {
         }
 
         for (label, entry) in labels.iter_mut().zip(self.roots.values()) {
-            if let Some(suffix) = entry.root_item.worktree_badge_suffix() {
+            if let WorktreeBadgeSuffix::Shown(suffix) = entry.root_item.worktree_badge_suffix() {
                 label.push_str(&suffix);
             }
         }
@@ -1284,7 +1287,14 @@ impl ProjectList {
         item: &RootItem,
         lookup: &CiStatusLookup,
     ) -> Option<CiStatus> {
-        item.ci_status(|p| self.ci_status_using_lookup(p, lookup))
+        let root_ci_display_status = item.ci_status(|path| {
+            self.ci_status_using_lookup(path, lookup)
+                .map_or(RootCiPathStatus::NoDisplayStatus, RootCiPathStatus::Status)
+        });
+        match root_ci_display_status {
+            RootCiDisplayStatus::Status(status) => Some(status),
+            RootCiDisplayStatus::NoDisplayStatus => None,
+        }
     }
 
     pub(in crate::tui) fn is_deleted(&self, path: &Path) -> bool {
@@ -2002,9 +2012,9 @@ impl ProjectList {
                 worktree_index,
                 ..
             } => match &self.get(node_index)?.root_item {
-                RootItem::Worktrees(worktree_group) => {
-                    worktree_group.worktree_path_ref(worktree_index)
-                },
+                RootItem::Worktrees(worktree_group) => worktree_group
+                    .worktree_path_ref(worktree_index)
+                    .into_option(),
                 _ => None,
             },
             VisibleRow::WorktreeMember {
@@ -2013,11 +2023,9 @@ impl ProjectList {
                 group_index,
                 member_index,
             } => match &self.get(node_index)?.root_item {
-                RootItem::Worktrees(worktree_group) => worktree_group.worktree_member_path_ref(
-                    worktree_index,
-                    group_index,
-                    member_index,
-                ),
+                RootItem::Worktrees(worktree_group) => worktree_group
+                    .worktree_member_path_ref(worktree_index, group_index, member_index)
+                    .into_option(),
                 _ => None,
             },
             VisibleRow::WorktreeMemberVendored {
@@ -2029,6 +2037,7 @@ impl ProjectList {
             } => match &self.get(node_index)?.root_item {
                 RootItem::Worktrees(worktree_group) => worktree_group
                     .member_vendored_ref(worktree_index, group_index, member_index, vendored_index)
+                    .into_option()
                     .map(|vendored| vendored.path().as_path()),
                 _ => None,
             },
@@ -2037,9 +2046,9 @@ impl ProjectList {
                 worktree_index,
                 vendored_index,
             } => match &self.get(node_index)?.root_item {
-                RootItem::Worktrees(worktree_group) => {
-                    worktree_group.worktree_vendored_path_ref(worktree_index, vendored_index)
-                },
+                RootItem::Worktrees(worktree_group) => worktree_group
+                    .worktree_vendored_path_ref(worktree_index, vendored_index)
+                    .into_option(),
                 _ => None,
             },
             VisibleRow::Submodule {
@@ -2099,9 +2108,9 @@ impl ProjectList {
                     worktree_index,
                     ..
                 } => match &self.get(node_index)?.root_item {
-                    RootItem::Worktrees(worktree_group) => {
-                        worktree_group.worktree_display_path(worktree_index)
-                    },
+                    RootItem::Worktrees(worktree_group) => worktree_group
+                        .worktree_display_path(worktree_index)
+                        .into_option(),
                     _ => None,
                 },
                 VisibleRow::WorktreeMember {
@@ -2111,7 +2120,8 @@ impl ProjectList {
                     member_index,
                 } => match &self.get(node_index)?.root_item {
                     RootItem::Worktrees(worktree_group) => worktree_group
-                        .worktree_member_display_path(worktree_index, group_index, member_index),
+                        .worktree_member_display_path(worktree_index, group_index, member_index)
+                        .into_option(),
                     _ => None,
                 },
                 VisibleRow::WorktreeMemberVendored {
@@ -2128,6 +2138,7 @@ impl ProjectList {
                             member_index,
                             vendored_index,
                         )
+                        .into_option()
                         .map(ProjectFields::display_path),
                     _ => None,
                 },
@@ -2137,7 +2148,8 @@ impl ProjectList {
                     vendored_index,
                 } => match &self.get(node_index)?.root_item {
                     RootItem::Worktrees(worktree_group) => worktree_group
-                        .worktree_vendored_display_path(worktree_index, vendored_index),
+                        .worktree_vendored_display_path(worktree_index, vendored_index)
+                        .into_option(),
                     _ => None,
                 },
                 VisibleRow::Submodule {
@@ -2197,9 +2209,9 @@ impl ProjectList {
                 worktree_index,
                 ..
             } => match &self.get(node_index)?.root_item {
-                RootItem::Worktrees(worktree_group) => {
-                    worktree_group.worktree_abs_path(worktree_index)
-                },
+                RootItem::Worktrees(worktree_group) => worktree_group
+                    .worktree_abs_path(worktree_index)
+                    .into_option(),
                 _ => None,
             },
             VisibleRow::WorktreeMember {
@@ -2208,11 +2220,9 @@ impl ProjectList {
                 group_index,
                 member_index,
             } => match &self.get(node_index)?.root_item {
-                RootItem::Worktrees(worktree_group) => worktree_group.worktree_member_abs_path(
-                    worktree_index,
-                    group_index,
-                    member_index,
-                ),
+                RootItem::Worktrees(worktree_group) => worktree_group
+                    .worktree_member_abs_path(worktree_index, group_index, member_index)
+                    .into_option(),
                 _ => None,
             },
             VisibleRow::WorktreeMemberVendored {
@@ -2224,6 +2234,7 @@ impl ProjectList {
             } => match &self.get(node_index)?.root_item {
                 RootItem::Worktrees(worktree_group) => worktree_group
                     .member_vendored_ref(worktree_index, group_index, member_index, vendored_index)
+                    .into_option()
                     .map(|p| p.path().clone()),
                 _ => None,
             },
@@ -2232,9 +2243,9 @@ impl ProjectList {
                 worktree_index,
                 vendored_index,
             } => match &self.get(node_index)?.root_item {
-                RootItem::Worktrees(worktree_group) => {
-                    worktree_group.worktree_vendored_abs_path(worktree_index, vendored_index)
-                },
+                RootItem::Worktrees(worktree_group) => worktree_group
+                    .worktree_vendored_abs_path(worktree_index, vendored_index)
+                    .into_option(),
                 _ => None,
             },
             VisibleRow::Submodule {
@@ -2280,12 +2291,14 @@ impl ProjectList {
             } => {
                 let item = self.get(node_index)?;
                 match &item.root_item {
-                    RootItem::Worktrees(group) => match group.entry(worktree_index)? {
-                        RustProject::Workspace(ws) => (ws.has_members()
-                            || !ws.vendored().is_empty())
-                        .then_some(ExpandKey::Worktree(node_index, worktree_index)),
-                        RustProject::Package(pkg) => (!pkg.vendored().is_empty())
+                    RootItem::Worktrees(group) => {
+                        match group.entry(worktree_index).into_option()? {
+                            RustProject::Workspace(ws) => (ws.has_members()
+                                || !ws.vendored().is_empty())
                             .then_some(ExpandKey::Worktree(node_index, worktree_index)),
+                            RustProject::Package(pkg) => (!pkg.vendored().is_empty())
+                                .then_some(ExpandKey::Worktree(node_index, worktree_index)),
+                        }
                     },
                     _ => None,
                 }
@@ -2299,7 +2312,9 @@ impl ProjectList {
                 let item = self.get(node_index)?;
                 match &item.root_item {
                     RootItem::Worktrees(group) => {
-                        let member = group.member_ref(worktree_index, group_index, member_index)?;
+                        let member = group
+                            .member_ref(worktree_index, group_index, member_index)
+                            .into_option()?;
                         (!member.vendored().is_empty()).then_some(ExpandKey::WorktreeMember(
                             node_index,
                             worktree_index,
@@ -2380,9 +2395,10 @@ impl ProjectList {
                 worktree_index,
                 ..
             } => match &self.get(node_index)?.root_item {
-                RootItem::Worktrees(group) => {
-                    group.entry(worktree_index).map(|p| p.path().as_path())
-                },
+                RootItem::Worktrees(group) => group
+                    .entry(worktree_index)
+                    .into_option()
+                    .map(|p| p.path().as_path()),
                 _ => None,
             },
         };
@@ -2643,7 +2659,7 @@ impl ProjectList {
             return true;
         };
         match &item.root_item {
-            RootItem::Worktrees(group) => match group.entry(wi) {
+            RootItem::Worktrees(group) => match group.entry(wi).into_option() {
                 Some(RustProject::Workspace(ws)) => {
                     ws.groups().get(gi).is_some_and(|g| !g.is_named())
                 },
@@ -2674,6 +2690,7 @@ impl ProjectList {
             } => match &self.get(node_index)?.root_item {
                 RootItem::Worktrees(worktree_group) => worktree_group
                     .worktree_path_ref(worktree_index)
+                    .into_option()
                     .map(|path| CleanSelection::Project {
                         root: AbsolutePath::from(path),
                     }),

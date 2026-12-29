@@ -123,6 +123,8 @@ enum RecipientProcess {
     Runs,
     Ended,
     Unknown(Cause),
+    /// The Codex queue keeps the message after the process ends.
+    NotUsed,
     /// A later check follows, and only the last one reads the state of the process.
     NotRead,
 }
@@ -173,12 +175,12 @@ impl DirectContext<'_> {
             .saturating_sub(budget.reads.used())
             .saturating_sub(settings.bytes_read);
         let bytes = settings.receipts.check_bytes.min(left);
-        let offsets = &settings.receipts.check_offsets;
+        let ages = &settings.receipts.check_ages;
         let elapsed = now.since(claim.sent.submitted_at);
-        let passed = offsets.iter().filter(|offset| **offset <= elapsed).count();
+        let passed = ages.iter().filter(|age| **age <= elapsed).count();
         let checks_done = passed.max(claim.sent.checks_done.saturating_add(1));
         // A check with no bytes finds nothing, and no later check has more.
-        let check_position = if bytes == 0 || checks_done >= offsets.len() {
+        let check_position = if bytes == 0 || checks_done >= ages.len() {
             CheckPosition::Last
         } else {
             CheckPosition::Earlier
@@ -235,13 +237,13 @@ impl DirectContext<'_> {
     }
 
     /// Stores what the look gave. A record that another process changed during the look stays.
-    fn settle(&self, finished: Look, seen: Seen) -> Result<DirectCheck, MailboxError> {
+    fn settle(&self, started: Look, seen: Seen) -> Result<DirectCheck, MailboxError> {
         let Look {
             mut claim,
             bytes,
             checks_done,
             ..
-        } = finished;
+        } = started;
         let budget = &mut settlement::budget(self.terms.settings);
         let lock = self.mailbox.lock(budget)?;
         let delivery = claim.facts.delivery;
@@ -281,6 +283,8 @@ impl DirectContext<'_> {
             (Some(cause), ..) | (None, RecipientProcess::Unknown(cause), _) => {
                 DirectResult::CheckStopped(cause)
             },
+            (None, RecipientProcess::NotUsed, QueueRow::Seen) => DirectResult::KeptInCodexQueue,
+            (None, RecipientProcess::NotUsed, QueueRow::NotSeen) => DirectResult::CodexQueueUnknown,
             (None, RecipientProcess::Ended, _) => DirectResult::ProcessEnded,
             (None, RecipientProcess::Runs, QueueRow::Seen) => DirectResult::Queued,
             (None, RecipientProcess::Runs, QueueRow::NotSeen) => DirectResult::NoRecord,
@@ -312,9 +316,7 @@ impl DirectContext<'_> {
 impl RecipientProcess {
     fn of(route: &ProvenRoute, budget: &mut Budget) -> Self {
         let Some(process) = route.process() else {
-            return Self::Unknown(Cause::new(
-                "the route does not name the process of the recipient",
-            ));
+            return Self::NotUsed;
         };
         match process.liveness(budget) {
             Ok(Liveness::Alive) => Self::Runs,

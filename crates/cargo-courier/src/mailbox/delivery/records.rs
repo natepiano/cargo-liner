@@ -21,13 +21,34 @@ use crate::mailbox::receipts;
 use crate::mailbox::record::RecordError;
 use crate::mailbox::reserve;
 use crate::mailbox::reserve::Reserve;
+use crate::mailbox::schedule::Schedule;
 use crate::mailbox::schedule::ScheduleHead;
+use crate::mailbox::settlement::Terms;
+use crate::message::Timestamp;
 use crate::transport::RouteError;
 
 /// Whether the records have the end of a claim.
 pub(super) enum End {
     Done,
     Open,
+}
+
+/// The change to the pause under the mailbox lock.
+pub(super) enum PauseChange<'a> {
+    Keep,
+    SetUntil(&'a mut Timestamp),
+}
+
+impl PauseChange<'_> {
+    /// Give the caller the same deadline as the schedule.
+    fn apply(self, schedule: &mut Schedule, terms: Terms<'_>) {
+        if let Self::SetUntil(until) = self {
+            if let Some(active) = terms.refusal_pause(schedule) {
+                *until = active.max(*until);
+            }
+            schedule.refused_until = Some(*until);
+        }
+    }
 }
 
 impl DeliveryContext<'_> {
@@ -99,6 +120,17 @@ impl DeliveryContext<'_> {
         claim: &StoredClaim,
         budget: &mut Budget,
     ) -> Result<End, MailboxError> {
+        self.end_with_pause(lock, head, claim, PauseChange::Keep, budget)
+    }
+
+    pub(super) fn end_with_pause(
+        &self,
+        lock: &MailboxLock,
+        head: ScheduleHead,
+        claim: &StoredClaim,
+        pause: PauseChange<'_>,
+        budget: &mut Budget,
+    ) -> Result<End, MailboxError> {
         let facts = claim.facts();
         let pages = match claim {
             StoredClaim::Confirmed(_)
@@ -113,14 +145,24 @@ impl DeliveryContext<'_> {
             )?,
             _ => 0,
         };
-        if self.reserve(facts.messages.len(), 0)?.end(pages) > budget.reads.remaining() {
+        let reserve = self.reserve(facts.messages.len(), 0)?;
+        if reserve.end(pages) > budget.reads.remaining() {
+            if matches!(pause, PauseChange::SetUntil(_))
+                && reserve.schedule_change() <= budget.reads.remaining()
+            {
+                let mut schedule = Schedule::read(lock.folder(), budget)?;
+                let version = schedule.version;
+                pause.apply(&mut schedule, self.terms(Duration::ZERO));
+                schedule.commit(lock, version, budget)?;
+            }
             return Ok(End::Open);
         }
         // The end of a claim does not use the quiet period.
         let mut books = self.books(lock, Duration::ZERO, budget)?;
+        pause.apply(&mut books.schedule, books.terms);
         match claim {
             StoredClaim::Confirmed(claim) => {
-                books.complete(claim, budget)?;
+                books.complete(facts.delivery, &claim.facts.messages, budget)?;
                 books.commit(budget)?;
                 return Ok(End::Done);
             },
@@ -152,7 +194,7 @@ impl DeliveryContext<'_> {
             },
             Some(StoredClaim::Submitting(_)) => Delivered::Submitted,
             Some(StoredClaim::Uncertain(_)) => Delivered::Uncertain,
-            Some(StoredClaim::Rejected(_)) => Delivered::Rejected,
+            Some(StoredClaim::Rejected(claim)) => Delivered::Rejected(claim.next_attempt.into()),
             Some(StoredClaim::Prepared(claim)) => {
                 return Err(ClaimError::NotReady(claim.facts.delivery).into());
             },

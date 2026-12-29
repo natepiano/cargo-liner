@@ -331,6 +331,18 @@ fn worker_panic(f: &mut Formatter<'_>, root: &Path, worker: &str, activity: &str
     )
 }
 
+pub(super) fn command_failure(f: &mut Formatter<'_>, command: &str, stderr: &str) -> fmt::Result {
+    write!(f, "{command} failed: {}", bounded_git_stderr(stderr))
+}
+
+pub(super) fn repository_read_failure(
+    f: &mut Formatter<'_>,
+    activity: &str,
+    diagnostic: &str,
+) -> fmt::Result {
+    write!(f, "could not {activity}: {diagnostic}")
+}
+
 impl Display for GitError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -339,11 +351,9 @@ impl Display for GitError {
             Self::RepositoryReadFailed {
                 activity,
                 diagnostic,
-            } => write!(f, "could not {activity}: {diagnostic}"),
+            } => repository_read_failure(f, activity, diagnostic),
             Self::Io(error) => error.fmt(f),
-            Self::CommandFailed { command, stderr } => {
-                write!(f, "{command} failed: {}", bounded_git_stderr(stderr))
-            },
+            Self::CommandFailed { command, stderr } => command_failure(f, command, stderr),
             Self::LockRefused(lock) => Display::fmt(lock, f),
             Self::RecordedHeadUpdateBlocked(lock) => lock.fmt_blocked_update(f),
             Self::InvalidOutput(source, error) => {
@@ -440,6 +450,38 @@ impl std::error::Error for GitError {
 }
 
 impl GitError {
+    /// Git answered the lookup, but the reference cannot identify one commit.
+    pub(crate) fn is_clear_target_answer(&self) -> bool {
+        match self {
+            Self::SnapshotReadFailed(error) => error.is_clear_target_answer(),
+            Self::MissingCommitExpression { .. }
+            | Self::WrongCommitExpressionType { .. }
+            | Self::AmbiguousCommitExpression { .. }
+            | Self::InvalidReferenceName { .. } => true,
+            Self::RepositoryReadFailed { .. }
+            | Self::PathCase(_)
+            | Self::Io(_)
+            | Self::CommandFailed { .. }
+            | Self::LockRefused(_)
+            | Self::RecordedHeadUpdateBlocked(_)
+            | Self::InvalidOutput(..)
+            | Self::InvalidObjectId(..)
+            | Self::InvalidReservationPath(..)
+            | Self::InvalidPathEncoding(..)
+            | Self::InvalidBatchObjectCount { .. }
+            | Self::InvalidBatchObjectLine { .. }
+            | Self::InvalidObjectExpression { .. }
+            | Self::InvalidScopedHistoryLine { .. }
+            | Self::NonFastForwardBranchUpdate { .. }
+            | Self::BranchUpdateObjectUnavailable { .. }
+            | Self::UncountableCommitRange { .. }
+            | Self::ScopedCommitMissingFromTargetWalk { .. }
+            | Self::MissingTargetCommitHistory { .. }
+            | Self::ConcurrentReadWorkerPanicked { .. }
+            | Self::ScopedPatchWorkerPanicked { .. } => false,
+        }
+    }
+
     /// The quoted name of the file that no reservation can hold, when it caused this failure.
     pub(crate) fn unholdable_file(&self) -> Option<String> {
         match self {
@@ -672,6 +714,30 @@ mod tests {
     use crate::git::RetentionMaintenance;
     use crate::output::CommandVerb;
     use crate::output::PostToolUseRendering;
+
+    #[test]
+    fn invalid_names_and_ambiguous_or_non_commit_targets_give_clear_answers() {
+        let source = GitOutputSource::Child("git cat-file --batch-check");
+        for (expression, reply) in [
+            (
+                "refs/heads/topic",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa blob",
+            ),
+            ("abcd", "abcd ambiguous"),
+        ] {
+            let read = crate::git::object::commit_object_resolution(source, reply)
+                .and_then(|answer| answer.required(Path::new("/repo"), expression));
+            assert!(
+                read.is_err_and(|error| error.is_clear_target_answer()),
+                "{reply}"
+            );
+        }
+        assert!(
+            GitOutputSource::Child("git for-each-ref")
+                .reference("refs/heads/bad..name")
+                .is_err_and(|error| error.is_clear_target_answer())
+        );
+    }
 
     #[test]
     fn worker_and_write_errors_name_the_repository() -> Result<(), Box<dyn std::error::Error>> {

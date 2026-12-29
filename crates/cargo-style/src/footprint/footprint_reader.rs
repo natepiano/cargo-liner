@@ -557,14 +557,13 @@ mod tests {
     use std::error::Error;
     use std::fs;
 
-    use cargo_berth_test_support::fixture_tempdir;
-
     use super::*;
     use crate::ledger_read::FindingKind;
+    use crate::test_process;
 
     #[test]
     fn two_restructures_read_the_shared_owner_once() -> Result<(), Box<dyn Error>> {
-        let folder = fixture_tempdir("cargo-style-owners-");
+        let folder = test_process::private_directory("cargo-style-owners-");
         let repo = gix::init(folder.path())?;
         fs::create_dir(folder.path().join("src"))?;
         let owner = b"mod first; mod second;";

@@ -120,12 +120,12 @@ impl StoredDelivery {
     }
 }
 
-/// The command that sends the urgent `text` to builder and stores nothing.
+/// The command that sends the urgent `text` to builder without storing its text.
 pub(super) fn direct(attempt: &Attempt, name: &str, text: &str) -> Command {
     direct_to(attempt, name, BUILDER_NAME, text)
 }
 
-/// The command that sends the urgent `text` to `recipient` and stores nothing.
+/// The command that sends the urgent `text` to `recipient` without storing its text.
 pub(super) fn direct_to(attempt: &Attempt, name: &str, recipient: &str, text: &str) -> Command {
     let words = [SEND, TO, recipient, URGENT, TEXT, text];
     attempt.command(name, &words)
@@ -324,10 +324,10 @@ pub(super) fn receipt_checks(workspace: &Workspace) -> Result<Run, StepError> {
     let submitted = Instant::now();
     step::require_result(SEND, &output, Outcome::Kept, DeliveryState::Submitted)?;
     let settings = attempt.settings();
-    // `send` did the check at the offset zero.
-    for offset in settings.receipts.check_offsets.iter().skip(1) {
-        thread::sleep(offset.saturating_sub(submitted.elapsed()));
-        let name = format!("wake after {} seconds", offset.as_secs());
+    // `send` did the check at age zero.
+    for age in settings.receipts.check_ages.iter().skip(1) {
+        thread::sleep(age.saturating_sub(submitted.elapsed()));
+        let name = format!("wake after {} seconds", age.as_secs());
         let output = attempt.run(&name, &WAKE, b"")?;
         step::require_success(&name, &output)?;
     }

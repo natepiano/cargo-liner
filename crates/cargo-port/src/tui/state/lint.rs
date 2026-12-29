@@ -88,10 +88,8 @@ use crate::tui::theme_roles;
 
 /// Display value for the Lint row in the Package detail pane.
 ///
-/// Pattern: typed display values, not pre-rendered strings (see
-/// "Recurring patterns" in `docs/app-api.md`). The Package
-/// renderer matches on variants and applies `animation_elapsed`
-/// to `status.icon()` at render time.
+/// The Package renderer matches the variants of the typed `LintDisplay` value.
+/// It uses `animation_elapsed` to select the icon frame when it draws the row.
 ///
 /// - `NotRust` — selected project is not a Rust project; no cargo lint applies.
 /// - `NoRuns` — Rust project, but no lint history (zero runs).

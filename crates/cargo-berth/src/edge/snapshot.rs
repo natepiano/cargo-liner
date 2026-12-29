@@ -9,6 +9,7 @@ use std::fmt::Formatter;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::git::FailedGitRead;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::IntegrationTarget;
@@ -36,9 +37,13 @@ impl JudgedTargetTip {
     ) -> Self {
         match targets.get(trunk) {
             Some(TargetObservation::Resolved(commit)) => Self::Resolved(commit.clone()),
-            Some(TargetObservation::Missing | TargetObservation::ObjectUnknown) | None => {
-                Self::ObjectUnknown
-            },
+            Some(
+                TargetObservation::Missing
+                | TargetObservation::ExtentOnly(_)
+                | TargetObservation::ObjectUnknown
+                | TargetObservation::NotRead(_),
+            )
+            | None => Self::ObjectUnknown,
         }
     }
 }
@@ -151,8 +156,13 @@ pub(crate) enum TargetObservation {
     Resolved(GitObjectId),
     /// The branch ref is absent; its reservations are judged at the repository trunk.
     Missing,
+    /// The recorded commit from `MergeExtentKey::trunk` or the local target tip can add protection.
+    /// Neither can prove an empty extent or integration.
+    ExtentOnly(GitObjectId),
     /// Git could not classify the branch.
     ObjectUnknown,
+    /// Git failed before it could read the branch.
+    NotRead(FailedGitRead),
 }
 
 impl TargetObservation {
@@ -160,7 +170,9 @@ impl TargetObservation {
     pub(crate) fn commit(&self) -> String {
         match self {
             Self::Resolved(commit) => commit.to_string(),
-            Self::Missing | Self::ObjectUnknown => "unresolved".to_owned(),
+            Self::Missing | Self::ExtentOnly(_) | Self::ObjectUnknown | Self::NotRead(_) => {
+                "unresolved".to_owned()
+            },
         }
     }
 }
@@ -320,6 +332,8 @@ impl ProposedLanding {
 /// One complete repository observation used for every edge-readiness decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RepositorySnapshot {
+    /// Each reservation shares its holder’s `MergeExtentKey::trunk` or its Git read failure.
+    extent_comparisons:           HashMap<ReservationId, TargetObservation>,
     repository_trunk:             IntegrationTarget,
     targets:                      BTreeMap<IntegrationTarget, TargetObservation>,
     judged_targets:               BTreeMap<IntegrationTarget, JudgedTargetTip>,
@@ -352,14 +366,16 @@ impl RepositorySnapshot {
                     TargetObservation::Missing if target != &repository_trunk => {
                         trunk_observation.clone()
                     },
-                    TargetObservation::Missing | TargetObservation::ObjectUnknown => {
-                        JudgedTargetTip::ObjectUnknown
-                    },
+                    TargetObservation::Missing
+                    | TargetObservation::ExtentOnly(_)
+                    | TargetObservation::ObjectUnknown
+                    | TargetObservation::NotRead(_) => JudgedTargetTip::ObjectUnknown,
                 };
                 (target.clone(), judged_target_tip)
             })
             .collect();
         Self {
+            extent_comparisons: HashMap::new(),
             repository_trunk,
             targets,
             judged_targets,
@@ -397,6 +413,39 @@ impl RepositorySnapshot {
         self.reservations
             .get(&reservation_id)
             .ok_or(MissingReadinessFact::Reservation(reservation_id))
+    }
+
+    /// Set the comparisons for holders without a readable proof target.
+    pub(crate) fn set_extent_comparisons(
+        &mut self,
+        comparisons: HashMap<ReservationId, TargetObservation>,
+    ) {
+        self.extent_comparisons = comparisons;
+    }
+
+    /// Keep the comparisons when reconciliation replaces the edge snapshot.
+    pub(crate) fn inherit_extent_comparisons(&mut self, previous: &mut Self) {
+        self.extent_comparisons = std::mem::take(&mut previous.extent_comparisons);
+    }
+
+    /// Use the same [`TargetObservation`] in `observe_merge_extent` and in the retry of selected
+    /// files by `unread_holder::judge_holder`.
+    pub(crate) fn holder_extent_target(&self, id: ReservationId) -> &TargetObservation {
+        self.extent_comparisons
+            .get(&id)
+            .unwrap_or_else(|| self.extent_target(self.recorded_target(id)))
+    }
+
+    /// If the target is [`TargetObservation::Missing`] or has no entry, use the observation of
+    /// `repository_trunk`.
+    pub(crate) fn extent_target(&self, target: &IntegrationTarget) -> &TargetObservation {
+        match self.targets.get(target) {
+            Some(TargetObservation::Missing) | None => self
+                .targets
+                .get(&self.repository_trunk)
+                .unwrap_or(&TargetObservation::ObjectUnknown),
+            Some(observation) => observation,
+        }
     }
 
     /// Borrow the configured repository trunk branch.
@@ -457,9 +506,12 @@ impl RepositorySnapshot {
             Some(TargetObservation::Missing) => {
                 EdgeJudgingTarget::Branch(self.repository_trunk.clone())
             },
-            Some(TargetObservation::ObjectUnknown) | None => {
-                EdgeJudgingTarget::Unreadable(integration_target.clone())
-            },
+            Some(
+                TargetObservation::ExtentOnly(_)
+                | TargetObservation::ObjectUnknown
+                | TargetObservation::NotRead(_),
+            )
+            | None => EdgeJudgingTarget::Unreadable(integration_target.clone()),
         }
     }
 

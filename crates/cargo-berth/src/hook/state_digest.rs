@@ -22,6 +22,7 @@ use super::told_record::HookReader;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::drift;
+use crate::drift::StoredWorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
@@ -96,12 +97,20 @@ impl StateHasher {
         // An edit hook publishes the same content again, so the file identity is not a change.
         self.content(&session::identity_mapping_path(&ledger_directory))?;
         self.path(&reader.told_record_path(&ledger_directory))?;
-        // A refused claim removes the drift fingerprint, so that the next call checks again.
+        // Removal and a new history mark must each cancel the previous quiet answer.
         let fingerprint = drift::fingerprint_cache_path(
             worktree_context.common_git_directory(),
             resolved.worktree_id,
         );
-        self.part(&[u8::from(fingerprint.try_exists().ok()?)]);
+        self.part(match fs::read(fingerprint) {
+            Err(error) if error.kind() == ErrorKind::NotFound => b"absent",
+            Err(_) => return None,
+            Ok(bytes) => match StoredWorkingTreeFingerprint::decode(&bytes) {
+                StoredWorkingTreeFingerprint::Available(_) => b"available",
+                StoredWorkingTreeFingerprint::HistoryUnchecked(_) => b"unchecked",
+                StoredWorkingTreeFingerprint::Unavailable => return None,
+            },
+        });
         Some(())
     }
 
@@ -242,13 +251,14 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use sha2::Digest as _;
     use sha2::Sha256;
 
     use super::REFERENCE_TABLE_LIST;
     use super::StateDigest;
     use super::StateHasher;
+    use crate::fixtures;
+    use crate::git::CommandDeadlineExt as _;
     use crate::hook::told_record::HookReader;
     use crate::ledger::Ledger;
     use crate::ledger::WorktreeContext;
@@ -270,7 +280,7 @@ mod tests {
     #[test]
     fn the_state_of_a_worktree_includes_the_program() {
         let repository = tempfile::tempdir().expect("a scratch repository");
-        let git_init = cargo_berth_test_support::fixture_git_command()
+        let git_init = fixtures::fixture_git_command()
             .args(["init", "--quiet"])
             .current_dir(repository.path())
             .bounded_status()

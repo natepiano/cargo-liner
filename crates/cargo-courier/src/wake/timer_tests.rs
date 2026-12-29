@@ -200,9 +200,7 @@ fn deadline() -> Deadline { Deadline::after(Duration::from_secs(10)) }
 
 /// Waits until `is_done` gives true.
 fn wait_until(is_done: impl Fn() -> bool) {
-    let deadline = deadline();
     while !is_done() {
-        deadline.remaining().unwrap();
         thread::sleep(EXIT_RETRY);
     }
 }
@@ -221,11 +219,11 @@ fn show(name: &str, unit: &str) -> String {
 
 #[test]
 fn a_program_that_does_not_end_leaves_time_to_retire_its_timer() {
-    let (timers, programs) = fixture::scripted("exec sleep 5");
-    // The first start of a new script can be slow, so it is not in the short time.
-    timers.retire(UNIT, &deadline()).unwrap();
-    let deadline = Deadline::after(SHORT_TIME);
-    let started = timers.start(UNIT, Timestamp::now(), &[], &["true"], &deadline);
+    let (timers, programs) = fixture::scripted(tests::STOP);
+    let deadline = tests::controlled(SHORT_TIME);
+    let started = tests::after_signal(programs.path(), deadline, SHORT_TIME / 2, || {
+        timers.start(UNIT, Timestamp::now(), &[], &["true"], &deadline)
+    });
     assert!(
         matches!(started, Err(TimerError::Deadline(_))),
         "{started:?}"
@@ -239,8 +237,9 @@ fn a_program_that_does_not_end_leaves_time_to_retire_its_timer() {
 #[test]
 fn a_child_that_keeps_the_error_output_does_not_delay_the_refusal() {
     // The script fails, and its child keeps the error output.
-    let script =
-        format!("sleep 60 &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\necho no manager >&2\nexit 1");
+    let script = format!(
+        "sh -c 'kill -STOP $$' &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\necho no manager >&2\nexit 1"
+    );
     let (timers, programs) = fixture::scripted(&script);
     let started = timers.start(UNIT, Timestamp::now(), &[], &["true"], &deadline());
     let child = ScriptChild::in_folder(programs.path(), &started);
@@ -257,7 +256,7 @@ fn a_child_that_keeps_the_output_does_not_hide_the_state() {
     // The script ends well, and its child keeps the output.
     let state_with = |text: &str| {
         let script = format!(
-            "#!/bin/sh\nsleep 60 &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\n\
+            "#!/bin/sh\nsh -c 'kill -STOP $$' &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\n\
              echo Id={UNIT}\nprintf '{text}'\n"
         );
         fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
@@ -286,14 +285,15 @@ fn a_question_ends_at_its_deadline() {
     // The answer is complete, but the program does not end.
     let script = format!(
         "#!/bin/sh\nif [ \"$2\" = {SHOW_COMMAND} ]; then\necho {UNIT_ID_PREFIX}{UNIT}\n\
-         echo {LOAD_STATE_PREFIX}{UNIT_LOADED}\nexec sleep 60\nfi\n"
+         echo {LOAD_STATE_PREFIX}{UNIT_LOADED}\n{}\nfi\n",
+        tests::STOP
     );
     fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
-    // The first start of a new script can be slow, so it is not in the short time.
-    timers.retire(UNIT, &deadline()).unwrap();
     let mut budget = tests::ample();
-    budget.deadline = Deadline::after(SHORT_TIME);
-    let state = timers.state(UNIT, &mut budget);
+    budget.deadline = tests::controlled(SHORT_TIME);
+    let state = tests::after_signal(programs.path(), budget.deadline, SHORT_TIME / 2, || {
+        timers.state(UNIT, &mut budget)
+    });
     assert!(matches!(state, Err(TimerError::Deadline(_))), "{state:?}");
 }
 

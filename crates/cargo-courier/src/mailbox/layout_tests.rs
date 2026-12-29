@@ -15,7 +15,6 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde_json::Value;
 use serde_json::json;
@@ -26,19 +25,25 @@ use super::capacity;
 use super::capacity::Admission;
 use super::capacity::CapacityError;
 use super::capacity::RebuildNext;
+use super::constants::DELIVERY_FOLDER;
 use super::constants::INDEX_FILE;
 use super::constants::MAILBOX_MESSAGES;
+use super::constants::MAILBOXES_FOLDER;
 use super::constants::PENDING_FOLDER;
+use super::constants::RECEIPTS_FOLDER;
 use super::constants::RECOUNT_FILES;
+use super::constants::ROUTINE_RECEIPTS_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::constants::SCHEDULE_HEAD_BYTES;
 use super::constants::SCHEDULE_LIMITS;
 use super::constants::TEMPORARY_FOLDER;
+use super::constants::URGENT_RECEIPTS_FOLDER;
 use super::durable;
 use super::durable::DurableError;
 use super::fixture;
 use super::fixture::Fixture;
 use super::fixture::FlushMode;
+use super::fixture::MAILBOX;
 use super::fixture::WAIT;
 use super::fixture::message;
 use super::fixture::stored;
@@ -68,8 +73,6 @@ const HELD_FILE: &str = "held";
 const LOCK_FOLDER: &str = "COURIER_TEST_LOCK_FOLDER";
 /// More reservations than a schedule file can hold.
 const MANY_RESERVATIONS: usize = 2 * MAILBOX_MESSAGES;
-/// The longest wait for a read that must not wait.
-const READ_WAIT: Duration = Duration::from_secs(1);
 /// More messages than an index file can hold.
 const TOO_MANY_MESSAGES: usize = 4 * MAILBOX_MESSAGES;
 
@@ -123,8 +126,7 @@ fn a_process_that_stops_releases_the_lock() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let start = Instant::now();
-    while !folder.path().join(HELD_FILE).exists() && start.elapsed() < WAIT {
+    while !folder.path().join(HELD_FILE).exists() {
         thread::sleep(Duration::from_millis(1));
     }
     let second = MailboxLock::acquire(folder.path(), Duration::ZERO);
@@ -404,24 +406,81 @@ fn a_newer_layout_can_have_another_shape() {
 
 #[test]
 fn a_creation_that_starts_again_flushes_the_folders_that_exist() {
+    // The folders have five parents: the parent of the state root, the state root, the folder of
+    // all mailboxes, the mailbox and `receipts`.
+    let parents = 5;
+    // Each of the two files has a flush of its content and one of its name.
+    let files = 2 * 2;
+
     let mut fixture = Fixture::new();
-    let folder = fixture.open().unwrap().folder;
+    let copies = fixture::folder();
+    let mode = FlushMode::Copied {
+        state:  fixture.state_root().to_owned(),
+        copies: copies.path().to_owned(),
+    };
+    let (first, flushes) = fixture::with_flushes(mode, || fixture.open());
+    first.unwrap();
+    assert_eq!(flushes, parents + files);
     let (complete, flushes) = fixture::with_flushes(FlushMode::Counted, || fixture.open());
     complete.unwrap();
     assert_eq!(flushes, 0);
 
-    // An earlier creation stopped before its files, and possibly before the flush of a folder.
-    for file in [INDEX_FILE, SCHEDULE_FILE] {
-        fs::remove_file(folder.join(file)).unwrap();
+    // A creation that stopped at the flush of a parent left all folders and no file. At the
+    // first of these stops, no flush is done.
+    for stop in 1..=parents {
+        let root = copies.path().join(stop.to_string()).join(MAILBOXES_FOLDER);
+        let folder = root.join(MAILBOX);
+        for name in [
+            DELIVERY_FOLDER,
+            PENDING_FOLDER,
+            ROUTINE_RECEIPTS_FOLDER,
+            TEMPORARY_FOLDER,
+            URGENT_RECEIPTS_FOLDER,
+        ] {
+            let files = fs::read_dir(folder.join(name)).unwrap().count();
+            assert_eq!(files, 0, "{name} at flush {stop}");
+        }
+        for file in [INDEX_FILE, SCHEDULE_FILE] {
+            assert!(!folder.join(file).exists(), "{file} at flush {stop}");
+        }
+        let (again, flushes) = fixture::with_flushes(FlushMode::Counted, || {
+            fixture::open_at(&root, &fixture.settings, &mut fixture::budget())
+        });
+        again.unwrap();
+        assert_eq!(flushes, parents + files, "after flush {stop}");
+        let state = root.parent().unwrap();
+        let folders = [
+            state.parent().unwrap(),
+            state,
+            &root,
+            &folder,
+            &folder.join(RECEIPTS_FOLDER),
+        ];
+        let ids = fixture::flushed();
+        let (first_ids, _) = ids.split_at(folders.len());
+        for parent in folders {
+            assert!(
+                first_ids.contains(&fixture::file_id(parent)),
+                "{} after flush {stop}",
+                parent.display()
+            );
+        }
     }
-    let (again, flushes) = fixture::with_flushes(FlushMode::Counted, || fixture.open());
-    again.unwrap();
-    // The folders have four parents: the state root, the folder of all mailboxes, the mailbox and
-    // `receipts`.
-    let parents = 4;
-    // Each of the two files has a flush of its content and one of its name.
-    let files = 2 * 2;
-    assert!(flushes >= parents + files, "{flushes}");
+}
+
+#[test]
+fn a_folder_with_no_flush_still_has_a_flushed_base() {
+    let state = fixture::folder();
+    let base = state.path().join("base");
+    let create = || {
+        durable::create_unflushed_folder_below(&base, &base.join(MAILBOXES_FOLDER).join(MAILBOX))
+    };
+    // The one flush is for the name of the base.
+    for expected in [1, 0] {
+        let (created, flushes) = fixture::with_flushes(FlushMode::Counted, create);
+        created.unwrap();
+        assert_eq!(flushes, expected);
+    }
 }
 
 #[test]
@@ -797,7 +856,7 @@ fn a_record_that_is_a_named_pipe_does_not_stop_its_reader() {
             let is_damaged = read.is_err_and(|error| error.is_damaged());
             sender.send(is_damaged).unwrap();
         });
-        let is_damaged = receiver.recv_timeout(READ_WAIT);
+        let is_damaged = receiver.recv();
         // A writer that opens and closes the pipe ends a read that waits.
         let writer = OpenOptions::new().read(true).write(true).open(&pipe);
         drop(writer.unwrap());

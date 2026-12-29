@@ -24,10 +24,12 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::gate_timing::GateStep;
 use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::EmptyReservationScopeSet;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
 use crate::ledger::RefusedVerb;
@@ -391,6 +393,10 @@ fn render_acquisition(
     ledger: &Ledger,
 ) -> OutputEnvelope {
     match acquisition {
+        // Only a post-write request can lose all its paths. A check always names a scope.
+        Ok(Enrollment::Enrolled(FirstTouchClaimExecution::NotNeeded)) => {
+            OutputEnvelope::invalid_input(CommandVerb::Check, &EmptyReservationScopeSet.to_string())
+        },
         Ok(Enrollment::Enrolled(FirstTouchClaimExecution::Acquired {
             acquisition,
             scopes,
@@ -427,6 +433,7 @@ fn decide(
     reservation_selection: CheckReservationSelection,
     recovery_command_line: &RecoveryCommandLine,
 ) -> Result<Enrollment<CheckDecision>, CheckDecisionError> {
+    let _step = GateStep::Decision.enter();
     let worktree_context = repository.context();
     let configuration = match BerthConfig::read(&worktree_context.configuration_lookup())
         .map_err(LedgerError::from)
@@ -584,8 +591,6 @@ mod cost_tests {
     use std::process::ExitCode;
     use std::process::Stdio;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::TestProcessGroup;
     use serde_json::Value;
     use tempfile::TempDir;
 
@@ -596,10 +601,15 @@ mod cost_tests {
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::fixtures;
+    use crate::fixtures::berth_command;
     use crate::gate;
     use crate::gate::IssuingCheckout;
     use crate::gate::ReferenceTransactionPhase;
+    use crate::git::CommandDeadlineExt as _;
+    use crate::git::FailedGitRead;
     use crate::git::RepositorySnapshot;
+    use crate::git::TestProcessGroup;
     use crate::hook::pre_tool_use;
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationId;
@@ -844,7 +854,7 @@ mod cost_tests {
             "cwd": fixture.root(),
             "tool_input": {"file_path": fixture.root().join(UNRESERVED_PATH)},
         }))?;
-        let mut command = cargo_berth_test_support::berth_command(std::env::current_exe()?);
+        let mut command = berth_command(std::env::current_exe()?);
         let child = TestProcessGroup::spawn(
             command
                 .args(["--exact", TEST, "--nocapture"])
@@ -937,7 +947,7 @@ mod cost_tests {
         if std::env::var_os(CHILD_MODE).is_none() {
             // `edit_check` calls `execute_at` directly. The fixture needs a process without
             // a harness session or run identity from the test launcher.
-            let output = cargo_berth_test_support::berth_command(std::env::current_exe()?)
+            let output = berth_command(std::env::current_exe()?)
                 .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD_MODE, "1")
                 .env_remove(HARNESS_SESSION_ENVIRONMENT)
@@ -1241,9 +1251,10 @@ mod cost_tests {
                     .actor()
                     .worktree;
                 let target = report.repository_snapshot.recorded_target(holder).clone();
-                report
-                    .unread_holders
-                    .insert((worktree, target), "the HEAD changed".to_owned());
+                report.unread_holders.insert(
+                    (worktree, target),
+                    FailedGitRead::Diagnostic("the HEAD changed".to_owned()),
+                );
                 let reservations = report.journal_snapshot.reservations().checkpoint();
                 let refusal = |file: &str| -> Result<Option<String>, Box<dyn Error>> {
                     let requested = DeclaredReservationScopeSet::parse(
@@ -1600,7 +1611,7 @@ mod cost_tests {
         if std::env::var_os(CHILD_MODE).is_some() {
             return exercise();
         }
-        let output = cargo_berth_test_support::berth_command(std::env::current_exe()?)
+        let output = berth_command(std::env::current_exe()?)
             .args(["--exact", name, "--nocapture"])
             .env(CHILD_MODE, "1")
             .env_remove(HARNESS_SESSION_ENVIRONMENT)
@@ -1802,26 +1813,25 @@ mod cost_tests {
     }
 
     fn initialized_check_repository() -> Result<TempDir, Box<dyn Error>> {
-        let directory =
-            cargo_berth_test_support::copy_git_repository_seed("edit-check-base", |root| {
-                run_git(root, &["init", "--quiet", "-b", "main"])?;
-                run_git(root, &["config", "core.ignorecase", "false"])?;
-                fs::write(root.join(HELD_PATH), "base\n")?;
-                run_git(root, &["add", HELD_PATH])?;
-                run_git(
-                    root,
-                    &[
-                        "-c",
-                        "user.name=Test",
-                        "-c",
-                        "user.email=test@example.com",
-                        "commit",
-                        "--quiet",
-                        "-m",
-                        "base",
-                    ],
-                )
-            });
+        let directory = fixtures::copy_git_repository_seed("edit-check-base", |root| {
+            run_git(root, &["init", "--quiet", "-b", "main"])?;
+            run_git(root, &["config", "core.ignorecase", "false"])?;
+            fs::write(root.join(HELD_PATH), "base\n")?;
+            run_git(root, &["add", HELD_PATH])?;
+            run_git(
+                root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "base",
+                ],
+            )
+        });
         Ledger::initialize(directory.path())?;
         Ok(directory)
     }
@@ -1871,7 +1881,7 @@ mod cost_tests {
     }
 
     fn run_git(root: &Path, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
-        let status = cargo_berth_test_support::fixture_git_command()
+        let status = fixtures::fixture_git_command()
             .args(arguments)
             .current_dir(root)
             .bounded_status()?;
@@ -1881,7 +1891,7 @@ mod cost_tests {
 
     #[test]
     fn check_reuses_merge_pairs_across_decision_passes() -> Result<(), Box<dyn std::error::Error>> {
-        let root = cargo_berth_test_support::copy_git_repository_seed("check-pair-cache", |root| {
+        let root = fixtures::copy_git_repository_seed("check-pair-cache", |root| {
             for args in [
                 vec!["init", "--quiet"],
                 vec![

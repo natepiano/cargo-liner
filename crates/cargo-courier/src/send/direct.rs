@@ -16,14 +16,17 @@ use super::constants::DIRECT_INTERVAL;
 use super::report;
 use crate::address::Address;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
+use crate::identity::Family;
 use crate::identity::Priority;
 use crate::mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::delivery;
 use crate::mailbox::direct;
+use crate::mailbox::direct::KeepError;
 use crate::mailbox::direct::QueueRow;
 use crate::mailbox::direct::UnprovenMail;
 use crate::mailbox::lock::LockedFile;
@@ -100,12 +103,14 @@ enum Proof {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaterChecks {
     Follow,
-    /// The record was not stored.
+    /// The record stays, and its wake did not start.
+    Possible,
+    /// The mailbox has no record.
     Absent,
 }
 
 /// Stores the record that the later checks use.
-type KeepRecord<'a> = dyn Fn(&UnprovenMail<'_>) -> Result<(), MailboxError> + 'a;
+type KeepRecord<'a> = dyn Fn(&UnprovenMail<'_>) -> Result<(), KeepError> + 'a;
 
 /// What each step of a direct delivery uses.
 struct DirectDelivery<'a> {
@@ -177,11 +182,19 @@ impl DirectDelivery<'_> {
                 Ok(()) => LaterChecks::Follow,
                 // The message went out, so this error changes no result.
                 Err(error) => {
+                    let later_checks = match error {
+                        KeepError::NoRecord(_) => LaterChecks::Absent,
+                        KeepError::RecordStays(_) => LaterChecks::Possible,
+                    };
                     report::print_cause(error);
-                    LaterChecks::Absent
+                    later_checks
                 },
             };
-            Ok(unproven_report(&progress, later_checks))
+            Ok(unproven_report(
+                destination.family(),
+                &progress,
+                later_checks,
+            ))
         })
     }
 
@@ -220,6 +233,7 @@ impl DirectDelivery<'_> {
                 }));
             },
             SubmitResult::Later(at) => return Err(DirectError::Later(at)),
+            SubmitResult::Submitted => Progress::Submitted,
             SubmitResult::Uncertain(reason) => Progress::Uncertain(reason),
         };
         Ok(UnprovenDelivery {
@@ -310,16 +324,23 @@ impl DirectDelivery<'_> {
 }
 
 /// The result of a message whose arrival has no proof at the end of the command.
-fn unproven_report(progress: &Progress, later_checks: LaterChecks) -> Report {
+fn unproven_report(family: Family, progress: &Progress, later_checks: LaterChecks) -> Report {
     let later = match later_checks {
         LaterChecks::Follow => "a later check sends a notice if it finds no proof",
+        LaterChecks::Possible => "a later check can send a notice if it finds no proof",
         LaterChecks::Absent => "no later check follows",
     };
     match progress {
         Progress::Submitted => Report::new(
             Outcome::Sent,
-            "the input queue of the session has the message; the session can end before it reads it"
-                .to_owned(),
+            match family {
+                Family::Claude => {
+                    "the input queue of the session has the message; the session can \
+                                   end before it reads it"
+                },
+                Family::Codex => "the Codex queue of the conversation has the message and keeps it",
+            }
+            .to_owned(),
         )
         .with_state(DeliveryState::Submitted)
         .with_action(format!(
@@ -345,16 +366,17 @@ pub(super) fn direct(
     settings: &Settings,
 ) -> Result<Report, DirectError> {
     let slots = Slots::open()?;
+    let deadline = budget.deadline;
     // The typed address can be a name, and that name can have another owner now.
     let address = Address::from(&recipient.mailbox);
     DirectDelivery {
         transport,
         slots: &slots,
-        wake_next: &|| mailbox::wake_next(&slots, Priority::Urgent, settings),
+        wake_next: &|| mailbox::wake_next(&slots, Priority::Urgent, deadline, settings),
         read_destination: &|budget| {
             Ok(routing::resolve_here(&address, settings, budget)?.destination())
         },
-        keep_record: &|mail| keep_record(mail, settings),
+        keep_record: &|mail| keep_record(mail, deadline, settings),
         settings,
         interval: DIRECT_INTERVAL,
     }
@@ -362,10 +384,21 @@ pub(super) fn direct(
 }
 
 /// Stores the record of `mail` in the mailbox of its recipient on this machine.
-fn keep_record(mail: &UnprovenMail<'_>, settings: &Settings) -> Result<(), MailboxError> {
+fn keep_record(
+    mail: &UnprovenMail<'_>,
+    deadline: Deadline,
+    settings: &Settings,
+) -> Result<(), KeepError> {
     // The timers come first, so a machine without them gets no mailbox.
-    let timers = Timers::from_path(settings.machines.timer_place())?;
-    direct::keep(&mailbox::root()?, mail, Timestamp::now(), &timers, settings)
+    let timers = Timers::from_path(settings.machines.timer_place()).map_err(MailboxError::from)?;
+    direct::keep(
+        &mailbox::root().map_err(MailboxError::from)?,
+        mail,
+        Timestamp::now(),
+        &timers,
+        deadline,
+        settings,
+    )
 }
 
 /// The error with the time from which the next message can go, when the limit stopped this one.
@@ -393,16 +426,17 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
-    use std::thread;
     use std::time::Duration;
 
     use tempfile::TempDir;
 
     use super::Budget;
     use super::CurrentDestination;
+    use super::Deadline;
     use super::Destination;
     use super::DirectDelivery;
     use super::DirectError;
+    use super::KeepError;
     use super::MailboxError;
     use super::QueueRow;
     use super::ReceiptCheck;
@@ -412,8 +446,8 @@ mod tests {
     use super::StopReason;
     use super::SubmitResult;
     use super::Timestamp;
-    use crate::budget::Deadline;
     use crate::budget::ReadAllowance;
+    use crate::budget::tests::controlled;
     use crate::config::Settings;
     use crate::constants::SHUTDOWN_HEADROOM;
     use crate::identity::NativeId;
@@ -430,8 +464,6 @@ mod tests {
     use crate::transport::UncertainReason;
 
     const RECORDED: &str = "SENT: the recipient recorded the message\nSEND_STATE: confirmed\n";
-    /// Only a defect makes a test wait this long for a signal.
-    const SIGNAL_LIMIT: Duration = Duration::from_secs(30);
     const SUBMITTED: &str = "SENT: the input queue of the session has the message; the session can \
                              end before it reads it\nSEND_STATE: submitted\n\
                              SEND_ACTION: do not send again; a later check sends a notice if it \
@@ -440,6 +472,8 @@ mod tests {
                            SEND_ACTION: do not send again; a later check sends a notice if it \
                            finds no proof. ask the recipient. status has no record of direct \
                            mail\n";
+
+    type StoreRecord = fn() -> Result<(), KeepError>;
 
     /// An urgent message, its settings and its slots in a folder of its own.
     struct Scene {
@@ -454,7 +488,7 @@ mod tests {
         /// The queue row and the bytes left of each record.
         kept:        Mutex<Vec<(QueueRow, u64)>>,
         /// The answer to the store of a record.
-        store:       fn() -> Result<(), MailboxError>,
+        store:       StoreRecord,
     }
 
     impl Scene {
@@ -599,19 +633,17 @@ mod tests {
         let scene = Scene::new();
         let checks = AtomicUsize::new(0);
         let transport = ScriptedTransport {
-            // The loop reads the deadline again at each turn, so the deadline must pass after the
-            // start of the loop. The wait makes it pass during the first check. A deadline that
-            // passes sooner gives the same result.
             on_check: &|_, limits| {
                 checks.fetch_add(1, Ordering::Relaxed);
-                if let Ok(remaining) = limits.deadline.remaining() {
-                    thread::sleep(remaining);
-                }
+                limits
+                    .deadline
+                    .clock
+                    .advance(limits.deadline.remaining().unwrap());
             },
             ..ScriptedTransport::with(&[], &[ReceiptCheck::Queued])
         };
         let limits = Budget {
-            deadline: Deadline::after(SHUTDOWN_HEADROOM + Duration::from_millis(5)),
+            deadline: controlled(SHUTDOWN_HEADROOM + Duration::from_millis(5)),
             ..budget(100)
         };
         let result = scene.deliver(&transport, || Ok(conversation("a")), limits);
@@ -624,7 +656,6 @@ mod tests {
     fn a_check_that_cannot_give_an_answer_is_the_last_one() {
         let scene = Scene::new();
         for reason in [
-            StopReason::NotBuilt,
             StopReason::Replaced,
             StopReason::Truncated,
             StopReason::PositionLost,
@@ -640,6 +671,18 @@ mod tests {
             assert_eq!(result.unwrap(), UNKNOWN, "{reason:?}");
             assert_eq!(transport.count(), 1, "{reason:?}");
         }
+    }
+
+    #[test]
+    fn a_submission_that_the_queue_accepted_needs_no_check_for_its_result() {
+        let scene = Scene::new();
+        let transport = ScriptedTransport::with(
+            &[SubmitResult::Submitted],
+            &[ReceiptCheck::Stopped(StopReason::Unreadable)],
+        );
+        let result = scene.deliver(&transport, || Ok(conversation("a")), budget(100));
+        assert_eq!(result.unwrap(), SUBMITTED);
+        assert_eq!(transport.count(), 1);
     }
 
     #[test]
@@ -748,19 +791,30 @@ mod tests {
     #[test]
     fn a_record_that_cannot_be_kept_changes_only_the_action() {
         let mut scene = Scene::new();
-        scene.store = || Err(MailboxError::DirectClaimsFull);
-        for (check, expected) in [
-            (ReceiptCheck::Queued, SUBMITTED),
-            (ReceiptCheck::NotFound, UNKNOWN),
+        let no_record: StoreRecord = || Err(MailboxError::DirectClaimsFull.into());
+        let record_stays: StoreRecord =
+            || Err(KeepError::RecordStays(MailboxError::DirectClaimsFull));
+        for (store, later_check) in [
+            (no_record, "no later check follows"),
+            (
+                record_stays,
+                "a later check can send a notice if it finds no proof",
+            ),
         ] {
-            let transport = ScriptedTransport::with(&[], &[check]);
-            let result = scene.deliver(&transport, || Ok(conversation("a")), budget(2));
-            let expected = expected.replace(
-                "a later check sends a notice if it finds no proof",
-                "no later check follows",
-            );
-            assert_eq!(result.unwrap(), expected);
-            assert_eq!(transport.count(), 1);
+            scene.store = store;
+            for (check, expected) in [
+                (ReceiptCheck::Queued, SUBMITTED),
+                (ReceiptCheck::NotFound, UNKNOWN),
+            ] {
+                let transport = ScriptedTransport::with(&[], &[check]);
+                let result = scene.deliver(&transport, || Ok(conversation("a")), budget(2));
+                let expected = expected.replace(
+                    "a later check sends a notice if it finds no proof",
+                    later_check,
+                );
+                assert_eq!(result.unwrap(), expected);
+                assert_eq!(transport.count(), 1);
+            }
         }
     }
 
@@ -918,20 +972,12 @@ mod tests {
         let transport = ScriptedTransport {
             on_check: &|_, _| {
                 check_starts.send(()).unwrap();
-                wake_ended
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(SIGNAL_LIMIT)
-                    .unwrap();
+                wake_ended.lock().unwrap().recv().unwrap();
             },
             ..ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed])
         };
         let wake = || {
-            check_started
-                .lock()
-                .unwrap()
-                .recv_timeout(SIGNAL_LIMIT)
-                .unwrap();
+            check_started.lock().unwrap().recv().unwrap();
             wake_ends.send(()).unwrap();
         };
         let result =

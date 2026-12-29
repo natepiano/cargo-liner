@@ -3,12 +3,11 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::process::Command;
 
-use cargo_berth_test_support::FixtureCommand;
-
-pub(crate) fn command(root: &Path, group: &str) -> io::Result<FixtureCommand> {
+pub(crate) fn command(root: &Path, group: &str) -> io::Result<Command> {
     build_config(root)?;
-    let mut command = FixtureCommand::new("python3");
+    let mut command = Command::new("python3");
     command
         .args(["-I", "-B", "-S"])
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fixed.py"))

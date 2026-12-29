@@ -30,7 +30,7 @@ use crate::test_process;
 fn reads_each_ticket_state_and_the_full_reservation() -> Result<(), Box<dyn Error>> {
     let fixture = test_process::private_directory("cargo-style-ticket-reservation-");
     let database = fixture.path().join("ledger.sqlite");
-    let output = fixed::command(fixture.path(), "ledger_read/oracle")?.output()?;
+    let output = test_process::output(&mut fixed::command(fixture.path(), "ledger_read/oracle")?)?;
     assert!(
         output.status.success(),
         "Recorded ledger fixture failed ({}): {}",

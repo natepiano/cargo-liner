@@ -38,7 +38,7 @@ fn target_symlink_artifacts_reach_explicit_project_size() -> Result<(), Box<dyn 
         project.clone(),
         ProjectEntry {
             git_event_visibility: std::sync::Mutex::new(
-                crate::project::GitEventVisibilityCache::default(),
+                crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
             ),
             git_refresh_demand:   GitRefreshDemand::default(),
             label:                "linked-target".to_string(),

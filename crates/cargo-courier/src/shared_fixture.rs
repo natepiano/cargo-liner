@@ -2,11 +2,15 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::ExitCode;
 
 use serde_json::Value;
+use serde_json::json;
 
+use crate::cli::arguments::Arguments;
 use crate::config::Settings;
 use crate::identity::MachineName;
+use crate::routing;
 
 pub(crate) const LAPTOP: &str = "laptop";
 /// The machine of the test.
@@ -46,4 +50,16 @@ pub(crate) fn replace_file(path: &Path, text: &str) {
         fs::remove_file(path).unwrap();
     }
     fs::write(path, text).unwrap();
+}
+
+/// Writes the staff record with `rows` at `staff`, and its index.
+pub(crate) fn write_staff(staff: &Path, rows: &[Value], settings: &Settings) {
+    replace_file(staff, &json!({ "schema": 2, "rows": rows }).to_string());
+    // The replacement of an old index can wait for the disk.
+    drop(fs::remove_file(staff.with_extension("index.json")));
+    let words = ["build".into(), "--staff".into(), staff.into()];
+    assert_eq!(
+        routing::run(Arguments::new("staff-index", words.into_iter()), settings),
+        ExitCode::SUCCESS
+    );
 }

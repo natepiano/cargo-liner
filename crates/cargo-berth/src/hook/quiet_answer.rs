@@ -31,10 +31,12 @@ use super::bash_observation;
 use super::constants::NOTE_LIFETIME;
 use super::state_digest::StateDigest;
 use super::told_record::HookReader;
+use crate::gate_timing::GateStep;
 use crate::ids::ReservationScopePath;
 use crate::ledger::WorktreeContext;
 use crate::ledger::publication;
 use crate::session;
+use crate::slow_call;
 
 /// The state one Bash call is checked against, read before the check starts.
 pub(super) struct ObservedState<'reader> {
@@ -57,8 +59,10 @@ impl<'reader> ObservedState<'reader> {
     ///
     /// `None` means that some part has no certain value, so no note applies and none is written.
     pub(super) fn read(reader: &'reader HookReader) -> Option<Self> {
+        let _step = GateStep::BashStateRead.enter();
         let directory = session::command_directory().ok()?;
         let worktree_context = WorktreeContext::discover(&directory).ok()?;
+        slow_call::remember_directory(&worktree_context.ledger_directory());
         let program = std::env::current_exe().ok()?;
         let digest = StateDigest::read(&program, reader, &worktree_context)?;
         Some(Self {
@@ -84,8 +88,8 @@ impl<'reader> ObservedState<'reader> {
     ///
     /// A change during the check is not certain to be in the answer. A change that the digest
     /// covers gives the next call another digest, so this note does not apply to that call. The
-    /// module text names what the digest leaves out. A check that discarded its baseline compared
-    /// no files, so it writes no note, unless it failed with a repeated mismatch.
+    /// module text names what the digest leaves out. The caller skips this note when a retry
+    /// needs the prior baseline.
     pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
         publication::publish_record(
             &self.note_path(),

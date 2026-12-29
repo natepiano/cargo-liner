@@ -141,7 +141,7 @@ fn state_bytes(scene: &Scene) -> u64 {
 }
 
 /// Reads until `left` bytes stay in `budget`.
-const fn leave(budget: &mut Budget, left: u64) {
+pub(super) const fn leave(budget: &mut Budget, left: u64) {
     let read = budget.reads.remaining().saturating_sub(left);
     budget.reads.debit(read);
 }
@@ -248,7 +248,7 @@ fn all_processes_of_an_attempt_stay_in_its_bytes() {
         let left = scene.sent().read_bytes_left;
         assert!(total + left <= limit, "{total} and {left}");
     }
-    let checks = scene.settings.receipts.check_offsets.len();
+    let checks = scene.settings.receipts.check_ages.len();
     assert_eq!(check_reads.lock().unwrap().len(), checks);
     // The last check also reads the records for its notice.
     assert_eq!(doubts(&scene), 1);
@@ -722,7 +722,7 @@ fn only_a_failure_with_almost_no_bytes_left_ends_at_the_read_limit() {
             },
             Unasked::Rejected => {
                 assert!(
-                    matches!(delivered, Ok(Delivered::Rejected)),
+                    matches!(delivered, Ok(Delivered::Rejected(_))),
                     "{rejection:?} with {left}: {delivered:?}"
                 );
                 let retry_at = due.plus(scene.settings.delivery.retry_delays[0]);
@@ -962,7 +962,7 @@ fn a_group_with_only_the_bytes_of_its_checks_starts_each_of_them() {
 }
 
 #[test]
-fn only_a_group_keeps_bytes_for_each_check_offset() {
+fn only_a_group_keeps_bytes_for_each_check_age() {
     let fixture = Fixture::new();
     let mut scene = open_scene(&fixture);
     let messages = add_group(&scene, 2);
@@ -970,9 +970,9 @@ fn only_a_group_keeps_bytes_for_each_check_offset() {
         [&messages[..], &messages[..1]].map(|group| reserve_of(scene, group).at_write())
     };
     let [group, single] = required(&scene);
-    let last = *scene.settings.receipts.check_offsets.last().unwrap();
-    let offset = last + Duration::from_mins(1);
-    scene.settings.receipts.check_offsets.push(offset);
+    let last = *scene.settings.receipts.check_ages.last().unwrap();
+    let age = last + Duration::from_mins(1);
+    scene.settings.receipts.check_ages.push(age);
     let start = reserve_of(&scene, &messages).start();
     assert_eq!(required(&scene), [group + start, single]);
 }
@@ -985,24 +985,26 @@ enum Growth {
     Page,
 }
 
+pub(super) fn grow_index(scene: &Scene, count: usize) {
+    let budget = &mut fixture::budget();
+    let lock = scene.mailbox.lock(budget).unwrap();
+    let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
+    let version = schedule.version;
+    for entry in fixture::index_entries(count) {
+        schedule.counts.routine.add(entry.bytes);
+        index.entries.push(entry);
+    }
+    schedule
+        .commit_with_index(index, &lock, version, budget)
+        .unwrap();
+}
+
 /// Makes a record larger than the bytes that a check leaves for the store of its result.
 fn grow(scene: &Scene, growth: Growth, message: MessageId) {
     let settings = &scene.settings;
     let count = usize::try_from(settings.mailbox.routine.messages).unwrap();
     match growth {
-        Growth::Index => {
-            let budget = &mut fixture::budget();
-            let lock = scene.mailbox.lock(budget).unwrap();
-            let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
-            let version = schedule.version;
-            for entry in fixture::index_entries(count) {
-                schedule.counts.routine.add(entry.bytes);
-                index.entries.push(entry);
-            }
-            schedule
-                .commit_with_index(index, &lock, version, budget)
-                .unwrap();
-        },
+        Growth::Index => grow_index(scene, count),
         Growth::Schedule => scene.add_failed_notices(count),
         Growth::Page => {
             let budget = &mut fixture::budget();
@@ -1146,7 +1148,7 @@ fn a_rejection_whose_end_does_not_fit_has_its_retry() {
     let due = delivery_tests::due();
     let delivered = scene.deliver_in_attempt(&transport, &mail_of(&group), due);
     assert!(
-        matches!(delivered, Ok(Delivered::Rejected)),
+        matches!(delivered, Ok(Delivered::Rejected(_))),
         "{delivered:?}"
     );
     let retry_at = due.plus(scene.settings.delivery.retry_delays[0]);

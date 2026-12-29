@@ -5,6 +5,11 @@
 
 //! Behavior tests for overlap.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;
 
@@ -16,24 +21,25 @@ use overlap_fixtures::BEFORE_CHECK_USES_THE_CURRENT_RUNS_TARGET_WHEN_AN_OLDER_RU
 use overlap_fixtures::BERTH_EXECUTABLE;
 use overlap_fixtures::CONFIGURATION_PATH;
 use overlap_fixtures::CheckUsesTheCurrentRunsTargetWhenAnOlderRunIsStillOutstandingState;
-use overlap_fixtures::FIRST_RUN;
 use overlap_fixtures::INTEGRATION_MAIN;
-use overlap_fixtures::IntegrationRepository;
 use overlap_fixtures::Output;
 use overlap_fixtures::Path;
 use overlap_fixtures::RUN_ENVIRONMENT;
-use overlap_fixtures::SECOND_RUN;
-use overlap_fixtures::assert_success;
-use overlap_fixtures::berth_command;
 use overlap_fixtures::foreign_worktree;
 use overlap_fixtures::fs;
 use overlap_fixtures::initialized_repository;
-use overlap_fixtures::json;
 use overlap_fixtures::json_output;
 use overlap_fixtures::make_dirty;
 use overlap_fixtures::reconcile_fixture;
 use overlap_fixtures::run_berth;
 use overlap_fixtures::tempdir;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
 
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
@@ -49,14 +55,16 @@ pub use std::thread;
 pub use std::time::Duration;
 pub use std::time::Instant;
 
-pub use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-pub use cargo_berth_test_support::FixtureCommand as Command;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-pub use cargo_berth_test_support::board_reservation_ids;
-pub use cargo_berth_test_support::is_merge_extent_observation;
-use cargo_berth_test_support::read_journal;
-pub use cargo_berth_test_support::reservation_row;
 use overlap_refusal::assert_one_refusal_appended;
+
+pub use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+pub use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::SESSION_ENVIRONMENT;
+pub use crate::fixtures::board_reservation_ids;
+pub use crate::fixtures::is_merge_extent_observation;
+use crate::fixtures::read_journal;
+pub use crate::fixtures::reservation_row;
+use crate::fixtures::use_git_read_subprocess;
 
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
@@ -250,9 +258,7 @@ fn run_check_without_git(worktree_root: &Path, path: &Path, run: Option<&str>) -
     match run {
         Some(run) => command.env(RUN_ENVIRONMENT, run),
         // Keep the foreign checkout's unavailable-Git case on the explicit config route.
-        None => {
-            cargo_berth_test_support::use_git_read_subprocess(command.env_remove(RUN_ENVIRONMENT))
-        },
+        None => use_git_read_subprocess(command.env_remove(RUN_ENVIRONMENT)),
     };
     command
         .output()

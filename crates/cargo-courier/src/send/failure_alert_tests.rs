@@ -16,6 +16,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::constants::DIRECT_FAILURES_FOLDER;
@@ -30,16 +32,25 @@ use super::failure_alert::ConditionChange;
 use super::failure_alert::FailureAlerts;
 use super::failure_alert::Listing;
 use super::failure_mark::MarkError;
-use crate::budget::Deadline;
 use crate::budget::tests;
+use crate::budget::tests::STOP;
 use crate::config::Settings;
 use crate::constants::SHUTDOWN_HEADROOM;
 use crate::constants::STAFF_MAILBOX_PREFIX;
 use crate::identity::Family;
 use crate::identity::MailboxId;
+use crate::identity::Priority;
+use crate::mailbox;
+use crate::mailbox::AdmitRefusal;
+use crate::mailbox::AdmitRequest;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::fixture;
+use crate::mailbox::fixture::Fixture;
+use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::SECOND_MAILBOX;
+use crate::message::Hold;
+use crate::message::Protection;
+use crate::message::QuietPeriod;
 use crate::message::Sender;
 use crate::message::StoredMessage;
 use crate::outcome::Outcome;
@@ -72,7 +83,7 @@ const READ_LIMIT: RouteError = RouteError::ReadLimit {
 type MakeObstacle = fn(&Path) -> io::Result<()>;
 
 /// The state folder of a machine and the mailbox of its owner.
-struct Scene {
+pub(super) struct Scene {
     root:       TempDir,
     settings:   Settings,
     /// The text of each stored alert.
@@ -83,7 +94,7 @@ struct Scene {
 }
 
 impl Scene {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = fixture::folder();
         Self {
             settings: shared_fixture::settings(root.path()),
@@ -109,6 +120,47 @@ impl Scene {
             alert_time:   AlertTime::Each,
             settings:     &self.settings,
         }
+    }
+
+    pub(super) fn with_stopped_timer(
+        &self,
+        advance: Duration,
+        send: impl FnOnce(&StoredMessage, FailureAlerts<'_>),
+    ) -> Fixture {
+        let (timers, programs) = fixture::scripted(STOP);
+        let mailbox = Fixture::new();
+        let alerts = FailureAlerts {
+            store: Box::new(|text, budget| {
+                let mut message = fixture::message(&text);
+                message.priority = Priority::Urgent;
+                let now = message.sent_at;
+                let request = AdmitRequest {
+                    message,
+                    quiet: QuietPeriod::None,
+                    hold: Hold::Active,
+                    protection: Protection::Protected,
+                };
+                tests::after_signal(programs.path(), budget.deadline, advance, || {
+                    mailbox::admit_with(
+                        mailbox.root(),
+                        &request,
+                        now,
+                        &timers,
+                        &mailbox.settings,
+                        budget,
+                    )
+                })?;
+                Ok(())
+            }),
+            ..self.failures()
+        };
+        send(&self.message, alerts);
+        assert_eq!(self.marks(DIRECT_FAILURES_FOLDER), BTreeSet::new());
+
+        let folder = mailbox.root().join(MAILBOX);
+        let [_, pending] = fixture::mail_folders(&folder);
+        assert!(fs::read_dir(pending).unwrap().next().is_none());
+        mailbox
     }
 
     /// Ends a direct delivery of `message` with `result`.
@@ -170,7 +222,7 @@ impl Scene {
 /// The message for the owner of the second mailbox.
 fn second_message() -> StoredMessage {
     let message = serde_json::to_string(&fixture::message(BODY)).unwrap();
-    let [first, second] = [fixture::MAILBOX, SECOND_MAILBOX].map(|mailbox| {
+    let [first, second] = [MAILBOX, SECOND_MAILBOX].map(|mailbox| {
         mailbox
             .strip_prefix(STAFF_MAILBOX_PREFIX)
             .unwrap()
@@ -203,7 +255,7 @@ fn one_condition_gives_one_alert_until_a_message_arrives() {
          recipient. \
          Cause: each slot is in use. ",
         message.id,
-        fixture::MAILBOX.strip_prefix(STAFF_MAILBOX_PREFIX).unwrap()
+        MAILBOX.strip_prefix(STAFF_MAILBOX_PREFIX).unwrap()
     );
     assert!(alert.starts_with(&start), "{alert}");
     assert!(!alert.contains(BODY), "{alert}");
@@ -234,13 +286,11 @@ fn one_condition_gives_one_alert_until_a_message_arrives() {
 #[test]
 fn only_a_fault_gives_an_alert() {
     let now = fixture::message(BODY).sent_at;
-    let no_faults: [DirectError; 8] = [
+    let no_faults: [DirectError; 6] = [
         DirectError::Moved,
         DirectError::Later(now),
         RouteError::Off(Family::Claude).into(),
-        RouteError::NotBuilt.into(),
         RouteError::NotLive.into(),
-        RejectionReason::NotBuilt.into(),
         RejectionReason::Stopped.into(),
         RoutingError::Unknown("builder".to_owned()).into(),
     ];
@@ -259,7 +309,7 @@ fn only_a_fault_gives_an_alert() {
     let faults: [DirectError; 6] = [
         SlotError::Busy.into(),
         RouteError::NoCourier.into(),
-        RouteError::RecipientRefused.into(),
+        RouteError::UnknownAccount.into(),
         RejectionReason::NothingWritten("a cause".to_owned()).into(),
         RejectionReason::Refused.into(),
         RoutingError::NoIndex.into(),
@@ -293,6 +343,32 @@ fn an_alert_that_is_not_stored_leaves_no_mark() {
     ));
     assert_eq!(scene.marks(DIRECT_FAILURES_FOLDER), BTreeSet::new());
 
+    // A timer that stops during admission must also leave the next alert free to start.
+    let time = Duration::from_secs(1);
+    let deadline = tests::controlled(time);
+    let mailbox = scene.with_stopped_timer(time / 2, |message, mut alerts| {
+        alerts.alert_time = AlertTime::Until(deadline);
+        let failed = Err(SlotError::Busy.into());
+        let result = alerts.after_delivery(ConditionChange::after_direct(message, &failed));
+        assert!(
+            matches!(
+                result,
+                Err(AlertError::Store(NoticeError::Admission(
+                    AdmitRefusal::WakeFailed(TimerError::Deadline(_))
+                )))
+            ),
+            "{result:?}"
+        );
+    });
+    assert_eq!(
+        deadline.clock.now(),
+        tests::end(deadline).checked_sub(time / 2).unwrap()
+    );
+    let folder = mailbox.root().join(MAILBOX);
+    let schedule: Value =
+        serde_json::from_slice(&fs::read(fixture::schedule_file(&folder)).unwrap()).unwrap();
+    assert_eq!(schedule["reservations"], json!([]));
+
     scene.is_refused.store(false, Ordering::Relaxed);
     scene.fail(&scene.message, SlotError::Busy);
     assert_eq!(scene.count(), 1);
@@ -306,26 +382,23 @@ fn the_alerts_of_one_command_end_at_the_same_time() {
         // This store ends only at the deadline.
         store: Box::new(|_, budget| {
             stores.fetch_add(1, Ordering::Relaxed);
-            loop {
-                thread::sleep(budget.deadline.remaining().map_err(TimerError::from)?);
-            }
+            let left = budget.deadline.remaining().map_err(TimerError::from)?;
+            budget.deadline.clock.advance(left);
+            budget.deadline.remaining().map_err(TimerError::from)?;
+            Ok(())
         }),
-        alert_time: AlertTime::Until(Deadline::after(
+        alert_time: AlertTime::Until(tests::controlled(
             SHUTDOWN_HEADROOM + Duration::from_millis(50),
         )),
         ..scene.failures()
     };
     let failed = Err(SlotError::Busy.into());
     let condition_change = ConditionChange::after_direct(&scene.message, &failed);
-    // On a busy machine, the time can end before the first store.
     let first = failure_alerts.after_search(NEAR_LIMIT);
-    assert!(
-        matches!(first, Err(AlertError::Store(_) | AlertError::Time(_))),
-        "{first:?}"
-    );
+    assert!(matches!(first, Err(AlertError::Store(_))), "{first:?}");
     let second = failure_alerts.after_delivery(condition_change);
     assert!(matches!(second, Err(AlertError::Time(_))), "{second:?}");
-    assert!(stores.load(Ordering::Relaxed) <= 1);
+    assert_eq!(stores.load(Ordering::Relaxed), 1);
     for folder in [DIRECT_FAILURES_FOLDER, MACHINE_FAILURES_FOLDER] {
         assert_eq!(scene.marks(folder), BTreeSet::new());
     }
@@ -336,10 +409,12 @@ fn the_alerts_of_one_command_end_at_the_same_time() {
 
 #[test]
 fn senders_that_fail_at_the_same_time_give_one_alert() {
-    let time_limit = Scene::new().settings.delivery.urgent_total;
+    // The runner ends the test before a current mark can become old.
+    let time_limit = Duration::from_hours(1);
     // Without a mark, with an abandoned one, and with one that a process uses.
     for (age, expected) in [(None, 1), (Some(time_limit), 1), (Some(Duration::ZERO), 0)] {
-        let scene = Scene::new();
+        let mut scene = Scene::new();
+        scene.settings.delivery.urgent_total = time_limit;
         if let Some(age) = age {
             write_mark(&scene.open_mark(), SystemTime::now() - age);
         }
@@ -542,4 +617,28 @@ fn the_read_limit_gives_one_alert_for_direct_and_stored_mail() {
     assert_eq!(scene.marks(DIRECT_FAILURES_FOLDER), BTreeSet::new());
     scene.end_stored(&recipient, Delivered::RouteRefused(READ_LIMIT));
     assert_eq!(scene.count(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_third_end_opens_one_alert_for_direct_and_stored_mail() {
+    let scene = Scene::new();
+    let message = &scene.message;
+    let recipient = message.mailbox();
+    let third = || RouteError::ThirdEnd {
+        until:   "12:00".to_owned(),
+        account: "/example/account".to_owned(),
+        cause:   "oom-kill, status 9".to_owned(),
+        peak:    "456 bytes".to_owned(),
+    };
+    scene.fail(message, RouteError::ServerPaused("12:00".to_owned()));
+    scene.end_stored(&recipient, Delivered::RouteRefused(third()));
+    scene.fail(message, third());
+    assert_eq!(scene.count(), 1);
+    for fact in ["/example/account", "oom-kill", "456 bytes"] {
+        assert!(scene.last_alert().contains(fact));
+    }
+    scene.confirm(message);
+    scene.fail(message, third());
+    assert_eq!(scene.count(), 2);
 }

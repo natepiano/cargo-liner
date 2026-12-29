@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::constants::NO_REMOTE_READ_ENVIRONMENT;
 use crate::edge::EdgeJudgingTarget;
 use crate::edge::RepositorySnapshot;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
@@ -289,6 +290,7 @@ impl TargetUpstreams {
         if self.awaiting.is_empty() {
             return UpstreamReadOutcome::Unchanged;
         }
+        let _step = GateStep::RemoteRead.enter();
         let deadline = self.deadline();
         let answers = thread::scope(|scope| {
             let mut reads = Vec::with_capacity(self.awaiting.len());
@@ -325,6 +327,7 @@ impl TargetUpstreams {
         if let Some(unread) = self.unread.iter().find(|unread| unread.target == *target) {
             return Err(unread.clone());
         }
+        let _step = GateStep::RemoteRead.enter();
         let deadline = self.deadline();
         self.read
             .insert(read_upstream(repository_root, target, deadline)?);
@@ -393,14 +396,14 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use cargo_berth_test_support::GitDriver;
-    use cargo_berth_test_support::OptionalLocks;
-    use cargo_berth_test_support::build_scratch_repository;
     use tempfile::tempdir;
 
     use super::TargetUpstreams;
     use super::UnreadTargetReason;
     use super::UpstreamReadOutcome;
+    use crate::fixtures;
+    use crate::fixtures::GitDriver;
+    use crate::fixtures::OptionalLocks;
     use crate::git::RemoteReadDeadline;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
@@ -418,7 +421,7 @@ mod tests {
         let port = silent.local_addr()?.port();
         let url = format!("git://127.0.0.1:{port}/repository");
         let root = tempdir()?;
-        build_scratch_repository(root.path(), GIT);
+        fixtures::build_scratch_repository(root.path(), GIT);
         for arguments in [
             ["config", "remote.origin.url", url.as_str()],
             ["config", "branch.main.remote", "origin"],

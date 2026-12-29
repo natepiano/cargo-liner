@@ -1,4 +1,4 @@
-//! Writes that stay complete when the writer or the machine stops.
+//! The installed program keeps writes complete when the writer or the machine stops.
 //!
 //! `File::sync_all` calls `fsync` on Linux and `F_FULLFSYNC` on macOS.
 
@@ -28,6 +28,8 @@ use super::constants::TEMPORARY_SUFFIX;
 #[cfg(test)]
 use super::fixture;
 use super::lock::MailboxLock;
+#[cfg(all(debug_assertions, not(test)))]
+use crate::budget::TestClock;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::message::Timestamp;
 
@@ -40,6 +42,12 @@ pub(crate) enum DurableError {
     NoFolder(PathBuf),
     #[error("`{path}` cannot be stored")]
     Io { path: PathBuf, source: Error },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Flush {
+    Required,
+    Skip,
 }
 
 impl DurableError {
@@ -77,12 +85,21 @@ fn require_parent(base: &Path, path: &Path) -> Result<(), DurableError> {
 /// Puts `bytes` in the place of the file `target` of the locked folder. A reader sees the old file
 /// or the new one.
 pub(crate) fn replace(lock: &MailboxLock, target: &str, bytes: &[u8]) -> Result<(), DurableError> {
+    replace_with(lock, target, bytes, Flush::Required)
+}
+
+pub(super) fn replace_with(
+    lock: &MailboxLock,
+    target: &str,
+    bytes: &[u8],
+    mode: Flush,
+) -> Result<(), DurableError> {
     let folder = lock.folder();
     let target = folder.join(target);
     require_parent(folder, &target)?;
     let temporary = temporary_path(folder, target.file_name().unwrap_or_default());
-    write_flushed(folder, &temporary, bytes)
-        .and_then(|()| rename(&temporary, &target))
+    write_temporary(folder, &temporary, bytes, mode)
+        .and_then(|()| rename(&temporary, &target, mode))
         .inspect_err(|_| remove_temporary(folder, &temporary))
 }
 
@@ -98,7 +115,37 @@ pub(super) fn publish(
     if target.try_exists().map_err(DurableError::at(&target))? {
         return Err(DurableError::Exists(target));
     }
-    rename(temporary, &target)
+    rename(temporary, &target, Flush::Required)
+}
+
+/// Gives each file `(from, to)` of the locked folder the second name `to`, with one flush. The
+/// names `to` are in one folder, which must exist. A name that already belongs to the same file is
+/// correct.
+pub(super) fn link(lock: &MailboxLock, names: &[(PathBuf, PathBuf)]) -> Result<(), DurableError> {
+    let folder = lock.folder();
+    for (from, to) in names {
+        require_parent(folder, from)?;
+        require_parent(folder, to)?;
+        match fs::hard_link(from, to) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !is_same_file(from, to)? {
+                    return Err(DurableError::Exists(to.clone()));
+                }
+            },
+            linked => linked.map_err(DurableError::at(to))?,
+        }
+    }
+    // An earlier process can have stopped before its flush, so the names that exist need it also.
+    names.first().map_or(Ok(()), |(_, to)| flush_parent(to))
+}
+
+pub(super) fn is_same_file(first: &Path, second: &Path) -> Result<bool, DurableError> {
+    let place = |path: &Path| {
+        fs::symlink_metadata(path)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map_err(DurableError::at(path))
+    };
+    Ok(place(first)? == place(second)?)
 }
 
 /// Removes files of one folder in the locked folder with one flush, and gives the size of their
@@ -157,9 +204,22 @@ pub(crate) fn create_record_folder_below(base: &Path, folder: &Path) -> Result<(
 }
 
 /// Creates `folder` below `base` as `create_folder` does. A link between the two is an error.
-pub(crate) fn create_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
+pub(super) fn create_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
     require_folders(base, folder)?;
     create_folder(folder)
+}
+
+/// Creates `folder` below `base` with no flush of the new names below `base`, so a stop of the
+/// machine can remove them. The caller flushes their parents before it depends on them, or a loss
+/// is no error for it. Each folder that this creates in the path of `base` is flushed. A link
+/// between the two is an error.
+pub(crate) fn create_unflushed_folder_below(
+    base: &Path,
+    folder: &Path,
+) -> Result<(), DurableError> {
+    create_folder(base)?;
+    require_folders(base, folder)?;
+    create_private_folders(folder)
 }
 
 /// Creates `folder` and each missing parent for this user only.
@@ -171,12 +231,17 @@ fn create_folder(folder: &Path) -> Result<(), DurableError> {
     if let Some(parent) = folder.parent() {
         create_folder(parent)?;
     }
+    create_private_folders(folder)?;
+    flush_parent(folder)
+}
+
+/// Creates `folder` and each missing parent for this user only, with no flush.
+fn create_private_folders(folder: &Path) -> Result<(), DurableError> {
     DirBuilder::new()
         .recursive(true)
         .mode(PRIVATE_FOLDER_MODE)
         .create(folder)
-        .map_err(DurableError::at(folder))?;
-    flush_parent(folder)
+        .map_err(DurableError::at(folder))
 }
 
 /// The path of the file `name` of this process before its publication.
@@ -189,6 +254,15 @@ pub(super) fn temporary_path(folder: &Path, name: &OsStr) -> PathBuf {
 /// Writes the private temporary file `path` of `folder` and flushes it. It replaces a file that an
 /// earlier process left there, and a link there is an error.
 pub(super) fn write_flushed(folder: &Path, path: &Path, bytes: &[u8]) -> Result<(), DurableError> {
+    write_temporary(folder, path, bytes, Flush::Required)
+}
+
+fn write_temporary(
+    folder: &Path,
+    path: &Path,
+    bytes: &[u8],
+    mode: Flush,
+) -> Result<(), DurableError> {
     require_parent(folder, path)?;
     OpenOptions::new()
         .write(true)
@@ -199,7 +273,10 @@ pub(super) fn write_flushed(folder: &Path, path: &Path, bytes: &[u8]) -> Result<
         .open(path)
         .and_then(|mut file| {
             file.write_all(bytes)?;
-            flush(&file)
+            match mode {
+                Flush::Required => flush(&file),
+                Flush::Skip => Ok(()),
+            }
         })
         .map_err(DurableError::at(path))
 }
@@ -213,13 +290,23 @@ pub(super) fn remove_temporary(folder: &Path, path: &Path) {
     }
 }
 
-fn rename(from: &Path, to: &Path) -> Result<(), DurableError> {
+fn rename(from: &Path, to: &Path, mode: Flush) -> Result<(), DurableError> {
     fs::rename(from, to).map_err(DurableError::at(to))?;
-    flush_parent(to)
+    match mode {
+        Flush::Required => flush_parent(to),
+        Flush::Skip => Ok(()),
+    }
 }
 
 #[cfg(not(test))]
-fn flush(file: &File) -> io::Result<()> { file.sync_all() }
+fn flush(file: &File) -> io::Result<()> {
+    // A busy disk can make tests miss deadlines. The installed program always flushes.
+    #[cfg(debug_assertions)]
+    if matches!(TestClock::selected(), TestClock::StillWithoutFlush) {
+        return Ok(());
+    }
+    file.sync_all()
+}
 
 #[cfg(test)]
 fn flush(file: &File) -> io::Result<()> { fixture::flush(file) }

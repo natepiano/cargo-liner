@@ -2,10 +2,9 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -19,6 +18,7 @@ use ledger_revision::observed_revision;
 use support::TestResult;
 use support::git;
 use support::parity::output_with_input;
+use support::parity::test_process::private_directory;
 
 const LEDGER: &str = "ledger #1.sqlite";
 
@@ -76,7 +76,7 @@ struct FootprintFixture {
 
 impl FootprintFixture {
     fn create() -> TestResult<Self> {
-        let directory = fixture_tempdir("cargo-style-footprint-");
+        let directory = private_directory("cargo-style-footprint-");
         let root = directory.path();
         let repository = root.join("repo");
         fs::create_dir(&repository)?;
@@ -116,7 +116,7 @@ impl FootprintFixture {
         let root = self.directory.path();
         let ledger = root.join(ledger);
         let before = fs::read(&ledger)?;
-        let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
         command
             .env("HOME", root.join("home"))
             .env("GIT_CONFIG_NOSYSTEM", "1")

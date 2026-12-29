@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Error;
 
 use super::constants::ALERT_TIME;
+use super::constants::DELIVERY_SETTLEMENT_TIME;
 use super::constants::SEND_COMMAND;
 use super::direct;
 use super::direct::DirectError;
@@ -16,21 +17,28 @@ use super::failure_alert::ConditionChange;
 use super::failure_alert::FailureAlerts;
 use super::options::IdSource;
 use super::options::Timeout;
+use super::recipient_search;
+use super::recipient_search::SearchDecision;
 use super::report;
 use crate::address::Address;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::cli::recipient_options::RecipientOptions;
 use crate::config::Settings;
+use crate::constants::HomeError;
+use crate::constants::MACHINE;
 use crate::identity::Family;
 use crate::identity::MachineName;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::mailbox;
+use crate::mailbox::AdmitRefusal;
 use crate::mailbox::AdmitRequest;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryError;
 use crate::mailbox::delivery::RecipientFacts;
+use crate::mailbox::delivery::Retry;
+use crate::mailbox::direct::DirectCount;
 use crate::message;
 use crate::message::AddressType;
 use crate::message::Protection;
@@ -91,13 +99,26 @@ impl MessageRoute {
 /// The result of one message, and what its delivery means for the alerts to the owner.
 pub(super) struct Decision {
     pub(super) report: Report,
+    /// The end of the time limit of the message.
+    deadline:          Deadline,
     alert_facts:       AlertFacts,
 }
 
 impl Decision {
+    const fn without_delivery(report: Report, deadline: Deadline) -> Self {
+        Self {
+            report,
+            deadline,
+            alert_facts: AlertFacts::without_delivery(),
+        }
+    }
+
     /// Opens and ends the alerts to the owner. An error here changes no result, so only stderr has
     /// it.
-    pub(super) fn tell_owner(self, now: Timestamp, settings: &Settings) {
+    pub(super) fn tell_owner<'a>(
+        self,
+        make_alerts: impl FnOnce(AlertTime) -> Result<FailureAlerts<'a>, HomeError>,
+    ) {
         let AlertFacts {
             session_records,
             condition_change,
@@ -107,14 +128,22 @@ impl Decision {
         {
             return;
         }
-        let alert_time = AlertTime::Until(Deadline::after(ALERT_TIME));
-        match FailureAlerts::of_this_machine(settings, now, alert_time) {
+        let alert_time = AlertTime::Until(alert_end(self.deadline));
+        match make_alerts(alert_time) {
             Ok(failure_alerts) => {
                 failure_alerts.tell_owner(SEND_COMMAND, session_records, condition_change);
             },
             Err(error) => report::print_cause(error),
         }
     }
+}
+
+/// The end of all alerts of one `send`, for a message with the time limit `deadline`. Alerts after
+/// a fast failure also get the time that its settlement did not use. The removal of an alert that
+/// was not stored ends at the same time. A reservation that stays is no message, and the next pass
+/// of the mailbox removes it.
+fn alert_end(deadline: Deadline) -> Deadline {
+    deadline.after_result(DELIVERY_SETTLEMENT_TIME + ALERT_TIME)
 }
 
 /// What a delivery shows about the conditions that the owner gets alerts for.
@@ -161,7 +190,8 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
     let urgent_time = settings.delivery.urgent_total;
     // The role of the recipient decides the priority, so the lookup has the longer time. The time
     // of each priority starts here.
-    let (routine_end, urgent_end) = (Deadline::after(routine_time), Deadline::after(urgent_time));
+    let [routine_end, urgent_end] = [routine_time, urgent_time]
+        .map(|limit| Deadline::after(limit).settled_within(DELIVERY_SETTLEMENT_TIME));
     let limits = settings.new_attempt(routine_time.max(urgent_time));
     let mut budget = Budget::for_attempt(settings, limits);
 
@@ -175,23 +205,16 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
     let MessageEnds { sender, recipient } = match ends {
         Ok(ends) => ends,
         Err(error) => {
-            return Decision {
-                report:      lookup_report(error, id_source, id),
-                alert_facts: AlertFacts::without_delivery(),
-            };
+            let report = lookup_report(error, id_source, id);
+            return Decision::without_delivery(report, budget.deadline);
         },
     };
     let priority = message::priority(draft.urgent, &draft.body, recipient.role);
-    let time_limit = match priority {
-        Priority::Routine => {
-            budget.deadline = routine_end;
-            routine_time
-        },
-        Priority::Urgent => {
-            budget.deadline = urgent_end;
-            urgent_time
-        },
+    let (deadline, time_limit) = match priority {
+        Priority::Routine => (routine_end, routine_time),
+        Priority::Urgent => (urgent_end, urgent_time),
     };
+    budget.deadline = deadline;
     let message = StoredMessage {
         id,
         sender_family: sender.sender.family(),
@@ -206,6 +229,18 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
     };
 
     let route = MessageRoute::new(&message, &recipient, settings);
+    if matches!(route, MessageRoute::Direct | MessageRoute::MailboxHere)
+        && recipient.has_assumed_machine()
+        && recipient_search::decide(&message, id_source, &settings.recipient_search, &budget)
+            == SearchDecision::Refuse
+    {
+        let detail = format!(
+            "no session record or transcript on this machine has {}. The message is not stored. \
+             Use {MACHINE} to name another machine.",
+            message.to
+        );
+        return Decision::without_delivery(Report::new(Outcome::Refused, detail), deadline);
+    }
     let request = AdmitRequest {
         message,
         quiet: recipient.quiet_period,
@@ -216,10 +251,17 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         result,
         alert_facts,
     } = match route {
-        // No mailbox checks the time of direct mail.
-        MessageRoute::Direct => match mailbox::check_time(request.message.sent_at, now, settings) {
-            Ok(()) => send_direct(&request.message, &recipient, budget, settings),
-            Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
+        MessageRoute::Direct => {
+            let check = match id_source {
+                IdSource::Given(id) => {
+                    mailbox::check_direct_id(&recipient.mailbox, id, &mut budget)
+                },
+                IdSource::New => Ok(()),
+            };
+            match check.and_then(|()| mailbox::check_time(request.message.sent_at, now, settings)) {
+                Ok(()) => counted_delivery(&request, &recipient, now, budget, settings),
+                Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
+            }
         },
         MessageRoute::MailboxHere => {
             store_here(&request, recipient.family, now, settings, &mut budget)
@@ -237,6 +279,7 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         report: result
             .unwrap_or_else(|error| failed_report(error, id_source))
             .with_id(id),
+        deadline,
         alert_facts,
     }
 }
@@ -251,6 +294,33 @@ fn id_and_time(id_source: IdSource, now: Timestamp) -> (MessageId, Timestamp) {
         },
         IdSource::Given(id) => (id, now),
     }
+}
+
+fn counted_delivery(
+    request: &AdmitRequest,
+    recipient: &Recipient,
+    now: Timestamp,
+    budget: Budget,
+    settings: &Settings,
+) -> Attempt {
+    let deadline = budget.deadline;
+    let count = mailbox::direct::count(request, now, deadline, settings).unwrap_or_else(|error| {
+        report::print_cause(error);
+        DirectCount::Unchanged
+    });
+    if let DirectCount::Held { copy } = count {
+        let refusal = AdmitRefusal::RepeatHeld { copy };
+        return first_report(Answer::from(refusal), &settings.zone).into();
+    }
+    let attempt = send_direct(&request.message, recipient, budget, settings);
+    if attempt.result.is_err()
+        && let DirectCount::Added(mailbox) = count
+        && let Err(error) =
+            mailbox::direct::take_back(&mailbox, request.message.id, deadline, settings)
+    {
+        report::print_cause(error);
+    }
+    attempt
 }
 
 /// Delivers the message direct.
@@ -446,8 +516,19 @@ fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Re
             ),
             DeliveryState::Saved,
         ),
+        Ok(Delivered::Paused(at)) => kept(
+            format!(
+                "saved; the recipient refused an earlier message, and the mailbox tries again at {}",
+                at.to_second(zone)
+            ),
+            DeliveryState::Saved,
+        ),
         // The delivery printed the cause.
-        Ok(Delivered::Rejected) => kept_for_retry(),
+        Ok(Delivered::Rejected(Retry::Automatic | Retry::AfterRefusal(_))) => kept_for_retry(),
+        Ok(Delivered::Rejected(Retry::OwnerReview | Retry::ReviewAfterRefusal(_))) => kept(
+            "saved; the mailbox will not try again. The owner decides with review".to_owned(),
+            DeliveryState::Saved,
+        ),
         Ok(Delivered::Lost) => Report::from(Answer::Failed {
             detail: "the file of the message was lost before the delivery".to_owned(),
         }),
@@ -497,24 +578,115 @@ fn ask_status(detail: String) -> Report {
 mod tests {
     use std::io;
     use std::time::Duration;
+    use std::time::Instant;
 
     use tempfile::TempDir;
 
+    use super::ALERT_TIME;
+    use super::AlertFacts;
+    use super::AlertTime;
     use super::Answer;
+    use super::ConditionChange;
+    use super::DELIVERY_SETTLEMENT_TIME;
+    use super::Deadline;
+    use super::Decision;
     use super::Delivered;
     use super::EndsError;
     use super::IdSource;
     use super::MessageId;
+    use super::Outcome;
+    use super::Report;
+    use super::Retry;
+    use super::SessionRecords;
+    use super::SlotError;
     use super::Timestamp;
+    use crate::budget;
     use crate::mailbox::MailboxError;
     use crate::mailbox::delivery_tests;
     use crate::outcome::HandoffWait;
     use crate::outcome::tests;
     use crate::routing::RoutingError;
+    use crate::send::failure_alert_tests::Scene;
     use crate::shared_fixture;
     use crate::transport::RouteError;
 
     const ASK: &str = "SEND_STATE: unknown\nSEND_ACTION: ask with status\n";
+
+    /// The number is larger than the sum, because the start and the end of the process take time
+    /// too.
+    #[test]
+    fn the_readme_has_the_longest_times_after_the_limit_and_after_the_result() {
+        let time = DELIVERY_SETTLEMENT_TIME + ALERT_TIME;
+        assert!(time <= Duration::from_secs(5));
+        for sentence in [
+            format!("`send` ends at most {} seconds after ", time.as_secs() + 1),
+            format!(
+                "The alerts take at most {} seconds after the result line",
+                time.as_secs_f64()
+            ),
+        ] {
+            assert!(
+                include_str!("../../README.md").contains(&sentence),
+                "{sentence}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_alerts_of_a_fast_failure_get_the_unused_time_of_the_settlement() {
+        let time = DELIVERY_SETTLEMENT_TIME + ALERT_TIME;
+        let message_end = |limit| Deadline::after(limit).settled_within(DELIVERY_SETTLEMENT_TIME);
+
+        // The message failed long before its time limit.
+        let result = Instant::now();
+        let fast = super::alert_end(message_end(Duration::from_secs(60)));
+        assert!((result + time..=Instant::now() + time).contains(&budget::tests::end(fast)));
+
+        // The time limit passed, so the settlement can have used all its time.
+        let passed = message_end(Duration::ZERO);
+        let late = super::alert_end(passed);
+        assert_eq!(budget::tests::end(late), budget::tests::end(passed) + time);
+
+        for end in [fast, late] {
+            let removal = end.for_settlement(2 * time);
+            assert_eq!(budget::tests::end(removal), budget::tests::end(end));
+        }
+    }
+
+    #[test]
+    fn send_gives_its_alerts_one_deadline_even_when_the_timer_stops() {
+        let deadline =
+            budget::tests::controlled(Duration::ZERO).settled_within(DELIVERY_SETTLEMENT_TIME);
+        let time = DELIVERY_SETTLEMENT_TIME + ALERT_TIME;
+        let expected = budget::tests::end(deadline) + time;
+        let scene = Scene::new();
+        let mut calls = 0;
+        scene.with_stopped_timer(time, |message, mut alerts| {
+            let failed = Err(SlotError::Busy.into());
+            let decision = Decision {
+                report: Report::new(Outcome::Failed, detail()),
+                deadline,
+                alert_facts: AlertFacts {
+                    session_records:  SessionRecords::NotSearched,
+                    condition_change: ConditionChange::after_direct(message, &failed),
+                },
+            };
+            decision.tell_owner(|alert_time| {
+                assert!(
+                    matches!(
+                        alert_time,
+                        AlertTime::Until(end) if budget::tests::end(end) == expected
+                    ),
+                    "expected one deadline at {expected:?}, got {alert_time:?}"
+                );
+                calls += 1;
+                alerts.alert_time = alert_time;
+                Ok(alerts)
+            });
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(deadline.clock.now(), expected);
+    }
 
     fn detail() -> String { "a reason".to_owned() }
 
@@ -660,7 +832,12 @@ mod tests {
             ),
             (Ok(Delivered::Postponed), again),
             (Ok(Delivered::Later(free)), later.as_str()),
-            (Ok(Delivered::Rejected), again),
+            (Ok(Delivered::Rejected(Retry::Automatic)), again),
+            (
+                Ok(Delivered::Rejected(Retry::OwnerReview)),
+                "KEPT: saved; the mailbox will not try again. The owner decides with \
+                 review\nSEND_STATE: saved\n",
+            ),
             (
                 Ok(Delivered::Lost),
                 "FAILED: the file of the message was lost before the delivery\nSEND_STATE: \

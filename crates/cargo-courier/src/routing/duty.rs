@@ -28,7 +28,6 @@ use crate::message::Hold;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Duty {
     ClaudeDelivery,
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the Codex route"))]
     CodexDelivery,
 }
 

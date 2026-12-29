@@ -11,15 +11,6 @@ import tempfile
 import time
 
 
-def cache_directory() -> Path:
-    """Select the cache directory for `setup_reader.py` and its Rust callers."""
-    if sys.platform == 'darwin':
-        parent = Path.home() / 'Library/Caches'
-    else:
-        parent = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
-    return parent / 'cargo-tile/test-readers'
-
-
 def process_is_alive(owner: int) -> bool:
     """Keep files while their nextest process or test executable is alive."""
     try:
@@ -64,11 +55,10 @@ def publish_reader(content: bytes, mode: int, cache: Path) -> Path:
     return destination
 
 
-def stage(source: Path, cache: Path | None = None) -> Path:
+def stage(source: Path, cache: Path) -> Path:
     """Read the source once, then publish those bytes through `publish_reader`."""
     content = source.read_bytes()
-    return publish_reader(content, source.stat().st_mode,
-                          cache_directory() if cache is None else cache)
+    return publish_reader(content, source.stat().st_mode, cache)
 
 
 def native_source_identity(source: Path) -> bytes:
@@ -112,12 +102,11 @@ def remove_retired_native_fixtures(cache: Path, retained: Path) -> None:
             lock.unlink(missing_ok=True)
 
 
-def native_fixture(source: Path) -> Path:
+def native_fixture(source: Path, cache: Path) -> Path:
     """Publish a native fixture and retire fixtures whose source identity changed."""
     if sys.platform not in ('linux', 'darwin'):
         return source
     options = ('-u', '-r') if sys.platform == 'darwin' else ('--strip-all',)
-    cache = cache_directory() / 'native-fixtures'
     cache.mkdir(parents=True, exist_ok=True)
     while True:
         identity = native_source_identity(source)
@@ -148,7 +137,7 @@ def native_fixture(source: Path) -> Path:
             return destination
 
 
-def prepare_named_shell() -> Path:
+def prepare_named_shell(cache: Path) -> Path:
     """Load the signed shell inode that `copy_named_shell` links into each fixture."""
     with tempfile.TemporaryDirectory(prefix='cargo-tile-named-shell-') as temporary:
         shell = Path(temporary) / 'cargo-tile-real'
@@ -156,7 +145,7 @@ def prepare_named_shell() -> Path:
         shell.chmod(0o755)
         _ = subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(shell)],
                            check=True, capture_output=True)
-        prepared = stage(shell)
+        prepared = stage(shell, cache)
     # macOS checks each new executable inode on its first launch; pay that cost here once.
     _ = subprocess.run([str(prepared), '-c', ':'], check=True)
     return prepared
@@ -188,15 +177,19 @@ def main() -> None:
     """Select publication, listing, or setup from the command arguments."""
     mode = sys.argv[1]
     if mode == 'native-fixture':
-        print(native_fixture(Path(sys.argv[2])))
+        print(native_fixture(Path(sys.argv[2]), Path(sys.argv[3])))
         return
     if mode == 'stage':
-        print(stage(Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) == 4 else None))
+        print(stage(Path(sys.argv[2]), Path(sys.argv[3])))
         return
     target = Path(os.environ.get('CARGO_TARGET_DIR', 'target'))
     if not target.is_absolute():
         target = Path(os.environ['NEXTEST_WORKSPACE_ROOT']) / target
-    publication = target / 'tmp/cargo-tile-reader-setup' / os.environ['NEXTEST_RUN_ID']
+    temporary = target / 'tmp'
+    if not temporary.is_dir():
+        raise FileNotFoundError(f'The test runs away from its build folder. Expected folder {temporary}')
+    cache = temporary / 'cargo-tile-test-cache'
+    publication = cache / 'setup' / os.environ['NEXTEST_RUN_ID']
     if mode == 'list':
         publication.parent.mkdir(parents=True, exist_ok=True)
         _ = publication.write_text(str(Path(sys.argv[2]).resolve()))
@@ -204,13 +197,13 @@ def main() -> None:
     if mode != 'setup':
         raise ValueError('The reader setup mode is invalid.')
     source = Path(publication.read_text())
-    reader = stage(source)
+    reader = stage(source, cache / 'readers')
     _ = subprocess.run([str(reader), '--list'], check=True, stdout=subprocess.DEVNULL)
     preload_product_fixture(reader, publication)
     shell: Path | None = None
     if sys.platform == 'darwin':
         started = time.monotonic()
-        shell = prepare_named_shell()
+        shell = prepare_named_shell(cache / 'readers')
         print(f'Prepared and loaded the named shell in {time.monotonic() - started:.3f} s: '
               + f'{shell}', file=sys.stderr)
     with open(os.environ['NEXTEST_ENV'], 'a') as environment:

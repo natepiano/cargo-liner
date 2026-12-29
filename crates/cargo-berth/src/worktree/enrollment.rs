@@ -965,20 +965,13 @@ fn enrollment_authorization(
     let overlaps = reservations
         .conflicts_for_claim(&candidate.scopes, candidate.worktree_id, path_case)
         .into_iter()
-        .filter_map(|mut conflict| {
-            if let Some(remainder) = remainders.get(&conflict.holder_worktree_id()) {
-                let shared = conflict
-                    .overlapping_scopes
-                    .as_slice()
-                    .iter()
-                    .filter(|scope| remainder.contains(scope, path_case))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let Ok(shared) = ReservationScopeSet::try_from(shared) else {
-                    return None;
-                };
-                conflict.overlapping_scopes = shared;
-            }
+        .filter_map(|conflict| {
+            let conflict = match remainders.get(&conflict.holder_worktree_id()) {
+                Some(remainder) => {
+                    conflict.retain_overlap(|scope| remainder.contains(scope, path_case))?
+                },
+                None => conflict,
+            };
             Some(AuthorizedOverlap::from(&conflict))
         })
         .collect::<Vec<_>>();
@@ -1034,13 +1027,13 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use cargo_berth_test_support::GitDriver;
-    use cargo_berth_test_support::OptionalLocks;
-
     use super::EnrollmentRead;
     use super::WorktreeEnrollmentFailureReason;
     use super::check_enrollment_operation;
     use crate::config::BerthConfig;
+    use crate::fixtures;
+    use crate::fixtures::GitDriver;
+    use crate::fixtures::OptionalLocks;
     use crate::git;
     use crate::git::GitError;
     use crate::git::RepositorySnapshot;
@@ -1064,7 +1057,7 @@ mod tests {
         let root = parent.join("main");
         let linked = parent.join("linked");
         fs::create_dir(&root)?;
-        cargo_berth_test_support::build_scratch_repository(&root, GIT);
+        fixtures::build_scratch_repository(&root, GIT);
         GIT.add_worktree_without_hooks(&root, &linked, "linked", "main");
         let registrations = root.join(".git/worktrees");
         let left = registrations.join(".removing-1");

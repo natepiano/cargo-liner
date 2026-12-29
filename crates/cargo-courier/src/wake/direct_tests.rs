@@ -38,9 +38,11 @@ use crate::identity::Priority;
 use crate::mailbox::DAMAGED_ITEMS;
 use crate::mailbox::DIRECT_CLAIMS;
 use crate::mailbox::MailboxError;
+use crate::mailbox::SCHEDULE_FILE;
 use crate::mailbox::delivery_tests;
 use crate::mailbox::delivery_tests::ScriptedTransport;
 use crate::mailbox::direct;
+use crate::mailbox::direct::KeepError;
 use crate::mailbox::direct::QueueRow;
 use crate::mailbox::direct::UnprovenMail;
 use crate::mailbox::fixture;
@@ -237,8 +239,10 @@ struct Mail<'a> {
 
 impl Mail<'_> {
     /// Stores the record as the command does.
-    fn keep(&self, root: &Path, timers: &Timers, settings: &Settings) -> Result<(), MailboxError> {
-        self.store(|mail| direct::keep(root, mail, delivery_tests::after(STORED), timers, settings))
+    fn keep(&self, root: &Path, timers: &Timers, settings: &Settings) -> Result<(), KeepError> {
+        let now = delivery_tests::after(STORED);
+        let deadline = tests::ample().deadline;
+        self.store(|mail| direct::keep(root, mail, now, timers, deadline, settings))
     }
 
     /// Gives `store` the facts that the command has.
@@ -416,6 +420,86 @@ fn each_result_of_the_last_check_gives_its_text_one_time() {
         assert_eq!(notice.priority, Priority::Urgent);
         assert_eq!(notice.reply_route, None);
     }
+}
+
+fn codex_route() -> ProvenRoute {
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/codex_history/route.json"
+    ))
+    .unwrap()
+}
+
+fn assert_codex_notice(queue_row: QueueRow, last: Answer, text: &str) {
+    let direct = Direct::new(&[NOT_FOUND, NOT_FOUND, NOT_FOUND, last]);
+    let Office { machine, scene } = &direct.office;
+    let destination: Destination = serde_json::from_value(json!({
+        "native_id": "codex:01900000-0000-7000-8000-000000000001",
+        "owner": { "kind": "staff", "staff_id": "s00000000001" },
+    }))
+    .unwrap();
+    let delivery = DeliveryId::new();
+    let text_sent = format!("{}\n\nDelivery ID: {delivery}", direct.message.body);
+    let mail = UnprovenMail {
+        message: &direct.message,
+        destination: &destination,
+        submission: &Submission {
+            delivery,
+            checksum: Checksum::of(&text_sent),
+            text: text_sent,
+        },
+        route: codex_route(),
+        queue_row,
+        submitted_at: delivery_tests::due(),
+        read_bytes_left: BYTES,
+    };
+    direct::keep(
+        machine.fixture.root(),
+        &mail,
+        delivery_tests::after(STORED),
+        &machine.timers,
+        tests::ample().deadline,
+        &scene.settings,
+    )
+    .unwrap();
+    direct.end_checks();
+    assert_eq!(direct.office.counts(), [1, 0, 0]);
+    assert_eq!(
+        direct.office.one_notice(SESSION),
+        format!("{} {text}", direct.head("15 minutes"))
+    );
+}
+
+#[test]
+fn a_codex_queue_reply_tells_the_sender_to_avoid_a_second_copy() {
+    assert_codex_notice(
+        QueueRow::Seen,
+        NOT_FOUND,
+        "The Codex queue of that conversation accepted the message and keeps it, also when the \
+         process ends. It can still arrive. Do not send it again.",
+    );
+}
+
+#[test]
+fn no_codex_queue_reply_tells_the_sender_to_ask_the_recipient() {
+    assert_codex_notice(
+        QueueRow::NotSeen,
+        NOT_FOUND,
+        "Nothing shows that the Codex queue of that conversation has the message. It can still \
+         arrive. Ask the recipient before you send it again.",
+    );
+}
+
+#[test]
+fn a_stopped_codex_check_reports_the_cause_even_after_a_queue_reply() {
+    assert_codex_notice(
+        QueueRow::Seen,
+        Answer::Check(ReceiptCheck::Stopped(StopReason::Truncated)),
+        &format!(
+            "The last check did not end: {}. The result is not known. Ask the recipient before \
+             you send it again.",
+            StopReason::Truncated
+        ),
+    );
 }
 
 #[test]
@@ -601,7 +685,10 @@ fn two_commands_at_the_same_time_pass_no_limit() {
         });
         for result in &results {
             assert!(
-                matches!(result, Ok(()) | Err(MailboxError::DirectClaimsFull)),
+                matches!(
+                    result,
+                    Ok(()) | Err(KeepError::NoRecord(MailboxError::DirectClaimsFull))
+                ),
                 "{result:?}"
             );
         }
@@ -629,12 +716,58 @@ fn a_store_that_fails_leaves_no_record() {
     let refused = fixture::with_fixed_names(&claims, || {
         mail.keep(root, &machine.timers, &scene.settings)
     });
-    assert!(refused.is_err());
+    assert!(
+        matches!(refused, Err(KeepError::NoRecord(_))),
+        "{refused:?}"
+    );
+    assert_eq!(direct.records(), Vec::<PathBuf>::new());
+
+    // The record is in its folder when the store of the schedule fails.
+    let refused = fixture::with_fixed_names(&direct.office.folder(), || {
+        mail.keep(root, &machine.timers, &scene.settings)
+    });
+    let error = refused.unwrap_err();
+    assert!(matches!(error, KeepError::NoRecord(_)), "{error:?}");
+    let cause = error.to_string();
+    assert!(cause.contains(SCHEDULE_FILE), "{cause}");
     assert_eq!(direct.records(), Vec::<PathBuf>::new());
 
     let (timers, _programs) = fixture::scripted(FAILS);
     let refused = mail.keep(root, &timers, &scene.settings);
-    assert!(matches!(refused, Err(MailboxError::Wake(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(KeepError::NoRecord(MailboxError::Wake(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(direct.records(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_record_that_cannot_be_removed_after_a_failed_wake_still_has_its_checks() {
+    let direct = Direct::new(&[]);
+    let Office { machine, scene } = &direct.office;
+    let folder = direct.office.folder();
+    // The start of the timer fails, and then no file of the mailbox can change.
+    let (timers, _programs) =
+        fixture::scripted(&format!("chmod 500 '{}'; {FAILS}", folder.display()));
+    let mail = Mail {
+        message:         &direct.message,
+        process:         &running(),
+        queue_row:       QueueRow::NotSeen,
+        read_bytes_left: BYTES,
+    };
+    let kept = mail.keep(machine.fixture.root(), &timers, &scene.settings);
+    // This makes the folder writable again.
+    fixture::with_fixed_names(&folder, || ());
+    assert!(
+        matches!(kept, Err(KeepError::RecordStays(MailboxError::Wake(_)))),
+        "{kept:?}"
+    );
+    assert_eq!(direct.records().len(), 1);
+    for seconds in CHECKS {
+        assert_eq!(direct.office.counts(), [0, 0, 0], "{seconds}");
+        direct.pass(seconds);
+    }
+    assert_eq!(direct.office.counts(), [1, 0, 0]);
     assert_eq!(direct.records(), Vec::<PathBuf>::new());
 }
 
@@ -667,7 +800,9 @@ fn a_record_of_a_mailbox_that_a_cleanup_emptied_is_stored_at_the_second_try() {
         read_bytes_left: BYTES,
     };
     let now = delivery_tests::after(STORED);
-    mail.store(|mail| direct::keep_in(open, mail, now, &machine.timers, &scene.settings))
+    let deadline = tests::ample().deadline;
+    let timers = &machine.timers;
+    mail.store(|mail| direct::keep_in(open, mail, now, timers, deadline, &scene.settings))
         .unwrap();
     assert_eq!(opened.get(), 2);
     assert_eq!(direct.records().len(), 1);

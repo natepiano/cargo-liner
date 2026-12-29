@@ -6,13 +6,16 @@ use super::capacity;
 use super::capacity::RebuildNext;
 use super::claim;
 use super::claim::ClaimContent;
+use super::claim::ClaimFacts;
 use super::claim::NextAttempt;
+use super::claim::RejectedClaim;
 use super::claim::StoredClaim;
 use super::constants::RECOUNT_FILES;
 use super::damaged;
 use super::damaged::ItemPlace;
 use super::index::EntryState;
 use super::index::Index;
+use super::lock::MailboxLock;
 use super::log;
 use super::log::LogCommand;
 use super::log::LogEvent;
@@ -79,6 +82,17 @@ pub(crate) fn recover(
     budget: &mut Budget,
 ) -> Result<RecoveryStep, MailboxError> {
     let lock = mailbox.lock(budget)?;
+    recover_locked(mailbox, &lock, terms, limit, budget)
+}
+
+/// A move must keep the lock from recovery through the change of generation.
+pub(super) fn recover_locked(
+    mailbox: &Mailbox,
+    lock: &MailboxLock,
+    terms: Terms<'_>,
+    limit: usize,
+    budget: &mut Budget,
+) -> Result<RecoveryStep, MailboxError> {
     let schedule = Schedule::read(&mailbox.folder, budget)?;
     let index = Index::read(&mailbox.folder, budget).map_err(MailboxError::Index)?;
     if index.version < schedule.index_version {
@@ -90,7 +104,7 @@ pub(crate) fn recover(
     }
     let index_is_newer = index.version > schedule.index_version;
     let before = schedule.clone();
-    let mut books = Books::new(mailbox, &lock, terms, (schedule, index));
+    let mut books = Books::new(mailbox, lock, terms, (schedule, index));
     if index_is_newer {
         books.adopt_index(budget.deadline)?;
     }
@@ -227,8 +241,8 @@ impl Books<'_> {
                 // The writer can have left a temporary file.
                 schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, reservation.expires);
             }
-            // The message did not enter, so it is no copy of its text.
-            repeat::take_back(self.lock, id, self.terms.settings);
+            // A stopped writer leaves no record of who added the count.
+            let _ = repeat::take_back(self.lock, id, self.terms.settings, budget.deadline);
         }
         Ok(RecoveryStep::Clean)
     }
@@ -254,12 +268,17 @@ impl Books<'_> {
         repairs: &mut Repairs,
         budget: &mut Budget,
     ) -> Result<RecoveryStep, MailboxError> {
+        // A damaged message can have a new rejection while the index still names its prepared
+        // claim. Settle the rejection first. Otherwise undo makes the message look ready for retry.
+        let mut prepared = Vec::new();
         for delivery in claim::list(&self.mailbox.folder)? {
             let content = StoredClaim::read_content(self.mailbox, delivery, budget.deadline)?;
             if self.claim_change(delivery, &content, budget)? == ClaimChange::Finished {
                 continue;
             }
-            if repairs.next() == RecoveryStep::More {
+            let prepared_claim = matches!(&content, ClaimContent::Readable(claim)
+                if matches!(claim.as_ref(), StoredClaim::Prepared(_)));
+            if !prepared_claim && repairs.next() == RecoveryStep::More {
                 return Ok(RecoveryStep::More);
             }
             match content {
@@ -269,14 +288,31 @@ impl Books<'_> {
                     let messages = claim.facts().messages.len();
                     let pages = &mut receipts::claim_budget(messages, budget.deadline);
                     match *claim {
-                        StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
+                        StoredClaim::Prepared(claim) => {
+                            // One extra claim tells the caller that another pass must continue.
+                            if prepared.len() <= repairs.limit {
+                                prepared.push(claim);
+                            }
+                        },
+                        StoredClaim::Rejected(claim) if self.was_released(&claim) => {
+                            self.end_released(&claim.facts);
+                        },
                         StoredClaim::Rejected(claim) => self.settle_rejection(&claim, pages)?,
                         StoredClaim::Uncertain(claim) => self.settle_doubt(claim.facts.delivery),
-                        StoredClaim::Confirmed(claim) => self.complete(&claim, pages)?,
+                        StoredClaim::Confirmed(claim) => {
+                            let facts = &claim.facts;
+                            self.complete(facts.delivery, &facts.messages, pages)?;
+                        },
                         StoredClaim::Submitting(_) | StoredClaim::Direct(_) => {},
                     }
                 },
             }
+        }
+        for claim in prepared {
+            if repairs.next() == RecoveryStep::More {
+                return Ok(RecoveryStep::More);
+            }
+            self.undo(claim, self.terms.now)?;
         }
         Ok(RecoveryStep::Clean)
     }
@@ -303,7 +339,9 @@ impl Books<'_> {
                     claim.facts.owner.liveness(budget)? != Liveness::Alive
                 },
                 StoredClaim::Rejected(claim) => {
-                    doubted || (claim.next_attempt == NextAttempt::Never && !failed)
+                    doubted
+                        || (claim.next_attempt == NextAttempt::Never && !failed)
+                        || self.was_released(claim)
                 },
                 StoredClaim::Uncertain(_) => !doubted,
                 StoredClaim::Confirmed(_) => true,
@@ -315,6 +353,33 @@ impl Books<'_> {
         } else {
             ClaimChange::Finished
         })
+    }
+
+    /// Whether a restart gave the messages of `claim` back, or a move took them out of the mailbox.
+    /// The index has the messages of a claim with a next attempt until one of these changes.
+    ///
+    /// A stop can leave a claim with no next attempt without its messages in another way:
+    /// `Books::set_aside` stores a claim before the index names it. The messages then have the
+    /// claim before it, and this claim has no notice. No later claim can have them, because each
+    /// pass does this recovery before it makes a delivery.
+    fn was_released(&self, claim: &RejectedClaim) -> bool {
+        let RejectedClaim {
+            facts: ClaimFacts {
+                delivery, messages, ..
+            },
+            next_attempt,
+            ..
+        } = claim;
+        let delivery = *delivery;
+        self.index.claimed(delivery).next().is_none()
+            && (*next_attempt != NextAttempt::Never
+                || self
+                    .schedule
+                    .has_notice(DeliveryCondition::Failed { delivery })
+                || messages
+                    .iter()
+                    .filter_map(|id| self.index.find(*id))
+                    .all(|entry| entry.state == EntryState::Pending))
     }
 
     /// Counts the files again, because the counts of a stopped change can differ from them.

@@ -1,5 +1,7 @@
 //! The command table of the executable.
 
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::fs;
@@ -11,7 +13,7 @@ use support::courier;
 use support::courier_with;
 use tempfile::TempDir;
 
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "send",
     "status",
     "receive",
@@ -25,6 +27,7 @@ const COMMANDS: [&str; 13] = [
     "listen",
     "review",
     "measure",
+    "move",
 ];
 
 #[test]
@@ -37,34 +40,31 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         "wake",
         "repair",
         "restore",
+        "prompt",
         "hook-check",
         "listen",
+        "review",
         "measure",
+        "move",
     ];
     for command in COMMANDS
         .into_iter()
         .filter(|command| !built.contains(command))
     {
-        let words = match command {
-            "prompt" => vec!["prompt hold", "prompt settle"],
-            _ => vec![command],
-        };
-        for command in words {
-            let output = courier(&command.split(' ').collect::<Vec<_>>(), b"")?;
-            assert_eq!(output.status.code(), Some(2), "{output:?}");
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                format!("REFUSED: cargo-courier {command} is not built\n")
-            );
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            for file in [
-                "send.conf",
-                "machines.conf",
-                "codex_daemon.conf",
-                "send_repeat_guard.conf",
-            ] {
-                assert_eq!(stderr.matches(file).count(), 1, "{stderr}");
-            }
+        let output = courier(&[command], b"")?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("REFUSED: cargo-courier {command} is not built\n")
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        for file in [
+            "send.conf",
+            "machines.conf",
+            "codex_daemon.conf",
+            "send_repeat_guard.conf",
+        ] {
+            assert_eq!(stderr.matches(file).count(), 1, "{stderr}");
         }
     }
     Ok(())
@@ -99,6 +99,18 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
         (
             &["send", "--tex", "body"][..],
             "cargo-courier send: unknown option `--tex`",
+        ),
+        (
+            &["move"],
+            "cargo-courier move: the next word must be `stop` or `start`",
+        ),
+        (
+            &["move", "stop"],
+            "cargo-courier move stop: `--mailbox` is required",
+        ),
+        (
+            &["move", "start", "--other"],
+            "cargo-courier move start: unknown option `--other`",
         ),
         (
             &["prompt"],
@@ -167,7 +179,8 @@ fn a_usage_error_of_measure_names_the_command() -> io::Result<()> {
              send-stored, send-direct-claude, claude-stored, hook-check, listen-idle, \
              listen-short, receipt-checks, status, prompt-record, urgent-deadline, wake-not-live, \
              restore-paused, limits, mailbox-full, receipts-day, cleanup, wake-empty, wake-batch, \
-             batches-20, repair, restore-130, traffic-day",
+             batches-20, repair, restore-130, traffic-day, codex-stored, send-direct-codex, \
+             codex-receipt-late, prompt-hold-settle",
         ),
         (
             &["measure", "startup"],

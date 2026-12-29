@@ -3,13 +3,24 @@
 const RESOLVE_WORKTREE_DIRECTORY: &str = "resolve the worktree directory";
 
 use std::collections::HashMap;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::hash::Hash;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
+use rustix::time::ClockId;
+use rustix::time::clock_gettime;
+
+use super::child;
 use super::command;
 use super::command::GitReply;
 use super::constants::COMPARE_FILE_NAMES;
@@ -27,6 +38,7 @@ use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_WORKTREE_COMMAND;
 use super::constants::GIT_WORKTREE_LIST_ARG;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
+use super::error;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::failed_merge::FailedMerges;
@@ -41,6 +53,7 @@ use super::reachability::ResolvedTrunkAncestry;
 use super::reachability::UnmergedBranchPaths;
 use super::read;
 use super::read::CommitRepositoryReader;
+use super::read::RepositoryRead;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::saved_merge::SavedMerges;
@@ -53,6 +66,10 @@ use crate::ledger::LedgerError;
 use crate::ledger::ReservationScope;
 use crate::ledger::WorktreeContext;
 use crate::scope::PathCase;
+
+pub(crate) static STATUS_READS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STATUS_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STATUS_PROCESSOR_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
 
 /// Successful staged, unstaged and untracked path observations in porcelain format.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +106,53 @@ impl HolderFilesRequest<'_> {
     }
 }
 
+/// The cause of a failed read. A snapshot can report the same cause to several callers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FailedGitRead {
+    Command {
+        command: String,
+        stderr:  String,
+    },
+    Repository {
+        activity:   &'static str,
+        diagnostic: String,
+    },
+    Diagnostic(String),
+}
+
+impl From<&GitError> for FailedGitRead {
+    fn from(error: &GitError) -> Self {
+        match error {
+            GitError::SnapshotReadFailed(cause) => Self::from(cause.as_ref()),
+            GitError::CommandFailed { command, stderr } => Self::Command {
+                command: command.clone(),
+                stderr:  stderr.clone(),
+            },
+            GitError::RepositoryReadFailed {
+                activity,
+                diagnostic,
+            } => Self::Repository {
+                activity,
+                diagnostic: diagnostic.clone(),
+            },
+            _ => Self::Diagnostic(error.to_string()),
+        }
+    }
+}
+
+impl Display for FailedGitRead {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command { command, stderr } => error::command_failure(formatter, command, stderr),
+            Self::Repository {
+                activity,
+                diagnostic,
+            } => error::repository_read_failure(formatter, activity, diagnostic),
+            Self::Diagnostic(text) => formatter.write_str(text),
+        }
+    }
+}
+
 /// The state of the requested files in one holder worktree.
 pub(crate) enum HolderFilesRead {
     /// The holder has no work in the requested files.
@@ -99,15 +163,15 @@ pub(crate) enum HolderFilesRead {
     Changed,
     /// The holder changed its HEAD during the read.
     Moved,
-    /// The read failed, or it needs a Git process. The text gives the reason.
-    NotReadable(String),
+    /// The read failed or needs a Git process. `FailedGitRead` gives the reason.
+    NotReadable(FailedGitRead),
 }
 
 /// Who made the files of a merge commit.
 pub(super) enum MergeCommitOrigin {
     /// The files are equal to Git's own merge of the two parents.
     Git,
-    /// At least one file is different from Git's own merge.
+    /// At least one file is different from Git's own merge, or that merge has a conflict.
     Hand,
     /// Git did not repeat the merge.
     Unknown,
@@ -305,7 +369,7 @@ impl RepositorySnapshot {
         checkout: &Path,
         pathspecs: &[String],
     ) -> Result<CheckoutStatus, GitError> {
-        read::status_for_pathspecs(checkout, pathspecs)?
+        measure_status(|| read::status_for_pathspecs(checkout, pathspecs))?
             .or_git(|| Self::query_checkout_status(checkout, pathspecs))
     }
 
@@ -314,7 +378,7 @@ impl RepositorySnapshot {
         checkout: &Path,
         files: &[ReservationScopePath],
     ) -> Result<CheckoutStatus, GitError> {
-        read::status_for_files(checkout, files)?.or_git(|| {
+        measure_status(|| read::status_for_files(checkout, files))?.or_git(|| {
             let pathspecs = if files.len() > MAXIMUM_STATUS_PATHSPECS {
                 Vec::new()
             } else {
@@ -334,9 +398,11 @@ impl RepositorySnapshot {
         match request.root.try_exists() {
             Ok(true) => self
                 .read_holder_files(request)
-                .unwrap_or_else(|error| HolderFilesRead::NotReadable(error.to_string())),
+                .unwrap_or_else(|error| HolderFilesRead::NotReadable(FailedGitRead::from(&error))),
             Ok(false) => HolderFilesRead::Absent,
-            Err(error) => HolderFilesRead::NotReadable(error.to_string()),
+            Err(error) => {
+                HolderFilesRead::NotReadable(FailedGitRead::Diagnostic(error.to_string()))
+            },
         }
     }
 
@@ -363,7 +429,8 @@ impl RepositorySnapshot {
                 .iter()
                 .map(|scope| literal_pathspec(&scope.path, request.path_case))
                 .collect::<Vec<_>>();
-            let status = read::status_for_pathspecs(root, &pathspecs)?.without_git(root)?;
+            let status = measure_status(|| read::status_for_pathspecs(root, &pathspecs))?
+                .without_git(root)?;
             if !status.porcelain.is_empty() {
                 return Ok(HolderFilesRead::Changed);
             }
@@ -672,6 +739,25 @@ impl RepositorySnapshot {
 
     /// Retain this operation's object child through a prepared journal action.
     pub(crate) fn object_reader(&self) -> OperationObjectReader { self.objects.clone() }
+}
+
+/// Count one successful `RepositoryRead::InProcess`. `GIT_MICROSECONDS` has the time of a Git
+/// fallback.
+fn measure_status(
+    read: impl FnOnce() -> Result<RepositoryRead<CheckoutStatus>, GitError>,
+) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    let started = Instant::now();
+    let processor = clock_gettime(ClockId::ThreadCPUTime);
+    let result = read()?;
+    if matches!(result, RepositoryRead::InProcess(_)) {
+        let processor = clock_gettime(ClockId::ThreadCPUTime) - processor;
+        child::add_microseconds(&STATUS_MICROSECONDS, started.elapsed());
+        if let Ok(time) = Duration::try_from(processor) {
+            child::add_microseconds(&STATUS_PROCESSOR_MICROSECONDS, time);
+        }
+        STATUS_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(result)
 }
 
 /// Name one path literally from the root of the checkout, under the letter case rule.

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Pause stored mail for up to 15 minutes when a Codex server refuses a stored message. Direct refusals start no pause.
+- `measure` now keeps its sockets in `TMPDIR` and returns 2 if the path is too long.
+- Refuse new local mail to an unlisted Claude conversation when a complete search finds no session record or transcript.
+- Report the refusal of a Codex server that closes the connection before the upgrade request.
+- Refuse delivery while a possible Codex owner shows no command line.
+- Start a Codex server on Linux for a proven client. Limit memory and pause starts after three failures.
+- Refuse delivery when a possible Codex owner conflicts with a loaded thread or a proven client.
+- Raise the Codex history search limit to 16,384 entries.
+- Add `codex-stored`, `send-direct-codex`, `codex-receipt-late` and `prompt-hold-settle` to `measure`.
+- Add `prompt hold` and `prompt settle` so a proven Codex queue turn does not delay routine mail.
+- Check the owner of a Codex thread and confirm delivery from its completed user input.
+- Show the current result after `review --action retry` in `status` and repeated `send --id` commands.
+- Refuse `review --action retry` while the mailbox is stopped.
+- After a rejection, `send` reports a saved message. The mailbox tries again or waits for the owner to decide with `review`.
+- Refuse a message ID in `moved/` for direct mail too.
 - Add the command table, the result lines and the settings reader.
 - Add the options of `send`, the rule for urgent mail and the text that a recipient reads.
 - Show the time of a message in the time zone of `user_zone.conf`.
@@ -53,13 +68,13 @@
 - Look in the transcript of a Claude conversation for the proof that it recorded a message.
 - Raise the smallest value of `courier.receipt.check_bytes` from 1 to 147,466.
 - Deliver or store one message with `send`, and print what is proved about it.
-- Deliver urgent mail between two conversations of one agent family on the same machine direct, without a mailbox.
+- Deliver urgent mail directly between two conversations of one agent family on the same machine. The mailbox can count copies without storing the message body.
 - Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
 - Wake the mailbox that waits longest for an urgent slot when an urgent delivery of `send` gives its slot back.
 - Use the slot of a direct delivery only until its submission ends, and not during its receipt checks.
 - Print `SENT` with the state `submitted` when a direct message is in the input queue of the recipient and no proof came in time that the conversation read it.
 - Print `PENDING` with the state `unknown` when a direct message can be at the recipient and no proof came in time.
-- Print no cause on stderr when a direct message is `submitted` or `confirmed`.
+- Print the cause of a repeat count error on stderr even when a direct message is `submitted` or `confirmed`.
 - Limit the messages from one sender address to one Claude conversation: 24 at once, and then one each 3 seconds. Stored mail waits in the mailbox. A direct message gives `FAILED` with the time from which the next message can go.
 - Limit one search of the Claude session records to 131,072 bytes. Above this limit, nothing goes out, stored mail stays in the mailbox, and the cause names the limit.
 - Say that nothing was sent and nothing is stored when `send` cannot give the request to the other machine.
@@ -90,7 +105,7 @@
 - Look for the receipt of stored mail also 300 and 900 seconds after its submission. The delivery is `uncertain` only after the last check.
 - Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
 - Accept each `courier.receipt.check_bytes` that is at most `courier.attempt.read_bytes`. Before, three times this value had to fit.
-- Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
+- Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_age_seconds` take their defaults.
 - Add `measure`, which reports the time, the memory and the bytes that each command uses, and proves that a command stops at its limits.
 - Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
 - Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
@@ -130,9 +145,9 @@
 - Add `check.py`, which compares the message encoder of the installed Claude Code with the recorded texts.
 - Refuse a direct message whose `--id` has a time that the mailbox refuses for stored mail. Before, the message went to the recipient.
 - Store an alert about a delivery to the owner too. It waits in the mailbox of the owner.
-- Give all alerts of one `send` 1.5 seconds together after the result line. An alert that has no file at the end of this time is not stored, and the next failure tries again.
+- End `send` at most 5 seconds after `courier.urgent.total_seconds`, or after the time limit of routine mail when that is larger. The alerts take at most 4.5 seconds after the result line. An alert that has no file at this end is not stored, and the next failure tries again.
 - Name the facts of the stored messages that another program can read. They stay the same in each version.
-- Look for the proof of a direct message also after the end of `send`, at the times of `courier.receipt.check_offsets_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
+- Look for the proof of a direct message also after the end of `send`, at the check ages in `courier.receipt.check_age_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
 - Move a damaged delivery record of a direct message to `damaged/` of the mailbox, and send one alert to the owner.
 - Say in the `SEND_ACTION` line of a direct message if a later check follows.
 - Name the missing settings of one file in one line on stderr. Before, each missing setting had its own line.
@@ -140,3 +155,12 @@
 - Add nine scenarios for the storage to `measure`: `mailbox-full`, `receipts-day`, `cleanup`, `wake-empty`, `wake-batch`, `batches-20`, `repair`, `restore-130` and `traffic-day`.
 - Show the changed settings, the sums of equal commands and the size of each part of the mailbox in the report of `measure`.
 - Remove the settings `courier.helper.target_bytes`, `courier.helper.maximum_bytes`, `courier.program` and `courier.settings.version`. A line with one of these names in `send.conf` changes nothing.
+- Deliver direct and stored mail to a Codex conversation through the input queue of its local server, one time at most. The route stays `off`, and the check that the conversation read the message is not built.
+- Send one alert to the owner when a direct message fails because the account of a Codex conversation is not known, or because the proof of its route needs too many reads.
+- Add `review`, which shows the mail of one mailbox that needs its owner. With `--evidence` it ends a delivery that a record of the recipient proves. With `--action retry` it gives the messages of a failed delivery to a new one.
+- Permit messages of a `rejected` claim with no `retry_at` to go again after `review --action retry`. Before, they never went again.
+- Add `move stop` and `move start` to transfer one mailbox and keep its waiting messages.
+
+### Fixed
+
+- Count direct urgent messages with stored mail. By default, the repeat guard holds the third copy of the same text from one sender.

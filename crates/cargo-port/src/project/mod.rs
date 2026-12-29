@@ -19,6 +19,7 @@ pub(crate) use cargo::CheckoutMetadataCoverage;
 pub(crate) use cargo::CratesIoRelease;
 pub(crate) use cargo::CratesIoReleaseState;
 pub(crate) use cargo::CratesIoVersion;
+pub(crate) use cargo::DispatchFreshness;
 #[cfg(test)]
 pub(crate) use cargo::ExampleGroup;
 #[cfg(test)]
@@ -40,12 +41,12 @@ pub(crate) use cargo::PackageRecord;
 pub(crate) use cargo::ProjectType;
 #[cfg(test)]
 pub(crate) use cargo::PublishPolicy;
-#[cfg(test)]
 pub(crate) use cargo::PublishStatus;
 pub(crate) use cargo::RustInfo;
 pub(crate) use cargo::RustProject;
 #[cfg(test)]
 pub(crate) use cargo::TargetRecord;
+pub(crate) use cargo::TargetSizeUpdate;
 pub(crate) use cargo::VendoredPackage;
 pub(crate) use cargo::Workspace;
 pub(crate) use cargo::WorkspaceMetadata;
@@ -61,9 +62,13 @@ pub(crate) use entry::ProjectEntry;
 pub(crate) use git::AheadBehind;
 // `git` re-exports repository, checkout and discovery APIs used by project consumers.
 pub(crate) use git::BisectProgress;
+#[cfg(test)]
+pub(crate) use git::CheckoutBisect;
+pub(crate) use git::CheckoutEventVisibility;
 pub(crate) use git::CheckoutGitDirectory;
 pub(crate) use git::CheckoutInfo;
 pub(crate) use git::CheckoutRefs;
+pub(crate) use git::CheckoutRetention;
 pub(crate) use git::CommitDate;
 pub(crate) use git::CommonGitDirectory;
 pub(crate) use git::Comparison;
@@ -73,7 +78,6 @@ pub(crate) use git::GIT_COMMAND_METADATA_STORE;
 #[cfg(test)]
 pub(crate) use git::GIT_COMMANDS;
 pub(crate) use git::GitEventRefresh;
-pub(crate) use git::GitEventVisibilityCache;
 pub(crate) use git::GitOrigin;
 pub(crate) use git::GitRefreshScope;
 pub(crate) use git::GitRepoPresence;
@@ -81,6 +85,7 @@ pub(crate) use git::GitRepositoryRoot;
 pub(crate) use git::GitStatus;
 pub(crate) use git::HeadBranch;
 pub(crate) use git::HeadState;
+pub(crate) use git::LiveWorktreeSelection;
 pub(crate) use git::LocalGitState;
 pub(crate) use git::PrimaryRemoteUrl;
 pub(crate) use git::PrimaryWorktreeIdentity;
@@ -96,9 +101,13 @@ pub(crate) use git::ResolvedBranch;
 pub(crate) use git::TrackedRef;
 #[cfg(test)]
 pub(crate) use git::WorkflowPresence;
+pub(crate) use git::WorktreeEntryLookup;
 pub(crate) use git::WorktreeGroup;
 pub(crate) use git::WorktreeHealth;
+pub(crate) use git::WorktreeMemberLookup;
+pub(crate) use git::WorktreeMemberVendoredLookup;
 pub(crate) use git::WorktreeStatus;
+pub(crate) use git::WorktreeVendoredLookup;
 pub(crate) use git::get_first_commit;
 pub(crate) use git::git_repo_root;
 pub(crate) use git::resolve_common_git_dir;
@@ -130,7 +139,11 @@ pub(crate) use pull_requests::PullRequestInfoAccess;
 pub(crate) use pull_requests::PullRequestObservationTime;
 pub(crate) use pull_requests::PullRequestState;
 pub(crate) use pull_requests::PullRequestUnavailableReason;
+pub(crate) use root_item::RootCiDisplayStatus;
+pub(crate) use root_item::RootCiPathStatus;
 pub(crate) use root_item::RootItem;
+pub(crate) use root_item::RootProjectName;
+pub(crate) use root_item::WorktreeBadgeSuffix;
 pub(crate) use root_item::strip_worktree_badge_suffix;
 pub(crate) use status::DiskMeasurement;
 pub(crate) use status::LangEntry;

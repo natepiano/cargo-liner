@@ -1,4 +1,4 @@
-//! Prepare the shared ledger before a command starts its gate timer.
+//! Prepare the shared ledger before a command starts its gate deadline.
 
 use std::fs;
 use std::fs::TryLockError;
@@ -14,6 +14,8 @@ use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::gate::install;
 use crate::gate::install::ManagedHookInstallation;
+use crate::gate_timing::GateStep;
+use crate::slow_call;
 
 const VERSION_FILE: &str = "engine-version";
 
@@ -57,7 +59,9 @@ fn prepare_once(
     context: &WorktreeContext,
     refresh_engine: impl FnOnce(&WorktreeContext) -> Option<()>,
 ) {
+    let _step = GateStep::EnginePreparation.enter();
     let directory = context.ledger_directory();
+    slow_call::remember_directory(&directory);
     let expected = version();
     let current =
         || fs::read(directory.join(VERSION_FILE)).is_ok_and(|bytes| bytes == expected.as_bytes());
@@ -78,7 +82,10 @@ fn prepare_once(
         {
             return;
         },
-        Err(_) => wait.lock(directory_file),
+        Err(_) => {
+            let _step = GateStep::EngineLockWait.enter();
+            wait.lock(directory_file)
+        },
     };
     // Keep the lock until the version is recorded.
     let Ok(FileLock::Locked(_lock)) = locked else {
@@ -138,9 +145,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::fixture_git_command;
-
     use super::Ledger;
     use super::VERSION_FILE;
     use super::WorktreeContext;
@@ -148,6 +152,8 @@ mod tests {
     use super::prepare_once;
     use super::refresh;
     use super::version;
+    use crate::fixtures;
+    use crate::git::CommandDeadlineExt as _;
     use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
     use crate::ledger::journal;
     use crate::ledger::journal::Journal;
@@ -162,7 +168,7 @@ mod tests {
         let parent = tempfile::tempdir()?;
         let linked = parent.path().join("linked");
         assert!(
-            fixture_git_command()
+            fixtures::fixture_git_command()
                 .current_dir(root)
                 .args([
                     "-c",

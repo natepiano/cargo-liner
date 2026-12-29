@@ -5,6 +5,7 @@ mod manifest_fingerprint;
 mod member_group;
 mod package;
 mod parse;
+mod project_type;
 mod rust_info;
 mod rust_project;
 mod workspace;
@@ -13,9 +14,6 @@ mod workspace_metadata_store;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::path::Component;
 use std::path::Path;
 
@@ -35,6 +33,7 @@ pub(crate) use parse::CargoParseResult;
 pub(crate) use parse::ManifestTargets;
 pub(crate) use parse::from_cargo_toml;
 pub(crate) use parse::manifest_targets;
+pub(crate) use project_type::ProjectType;
 pub(crate) use rust_info::RustInfo;
 pub(crate) use rust_info::VendoredPackage;
 pub(crate) use rust_project::RustProject;
@@ -47,28 +46,10 @@ pub(crate) use workspace_metadata::PublishPolicy;
 pub(crate) use workspace_metadata::TargetRecord;
 pub(crate) use workspace_metadata::WorkspaceMetadata;
 pub(crate) use workspace_metadata_store::CheckoutMetadataCoverage;
+pub(crate) use workspace_metadata_store::DispatchFreshness;
 pub(crate) use workspace_metadata_store::PackageMetadataLookup;
+pub(crate) use workspace_metadata_store::TargetSizeUpdate;
 pub(crate) use workspace_metadata_store::WorkspaceMetadataStore;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ProjectType {
-    Workspace,
-    Binary,
-    Library,
-    ProcMacro,
-}
-
-impl Display for ProjectType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Workspace => write!(f, "workspace"),
-            Self::Binary => write!(f, "binary"),
-            Self::Library => write!(f, "library"),
-            Self::ProcMacro => write!(f, "proc-macro"),
-        }
-    }
-}
 
 /// A group of examples in a subdirectory, or root-level examples (empty category).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,10 +65,6 @@ pub(crate) enum PublishStatus {
     #[default]
     Publishable,
     NotPublishable,
-}
-
-impl PublishStatus {
-    const fn is_publishable(self) -> bool { matches!(self, Self::Publishable) }
 }
 
 /// `LibraryTargetKind` retains procedural-macro precedence across all Cargo targets.
@@ -144,7 +121,7 @@ impl Cargo {
             .sum()
     }
 
-    pub(crate) const fn publishable(&self) -> bool { self.publish_status.is_publishable() }
+    pub(crate) const fn publish_status(&self) -> PublishStatus { self.publish_status }
 
     /// Return the category of an example under the package manifest directory.
     /// `examples/foo.rs` has an empty category.
@@ -242,14 +219,14 @@ impl From<&PackageRecord> for Cargo {
         // `examples.sort_by` puts the empty `ExampleGroup::category` first, then
         // sorts categories alphabetically, preserving the pre-retirement ordering.
         examples.sort_by(|left_example_group, right_example_group| {
-            let left_is_root = left_example_group.category.is_empty();
-            let right_is_root = right_example_group.category.is_empty();
-            match (left_is_root, right_is_root) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                _ => left_example_group
-                    .category
-                    .cmp(&right_example_group.category),
+            match (
+                left_example_group.category.as_str(),
+                right_example_group.category.as_str(),
+            ) {
+                ("", "") => Ordering::Equal,
+                ("", _) => Ordering::Less,
+                (_, "") => Ordering::Greater,
+                (left, right) => left.cmp(right),
             }
         });
         benches.sort();

@@ -171,6 +171,7 @@ fn replace_index(
         };
         let _lock = lock_folder(index, &budget.deadline)?;
         remove_left_files(index, budget);
+        budget.deadline.remaining()?;
         let new_index = NewIndex::write(index, &bytes)?;
         budget.deadline.remaining()?;
         if current_version(staff)? == version {
@@ -232,7 +233,11 @@ fn lock_folder(index: &Path, deadline: &Deadline) -> Result<File, IndexError> {
         let left = deadline.remaining()?;
         match folder.try_lock() {
             Ok(()) => return Ok(folder),
-            Err(TryLockError::WouldBlock) => thread::sleep(left.min(LOCK_RETRY)),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                deadline.clock.signal_wait();
+                thread::sleep(left.min(LOCK_RETRY));
+            },
             Err(TryLockError::Error(error)) => return Err(unwritable(path, error)),
         }
     }
@@ -249,6 +254,8 @@ fn remove_left_files(index: &Path, budget: &mut Budget) {
     };
     let prefix = temporary_prefix(name);
     let entries = fs::read_dir(folder_of(index));
+    #[cfg(test)]
+    budget.deadline.clock.advance(tests::SCAN_TIME.take());
     for entry in entries.into_iter().flatten().flatten() {
         if is_left_file(&entry, &prefix, budget) {
             let _ = fs::remove_file(entry.path());
@@ -375,6 +382,7 @@ fn unwritable(path: &Path, error: Error) -> IndexError {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::cell::Cell;
     use std::collections::HashSet;
     use std::fs;
     use std::fs::File;
@@ -393,7 +401,6 @@ mod tests {
     use super::BUILD_TRIES;
     use super::Budget;
     use super::BuildError;
-    use super::Deadline;
     use super::Entry;
     use super::FEWEST_BLOCKS;
     use super::HEADER_BYTES;
@@ -759,8 +766,14 @@ mod tests {
         // The first deadline passed, and the second one passes while the other build has the lock.
         for limit in [0, 80] {
             let mut budget = tests::ample();
-            budget.deadline = Deadline::after(Duration::from_millis(limit));
-            let result = write_index(&fixture.staff(), &fixture.index(), &mut budget);
+            budget.deadline = tests::controlled(Duration::from_millis(limit));
+            let deadline = budget.deadline;
+            let mut build = || write_index(&fixture.staff(), &fixture.index(), &mut budget);
+            let result = if limit == 0 {
+                build()
+            } else {
+                tests::after_wait(deadline, Duration::from_millis(limit), build)
+            };
             assert!(matches!(
                 result,
                 Err(IndexError::Deadline(_)
@@ -772,6 +785,28 @@ mod tests {
             assert_eq!(fs::read_to_string(fixture.index()).unwrap(), "old");
             assert!(other_file.exists());
         }
+        assert_eq!(fixture.files(), 3);
+    }
+
+    thread_local! {
+        pub(super) static SCAN_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    #[test]
+    fn a_slow_folder_scan_leaves_no_time_to_write_the_index() {
+        let fixture = Fixture::new();
+        fs::write(fixture.index(), "old").unwrap();
+        // A write attempt here gives a write error before the check after the write.
+        let temporary = fixture.beside(&process::id().to_string());
+        fs::create_dir(&temporary).unwrap();
+        let limit = Duration::from_secs(1);
+        let mut budget = tests::ample();
+        budget.deadline = tests::controlled(limit);
+        SCAN_TIME.set(limit);
+        let result = write_index(&fixture.staff(), &fixture.index(), &mut budget);
+        assert!(matches!(result, Err(IndexError::Deadline(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(fixture.index()).unwrap(), "old");
+        assert!(temporary.is_dir());
         assert_eq!(fixture.files(), 3);
     }
 

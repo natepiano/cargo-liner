@@ -20,7 +20,7 @@ crossterm     = { workspace = true }
 gix           = { workspace = true, features = ["sha1", "status"] }
 libc          = { workspace = true }
 ratatui       = { workspace = true }
-rustix        = { workspace = true, features = ["event", "process"] }
+rustix        = { workspace = true, features = ["event", "process", "time"] }
 schemars      = { workspace = true }
 serde         = { workspace = true, features = ["derive"] }
 serde_json    = { workspace = true }
@@ -30,8 +30,7 @@ unicode-width = { workspace = true }
 uuid          = { workspace = true }
 
 [dev-dependencies]
-cargo-berth-test-support = { workspace = true }
-tempfile                 = { workspace = true }
+tempfile = { workspace = true }
 
 [[test]]
 harness = false

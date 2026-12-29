@@ -6,20 +6,18 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::ObservedIncursion;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::ReleasedWorkEvidence;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::spawn_hook_verb;
-
 use super::hook_repository;
 use super::hook_repository::CONFIGURED_REPOSITORY;
+use crate::fixtures;
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::ObservedIncursion;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::ReleasedWorkEvidence;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -100,7 +98,7 @@ fn build_transferred_plan_hold(root: &Path) -> TestResult {
         "tool_input": {"file_path": holder.join("README.md")},
         "session_id": "director",
     });
-    let output = spawn_hook_verb(
+    let output = fixtures::spawn_hook_verb(
         Path::new(EXECUTABLE),
         &holder,
         "pre-tool-use",
@@ -208,7 +206,7 @@ fn build_pending_sibling(root: &Path) -> TestResult {
     ] {
         let checkpoint =
             hook_repository::run_berth_with_session(&holder, &["release", id, "--json"], session)?;
-        assert_reservation_open(&checkpoint);
+        fixtures::assert_reservation_open(&checkpoint);
         let checkpoint = hook_repository::json_output(&checkpoint)?;
         assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
         assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
@@ -454,7 +452,7 @@ pub(super) fn settle_integration_evidence(
     let reservation_id = hook_repository::claimed_reservation_id(&claimed)?;
     let released =
         hook_repository::run_berth(&integrated_root, &["release", &reservation_id, "--json"])?;
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     let protected_tip = hook_repository::required_string(
         &hook_repository::json_output(&released)?,
         "/payload/data/protected_tip",

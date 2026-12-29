@@ -26,7 +26,7 @@ use crate::routing::CurrentMember;
 use crate::routing::RoutingError;
 
 #[derive(Debug, thiserror::Error)]
-enum OptionError {
+pub(super) enum OptionError {
     #[error(transparent)]
     Argument(#[from] ArgumentError),
     #[error("`{NATIVE}`: {0}")]
@@ -71,14 +71,8 @@ impl Prompt {
         read_arguments.no_words()?;
         let native_id =
             NativeId::try_from(read_arguments.required(NATIVE)?).map_err(OptionError::Native)?;
-        let at = Timestamp::try_from(read_arguments.required(AT)?).map_err(OptionError::At)?;
-        if at.since(now) > settings.clock_skew {
-            return Err(OptionError::Future(at));
-        }
-        Ok(Self {
-            native_id,
-            at: at.min(now),
-        })
+        let at = prompt_time(read_arguments.required(AT)?, now, settings)?;
+        Ok(Self { native_id, at })
     }
 
     /// Records the time in the mailbox of the conversation and in the mailbox of its staff member.
@@ -87,28 +81,48 @@ impl Prompt {
         // This deadline is for the search only. Each mailbox gets a new one, and only the read
         // allowance is common to all steps.
         let mut budget = Budget::for_attempt(settings, settings.new_attempt(RECORD_TIMEOUT));
-        let member = routing::current_member(&self.native_id, &mut budget);
-        let mut mailboxes = vec![MailboxId::Conversation(self.native_id)];
-        let unknown_member = match member {
-            Ok(CurrentMember::Known(staff_id)) => {
-                mailboxes.push(MailboxId::Staff(staff_id));
-                None
-            },
-            Ok(CurrentMember::None) => None,
-            Err(error) => Some(PromptError::Member(error)),
-        };
+        let search = mailboxes(self.native_id, &mut budget);
         mailbox::record_prompt(
             root,
-            mailboxes,
+            search.ids,
             self.at,
             || Deadline::after(RECORD_TIMEOUT),
             &mut budget,
         )
         .into_iter()
         .map(|(id, source)| PromptError::Mailbox { id, source })
-        .chain(unknown_member)
+        .chain(search.member.err().map(PromptError::Member))
         .collect()
     }
+}
+
+pub(super) fn prompt_time(
+    text: &str,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<Timestamp, OptionError> {
+    let at = Timestamp::try_from(text).map_err(OptionError::At)?;
+    if at.since(now) > settings.clock_skew {
+        return Err(OptionError::Future(at));
+    }
+    Ok(at.min(now))
+}
+
+pub(super) struct MailboxSearch {
+    pub(super) ids:    Vec<MailboxId>,
+    pub(super) member: Result<(), RoutingError>,
+}
+
+/// The conversation still gets the prompt when the staff lookup fails.
+pub(super) fn mailboxes(native: NativeId, budget: &mut Budget) -> MailboxSearch {
+    let member = routing::current_member(&native, budget);
+    let mut ids = vec![MailboxId::Conversation(native)];
+    let member = member.map(|found| {
+        if let CurrentMember::Known(staff) = found {
+            ids.push(MailboxId::Staff(staff));
+        }
+    });
+    MailboxSearch { ids, member }
 }
 
 /// Records the time of one prompt. It prints nothing to the standard output, because the output of

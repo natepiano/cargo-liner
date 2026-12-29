@@ -358,6 +358,7 @@ fn answer(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::fs::File;
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
@@ -381,7 +382,7 @@ mod tests {
 
     #[test]
     fn a_refused_rewalk_keeps_the_workers_on_the_current_layout() -> anyhow::Result<()> {
-        let directory = crate::fixture::tempdir()?;
+        let directory = tempfile::tempdir()?;
         let outer = directory.path().to_path_buf();
         let inner = outer.join("inner");
         let roots = [&outer, &inner].map(|path| RootConfig {
@@ -427,8 +428,9 @@ mod tests {
 
     #[test]
     fn the_control_socket_has_private_mode_before_listening() -> anyhow::Result<()> {
-        let runtime = crate::fixture::tempdir()?;
-        let bound = BoundControlSocket::bind(runtime.path())?;
+        let directory = tempfile::tempdir()?;
+        let parent = File::open(directory.path())?;
+        let bound = BoundControlSocket::bind(&crate::fixture::runtime_path(&parent))?;
         let mode = fs::symlink_metadata(&bound.socket.path)?
             .permissions()
             .mode();

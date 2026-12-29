@@ -172,6 +172,11 @@ impl PreparationWait {
             .is_some_and(|wait| wait.recorded.load(Ordering::Relaxed))
     }
 
+    fn lock_journal(self, file: File) -> io::Result<FileLock> {
+        let _step = GateStep::JournalLockWait.enter();
+        self.lock(file)
+    }
+
     /// Lock `file`, which this process needs to continue.
     ///
     /// A hook that does not get the lock is stopped, for a lock error also.
@@ -837,10 +842,12 @@ impl<'a> ReplayCheckpoint<'a> {
             if !self.needs_rebuild(&mut journal_file, journal_path)? {
                 return Ok(SavedState::Ready);
             }
-            let locked = wait.lock(journal_file).map_err(FileOperationError::at(
-                LOCK_JOURNAL_FOR_REBUILD,
-                journal_path,
-            ))?;
+            let locked = wait
+                .lock_journal(journal_file)
+                .map_err(FileOperationError::at(
+                    LOCK_JOURNAL_FOR_REBUILD,
+                    journal_path,
+                ))?;
             let FileLock::Locked(mut journal_file) = locked else {
                 return Ok(SavedState::Rebuilding);
             };
@@ -1473,7 +1480,7 @@ fn is_refresh_due(start: Option<&SmallStart>) -> bool {
 /// at the limit of the process.
 fn lock_for_rebuild(journal_file: File, journal_path: &Path) -> Result<File, JournalError> {
     PreparationWait::for_this_process()
-        .lock(journal_file)
+        .lock_journal(journal_file)
         .and_then(|locked| match locked {
             FileLock::Locked(journal_file) => Ok(journal_file),
             FileLock::Busy => Err(ErrorKind::TimedOut.into()),
@@ -1660,6 +1667,7 @@ mod tests {
         TEST_RECORD_INTERVAL * REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO * 3 / 2;
     const TEST_RECORD_INTERVAL: u64 = 4;
     const PREVIOUS_FOLD_FORMAT_VERSION: u32 = 3;
+    const FOLD_FORMAT_VERSION_BEFORE_KEPT: u32 = 15;
     /// A scope revision digest for the `answer` record of the previous fold checkpoint.
     const PREVIOUS_FOLD_SCOPE_REVISION: &str =
         "abababababababababababababababababababababababababababababababab";
@@ -2317,7 +2325,25 @@ mod tests {
             serde_json::to_value(&current)?,
             "the previous fold keeps content the current fold does not"
         );
+        assert_checkpoint_rebuilds_from_journal(&fixture, current)
+    }
 
+    #[test]
+    fn a_checkpoint_before_kept_rebuilds_from_the_journal() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::fold_sequence_events()?)?;
+        let current = fixture.write_checkpoint()?;
+        assert!(fixture.load(&fixture.kept_checkpoint())?.is_some());
+        rewrite_fold_version(&fixture, FOLD_FORMAT_VERSION_BEFORE_KEPT, |_| Ok(()))?;
+        assert_checkpoint_rebuilds_from_journal(&fixture, current)
+    }
+
+    fn assert_checkpoint_rebuilds_from_journal(
+        fixture: &CheckpointFixture,
+        current: JournalReplay,
+    ) -> Result<(), Box<dyn Error>> {
         assert_eq!(fixture.load(&fixture.kept_checkpoint())?, None);
         let rebuilt =
             fixture.assert_replays_equal_whole_journal_replays(&fixture.rewritten_checkpoint())?;
@@ -2384,19 +2410,33 @@ mod tests {
         })
     }
 
-    /// Write a version-3 checkpoint with all proof commits and full answer records.
-    /// Return its replay line.
-    fn previous_fold_checkpoint(
+    fn rewrite_fold_version(
         fixture: &CheckpointFixture,
-        released_id: &Value,
-    ) -> Result<Value, Box<dyn Error>> {
+        version: u32,
+        edit_body: impl FnOnce(&mut Vec<u8>) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
         let contents = fs::read(&fixture.checkpoint_path)?;
         let header_end = contents
             .iter()
             .position(|byte| *byte == b'\n')
             .ok_or("the checkpoint should hold a header line")?;
         let mut header = serde_json::from_slice::<CheckpointHeader>(&contents[..header_end])?;
-        header.fold_format_version = PREVIOUS_FOLD_FORMAT_VERSION;
+        header.fold_format_version = version;
+        let mut body = contents[header_end + 1..].to_vec();
+        edit_body(&mut body)?;
+        let mut rewritten = serde_json::to_vec(&header)?;
+        rewritten.push(b'\n');
+        rewritten.extend(body);
+        fs::write(&fixture.checkpoint_path, rewritten)?;
+        Ok(())
+    }
+
+    /// Write a version-3 checkpoint with all proof commits and full answer records.
+    /// Return its replay line.
+    fn previous_fold_checkpoint(
+        fixture: &CheckpointFixture,
+        released_id: &Value,
+    ) -> Result<Value, Box<dyn Error>> {
         let mut replay = serde_json::to_value(Journal::replay_read_only(&fixture.journal_path)?)?;
         let retained = &mut replay["reservations"]["Ok"];
         let released = retained["reservations"]
@@ -2424,11 +2464,11 @@ mod tests {
                 "authorizations": [previous_fold_defer(released_id)],
             });
         }
-        let mut rewritten = serde_json::to_vec(&header)?;
-        rewritten.push(b'\n');
-        rewritten.extend(serde_json::to_vec(&replay)?);
-        rewritten.push(b'\n');
-        fs::write(&fixture.checkpoint_path, rewritten)?;
+        rewrite_fold_version(fixture, PREVIOUS_FOLD_FORMAT_VERSION, |body| {
+            *body = serde_json::to_vec(&replay)?;
+            body.push(b'\n');
+            Ok(())
+        })?;
         Ok(replay)
     }
 

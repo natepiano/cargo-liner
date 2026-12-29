@@ -16,7 +16,6 @@ use super::claim::Cause;
 use super::claim::ClaimContent;
 use super::claim::ClaimError;
 use super::claim::ClaimFacts;
-use super::claim::ConfirmedClaim;
 use super::claim::EarlierAttempt;
 use super::claim::NextAttempt;
 use super::claim::PreparedClaim;
@@ -24,6 +23,7 @@ use super::claim::RejectedClaim;
 use super::claim::Sent;
 use super::claim::StoredClaim;
 use super::claim::SubmittingClaim;
+use super::constants::DELAY_NOTICE;
 use super::constants::SETTLEMENT_TIME;
 use super::delivery::Selection;
 use super::direct::DirectStage;
@@ -42,6 +42,7 @@ use super::schedule::Deadlines;
 use super::schedule::DeliveryCondition;
 use super::schedule::MailboxCondition;
 use super::schedule::Schedule;
+use super::schedule::WriterState;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
@@ -63,6 +64,35 @@ pub(crate) struct Terms<'a> {
 }
 
 impl Terms<'_> {
+    /// A pass can last longer than a retry delay. Tests supply the clock time.
+    pub(super) fn current_time(&self) -> Timestamp {
+        if cfg!(test) {
+            self.now
+        } else {
+            Timestamp::now()
+        }
+    }
+
+    /// Even the longest pause must leave time for the delay notice.
+    pub(super) fn pause_limit(&self, now: Timestamp) -> Timestamp {
+        let longest = self
+            .settings
+            .delivery
+            .retry_delays
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or_default();
+        now.plus(longest.min(DELAY_NOTICE))
+    }
+
+    /// Ignore an expired pause or a time beyond the longest delay after a clock change.
+    pub(crate) fn refusal_pause(&self, schedule: &Schedule) -> Option<Timestamp> {
+        let until = schedule.refused_until?;
+        let now = self.current_time();
+        (until > now && until <= self.pause_limit(now)).then_some(until)
+    }
+
     /// When the attempt after `attempt` comes.
     pub(super) fn next_attempt(&self, attempt: NonZeroU32) -> NextAttempt {
         usize::try_from(attempt.get() - 1)
@@ -300,7 +330,7 @@ impl<'a> Books<'a> {
         if !held.is_empty() {
             let ids: Vec<_> = held.iter().map(|(id, _)| *id).collect();
             // After a stop, the next attempt finds the same messages and does this again.
-            repeat::take_back_all(self.lock, &ids, budget);
+            let _ = repeat::take_back_all(self.lock, &ids, budget);
         }
         for (id, error) in held {
             let rejected = RejectedClaim {
@@ -363,6 +393,12 @@ impl<'a> Books<'a> {
         retry_at: Timestamp,
     ) -> Result<(), MailboxError> {
         let PreparedClaim { facts, earlier } = claim;
+        // Recovery can give the last damaged message its own failed claim.
+        if self.index.claimed(facts.delivery).next().is_none() {
+            self.schedule.clear_delivery(&self.index);
+            self.ended.push(facts.delivery);
+            return Ok(());
+        }
         match (earlier_attempt(&facts), earlier) {
             (Some(attempt), EarlierAttempt::Failed(cause)) => self.save(RejectedClaim {
                 facts: ClaimFacts { attempt, ..facts },
@@ -377,17 +413,27 @@ impl<'a> Books<'a> {
     }
 
     /// The mail of a claim waits again. The index names it, because the list of a claim can be
-    /// shorter than its mail after a stop.
-    fn release(&mut self, facts: &ClaimFacts) {
+    /// shorter than its mail after a stop. It gives the number of these messages.
+    pub(super) fn release(&mut self, facts: &ClaimFacts) -> u64 {
         let mut oldest = None;
+        let mut released = 0;
         for entry in &mut self.index.entries {
             if entry.state == EntryState::Claimed(facts.delivery) {
                 entry.state = EntryState::Pending;
                 oldest.get_or_insert(entry.sent_at);
+                released += 1;
             }
         }
+        self.wait_again(facts.priority, oldest);
+        self.ended.push(facts.delivery);
+        released
+    }
+
+    /// Sets the delivery deadline for released mail of `priority`, whose first message was sent at
+    /// `oldest`.
+    fn wait_again(&mut self, priority: Priority, oldest: Option<Timestamp>) {
         if let Some(oldest) = oldest {
-            match facts.priority {
+            match priority {
                 Priority::Routine => {
                     // The submission that did not come can have moved the start.
                     schedule::keep_earliest(&mut self.schedule.batch_start, oldest);
@@ -399,7 +445,36 @@ impl<'a> Books<'a> {
         }
         self.schedule
             .restore_delivery(&self.index, self.terms.quiet);
+    }
+
+    /// Ends a rejected claim whose messages `release` gave back, or `move_out` took, in a change
+    /// that stopped before its last step. When its notice is there, the schedule of that change was
+    /// not stored: its `failed` receipts are in the count, and its messages have no deadline of
+    /// their own.
+    pub(super) fn end_released(&mut self, facts: &ClaimFacts) {
+        let failed = DeliveryCondition::Failed {
+            delivery: facts.delivery,
+        };
+        if self.schedule.has_notice(failed) {
+            self.forget_failure(failed, facts.messages.len() as u64);
+            let released = facts.messages.iter().filter_map(|id| self.index.find(*id));
+            let oldest = released.map(|entry| entry.sent_at).min();
+            self.wait_again(facts.priority, oldest);
+        }
+        self.schedule.clear_notice(DeliveryCondition::Uncertain {
+            delivery: facts.delivery,
+        });
         self.ended.push(facts.delivery);
+    }
+
+    /// Takes back what the end of a rejected claim added for `messages` messages. Their receipts
+    /// stay until a later end replaces them and counts them again. The cleanup finds the time when
+    /// the first one expires.
+    pub(super) fn forget_failure(&mut self, failed: DeliveryCondition, messages: u64) {
+        self.schedule.clear_notice(failed);
+        let receipts = &mut self.schedule.counts.receipts.entries;
+        *receipts = receipts.saturating_sub(messages);
+        schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, self.terms.now);
     }
 
     /// Ends the doubt about a rejected attempt. When no attempt remains, the claim and the bodies
@@ -419,7 +494,12 @@ impl<'a> Books<'a> {
                     entry.state = EntryState::Claimed(delivery);
                 }
             }
-            self.record_receipts(&claim.facts, ReceiptResult::Failed, budget)?;
+            self.record_receipts(
+                delivery,
+                &claim.facts.messages,
+                ReceiptResult::Failed,
+                budget,
+            )?;
             self.request_delivery_notice(DeliveryCondition::Failed { delivery });
         }
         Ok(())
@@ -430,19 +510,32 @@ impl<'a> Books<'a> {
         self.request_delivery_notice(DeliveryCondition::Uncertain { delivery });
     }
 
-    /// Ends a stored claim whose messages the recipient has. Each step can run again after a stop.
+    /// Ends the delivery of `messages`, which the recipient has. Each step can run again after a
+    /// stop.
     pub(super) fn complete(
         &mut self,
-        ConfirmedClaim { facts }: &ConfirmedClaim,
+        delivery: DeliveryId,
+        messages: &[MessageId],
         budget: &mut Budget,
     ) -> Result<(), MailboxError> {
-        self.record_receipts(facts, ReceiptResult::Confirmed, budget)?;
-        let freed = pending::remove(self.lock, &facts.messages)?;
-        self.leave_markers(facts.delivery, &facts.messages);
+        self.record_receipts(delivery, messages, ReceiptResult::Confirmed, budget)?;
+        let freed = pending::remove(self.lock, messages)?;
+        self.leave_markers(delivery, messages);
 
+        self.leave_index(messages, freed);
+        let schedule = &mut self.schedule;
+        schedule.clear_notice(DeliveryCondition::Uncertain { delivery });
+        // A claim that is damaged now can have failed before.
+        schedule.clear_notice(DeliveryCondition::Failed { delivery });
+        schedule.clear_delivery(&self.index);
+        self.ended.push(delivery);
+        Ok(())
+    }
+
+    fn leave_index(&mut self, messages: &[MessageId], freed: u64) {
         let schedule = &mut self.schedule;
         self.index.entries.retain(|entry| {
-            let ended = facts.messages.contains(&entry.id);
+            let ended = messages.contains(&entry.id);
             if ended {
                 schedule.usage(entry.priority).remove(entry.bytes);
             }
@@ -456,11 +549,44 @@ impl<'a> Books<'a> {
         {
             schedule.clear_notice(MailboxCondition::Full);
         }
-        schedule.clear_notice(DeliveryCondition::Uncertain {
-            delivery: facts.delivery,
-        });
-        schedule.clear_delivery(&self.index);
-        self.ended.push(facts.delivery);
+    }
+
+    /// Keep the files until the new index and generation reach the disk.
+    pub(super) fn move_out(
+        &mut self,
+        messages: &[MessageId],
+        deadline: Deadline,
+    ) -> Result<(), MailboxError> {
+        let mut deliveries = Vec::new();
+        let mut freed = 0_u64;
+        for id in messages {
+            freed = freed.saturating_add(pending::allocated_bytes(self.lock.folder(), *id)?);
+            if let Some(IndexEntry {
+                state: EntryState::Claimed(delivery),
+                ..
+            }) = self.index.find(*id)
+                && !deliveries.contains(delivery)
+            {
+                deliveries.push(*delivery);
+            }
+        }
+        receipts::remove_failures(
+            self.lock,
+            messages.iter().filter_map(|id| self.index.find(*id)),
+            self.schedule.receipt_pages,
+            &mut receipts::claim_budget(messages.len(), deadline),
+        )?;
+        self.leave_index(messages, freed);
+        for delivery in deliveries {
+            let ClaimContent::Readable(claim) =
+                StoredClaim::read_content(self.mailbox, delivery, deadline)?
+            else {
+                return Err(ClaimError::NotReady(delivery).into());
+            };
+            self.release(claim.facts());
+        }
+        self.schedule.clear_delivery(&self.index);
+        self.set_claim_deadlines(deadline)?;
         Ok(())
     }
 
@@ -492,18 +618,18 @@ impl<'a> Books<'a> {
     /// Adds the receipts of the messages that the index still has.
     fn record_receipts(
         &mut self,
-        facts: &ClaimFacts,
+        delivery: DeliveryId,
+        messages: &[MessageId],
         result: ReceiptResult,
         budget: &mut Budget,
     ) -> Result<(), MailboxError> {
         let Terms { settings, now, .. } = self.terms;
-        let entries: Vec<_> = facts
-            .messages
+        let entries: Vec<_> = messages
             .iter()
             .filter_map(|id| self.index.find(*id))
             .map(|entry| {
                 let recipient = &self.mailbox.id;
-                ReceiptEntry::new(entry, recipient, facts.delivery, result, now, settings)
+                ReceiptEntry::new(entry, recipient, delivery, result, now, settings)
             })
             .collect();
         let pages = self.schedule.receipt_pages;
@@ -583,7 +709,12 @@ impl<'a> Books<'a> {
             StoredClaim::Rejected(RejectedClaim {
                 next_attempt: NextAttempt::At(retry_at),
                 ..
-            }) => (ClaimWork::Retry(facts.priority), *retry_at),
+            }) => {
+                if self.schedule.writer_state() == WriterState::Stopped {
+                    return None;
+                }
+                (ClaimWork::Retry(facts.priority), *retry_at)
+            },
             StoredClaim::Prepared(_) => (ClaimWork::Attempt, now.plus(settings.delivery.timeout)),
             StoredClaim::Confirmed(_) => (ClaimWork::End, now),
             StoredClaim::Uncertain(_) => return self.doubt_time(delivery),
@@ -609,6 +740,11 @@ impl<'a> Books<'a> {
     /// Stores a claim before the commit that belongs to it, and keeps its time.
     pub(super) fn save(&mut self, claim: impl Into<StoredClaim>) -> Result<(), MailboxError> {
         let claim = claim.into();
+        if self.schedule.writer_state() == WriterState::Stopped
+            && matches!(claim, StoredClaim::Direct(_) | StoredClaim::Prepared(_))
+        {
+            return Err(MailboxError::Stopped);
+        }
         self.keep_claim_time(&claim)?;
         Ok(claim.save(self.lock)?)
     }
@@ -666,10 +802,10 @@ impl Sent {
     /// The time of the next receipt check. Before the first check, the process of the submission
     /// has the whole time of a delivery.
     pub(super) fn next_check(&self, settings: &Settings) -> Timestamp {
-        let offsets = &settings.receipts.check_offsets;
+        let ages = &settings.receipts.check_ages;
         let wait = match self.checks_done {
             0 => settings.delivery.timeout,
-            done => offsets.get(done).copied().unwrap_or_default(),
+            done => ages.get(done).copied().unwrap_or_default(),
         };
         self.submitted_at.plus(wait)
     }
@@ -719,6 +855,15 @@ pub(super) fn start_submission(schedule: &mut Schedule, facts: &ClaimFacts, term
 /// The budget for work after an attempt that is no part of the attempt. An attempt that used its
 /// own budget does not take this one away.
 pub(super) fn budget(settings: &Settings) -> Budget { end_budget(settings.delivery.read_bytes) }
+
+/// As `budget`, after an attempt with the deadline `deadline`. A command whose caller waits has one
+/// end for all such work.
+pub(super) fn budget_after(deadline: Deadline, settings: &Settings) -> Budget {
+    Budget {
+        deadline: deadline.for_settlement(SETTLEMENT_TIME),
+        ..budget(settings)
+    }
+}
 
 /// The budget for the end of an attempt that has `bytes` left. Only its time is new.
 pub(super) fn end_budget(bytes: u64) -> Budget {

@@ -276,6 +276,7 @@ pub use diagnostics::SLOW_BG_BATCH_MS;
 pub use diagnostics::SLOW_FRAME_MS;
 pub use diagnostics::SLOW_INPUT_EVENT_MS;
 pub use diagnostics::blank_bar_color as cpu_blank_bar_color;
+pub use diagnostics::capture_measured_output;
 pub use diagnostics::filled_cells as cpu_filled_cells;
 pub use diagnostics::init as init_perf_log;
 pub use diagnostics::ms as perf_log_ms;

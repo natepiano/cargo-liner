@@ -441,6 +441,7 @@ mod tests {
     use super::fit_dir_column;
     use crate::project::AbsolutePath;
     use crate::project::Cargo;
+    use crate::project::CheckoutBisect;
     use crate::project::CheckoutInfo;
     use crate::project::CommitDate;
     use crate::project::Comparison;
@@ -669,7 +670,7 @@ mod tests {
             ahead_behind_local:   Comparison::NotCompared,
             ahead_behind_primary: Comparison::NotCompared,
             primary_tracked_ref:  TrackedRef::Untracked,
-            bisect:               None,
+            bisect:               CheckoutBisect::Inactive,
         }));
         test_support::make_app(&[RootItem::Rust(RustProject::Package(package))])
     }

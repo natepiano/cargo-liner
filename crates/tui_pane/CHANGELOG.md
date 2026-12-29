@@ -9,6 +9,7 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ### Added
 
+- `capture_measured_output` runs a command and returns its output with the disk reads of the child. The reads are measured on Linux when trace logging is on.
 - `Toasts::select_active_card` selects an active toast by ID and returns its row. `Framework::select_framework_overlay_row` selects a row in the keymap, settings or global shortcuts overlay. `Framework::set_hovered_row` marks the row under the pointer in the toast pane, keymap or settings.
 - `render_toasts_over_grid` draws the framework's toasts over a `TileGrid` and keeps their cards out of the protected frame feet.
 - Grid animations hold their position during pause and continue from that position on resume.

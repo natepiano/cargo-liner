@@ -51,13 +51,13 @@ impl From<CountedReadError> for ReadError {
 }
 
 /// Debits `Budget::reads` for each read and checks `Budget::deadline` before it.
-pub(super) struct CountedReader<'budget, R> {
+pub(crate) struct CountedReader<'budget, R> {
     reader: R,
     budget: &'budget mut Budget,
 }
 
 impl<'budget, R: Read> CountedReader<'budget, R> {
-    pub(super) const fn new(reader: R, budget: &'budget mut Budget) -> Self {
+    pub(crate) const fn new(reader: R, budget: &'budget mut Budget) -> Self {
         Self { reader, budget }
     }
 
@@ -65,7 +65,7 @@ impl<'budget, R: Read> CountedReader<'budget, R> {
     ///
     /// An input that ends exactly at the allowance gives an `AllowanceError`, because only one more
     /// read shows its end.
-    pub(super) fn read(&mut self, buffer: &mut [u8]) -> Result<usize, CountedReadError> {
+    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> Result<usize, CountedReadError> {
         loop {
             self.budget.deadline.remaining()?;
             let reads = &mut self.budget.reads;

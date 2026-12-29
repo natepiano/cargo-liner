@@ -33,6 +33,33 @@ pub(super) const CODEX_REQUEST_TIMEOUT: Seconds = Seconds {
     default: Duration::from_secs(5),
 };
 
+// Codex servers
+pub(super) const ALL_SERVERS_MEMORY_MIB: Whole = Whole {
+    key:     "courier.codex.all_servers_memory_mib",
+    limits:  Limits::between(1, u64::MAX / MIB),
+    default: 288,
+};
+pub(super) const MIB: u64 = 1 << 20;
+pub(super) const SERVER_MEMORY_MIB: Whole = Whole {
+    key:     "courier.codex.server_memory_mib",
+    limits:  Limits::between(1, u64::MAX / MIB),
+    default: 128,
+};
+pub(super) const SERVER_MINUTES: Whole = Whole {
+    key:     "courier.codex.server_minutes",
+    limits:  Limits::between(1, u32::MAX as u64),
+    default: 15,
+};
+pub(super) const SERVER_PAUSE_HOURS: Whole = Whole {
+    key:     "courier.codex.server_pause_hours",
+    limits:  Limits::between(1, 168),
+    default: 6,
+};
+
+#[cfg(target_os = "linux")]
+pub(crate) const SERVER_TASKS: u64 = 256;
+pub(super) const SLICE_RESERVE_MIB: u64 = 32;
+
 // delivery
 pub(super) const ATTEMPT_READ_BYTES: Whole = Whole {
     key:     "courier.attempt.read_bytes",
@@ -75,7 +102,8 @@ pub(super) const ZONE_FILE: &str = "user_zone.conf";
 
 // limits
 /// The limits of a time that has no upper limit.
-const SHORTEST: Limits<f64> = Limits::from(0.001);
+const SHORTEST: Limits<f64> = Limits::from(SHORTEST_SECONDS);
+const SHORTEST_SECONDS: f64 = 0.001;
 
 // log
 pub(super) const LOG_FILES: Whole = Whole {
@@ -157,15 +185,15 @@ pub(super) const TEMPORARY_EXPIRE_MINUTES: Whole = Whole {
 };
 
 // receipts
+pub(super) const RECEIPT_CHECK_AGES: SecondsList = SecondsList {
+    key:     "courier.receipt.check_age_seconds",
+    order:   ListOrder::Ascending,
+    default: &[0, 30, 90, 300, 900],
+};
 pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     key:     "courier.receipt.check_bytes",
     limits:  Limits::from(SMALLEST_RECEIPT_CHECK),
     default: 1_048_576,
-};
-pub(super) const RECEIPT_CHECK_OFFSETS: SecondsList = SecondsList {
-    key:     "courier.receipt.check_offsets_seconds",
-    order:   ListOrder::Ascending,
-    default: &[0, 30, 90, 300, 900],
 };
 pub(super) const RECEIPT_CHECK_SECONDS: Whole = Whole {
     key:     "courier.receipt.check_seconds",
@@ -195,6 +223,18 @@ pub(super) const RECEIPT_PAGE_ENTRIES: Whole = Whole {
 /// The minimum of `RECEIPT_CHECK_BYTES`. It is enough for a group of the default size in which JSON
 /// escapes no character.
 pub(crate) const SMALLEST_RECEIPT_CHECK: u64 = claude::smallest_check(BATCH_BYTES.default);
+
+// recipient
+pub(super) const SEARCH_INTERVAL: Whole = Whole {
+    key:     "courier.recipient.search_interval_milliseconds",
+    limits:  Limits::between(1, 1_000),
+    default: 100,
+};
+pub(super) const SEARCH_TIME: Seconds = Seconds {
+    key:     "courier.recipient.search_seconds",
+    limits:  Limits::between(SHORTEST_SECONDS, 30.0),
+    default: Duration::from_secs(2),
+};
 
 // repeats
 pub(super) const RECEIVER_RATE_COUNT: Whole = Whole {

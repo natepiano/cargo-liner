@@ -7,6 +7,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
@@ -21,6 +22,7 @@ use super::constants::NOT_FOUND;
 use super::constants::OK;
 use super::constants::POST_VERIFY;
 use super::constants::PROTOCOL_VERSION;
+use super::constants::REMOVAL_LIMIT;
 use super::constants::REQUEST_FILES;
 use super::constants::REQUEST_SOCKET;
 use super::constants::SUMMARY_CHARACTERS;
@@ -226,9 +228,18 @@ impl<'request> PendingRequest<'request> {
         courier: &'request Endpoint,
         submission: &'request Submission,
     ) -> Result<Self, RequestError> {
+        Self::open_within(run_root, courier, submission, REMOVAL_LIMIT)
+    }
+
+    fn open_within(
+        run_root: &Path,
+        courier: &'request Endpoint,
+        submission: &'request Submission,
+        wait: Duration,
+    ) -> Result<Self, RequestError> {
         let program = Program::current()?;
         let folder = SendFolder::new(run_root, submission.delivery);
-        let held = HeldFolder::take(run_root, &folder.0, &REQUEST_FILES)?;
+        let held = HeldFolder::take_within(run_root, &folder.0, &REQUEST_FILES, wait)?;
         let calls = stream::listen(&folder.request_socket())?;
         let deliveries = stream::listen(&folder.deliver_socket())?;
         Ok(Self {
@@ -488,7 +499,7 @@ mod tests {
                     start: process::process_start(pid, &mut tests::ample()).unwrap(),
                     wake_socket: PathBuf::new(),
                 },
-                submission: fixture::submission(TEXT),
+                submission: Submission::of(TEXT),
             }
         }
 
@@ -582,7 +593,7 @@ mod tests {
         for changes in [
             json!({ "session": "session:c-2" }),
             json!({ "to": SendFolder::new(fixture.folder.path(), DeliveryId::new()).address() }),
-            json!({ "message_sha256": fixture::submission("other").checksum }),
+            json!({ "message_sha256": Submission::of("other").checksum }),
             json!({ "message_bytes": TEXT.len() + 1 }),
             json!({ "message_bytes": null }),
             json!({ "other": 1 }),
@@ -717,10 +728,11 @@ mod tests {
         ));
         assert!(matches!(request.serve(&mut late), Err(WaitError::Io(_))));
 
-        // The wait starts, or the deadline passes before it. The result is the same.
         let mut short = tests::ample();
-        short.deadline = Deadline::after(2 * SHUTDOWN_HEADROOM);
-        assert!(matches!(request.serve(&mut short), Err(WaitError::Io(_))));
+        let time = 2 * SHUTDOWN_HEADROOM;
+        short.deadline = tests::controlled(time);
+        let result = tests::after_wait(short.deadline, time, || request.serve(&mut short));
+        assert!(matches!(result, Err(WaitError::Io(_))));
 
         let mut without_reads = tests::ample();
         without_reads.reads = ReadAllowance::new(0);
@@ -782,8 +794,12 @@ mod tests {
     fn a_second_sender_does_not_stop_the_first() {
         let fixture = Fixture::called_by_courier();
         let mut request = fixture.open();
-        let second =
-            PendingRequest::open(fixture.folder.path(), &fixture.courier, &fixture.submission);
+        let second = PendingRequest::open_within(
+            fixture.folder.path(),
+            &fixture.courier,
+            &fixture.submission,
+            Duration::ZERO,
+        );
         assert!(matches!(second, Err(RequestError::Held)));
         let answer = answers(&mut request, &[(GET_REQUEST, b"")]).remove(0);
         assert_eq!(answer.unwrap().start_line, OK);

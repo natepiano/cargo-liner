@@ -10,6 +10,7 @@
 mod accepted_files;
 mod ancestor_set;
 mod checkpoint_evidence;
+#[cfg_attr(test, path = "child_tests.rs")]
 mod child;
 mod command;
 mod conflict;
@@ -33,7 +34,6 @@ mod refs;
 mod remote;
 mod saved_merge;
 mod snapshot;
-#[cfg(not(test))]
 mod spawn_lock;
 mod target_introductions;
 mod trunk_merge_index;
@@ -43,6 +43,15 @@ mod worktree_operation;
 
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+#[path = "../../tests/support/fixtures/command_deadline.rs"]
+mod fixture_commands;
+#[cfg(test)]
+#[path = "../../tests/support/fixtures/spawn_observation.rs"]
+mod spawn_observation;
+#[cfg(test)]
+#[path = "../../tests/support/fixtures/test_process_group.rs"]
+mod test_process_group;
 
 pub(crate) use accepted_files::PathDifferences;
 pub(crate) use accepted_files::ReplayedChange;
@@ -53,6 +62,8 @@ pub(crate) use accepted_files::path_differences;
 pub(crate) use accepted_files::replayed_change;
 pub(crate) use accepted_files::rewritten_accepted_files;
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
+pub(crate) use child::GIT_MICROSECONDS;
+pub(crate) use child::GIT_PROCESSES;
 pub(crate) use command::GitReply;
 #[cfg(test)]
 pub(crate) use command::command_fixture;
@@ -77,14 +88,26 @@ pub(crate) use fixture::import_commits;
 pub(crate) use fixture::import_line;
 #[cfg(test)]
 pub(crate) use fixture::path_log;
+#[cfg(test)]
+pub(crate) use fixture_commands::ChildDeadlineExt;
+#[cfg(test)]
+pub(crate) use fixture_commands::CommandDeadlineExt;
+#[cfg(test)]
+pub(crate) use fixture_commands::command_output;
+pub(crate) use history::HolderTipPaths;
 pub(crate) use history::RewritePhaseRange;
 pub(crate) use history::kept_holder_paths;
+pub(crate) use history::matching_holder_paths;
 pub(crate) use history::merge_details;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;
+pub(crate) use patch::ScopedPatchComparisonError;
 pub(crate) use patch::ScopedPatchTargetHistory;
+pub(crate) use patch::UnprovenPhasePart;
+pub(crate) use patch::compare_scoped_patch;
 pub(crate) use patch::discover_historical_integration_candidate;
+pub(crate) use patch::first_unproven_part;
 pub(crate) use patch::rewritten_phase_anchor;
 pub(crate) use patch::scoped_patch_equivalence;
 pub(crate) use patch::scoped_patch_equivalence_with_target_history;
@@ -99,6 +122,7 @@ pub(crate) use paths::ForeignCheckpointWork;
 pub(crate) use paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 pub(crate) use paths::MarkedLogError;
 pub(crate) use paths::OpenCheckpointOwner;
+pub(crate) use paths::PathLogHistory;
 pub(crate) use paths::UnownedCheckpointPath;
 pub(crate) use paths::UnprovedEndedWork;
 pub(crate) use paths::checkout_imported_linear_candidate;
@@ -116,11 +140,15 @@ pub(crate) use paths::require_checkpoint_ancestry;
 pub(crate) use paths::unlanded_commit_paths_fit;
 pub(crate) use reachability::AheadBehind;
 pub(crate) use reachability::CandidateHeadReachability;
+pub(crate) use reachability::CheckoutChanges;
 pub(crate) use reachability::CommitCandidateReachability;
+pub(crate) use reachability::CommitListExtent;
 pub(crate) use reachability::CommitTargetReachability;
 pub(crate) use reachability::CommitTargetReachabilityObservation;
 pub(crate) use reachability::EnrollmentMerges;
 pub(crate) use reachability::FirstParentChain;
+pub(crate) use reachability::HEAD_COMMIT_LIMIT;
+pub(crate) use reachability::HeadArrival;
 pub(crate) use reachability::HeadCommitRecord;
 pub(crate) use reachability::PhaseMergeHistory;
 pub(crate) use reachability::PhaseStartTargetFirstParentHistories;
@@ -131,6 +159,10 @@ pub(crate) use reachability::ReservationCheckpointCommits;
 pub(crate) use reachability::ResolvedBatchCommitCandidates;
 pub(crate) use reachability::RewriteJudgmentHistory;
 pub(crate) use reachability::RewritePhase;
+pub(crate) use reachability::SkippedMergeReason;
+pub(crate) use reachability::UnrecordedCommits;
+#[cfg(test)]
+pub(crate) use reachability::WarningCommits;
 pub(crate) use reachability::ahead_behind_for_heads;
 pub(crate) use reachability::branch_commit_reachability;
 pub(crate) use reachability::commits_in_intervals;
@@ -185,9 +217,19 @@ pub(crate) use remote::UpstreamFetchError;
 pub(crate) use remote::fetch_upstream;
 pub(crate) use snapshot::CheckoutStatus;
 pub(crate) use snapshot::EditedPathStatus;
+pub(crate) use snapshot::FailedGitRead;
 pub(crate) use snapshot::HolderFilesRead;
 pub(crate) use snapshot::HolderFilesRequest;
 pub(crate) use snapshot::RepositorySnapshot;
+pub(crate) use snapshot::STATUS_MICROSECONDS;
+pub(crate) use snapshot::STATUS_PROCESSOR_MICROSECONDS;
+pub(crate) use snapshot::STATUS_READS;
+#[cfg(test)]
+use spawn_observation::SpawnContention;
+#[cfg(test)]
+use spawn_observation::observe_spawn_contention;
+#[cfg(test)]
+pub(crate) use test_process_group::TestProcessGroup;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
 pub(crate) use worktree::ObservedWorktreeHead;
 pub(crate) use worktree::WorktreeHeadComparison;

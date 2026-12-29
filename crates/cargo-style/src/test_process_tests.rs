@@ -98,7 +98,12 @@ fn large_input_reaches_both_output_streams() -> io::Result<()> {
 
 #[test]
 fn early_exit_preserves_the_result_with_unread_input() -> io::Result<()> {
-    let child = TestProcess::start(Command::new("sh").args(["-c", "printf early; exit 7"]))?;
+    let mut child = TestProcess::start(Command::new("sh").args(["-c", "printf early; exit 7"]))?;
+    let start = Instant::now();
+    while !child.has_exited()? {
+        assert!(start.elapsed() < CLEANUP_LIMIT, "The child did not end");
+        thread::yield_now();
+    }
     let result = child.output_with_input(&vec![b'x'; INPUT_SIZE])?;
     assert_eq!(result.status.code(), Some(7));
     assert_eq!(result.stdout, b"early");

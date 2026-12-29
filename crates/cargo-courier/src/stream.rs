@@ -28,6 +28,7 @@ use crate::budget::Deadline;
 use crate::constants;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::constants::SOCKET_PATH_BYTES;
+use crate::constants::WRITE_CHUNK_BYTES;
 use crate::mailbox::durable;
 
 /// Limits each transfer of a nonblocking socket to the time that the attempt still has.
@@ -77,6 +78,38 @@ impl Write for TimedStream<'_> {
     fn flush(&mut self) -> IoResult<()> { Ok(()) }
 }
 
+impl TimedStream<'_> {
+    /// Writes `message` one time. The error says whether a byte left.
+    pub(crate) fn write_message(&mut self, message: &[u8]) -> Result<(), WriteError> {
+        let mut rest = message;
+        while !rest.is_empty() {
+            let written = match self.write(&rest[..rest.len().min(WRITE_CHUNK_BYTES)]) {
+                Ok(0) => Err(ErrorKind::WriteZero.into()),
+                result => result,
+            };
+            match written {
+                Ok(count) => rest = &rest[count..],
+                Err(error) if rest.len() == message.len() => {
+                    return Err(WriteError::NothingWritten(error));
+                },
+                Err(error) => return Err(WriteError::Partial(error)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What is known about the bytes of a message that was not written completely.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WriteError {
+    /// Proof that no byte left this process.
+    #[error(transparent)]
+    NothingWritten(Error),
+    /// The socket took some of the bytes, so the write is possible.
+    #[error(transparent)]
+    Partial(Error),
+}
+
 /// The system has a fixed length for the address of a local socket.
 #[derive(Debug, thiserror::Error)]
 #[error("the socket path `{}` has more than {} bytes", .0.display(), SOCKET_PATH_BYTES - 1)]
@@ -84,7 +117,10 @@ struct SocketPathError(PathBuf);
 
 /// Waits until one of `sockets` is ready. A signal can end the wait early.
 pub(crate) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<()> {
-    match event::poll(sockets, Some(&time_left(deadline)?)) {
+    let timeout = time_left(deadline)?;
+    #[cfg(test)]
+    deadline.clock.signal_wait();
+    match event::poll(sockets, Some(&timeout)) {
         Ok(_) | Err(Errno::INTR) => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -170,10 +206,23 @@ fn time_left(deadline: &Deadline) -> IoResult<Timespec> {
 mod tests {
     use std::io::ErrorKind;
     use std::path::Path;
+    use std::time::Duration;
 
     use super::SOCKET_PATH_BYTES;
     use super::connect;
     use super::listen;
+    use crate::budget::Deadline;
+    use crate::constants::SHUTDOWN_HEADROOM;
+
+    #[test]
+    fn a_system_wait_can_end_before_the_deadline() {
+        let left = Duration::from_millis(1);
+        let deadline = Deadline::after(SHUTDOWN_HEADROOM + left);
+        for _ in 0..2 {
+            super::wait(&mut [], &deadline).unwrap();
+            assert_eq!(deadline.remaining(), Ok(left));
+        }
+    }
 
     #[test]
     fn a_path_that_is_too_long_is_named_with_its_limit() {

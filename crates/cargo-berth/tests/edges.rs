@@ -5,6 +5,11 @@
 
 //! Behavior tests for edges.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/edges_fixtures.rs"]
 mod edges_fixtures;
 use edges_fixtures::BEFORE_RELEASED_PREDECESSOR_REF_RETIRES_ONLY_AFTER_EVERY_SUCCESSOR_IS_TERMINAL;
@@ -17,13 +22,11 @@ use edges_fixtures::CheckpointReadiness;
 use edges_fixtures::CheckpointReadinessHistory;
 use edges_fixtures::EdgeReadinessFixture;
 use edges_fixtures::FIFTH_RUN;
-use edges_fixtures::FIRST_RUN;
 use edges_fixtures::GIT;
 use edges_fixtures::HISTORY_READINESS_INCORPORATED;
 use edges_fixtures::HISTORY_READINESS_MISSING_OBJECT;
 use edges_fixtures::HISTORY_READINESS_NOT_INTEGRATED;
 use edges_fixtures::INITIALIZED_REPOSITORY;
-use edges_fixtures::IntegrationRepository;
 use edges_fixtures::JOURNAL_PATH;
 use edges_fixtures::Output;
 use edges_fixtures::PARTLY_LANDED_PREDECESSOR;
@@ -32,16 +35,12 @@ use edges_fixtures::PathBuf;
 use edges_fixtures::RELEASED_PREDECESSOR;
 use edges_fixtures::ReleasedPredecessor;
 use edges_fixtures::ReleasedPredecessorRefRetiresOnlyAfterEverySuccessorIsTerminalState;
-use edges_fixtures::SECOND_RUN;
 use edges_fixtures::SameTargetEdgeWaitsForPredecessorToReachIntegrationState;
 use edges_fixtures::SequenceRejectsEachInvalidIdentityAndCarriesAlertsState;
 use edges_fixtures::SuccessorHeadAndCurrentTrunkBothControlReadinessState;
 use edges_fixtures::THIRD_RUN;
 use edges_fixtures::TempDir;
-use edges_fixtures::assert_success;
-use edges_fixtures::berth_command;
 use edges_fixtures::claim;
-use edges_fixtures::claim_id;
 use edges_fixtures::commit_later_predecessor_work;
 use edges_fixtures::defer_claim;
 use edges_fixtures::deferred_pair;
@@ -58,9 +57,16 @@ use edges_fixtures::run_berth;
 use edges_fixtures::run_berth_with_session;
 use edges_fixtures::tempdir;
 use edges_fixtures::waiting_action_for;
-use edges_fixtures::write_file;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use edges_templates::sequence;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::claim_id;
+use crate::fixtures::write_file;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
@@ -68,14 +74,21 @@ mod edges_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-pub use cargo_berth_test_support::deferring_run_path;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::read_journal;
-pub use cargo_berth_test_support::reservation_row;
+use crate::fixtures::CrossTargetPair;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::board_reservation_ids;
+use crate::fixtures::capture_git_trace;
+pub use crate::fixtures::deferring_run_path;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::journal_events;
+use crate::fixtures::json;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::read_journal;
+pub use crate::fixtures::reservation_row;
+use crate::fixtures::use_git_read_subprocess;
 
 #[path = "support/linked_checkout.rs"]
 mod linked_checkout;
@@ -965,9 +978,7 @@ fn retain_protected_tip_release(fixture: &RewrittenSuccessorFixture) {
     edges_templates::retain_release(fixture.repository.path(), &fixture.predecessor_id);
 }
 
-fn successor_scale_fixture(
-    template: cargo_berth_test_support::LedgerTemplate,
-) -> SuccessorScaleFixture {
+fn successor_scale_fixture(template: LedgerTemplate) -> SuccessorScaleFixture {
     let repository = template.instantiate();
     let successor_heads = serde_json::from_slice(
         &fs::read(repository.path().join(".git/successor-heads.json"))
@@ -980,9 +991,7 @@ fn successor_scale_fixture(
     }
 }
 
-fn predecessor_scale_fixture(
-    template: cargo_berth_test_support::LedgerTemplate,
-) -> PredecessorScaleFixture {
+fn predecessor_scale_fixture(template: LedgerTemplate) -> PredecessorScaleFixture {
     let worktrees = tempdir().expect("worktree parent should exist");
     let repository = template.instantiate_with_external_worktrees(worktrees.path());
     PredecessorScaleFixture {
@@ -1105,7 +1114,7 @@ fn run_berth_with_git_trace(
     arguments: &[&str],
     unavailable_target: &str,
 ) -> TracedBerth {
-    let directory = cargo_berth_test_support::fixture_tempdir("git-trace-");
+    let directory = fixture_tempdir("git-trace-");
     let wrapper_path = directory.path().join(GIT_BINARY);
     let trace_path = directory.path().join("trace");
     if unavailable_target.is_empty() {
@@ -1115,7 +1124,7 @@ fn run_berth_with_git_trace(
             .current_dir(repository_root)
             .env_remove("CARGO_BERTH_RUN")
             .env_remove(SESSION_ENVIRONMENT);
-        let output = cargo_berth_test_support::capture_git_trace(&mut command, &trace_path)
+        let output = capture_git_trace(&mut command, &trace_path)
             .expect("cargo-berth should run with native Git tracing");
         return TracedBerth {
             output,
@@ -1123,10 +1132,7 @@ fn run_berth_with_git_trace(
             _directory: directory,
         };
     }
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(
-        &wrapper_path,
-        TRACING_GIT_WRAPPER,
-    );
+    DirectorySnapshot::write_shared_shell_script(&wrapper_path, TRACING_GIT_WRAPPER);
     let original_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = std::env::join_paths(
         std::iter::once(directory.path().to_path_buf())
@@ -1227,31 +1233,26 @@ fn run_berth_with_stale_marker(
     alert_branch: &str,
     arguments: &[&str],
 ) -> Output {
-    let wrapper_directory = cargo_berth_test_support::fixture_tempdir("git-marker-");
+    let wrapper_directory = fixture_tempdir("git-marker-");
     let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(
-        &wrapper_path,
-        STALE_MARKER_GIT_WRAPPER,
-    );
+    DirectorySnapshot::write_shared_shell_script(&wrapper_path, STALE_MARKER_GIT_WRAPPER);
     let original_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = std::env::join_paths(
         std::iter::once(wrapper_directory.path().to_path_buf())
             .chain(std::env::split_paths(&original_path)),
     )
     .expect("wrapped PATH should join");
-    cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-        "CARGO_BIN_EXE_cargo-berth"
-    )))
-    .args(arguments)
-    .current_dir(repository_root)
-    .env("PATH", wrapped_path)
-    .env(ALERT_BRANCH_ENVIRONMENT, alert_branch)
-    .env(MARKER_PATH_ENVIRONMENT, repository_root.join(MARKER_PATH))
-    .env(REAL_GIT_ENVIRONMENT, git_binary())
-    .env(STALE_RUN_ENVIRONMENT, FOURTH_RUN)
-    .env_remove("CARGO_BERTH_RUN")
-    .output()
-    .expect("cargo-berth should run with wrapped git")
+    use_git_read_subprocess(&mut berth_command(env!("CARGO_BIN_EXE_cargo-berth")))
+        .args(arguments)
+        .current_dir(repository_root)
+        .env("PATH", wrapped_path)
+        .env(ALERT_BRANCH_ENVIRONMENT, alert_branch)
+        .env(MARKER_PATH_ENVIRONMENT, repository_root.join(MARKER_PATH))
+        .env(REAL_GIT_ENVIRONMENT, git_binary())
+        .env(STALE_RUN_ENVIRONMENT, FOURTH_RUN)
+        .env_remove("CARGO_BERTH_RUN")
+        .output()
+        .expect("cargo-berth should run with wrapped git")
 }
 
 fn git_binary() -> PathBuf {
@@ -1273,10 +1274,7 @@ fn board_replays_a_recorded_template_without_its_projection() {
     assert!(!projection.exists());
     let board = run_berth(root, &["board", "--json"]);
     assert_success(&board);
-    assert_eq!(
-        cargo_berth_test_support::board_reservation_ids(&json(&board)).len(),
-        1
-    );
+    assert_eq!(board_reservation_ids(&json(&board)).len(), 1);
     assert!(
         projection.is_file(),
         "board should rebuild the missing projection from the journal"
@@ -1285,8 +1283,8 @@ fn board_replays_a_recorded_template_without_its_projection() {
 
 #[test]
 fn initialized_main_copies_keep_independent_owners_and_hook_contexts() {
-    let first = cargo_berth_test_support::fixture_tempdir("first-repository-");
-    let second = cargo_berth_test_support::fixture_tempdir("second-repository-");
+    let first = fixture_tempdir("first-repository-");
+    let second = fixture_tempdir("second-repository-");
     IntegrationRepository::build_main_template(first.path(), BERTH_EXECUTABLE);
     IntegrationRepository::build_main_template(second.path(), BERTH_EXECUTABLE);
     assert_eq!(
@@ -1316,7 +1314,7 @@ fn initialized_main_copies_keep_independent_owners_and_hook_contexts() {
     let second_board = run_berth(second.path(), &["board", "--json"]);
     assert_success(&second_board);
     assert_eq!(
-        cargo_berth_test_support::board_reservation_ids(&json(&second_board)),
+        board_reservation_ids(&json(&second_board)),
         Vec::<String>::new()
     );
     fs::write(first.path().join("README.md"), "private work\n").expect("first source should write");
@@ -1360,14 +1358,8 @@ fn integration_fixture_copies_keep_checkout_owners_and_ledger_state_private() {
     let claimed = first.claim(&lane, "file:private.txt", FIRST_RUN, Some("main"));
     assert_success(&claimed);
     let id = claim_id(&claimed);
-    assert_eq!(
-        cargo_berth_test_support::board_reservation_ids(&first.board()),
-        vec![id],
-    );
-    assert_eq!(
-        cargo_berth_test_support::board_reservation_ids(&second.board()),
-        Vec::<String>::new(),
-    );
+    assert_eq!(board_reservation_ids(&first.board()), vec![id],);
+    assert_eq!(board_reservation_ids(&second.board()), Vec::<String>::new(),);
 }
 
 #[test]
@@ -1439,7 +1431,7 @@ fn active_cross_target_predecessor_released_during_sequence_has_trunk_evidence()
 
 #[test]
 fn cross_target_edge_keeps_earlier_landed_proof_after_target_revalidation() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -1487,7 +1479,7 @@ fn cross_target_edge_keeps_earlier_landed_proof_after_target_revalidation() {
 
 #[test]
 fn cross_target_edge_waits_for_integration_to_land_on_main_then_successor() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -1557,28 +1549,41 @@ fn cross_target_edge_is_fulfilled_when_successor_merges_outstanding_predecessor(
     );
 }
 
-/// The merge extent of the predecessor comes from its current branch, so a later commit keeps the
-/// reservation open.
+/// The target lacks the protected tip.
 #[test]
 fn a_release_from_another_worktree_keeps_a_predecessor_with_unlanded_work() {
-    let repo = IntegrationRepository::from_recorded_template(RELEASED_PREDECESSOR);
-    let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());
+    let (repo, predecessor) = predecessor_fixture(RELEASED_PREDECESSOR);
     assert_release_from_successor_keeps(&repo, &predecessor);
+}
 
+/// The predecessor added a commit after its first release attempt. Its merge extent comes from its
+/// current branch, so that commit also keeps the reservation open.
+#[test]
+fn a_release_from_another_worktree_keeps_a_predecessor_with_more_unlanded_work() {
+    let (repo, predecessor) = predecessor_fixture(RELEASED_PREDECESSOR);
     commit_later_predecessor_work(&repo);
     assert_release_from_successor_keeps(&repo, &predecessor);
 }
 
-/// The target has only the protected tip, so the later commit keeps the reservation open until it
-/// lands too.
+/// The target has the protected tip but lacks the later commit, which keeps the reservation open.
 #[test]
-fn a_release_from_another_worktree_keeps_a_predecessor_until_its_later_commit_lands() {
-    let repo = IntegrationRepository::from_recorded_template(PARTLY_LANDED_PREDECESSOR);
-    let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());
+fn a_release_from_another_worktree_keeps_a_predecessor_when_only_the_protected_tip_lands() {
+    let (repo, predecessor) = predecessor_fixture(PARTLY_LANDED_PREDECESSOR);
     assert_release_from_successor_keeps(&repo, &predecessor);
+}
 
+/// The target now has both commits.
+#[test]
+fn a_release_from_another_worktree_succeeds_after_the_later_commit_lands() {
+    let (repo, predecessor) = predecessor_fixture(PARTLY_LANDED_PREDECESSOR);
     repo.merge_by_commit("early-a");
     assert_success(&release_from_successor(&repo, &predecessor));
+}
+
+fn predecessor_fixture(template: LedgerTemplate) -> (IntegrationRepository, ReleasedPredecessor) {
+    let repo = IntegrationRepository::from_recorded_template(template);
+    let predecessor = recorded_history::read(repo.root());
+    (repo, predecessor)
 }
 
 fn release_from_successor(
@@ -2127,6 +2132,53 @@ fn rewritten_successor_content_is_cached_for_fulfilled_and_holding_edges() {
             stable_journal_records
         );
     }
+}
+
+#[test]
+fn old_successor_position_refusal_retries_once() {
+    let repository =
+        edges_templates::legacy_negative_template(SuccessorGap::Protected).instantiate();
+    let root = repository.path();
+    let state = edges_templates::legacy_negative_state(root);
+    append_edge_fixture_event(
+        root,
+        serde_json::json!({
+            "op": "successor_scoped_patch_equivalence_checked",
+            "predecessor_reservation_id": state.predecessor_id,
+            "subject": 1,
+            "successor_head": state.successor_head,
+            "verdict": "different",
+            "evaluator_version": "historical_candidate",
+        }),
+    );
+    let first = run_berth_with_git_trace(
+        root,
+        &[
+            "sequence",
+            &state.predecessor_id,
+            &state.successor_id,
+            "--why",
+            "check the protected gap",
+            "--json",
+        ],
+        "",
+    );
+    assert!(
+        first.output.status.success(),
+        "{}",
+        json_output(&first.output)
+    );
+    assert_eq!(successor_cherry_queries(&first, &state.successor_head), 1);
+    let verdicts = successor_verdicts(root);
+    assert_eq!(verdicts.len(), 3);
+    assert_eq!(verdicts[2]["verdict"], "different");
+    assert_eq!(verdicts[2]["position_rules"], "shared_history");
+    let restarted = run_traced_board(root);
+    assert_eq!(
+        successor_cherry_queries(&restarted, &state.successor_head),
+        0
+    );
+    assert_eq!(successor_verdicts(root), verdicts);
 }
 
 #[test]

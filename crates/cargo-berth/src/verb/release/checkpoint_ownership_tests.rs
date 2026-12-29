@@ -6,10 +6,6 @@ use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::TestProcessGroup;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::fixture_git_command;
 use serde_json::Value;
 use serde_json::json;
 
@@ -21,7 +17,10 @@ use super::ReleaseSelection;
 use super::ReleaseTransactionContext;
 use super::release_error_output;
 use super::release_operation_for_request;
+use crate::fixtures;
+use crate::git::CommandDeadlineExt as _;
 use crate::git::RepositorySnapshot;
+use crate::git::TestProcessGroup;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::IntegrationTarget;
@@ -275,14 +274,14 @@ fn event(id: &str, generation: u64, mut fields: Value) -> Result<JournalEvent, s
 }
 
 fn import_history(checkout: &Path, branch: &str) -> Result<[GitObjectId; 7], Box<dyn Error>> {
-    assert_success(
-        &fixture_git_command()
+    fixtures::assert_success(
+        &fixtures::fixture_git_command()
             .args(["init", "--quiet", "--initial-branch", branch])
             .current_dir(checkout)
             .bounded_output()?,
     );
     let import = TestProcessGroup::spawn(
-        fixture_git_command()
+        fixtures::fixture_git_command()
             .args([
                 "fast-import",
                 "--quiet",
@@ -293,7 +292,7 @@ fn import_history(checkout: &Path, branch: &str) -> Result<[GitObjectId; 7], Box
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )?;
-    assert_success(&import.output_with_input(HISTORY.as_bytes())?);
+    fixtures::assert_success(&import.output_with_input(HISTORY.as_bytes())?);
     let marks = fs::read_to_string(checkout.join(".git/fixture-marks"))?;
     let commits = marks
         .lines()

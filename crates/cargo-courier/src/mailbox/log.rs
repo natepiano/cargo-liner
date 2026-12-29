@@ -4,15 +4,14 @@
 
 use std::cmp::Reverse;
 use std::fs;
-use std::fs::DirBuilder;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Write;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Error;
@@ -24,11 +23,11 @@ use super::admission::AdmitRequest;
 use super::admission::Admitted;
 use super::claim::ClaimFacts;
 use super::cleanup::CleanupStep;
+use super::constants::BEST_EFFORT_WAIT;
 use super::constants::LOCK_FILE;
 use super::constants::LOG_FILE_NAME;
 use super::constants::LOG_FILE_SUFFIX;
 use super::constants::LOG_FOLDER;
-use super::constants::LOG_LOCK_WAIT;
 use super::constants::NO_FOLLOW;
 use super::constants::PRIVATE_FILE_MODE;
 use super::damaged::ItemPlace;
@@ -44,7 +43,6 @@ use super::pending::PendingError;
 use super::record::RecordError;
 use super::support;
 use crate::config::Settings;
-use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::identity::DeliveryId;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
@@ -161,6 +159,7 @@ pub(super) enum LogOutcome {
     More,
     /// No file of the claim gave a message.
     NoMessage,
+    Paused,
     Postponed,
     ReceiptPageFull,
     Rejected,
@@ -214,8 +213,9 @@ impl From<&Result<Delivered, DeliveryError>> for LogOutcome {
             Ok(Delivered::Confirmed | Delivered::ConfirmedOpen) => Self::Confirmed,
             Ok(Delivered::Submitted) => Self::Submitted,
             Ok(Delivered::Later(_)) => Self::Later,
+            Ok(Delivered::Paused(_)) => Self::Paused,
             Ok(Delivered::Postponed) => Self::Postponed,
-            Ok(Delivered::Rejected) => Self::Rejected,
+            Ok(Delivered::Rejected(_)) => Self::Rejected,
             Ok(Delivered::Lost) => Self::NoMessage,
             Ok(Delivered::Uncertain) => Self::Uncertain,
             Ok(Delivered::RouteRefused(_)) => Self::RouteRefused,
@@ -235,7 +235,7 @@ enum LogError {
     Io(#[from] io::Error),
     #[error("a log event has no JSON form")]
     Form(#[from] Error),
-    #[error("a log file cannot be examined")]
+    #[error("the folder or a file of the log cannot be used")]
     File(#[from] DurableError),
     #[error("`{0}` has the name of a log file and is no file")]
     OtherEntry(PathBuf),
@@ -360,15 +360,18 @@ pub(crate) fn append_repair<E>(
 
 /// Does `work` in the folder of the log with the lock of the log. A link in the place of the folder
 /// is an error, so no removal leaves the state root. The log can be lost after a stop of the
-/// machine, so its folder and its files get no flush.
+/// machine, so its folder and its files get no flush. The path of the state root gets one, because
+/// each mailbox needs it.
 fn change(root: &Path, work: impl FnOnce(&Path) -> Result<(), LogError>) -> Result<(), LogError> {
     let folder = root.join(LOG_FOLDER);
-    durable::require_folders(root, &folder)?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(PRIVATE_FOLDER_MODE)
-        .create(&folder)?;
-    let lock = LockedFile::acquire(&folder, LOCK_FILE, LOG_LOCK_WAIT)?;
+    durable::create_unflushed_folder_below(root, &folder)?;
+    // A unit test can hold the log lock until this call returns.
+    let wait = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        BEST_EFFORT_WAIT
+    };
+    let lock = LockedFile::acquire(&folder, LOCK_FILE, wait)?;
     let changed = work(&folder);
     drop(lock);
     changed

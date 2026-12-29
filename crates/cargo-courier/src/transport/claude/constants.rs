@@ -23,9 +23,6 @@ pub(super) const CLOSE_BYTES: usize = 1_024;
 /// message, so the first receipt check usually finds a record. The slot of the delivery stays in
 /// use during this wait.
 pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(1);
-/// The bytes of one write. A socket takes a write of this size in one step, so an error of the
-/// first write proves that no byte left.
-pub(super) const WRITE_BYTES: usize = 4_096;
 
 // courier end
 /// The longest part of a wait between two checks of the Courier process.
@@ -119,7 +116,6 @@ pub(super) const SEND_TOOL: &str = "SendMessage";
 pub(super) const CONFLICT: &str = "HTTP/1.1 409 Conflict";
 pub(super) const CONTENT_LENGTH: &str = "Content-Length";
 pub(super) const GET_REQUEST: &str = "GET /request HTTP/1.1";
-pub(super) const HEAD_END: &[u8] = b"\r\n\r\n";
 /// The largest message that is read, with its head.
 pub(super) const MESSAGE_BYTES: usize = 65_536;
 pub(super) const MESSAGE_CHUNK_BYTES: usize = 4_096;
@@ -128,11 +124,6 @@ pub(super) const OK: &str = "HTTP/1.1 200 OK";
 pub(super) const POST_VERIFY: &str = "POST /verify HTTP/1.1";
 
 // receipt
-/// The bytes that a read of one record needs beside the record: the byte before the cursor and the
-/// line end.
-pub(super) const ALLOWANCE_BESIDE_RECORD: u64 = 2;
-/// The quotes around a text in JSON.
-pub(super) const JSON_QUOTES: u64 = 2;
 /// The project folders that one search looks into. Folders of old projects stay, so this is much
 /// more than the number of projects in use.
 pub(super) const MAX_PROJECTS: usize = 4_096;

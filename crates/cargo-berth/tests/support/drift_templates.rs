@@ -3,17 +3,17 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::json;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
+use crate::git::CommandDeadlineExt as _;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
@@ -87,7 +87,7 @@ fn claim_phase(root: &Path, scope: &str) -> String {
         "claim failed: {}",
         String::from_utf8_lossy(&claimed.stdout)
     );
-    json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("claim should return a reservation id")
         .to_owned()

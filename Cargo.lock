@@ -475,7 +475,6 @@ dependencies = [
 name = "cargo-berth"
 version = "0.1.0-dev"
 dependencies = [
- "cargo-berth-test-support",
  "clap",
  "crossterm",
  "gix",
@@ -489,16 +488,6 @@ dependencies = [
  "tempfile",
  "tui_pane",
  "unicode-width",
- "uuid",
-]
-
-[[package]]
-name = "cargo-berth-test-support"
-version = "0.1.0-dev"
-dependencies = [
- "rustix",
- "serde_json",
- "tempfile",
  "uuid",
 ]
 
@@ -635,7 +624,6 @@ dependencies = [
 name = "cargo-style"
 version = "0.1.0"
 dependencies = [
- "cargo-berth-test-support",
  "dirs",
  "fancy-regex",
  "gix",

@@ -87,6 +87,9 @@ pub(super) const COMMITS_PER_WORD: usize = 64;
 /// The most commits that one path log names with `^`. The system limits the length of a command
 /// line, so a longer list could stop the log with an error.
 pub(super) const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
+/// Many phases share a merged target. At about 0.8 KiB per commit, 8 MiB holds about 10,000
+/// commits.
+pub(super) const REWRITE_OBJECT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 // Configuration spellings: `GIT_ATTRIBUTES_FILE_KEY` through `GIT_SSH_COMMAND_CONFIG_KEY`.
 /// File with the attributes of the user.
@@ -136,7 +139,7 @@ pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
 /// The `ssh` command line of Git.
 pub(super) const GIT_SSH_COMMAND_CONFIG_KEY: &str = "core.sshCommand";
 
-// Exit statuses: `GIT_MERGE_TREE_CLEAN_EXIT_CODE` through `GIT_NO_MERGE_BASE_EXIT_CODE`.
+// Exit statuses: `GIT_MERGE_TREE_CLEAN_EXIT_CODE` through `GIT_SHOW_REF_VERIFY_MISSING_EXIT_CODE`.
 /// Git's documented result when `merge-tree` completes without conflicts.
 pub(super) const GIT_MERGE_TREE_CLEAN_EXIT_CODE: i32 = 0;
 /// Git's documented result when `merge-tree` writes a tree containing conflicts.
@@ -145,6 +148,8 @@ pub(super) const GIT_MERGE_TREE_CONFLICT_EXIT_CODE: i32 = 1;
 pub(super) const GIT_NOT_ANCESTOR_EXIT_CODE: i32 = 1;
 /// Git's documented result when two commits have no merge base.
 pub(super) const GIT_NO_MERGE_BASE_EXIT_CODE: i32 = 1;
+/// Git returns this code when `show-ref --verify --quiet` finds no matching ref.
+pub(super) const GIT_SHOW_REF_VERIFY_MISSING_EXIT_CODE: i32 = 1;
 
 // File-mode bits: `EXECUTE_PERMISSION_BITS` through `GIT_FILE_TYPE_MASK`.
 /// Execute permission of the owner, the group and the other users.
@@ -223,6 +228,8 @@ pub(super) const GIT_IGNORE_NO_SUBMODULES_ARG: &str = "--ignore-submodules=none"
 pub(super) const GIT_IS_ANCESTOR_ARG: &str = "--is-ancestor";
 /// Prefix symmetric-difference commits by their left or right side.
 pub(super) const GIT_LEFT_RIGHT_ARG: &str = "--left-right";
+/// Show the side mark, the commit ID and the parent IDs.
+pub(super) const GIT_MARKED_COMMIT_PARENTS_FORMAT_ARG: &str = "--format=%m%H %P";
 /// Prefix bounding a revision walk to a number of commits.
 pub(super) const GIT_MAX_COUNT_ARG_PREFIX: &str = "--max-count=";
 /// Read only the newest reflog entry.
@@ -247,6 +254,8 @@ pub(super) const GIT_NO_AUTO_MAINTENANCE_ARG: &str = "--no-auto-maintenance";
 pub(super) const GIT_NO_COLOR_ARG: &str = "--no-color";
 /// Omit commit headers from a path listing.
 pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
+/// Omit the default header from each formatted commit.
+pub(super) const GIT_NO_COMMIT_HEADER_ARG: &str = "--no-commit-header";
 /// Do not start the diff program of the user.
 pub(super) const GIT_NO_EXTERNAL_DIFF_ARG: &str = "--no-ext-diff";
 /// Do not follow a file through a rename.
@@ -265,6 +274,8 @@ pub(super) const GIT_NO_SHOW_SIGNATURE_ARG: &str = "--no-show-signature";
 pub(super) const GIT_NO_TAGS_ARG: &str = "--no-tags";
 /// Do not start the text conversion program of the user.
 pub(super) const GIT_NO_TEXT_CONVERSION_ARG: &str = "--no-textconv";
+/// Read only the listed commits in the supplied order.
+pub(super) const GIT_NO_WALK_UNSORTED_ARG: &str = "--no-walk=unsorted";
 /// Leave `FETCH_HEAD` unchanged.
 pub(super) const GIT_NO_WRITE_FETCH_HEAD_ARG: &str = "--no-write-fetch-head";
 /// Exclude the commits of each later revision from a revision walk.
@@ -303,8 +314,12 @@ pub(super) const GIT_REMOTE_BRANCH_FORMAT_ARG: &str =
 pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 /// Compare a parentless commit with the empty tree.
 pub(super) const GIT_ROOT_ARG: &str = "--root";
+/// List merge changes separately for each parent.
+pub(super) const GIT_SEPARATE_MERGE_DIFF_ARG: &str = "--diff-merges=separate";
 /// Print a submodule change as its two commits.
 pub(super) const GIT_SHORT_SUBMODULE_DIFF_ARG: &str = "--submodule=short";
+/// Make `show-ref` check the exact ref name.
+pub(super) const GIT_SHOW_REF_VERIFY_ARG: &str = "--verify";
 /// Read revision arguments from standard input.
 pub(super) const GIT_STDIN_ARG: &str = "--stdin";
 /// Disable rename detection through the merge strategy option boundary.
@@ -392,6 +407,8 @@ pub(super) const GIT_SYMMETRIC_RANGE_INFIX: &str = "...";
 pub(super) const GIT_TRACKING_REF_PREFIX: &str = "refs/remotes/";
 /// The private namespace of commits that have no proof on their target after a reservation ended.
 pub(super) const KEPT_WORK_REF_PREFIX: &str = "refs/cargo-berth/kept-work/";
+/// Git reads at most five names in a symbolic chain.
+pub(super) const MAX_REF_DEPTH: usize = 5;
 /// The private namespace of the protected tips of reservations.
 pub(super) const RESERVATION_RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
 

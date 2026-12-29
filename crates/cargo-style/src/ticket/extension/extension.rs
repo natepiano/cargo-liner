@@ -80,8 +80,15 @@ mod write_error;
 #[path = "../yield_path.rs"]
 mod yield_path;
 
+use std::ffi::CStr;
+use std::ffi::OsStr;
 use std::ffi::c_char;
 use std::ffi::c_int;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use gix_hash as hash;
 use lines::line_count;
@@ -91,6 +98,8 @@ use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
 use write_error::WriteError;
+
+static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
 
 /// SQLite calls this entry point when the adapter loads the extension.
 ///
@@ -106,6 +115,24 @@ pub unsafe extern "C" fn sqlite3_styleticket_init(
     message: *mut *mut c_char,
     api: *mut ffi::sqlite3_api_routines,
 ) -> c_int {
+    let mut info = MaybeUninit::<libc::Dl_info>::uninit();
+    // SAFETY: The entry point stays loaded during initialization. dladdr writes the
+    // library information on success. Copy its name before the callback returns.
+    unsafe {
+        if libc::dladdr(
+            (sqlite3_styleticket_init as *const ()).cast(),
+            info.as_mut_ptr(),
+        ) != 0
+        {
+            let name = info.assume_init().dli_fname;
+            if !name.is_null() {
+                let path = Path::new(OsStr::from_bytes(CStr::from_ptr(name).to_bytes()));
+                if let Ok(library) = path.canonicalize() {
+                    PROGRAM.get_or_init(|| library.with_file_name("cargo-style"));
+                }
+            }
+        }
+    }
     // SAFETY: SQLite owns the three arguments. The initializer only registers functions.
     unsafe {
         Connection::extension_init2(database, message, api, |connection| register(&connection))

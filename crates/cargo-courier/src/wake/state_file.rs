@@ -84,9 +84,10 @@ impl StateFile {
     /// Takes the lock for a change of the file. A link below the state root is an error.
     pub(super) fn lock(&self, budget: &Budget) -> Result<MailboxLock, StateError> {
         durable::create_record_folder_below(&self.state_root, &self.folder)?;
-        Ok(MailboxLock::acquire(
+        Ok(MailboxLock::with_clock(
             &self.folder,
             budget.deadline.remaining()?,
+            budget.deadline.clock,
         )?)
     }
 

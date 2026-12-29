@@ -1,10 +1,13 @@
 //! The runs of child processes, each with a deadline.
 
+use std::env;
+use std::ffi::OsStr;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
@@ -152,4 +155,38 @@ fn error_text(mut child: Child, deadline: &Deadline) -> io::Result<String> {
             .read_to_end(&mut text)?;
     }
     Ok(String::from_utf8_lossy(&text).trim().to_owned())
+}
+
+/// Runs a service command. Reserve the largest error text before the first read.
+#[cfg(target_os = "linux")]
+pub(crate) fn service_command(
+    program: &Path,
+    arguments: &[&str],
+    cap: usize,
+    budget: &mut Budget,
+) -> Result<Vec<u8>, TimerError> {
+    let reserve = budget
+        .reads
+        .reserve(ERROR_TEXT_BYTES as u64)
+        .map_err(|error| TimerError::Unreadable {
+            program: program.to_owned(),
+            source:  error.into(),
+        })?;
+    let deadline = budget.deadline;
+    let result = output_of(program, arguments, cap, &deadline, budget);
+    let charge = if result.is_err() {
+        ERROR_TEXT_BYTES as u64
+    } else {
+        0
+    };
+    budget.reads.settle(reserve, charge);
+    result
+}
+
+/// Returns the first file with the program name in the search path.
+pub(crate) fn find(folders: &OsStr, program: &'static str) -> Result<PathBuf, TimerError> {
+    env::split_paths(folders)
+        .map(|folder| folder.join(program))
+        .find(|path| path.is_file())
+        .ok_or(TimerError::ProgramMissing(program))
 }

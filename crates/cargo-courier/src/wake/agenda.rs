@@ -7,6 +7,7 @@ use crate::identity::Priority;
 use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::lock::MailboxLock;
+use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::ClaimWork;
@@ -63,7 +64,7 @@ impl Agenda<'_> {
         let claim_work: Vec<_> = self
             .claim_times
             .iter()
-            .filter(|claim| claim.at <= now)
+            .filter(|claim| self.claim_due(claim) <= now)
             .filter_map(|claim| self.claim_work(claim))
             .collect();
         let retries = |first: Priority| {
@@ -128,7 +129,7 @@ impl Agenda<'_> {
             .filter_map(|claim| match claim.work {
                 ClaimWork::Attempt | ClaimWork::End => Some(claim.at),
                 ClaimWork::Check | ClaimWork::Direct | ClaimWork::Retry(_) => {
-                    Some(next_time(self.claim_work(claim)?, claim.at))
+                    Some(next_time(self.claim_work(claim)?, self.claim_due(claim)))
                 },
             });
         // The writer of a reservation has a little time before its mail is due.
@@ -162,7 +163,8 @@ impl Agenda<'_> {
     const fn cleanup_time(&self) -> Option<Timestamp> { self.books.schedule.cleanup_due() }
 
     fn can_go(&self, priority: Priority) -> bool {
-        priority == Priority::Urgent || self.hold == Hold::Active
+        self.books.schedule.writer_state() == WriterState::Taking
+            && (priority == Priority::Urgent || self.hold == Hold::Active)
     }
 
     /// The time of the mail that no delivery has.
@@ -173,10 +175,25 @@ impl Agenda<'_> {
 
     fn due_time(&self, priority: Priority) -> Timestamp {
         let Terms { now, quiet, .. } = self.books.terms;
-        match priority {
+        let due = match priority {
             Priority::Urgent => now,
             Priority::Routine => self.books.schedule.delivery_due(quiet).unwrap_or(now),
+        };
+        self.after_pause(due)
+    }
+
+    fn claim_due(&self, claim: &ClaimTime) -> Timestamp {
+        match claim.work {
+            ClaimWork::Retry(_) => self.after_pause(claim.at),
+            _ => claim.at,
         }
+    }
+
+    fn after_pause(&self, due: Timestamp) -> Timestamp {
+        self.books
+            .terms
+            .refusal_pause(&self.books.schedule)
+            .map_or(due, |until| due.max(until))
     }
 
     /// The work of a claim that waits for a pass.

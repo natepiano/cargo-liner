@@ -742,7 +742,7 @@ mod tests {
         };
         let workspace = Workspace {
             path: abs("/rust/bevy"),
-            name: Some("bevy".to_string()),
+            name: Some("bevy".to_string()).into(),
             rust: RustInfo {
                 vendored: vec![VendoredPackage {
                     path: abs("/rust/bevy/vendor/serde"),

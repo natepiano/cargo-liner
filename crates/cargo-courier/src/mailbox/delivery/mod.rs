@@ -32,6 +32,7 @@ use super::log::LogSubject;
 use super::record::RecordError;
 use super::reserve::Reserve;
 use super::schedule::Schedule;
+use super::schedule::WriterState;
 use super::settlement::AttemptKind;
 use super::settlement::Books;
 use super::settlement::Terms;
@@ -48,11 +49,10 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::message::notice;
 use crate::process::ProcessIdentity;
-use crate::routing;
 use crate::routing::CurrentDestination;
+use crate::routing::IndexBuild;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
-use crate::routing::Scope;
 use crate::transport::ExpectedText;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
@@ -60,6 +60,7 @@ use crate::transport::RouteError;
 use crate::transport::Transport;
 use crate::wake::slots::SlotError;
 use crate::wake::slots::Slots;
+use crate::zone::Zone;
 
 /// The facts about the recipient that can stop a delivery.
 #[derive(Clone, Debug)]
@@ -77,13 +78,9 @@ impl RecipientFacts {
         settings: &Settings,
         budget: &mut Budget,
     ) -> Result<Self, RoutingError> {
-        let recipient = match index_build {
-            IndexBuild::Allowed => routing::resolve_here(address, settings, budget),
-            IndexBuild::Forbidden => {
-                routing::resolve_recipient(address, &Scope::Here, settings, budget)
-            },
-        };
-        recipient.map(Self::from)
+        index_build
+            .resolve_here(address, settings, budget)
+            .map(Self::from)
     }
 
     /// The facts about a staff member that is not in the staff record. Its mail has no
@@ -105,15 +102,6 @@ impl From<Recipient> for RecipientFacts {
             destination: recipient.destination(),
         }
     }
-}
-
-/// Whether a read of the recipient can build a staff index that is absent or stale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IndexBuild {
-    /// The build can wait for the build of another process, so the caller holds no lock.
-    Allowed,
-    /// The read gives `RoutingError::NoIndex` or `RoutingError::StaleIndex`.
-    Forbidden,
 }
 
 /// Reads the facts about the recipient again at each call.
@@ -140,6 +128,35 @@ pub(crate) struct DeliveryContext<'a> {
     pub(crate) now:            Timestamp,
 }
 
+/// Who decides whether a rejected delivery goes again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    Automatic,
+    OwnerReview,
+    /// The server refused the attempt. Other mail waits until this time.
+    AfterRefusal(Timestamp),
+    /// The server refused the last attempt. Other mail waits until this time.
+    ReviewAfterRefusal(Timestamp),
+}
+
+impl Retry {
+    pub(crate) const fn pause_end(self) -> Option<Timestamp> {
+        match self {
+            Self::AfterRefusal(until) | Self::ReviewAfterRefusal(until) => Some(until),
+            Self::Automatic | Self::OwnerReview => None,
+        }
+    }
+}
+
+impl From<NextAttempt> for Retry {
+    fn from(next: NextAttempt) -> Self {
+        match next {
+            NextAttempt::At(_) => Self::Automatic,
+            NextAttempt::Never => Self::OwnerReview,
+        }
+    }
+}
+
 /// What a delivery did.
 #[derive(Debug)]
 pub(crate) enum Delivered {
@@ -155,7 +172,9 @@ pub(crate) enum Delivered {
     Later(Timestamp),
     /// The last attempt did not reach the recipient, and the process of that attempt printed the
     /// cause. `RejectedClaim::next_attempt` says whether another attempt follows.
-    Rejected,
+    Rejected(Retry),
+    /// An earlier refusal kept this mail. It used no attempt.
+    Paused(Timestamp),
     /// No file of the claim gives a message, so nothing went to the recipient. The delivery printed
     /// each cause. The messages ended as failed, and no attempt follows.
     Lost,
@@ -165,9 +184,34 @@ pub(crate) enum Delivered {
     SlotBusy,
 }
 
+/// Why the mailbox kept the mail before a write.
+enum DeliveryHold {
+    Postponed(Timestamp),
+    Paused(Timestamp),
+}
+
+impl DeliveryHold {
+    const fn until(&self) -> Timestamp {
+        match self {
+            Self::Postponed(at) | Self::Paused(at) => *at,
+        }
+    }
+}
+
+impl From<DeliveryHold> for Delivered {
+    fn from(hold: DeliveryHold) -> Self {
+        match hold {
+            DeliveryHold::Postponed(_) => Self::Postponed,
+            DeliveryHold::Paused(at) => Self::Paused(at),
+        }
+    }
+}
+
 /// Why a delivery stopped before its end.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DeliveryError {
+    #[error("the recipient refused the message and the mailbox could not record the refusal")]
+    AfterRefusal(#[source] Box<Self>),
     #[error("the recipient cannot be read")]
     Recipient(#[source] RoutingError),
     #[error(transparent)]
@@ -179,14 +223,15 @@ pub(crate) enum DeliveryError {
 impl DeliveryError {
     /// Whether another process has the same work or ended it.
     pub(crate) const fn is_done_elsewhere(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::AfterRefusal(error) => error.is_done_elsewhere(),
             Self::Mailbox(MailboxError::Claim(
                 ClaimError::NotReady(_)
-                    | ClaimError::NotWaiting(_)
-                    | ClaimError::Record(_, RecordError::Missing)
-            ))
-        )
+                | ClaimError::NotWaiting(_)
+                | ClaimError::Record(_, RecordError::Missing),
+            )) => true,
+            _ => false,
+        }
     }
 }
 
@@ -263,29 +308,36 @@ impl DeliveryContext<'_> {
         }
     }
 
-    fn text(&self, messages: &[StoredMessage], delivery: DeliveryId) -> String {
-        let zone = &self.settings.zone;
-        match messages {
-            [message] => notice::single(message, delivery, zone),
-            messages => notice::grouped(messages, delivery, zone),
-        }
-    }
-
-    /// The due time of mail that cannot go now. Urgent mail does not wait.
+    /// The due time of mail that cannot go now. Only a refusal keeps urgent mail.
     fn held_until(
         &self,
         schedule: &Schedule,
         (priority, attempt_kind): (Priority, AttemptKind),
         hold: Hold,
         quiet: Duration,
-    ) -> Option<Timestamp> {
+    ) -> Option<DeliveryHold> {
+        if let Some(until) = self.terms(quiet).refusal_pause(schedule) {
+            return Some(DeliveryHold::Paused(until));
+        }
         if priority == Priority::Urgent {
             return None;
         }
         let due = schedule
             .routine_due(attempt_kind, quiet)
             .unwrap_or(self.now);
-        (hold != Hold::Active || due > self.now).then_some(due)
+        (hold != Hold::Active || due > self.now).then_some(DeliveryHold::Postponed(due))
+    }
+}
+
+/// The text of the submission of `messages` as `delivery`. It is the same for each attempt.
+pub(super) fn submission_text(
+    messages: &[StoredMessage],
+    delivery: DeliveryId,
+    zone: &Zone,
+) -> String {
+    match messages {
+        [message] => notice::single(message, delivery, zone),
+        messages => notice::grouped(messages, delivery, zone),
     }
 }
 
@@ -349,17 +401,17 @@ fn submit_mail(
             return Ok(Some(Delivered::RouteRefused(refusal)));
         }
         let mut books = context.books(&lock, quiet, budget)?;
+        if books.schedule.writer_state() == WriterState::Stopped {
+            return Ok(Some(Delivered::Postponed));
+        }
         let selected = Selection::of(mail, &books.index, recipient.quiet, context.settings);
         let Some(mut selection) = selected else {
             return Ok(None);
         };
         *subject = LogSubject::selection(context.mailbox, selection.messages.clone());
         let work = (selection.priority, AttemptKind::First);
-        if context
-            .held_until(&books.schedule, work, recipient.hold, quiet)
-            .is_some()
-        {
-            return Ok(Some(Delivered::Postponed));
+        if let Some(held) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
+            return Ok(Some(held.into()));
         }
         let CurrentDestination::Known(destination) = recipient.destination else {
             return Ok(Some(Delivered::RouteRefused(RouteError::NotLive)));
@@ -410,13 +462,13 @@ fn submit_again(
     subject: &mut LogSubject,
     budget: &mut Budget,
 ) -> Result<Delivered, DeliveryError> {
-    let StoredClaim::Rejected(rejected) = StoredClaim::read(context.mailbox, delivery, budget)?
+    let StoredClaim::Rejected(mut rejected) = StoredClaim::read(context.mailbox, delivery, budget)?
     else {
         return Err(ClaimError::NotReady(delivery).into());
     };
     *subject = LogSubject::claimed(context.mailbox, &rejected.facts);
     if !matches!(rejected.next_attempt, NextAttempt::At(at) if at <= context.now) {
-        return Ok(Delivered::Rejected);
+        return Ok(Delivered::Rejected(rejected.next_attempt.into()));
     }
     let Some(slot) = context.take_slot(rejected.facts.priority, budget)? else {
         return Ok(Delivered::SlotBusy);
@@ -427,7 +479,10 @@ fn submit_again(
         let lock = context.mailbox.lock(budget)?;
         let messages = rejected.facts.messages.len();
         if let Some(refusal) = context.refuse_large_records(messages, budget)? {
-            let (_, stored) = context.stored_state(&lock, delivery, budget)?;
+            let (head, stored) = context.stored_state(&lock, delivery, budget)?;
+            if WriterState::of(head.writer_generation) == WriterState::Stopped {
+                return Ok(Delivered::Postponed);
+            }
             if stored != Some(rejected.clone().into()) {
                 return Err(ClaimError::NotReady(delivery).into());
             }
@@ -440,24 +495,22 @@ fn submit_again(
             return Ok(Delivered::RouteRefused(refusal));
         }
         let mut books = context.books(&lock, quiet, budget)?;
+        if books.schedule.writer_state() == WriterState::Stopped {
+            return Ok(Delivered::Postponed);
+        }
         // Another process can have made this attempt before the lock.
         if StoredClaim::read(context.mailbox, delivery, budget)? != rejected.clone().into() {
             return Err(ClaimError::NotReady(delivery).into());
         }
         let work = (rejected.facts.priority, AttemptKind::Later);
-        let messages = &rejected.facts.messages;
-        let bytes = messages
-            .iter()
-            .filter_map(|id| books.index.find(*id))
-            .map(|entry| entry.bytes)
-            .sum();
-        // The text of a retry stays the same, so its group does not become smaller.
-        let reserve = context.reserve(messages.len(), bytes)?;
+        let bytes = attempt::retry_bytes(&books.index, &mut rejected)?;
+        *subject = LogSubject::claimed(context.mailbox, &rejected.facts);
+        let reserve = context.reserve(rejected.facts.messages.len(), bytes)?;
         let required = reserve.at_claim();
         let left = budget.reads.remaining();
         let postponed =
-            if let Some(due) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
-                Err((due, Delivered::Postponed))
+            if let Some(held) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
+                Err((held.until(), held.into()))
             } else {
                 let refused = match recipient.destination {
                     CurrentDestination::Known(destination) if required <= left => Ok(destination),

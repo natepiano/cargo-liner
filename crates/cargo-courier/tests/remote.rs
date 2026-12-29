@@ -10,6 +10,8 @@ mod recorders;
 mod request;
 #[path = "support/request_replies.rs"]
 mod request_replies;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;
@@ -44,6 +46,7 @@ use two_machines::STAFF_INDEX;
 use two_machines::TwoMachines;
 use uuid::Uuid;
 
+const CLOCK_DIFFERENCE: Duration = Duration::from_hours(30 * 24);
 const MAILBOX_INDEX: &str = "index.json";
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const SSH_CALL: &str = "-o BatchMode=yes -o ConnectTimeout=5 server -- cargo-courier receive\n";
@@ -115,6 +118,36 @@ fn a_repeated_request_stores_one_message_with_its_sender() -> io::Result<()> {
 }
 
 #[test]
+fn the_other_machine_holds_the_third_urgent_copy() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    fs::write(
+        machines.there.settings().join("send_repeat_guard.conf"),
+        format!("window_seconds={}\n", u64::MAX),
+    )?;
+    let words = [
+        "send", "--to", "builder", "--from", "tester", "--urgent", "--text", "text",
+    ];
+    for _ in 0..2 {
+        assert_status(&machines.here.run(&words, b"")?, 0, "KEPT", "saved");
+    }
+    let third = machines.here.run(&words, b"")?;
+    assert_eq!(third.status.code(), Some(4), "{third:?}");
+    assert!(
+        third
+            .stdout
+            .starts_with(b"HELD: repeat guard: copy 3 held\n")
+    );
+    assert_eq!(machines.there.pending(BUILDER)?.len(), 2);
+    let record: Value = serde_json::from_slice(&fs::read(
+        machines.there.mailbox(BUILDER).join("repeat.json"),
+    )?)?;
+    assert_eq!(record["entries"][0]["count"], 3);
+    assert_eq!(machines.ssh_calls()?, SSH_CALL.repeat(3));
+    assert_eq!(machines.here.pending(BUILDER)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test]
 fn many_processes_with_one_id_store_one_message() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let request = Request::new("text");
@@ -145,11 +178,10 @@ fn many_processes_with_one_id_store_one_message() -> io::Result<()> {
 fn a_request_that_does_not_fit_is_refused_and_nothing_is_kept() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let now = SystemTime::now();
-    let hour = Duration::from_hours(1);
     for request in [
         Request::new("text").with("/settings_version", json!(2)),
-        Request::new("text").with("/sender_clock", json!(time(now - hour))),
-        Request::new("text").with("/sender_clock", json!(time(now + hour))),
+        Request::new("text").with("/sender_clock", json!(time(now - CLOCK_DIFFERENCE))),
+        Request::new("text").with("/sender_clock", json!(time(now + CLOCK_DIFFERENCE))),
         Request::new("text").with("/body_checksum", json!(checksum(b"other"))),
         Request::new("text").with("/v", json!(2)),
         Request::new("text").with("/message/body", json!("text")),
@@ -330,11 +362,11 @@ fn a_retry_never_says_that_a_stored_message_is_not_there() -> io::Result<()> {
             .with("/kind", json!("retry"))
             .with("/message/id", json!(id))
     };
-    let an_hour_ago = SystemTime::now() - Duration::from_hours(1);
+    let old_time = SystemTime::now() - CLOCK_DIFFERENCE;
     for (pointer, value) in [
         ("/settings_version", json!(2)),
         ("/v", json!(2)),
-        ("/sender_clock", json!(time(an_hour_ago))),
+        ("/sender_clock", json!(time(old_time))),
         ("/body_checksum", json!(checksum(b"other"))),
         ("/message/to", json!("twin")),
         ("/message/body", json!("text")),
@@ -395,11 +427,10 @@ fn a_question_needs_no_equal_settings_and_no_equal_clocks() -> io::Result<()> {
     let request = Request::new("text");
     request.assert_reply(&machines.there, "kept")?;
     let now = SystemTime::now();
-    let hour = Duration::from_hours(1);
     for (pointer, value) in [
         ("/settings_version", json!(2)),
-        ("/sender_clock", json!(time(now - hour))),
-        ("/sender_clock", json!(time(now + hour))),
+        ("/sender_clock", json!(time(now - CLOCK_DIFFERENCE))),
+        ("/sender_clock", json!(time(now + CLOCK_DIFFERENCE))),
     ] {
         request
             .question("staff:s00000000009")

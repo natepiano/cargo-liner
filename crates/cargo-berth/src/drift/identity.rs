@@ -1,5 +1,7 @@
 //! The coordination-run, reservation, and worktree identity behind one drift invocation.
 
+use std::collections::HashSet;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -13,6 +15,7 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::EditAuthorization;
 use crate::ledger::ResolvedEditAuthorization;
@@ -128,16 +131,6 @@ pub(crate) enum DriftScopeAcquisition {
     },
 }
 
-impl DriftScopeAcquisition {
-    /// Project this answer onto the one thing it withholds from classification.
-    pub(super) const fn widening_authorization(&self) -> DriftWideningAuthorization {
-        match self {
-            Self::Permitted => DriftWideningAuthorization::Permitted,
-            Self::RefusedToSecondRun { .. } => DriftWideningAuthorization::WithheldFromRefusedRun,
-        }
-    }
-}
-
 /// Whether this invocation may still add observed paths to its widening target.
 ///
 /// Withholding the widening is the whole of what a refusal does to classification. Answering
@@ -146,12 +139,13 @@ impl DriftScopeAcquisition {
 /// changed which holder a subject could be told it entered — an effect no refusal intends.
 /// The acquisition answer travels on its own instead, and the widening selection keeps
 /// answering only the question it names.
-#[derive(Clone, Copy)]
 pub(super) enum DriftWideningAuthorization {
     /// Unclaimed paths that carry work may still be attributed to the widening target.
     Permitted,
-    /// A refused second run acquires nothing here, so no observed path is widened into it.
-    WithheldFromRefusedRun,
+    /// Drift must not reserve these committed files until it checks them again.
+    ExcludePendingRecheck(HashSet<ReservationScopePath>),
+    /// The run lacks permission or `DriftFileJudgment::Withheld` blocks acquisition.
+    Withheld,
 }
 
 #[derive(Clone, Copy)]

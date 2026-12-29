@@ -1,6 +1,5 @@
 //! Run test commands in separate process groups with a time limit.
 
-use std::ffi::OsString;
 use std::fs::File;
 use std::fs::Permissions;
 use std::io;
@@ -21,8 +20,8 @@ use nix::sys::signal::killpg;
 use nix::unistd::Pid;
 use tempfile::TempDir;
 
-use crate::child_wait;
-use crate::child_wait::ChildWait;
+use super::child_wait;
+use super::child_wait::ChildWait;
 
 const LIMIT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -45,15 +44,19 @@ impl Drop for ProcessGroup {
 
 pub(crate) struct TestProcess {
     group:   ProcessGroup,
-    program: OsString,
+    command: String,
     stdout:  File,
     stderr:  File,
 }
 
 impl TestProcess {
     pub(crate) fn start(command: &mut Command) -> io::Result<Self> {
+        Self::start_with_stderr(command, tempfile::tempfile()?)
+    }
+
+    /// Let the caller monitor a live child through a separate reader.
+    pub(crate) fn start_with_stderr(command: &mut Command, stderr: File) -> io::Result<Self> {
         let stdout = tempfile::tempfile()?;
-        let stderr = tempfile::tempfile()?;
         command
             .process_group(0)
             .stdin(Stdio::piped())
@@ -69,13 +72,18 @@ impl TestProcess {
         };
         Ok(Self {
             group: ProcessGroup { child },
-            program: command.get_program().to_owned(),
+            command: format!("{command:?}"),
             stdout,
             stderr,
         })
     }
 
     pub(crate) fn id(&self) -> u32 { self.group.child.id() }
+
+    /// A true result means the system can reuse the child ID.
+    pub(crate) fn has_exited(&mut self) -> io::Result<bool> {
+        Ok(self.group.child.try_wait()?.is_some())
+    }
 
     fn wait_with_output(self) -> io::Result<Output> { self.collect(LIMIT) }
 
@@ -97,9 +105,14 @@ impl TestProcess {
         let exit = child_wait::wait_for_exit(&mut self.group.child, limit, POLL_INTERVAL)?;
         drop(self.group);
         let ChildWait::Exited(status) = exit else {
+            let stderr = child_wait::read_output(&mut self.stderr)?;
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
-                format!("{} exceeded {limit:?}", self.program.display()),
+                format!(
+                    "{} exceeded {limit:?}: {}",
+                    self.command,
+                    String::from_utf8_lossy(&stderr)
+                ),
             ));
         };
         Ok(Output {

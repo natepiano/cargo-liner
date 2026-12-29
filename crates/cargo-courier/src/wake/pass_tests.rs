@@ -28,6 +28,7 @@ use crate::budget::Budget;
 use crate::budget::tests;
 use crate::config::Settings;
 use crate::constants::STAFF_MAILBOX_PREFIX;
+use crate::identity::Checksum;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -35,7 +36,7 @@ use crate::identity::StaffId;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
 use crate::mailbox::delivery::Delivered;
-use crate::mailbox::delivery::IndexBuild;
+use crate::mailbox::delivery::DeliveryError;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery_tests;
@@ -52,16 +53,20 @@ use crate::mailbox::delivery_tests::WriterState;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::Fixture;
+use crate::mailbox::fixture::FlushMode;
 use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::SECOND_MAILBOX;
 use crate::mailbox::fixture::STARTS;
 use crate::mailbox::schedule::DeliveryNoticeState;
+use crate::mailbox::schedule::StoredSchedule;
 use crate::message::BoundRecipient;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
 use crate::message::ReplyAddress;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::routing::IndexBuild;
+use crate::routing::MailService;
 use crate::routing::RoutingError;
 use crate::send::constants::DIRECT_FAILURES_FOLDER;
 use crate::send::constants::MACHINE_FAILURES_FOLDER;
@@ -71,6 +76,7 @@ use crate::send::failure_alert::FailureAlerts;
 use crate::send::failure_alert::Listing;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
+use crate::transport::RejectionReason;
 use crate::transport::RouteError;
 use crate::transport::SessionRecords;
 use crate::transport::SubmitResult;
@@ -87,14 +93,14 @@ const HOLD_FILE: &str = "hold";
 const FEW_BYTES: u64 = 65_536;
 
 /// The state folder and the service manager of some mailboxes.
-pub(super) struct Machine {
-    pub(super) fixture:  Fixture,
-    pub(super) programs: TempDir,
+pub(crate) struct Machine {
+    pub(crate) fixture:  Fixture,
+    pub(crate) programs: TempDir,
     pub(super) timers:   Timers,
 }
 
 impl Machine {
-    pub(super) fn new() -> Self { Self::with_systemd_run(STARTS) }
+    pub(crate) fn new() -> Self { Self::with_systemd_run(STARTS) }
 
     /// A machine whose `systemd-run` ends with the lines `end`.
     fn with_systemd_run(end: &str) -> Self {
@@ -110,7 +116,7 @@ impl Machine {
 
     fn second_mailbox(&self) -> Scene { Scene::open_mailbox(self.fixture.root(), SECOND_MAILBOX) }
 
-    pub(super) fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
+    pub(crate) fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
         self.pass_on(scene, PassRoute::On(transport), now).unwrap();
     }
 
@@ -188,10 +194,11 @@ impl Machine {
 pub(super) fn owner() -> Receiver {
     let staff_id = StaffId::try_from(OWNER).unwrap();
     Receiver {
-        address: Address::Staff(staff_id.clone()),
-        bound:   BoundRecipient::Staff { staff_id },
-        quiet:   QuietPeriod::None,
-        hold:    Hold::Active,
+        address:      Address::Staff(staff_id.clone()),
+        mail_service: MailService::Courier,
+        bound:        BoundRecipient::Staff { staff_id },
+        quiet:        QuietPeriod::None,
+        hold:         Hold::Active,
     }
 }
 
@@ -214,7 +221,7 @@ pub(super) fn messages(machine: &Machine, name: &str) -> Vec<StoredMessage> {
 }
 
 /// The text of each alert in the mailbox of the owner.
-pub(super) fn alerts(machine: &Machine) -> Vec<String> {
+pub(crate) fn alerts(machine: &Machine) -> Vec<String> {
     messages(machine, &format!("{STAFF_MAILBOX_PREFIX}{OWNER}"))
         .into_iter()
         .map(|message| message.body)
@@ -368,6 +375,39 @@ fn a_prompt_moves_only_the_batch_of_its_mailbox() {
 }
 
 #[test]
+fn a_missing_recipient_keeps_the_hold_until_the_quiet_period_is_known() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("body", delivery_tests::arrival());
+    let at = delivery_tests::arrival().plus(Duration::from_mins(12));
+    scene
+        .mailbox
+        .hold_prompt(
+            "01900000-0000-7000-8000-000000000001",
+            "turn-1",
+            at,
+            &Checksum::of("Read the report."),
+            &mut tests::ample(),
+        )
+        .unwrap();
+    machine
+        .pass_for(
+            &scene,
+            PassRoute::OfClaims,
+            &|_, _| Ok(RecipientFacts::removed()),
+            None,
+            at,
+        )
+        .unwrap();
+    let stored = scene.mailbox.stored_schedule(&mut tests::ample()).unwrap();
+    let due = match stored {
+        StoredSchedule::Present(schedule) => schedule.delivery_due(QUIET),
+        StoredSchedule::Absent => None,
+    };
+    assert_eq!(due, Some(at.plus(QUIET)));
+}
+
+#[test]
 fn each_urgent_message_goes_alone_and_at_once() {
     let machine = Machine::new();
     let scene = machine.mailbox();
@@ -379,6 +419,119 @@ fn each_urgent_message_goes_alone_and_at_once() {
     machine.pass(&scene, &transport, delivery_tests::arrival());
     assert_eq!((transport.count(), scene.unclaimed()), (2, 1));
     assert_eq!(wake(&scene), Some(delivery_tests::due()));
+}
+
+#[test]
+fn one_refusal_keeps_the_other_urgent_mail_a_retry_and_a_batch() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    for body in ["routine one", "routine two"] {
+        scene.add_new(body, delivery_tests::arrival());
+    }
+    let first = delivery_tests::arrival().plus(QUIET.saturating_sub(Duration::from_secs(30)));
+    scene.add_urgent("retry", first);
+    machine.pass(&scene, &ScriptedTransport::with(&[REFUSED], &[]), first);
+    for body in ["first", "second", "third"] {
+        scene.add_urgent(body, delivery_tests::due());
+    }
+    let transport = ScriptedTransport::with(&[REFUSED, REFUSED, REFUSED], &[]);
+    for (now, attempts) in [(delivery_tests::due(), 1), (delivery_tests::after(29), 0)] {
+        // Each delivery reads the recipient before it checks the pause.
+        let reads = Cell::new(0);
+        let read = |build, _: &mut Budget| {
+            if build == IndexBuild::Allowed {
+                reads.set(reads.get() + 1);
+            }
+            Ok(scene.recipient.clone())
+        };
+        machine
+            .pass_for(&scene, PassRoute::On(&transport), &read, None, now)
+            .unwrap();
+        // The pass also reads the recipient at its start and before it leaves the wake.
+        assert_eq!(reads.get(), attempts + 2);
+        assert_eq!((transport.count(), scene.unclaimed()), (1, 4));
+        assert_eq!(wake(&scene), Some(delivery_tests::after(30)));
+    }
+    machine.pass(&scene, &transport, delivery_tests::after(30));
+    let submitted = transport.submitted.lock().unwrap().clone();
+    assert_eq!(submitted.len(), 2);
+    assert!(submitted[1].text.contains("second"));
+}
+
+#[test]
+fn one_bad_message_uses_four_attempts_and_releases_the_other_mail() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_urgent("bad message", delivery_tests::arrival());
+    scene.add_urgent("good message", delivery_tests::arrival());
+    scene.add_new("routine message", delivery_tests::arrival());
+    let transport = ScriptedTransport::with(
+        &[REFUSED, WRITTEN, REFUSED, REFUSED, REFUSED, WRITTEN],
+        &[ReceiptCheck::Confirmed, ReceiptCheck::Confirmed],
+    );
+    for (seconds, calls) in [(0, 1), (30, 3), (90, 4), (210, 5), (239, 5), (240, 6)] {
+        machine.pass(&scene, &transport, delivery_tests::after(seconds));
+        assert_eq!(transport.count(), calls, "{seconds}");
+    }
+    assert_eq!(scene.unclaimed(), 0);
+    let submitted = transport.submitted.lock().unwrap().clone();
+    assert_eq!(
+        submitted
+            .iter()
+            .filter(|one| one.text.contains("bad message"))
+            .count(),
+        4
+    );
+    assert!(submitted[1].text.contains("good message"));
+    assert!(submitted[5].text.contains("routine message"));
+}
+
+#[test]
+fn new_urgent_mail_waits_for_the_end_of_a_refusal_pause() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("routine", delivery_tests::arrival());
+    let transport = ScriptedTransport::with(&[REFUSED], &[]);
+    machine.pass(&scene, &transport, delivery_tests::due());
+    let now = delivery_tests::after(1);
+    let message = scene.add_urgent("urgent", now);
+    let result = scene.send_urgent(&transport, &message, now);
+    assert!(matches!(result, Delivered::Paused(at) if at == delivery_tests::after(30)));
+    wake_again(&machine, &scene, now).unwrap();
+    machine.pass(&scene, &transport, now);
+    assert_eq!((transport.count(), scene.unclaimed()), (1, 1));
+    assert_eq!(wake(&scene), Some(delivery_tests::after(30)));
+}
+
+#[test]
+fn a_pause_during_a_pass_keeps_the_open_delay() {
+    let machine = Machine::new();
+    let mut scene = machine.mailbox();
+    scene.settings.slots.urgent = 2;
+    scene.add_new("routine", delivery_tests::arrival());
+    let missing = ScriptedTransport {
+        proof: Proof::NotLive,
+        ..ScriptedTransport::new()
+    };
+    machine.pass(&scene, &missing, delivery_tests::due());
+    let now = delivery_tests::after(1);
+    scene.add_urgent("first", now);
+    let refuse = || {
+        let message = scene.add_urgent("urgent", now);
+        let other = ScriptedTransport::with(&[REFUSED], &[]);
+        let result = scene.send_urgent(&other, &message, now);
+        assert!(matches!(result, Delivered::Rejected(retry) if retry.pause_end().is_some()));
+    };
+    let transport = ScriptedTransport {
+        on_write: &refuse,
+        ..confirms(1)
+    };
+    machine.pass(&scene, &transport, now);
+    assert_eq!(transport.count(), 1);
+    assert_eq!(
+        scene.schedule()["delay"]["since"],
+        serde_json::json!(delivery_tests::due())
+    );
 }
 
 #[test]
@@ -424,18 +577,17 @@ fn a_paused_retry_hides_no_urgent_one_and_needs_no_wake() {
     scene.recipient.hold = Hold::Paused;
     scene.add_urgent("urgent", delivery_tests::after(1));
     machine.pass(&scene, &transport, delivery_tests::after(1));
-    // The wake of the paused retry is stored already, and it comes before the urgent retry.
     let stored = Some(delivery_tests::after(30));
-    assert_eq!((transport.count(), wake(&scene)), (2, stored));
+    assert_eq!((transport.count(), wake(&scene)), (1, stored));
     machine.pass(&scene, &transport, delivery_tests::after(30));
-    let urgent = Some(delivery_tests::after(31));
+    let urgent = Some(delivery_tests::after(60));
     assert_eq!((transport.count(), wake(&scene)), (2, urgent));
-    machine.pass(&scene, &transport, delivery_tests::after(31));
-    let cleanup = Some(cleanup_after(&scene, delivery_tests::after(31)));
+    machine.pass(&scene, &transport, delivery_tests::after(60));
+    let cleanup = Some(cleanup_after(&scene, delivery_tests::after(60)));
     assert_eq!((transport.count(), wake(&scene)), (3, cleanup));
 
     scene.recipient.hold = Hold::Active;
-    machine.pass(&scene, &transport, delivery_tests::after(40));
+    machine.pass(&scene, &transport, delivery_tests::after(70));
     assert_eq!((transport.count(), wake(&scene)), (4, cleanup));
 }
 
@@ -527,14 +679,14 @@ fn a_claim_that_waits_for_its_checks_does_not_hold_later_mail() {
             let first = admit("first", delivery_tests::arrival());
             let submitted_at = delivery_tests::arrival().plus(quiet);
             let transport = ScriptedTransport::with(&[WRITTEN], &[]);
-            let offsets = &scene.settings.receipts.check_offsets;
-            let checks_done = offsets.len() - checks_left;
+            let ages = &scene.settings.receipts.check_ages;
+            let checks_done = ages.len() - checks_left;
             let mut now = submitted_at;
-            for offset in &offsets[..checks_done] {
-                now = submitted_at.plus(*offset);
+            for age in &ages[..checks_done] {
+                now = submitted_at.plus(*age);
                 machine.pass(&scene, &transport, now);
             }
-            let next_check = submitted_at.plus(offsets[checks_done]);
+            let next_check = submitted_at.plus(ages[checks_done]);
             assert_eq!(scene.next_checks(), [(vec![first], next_check)]);
 
             let arrival = now.plus(Duration::from_secs(10));
@@ -547,7 +699,7 @@ fn a_claim_that_waits_for_its_checks_does_not_hold_later_mail() {
             assert_eq!(submitted.len(), 1, "{priority:?}");
             assert!(submitted[0].text.contains("second"));
             assert!(!submitted[0].text.contains("first"));
-            let second_check = due.plus(offsets[1]);
+            let second_check = due.plus(ages[1]);
             assert_eq!(
                 scene.next_checks(),
                 [(vec![second], second_check), (vec![first], next_check)]
@@ -608,7 +760,7 @@ fn a_pass_reads_more_claims_than_its_own_bytes_permit() {
     assert_eq!(scene.next_checks().len(), claims);
 
     scene.settings.delivery.read_bytes = scene.pad_claims() - 1;
-    let first_check = delivery_tests::due().plus(scene.settings.receipts.check_offsets[1]);
+    let first_check = delivery_tests::due().plus(scene.settings.receipts.check_ages[1]);
     // No work is due, so this pass only reads the claims and leaves the wake.
     machine.pass(&scene, &transport, delivery_tests::after(1));
     assert_eq!(wake(&scene), Some(first_check));
@@ -659,17 +811,24 @@ fn a_retry_at_the_limit_wakes_at_the_next_free_place() {
 fn a_refusal_at_the_limit_keeps_the_earlier_wake_of_a_claim() {
     let free = delivery_tests::after(600);
     // The routine mail has its first receipt check or its retry at the same time.
-    for first in [WRITTEN, REFUSED] {
+    let unwritten = SubmitResult::Rejected(RejectionReason::NothingWritten(String::new()));
+    for first in [WRITTEN, unwritten] {
         let machine = Machine::new();
         let scene = machine.mailbox();
         scene.add_new("routine", delivery_tests::arrival());
-        let transport = ScriptedTransport::with(&[first, SubmitResult::Later(free)], &[]);
+        let proofs = Mutex::new(0);
+        let transport = ScriptedTransport {
+            on_prove: &|| *proofs.lock().unwrap() += 1,
+            ..ScriptedTransport::with(&[first, SubmitResult::Later(free)], &[])
+        };
         machine.pass(&scene, &transport, delivery_tests::due());
         scene.add_urgent("urgent", delivery_tests::after(1));
         machine.pass(&scene, &transport, delivery_tests::after(1));
         assert_eq!((transport.count(), scene.unclaimed()), (1, 1));
         assert_eq!(wake(&scene), Some(delivery_tests::after(30)));
         assert_eq!(starts(&machine.calls()), 1);
+        assert_eq!(*proofs.lock().unwrap(), 2);
+        assert_eq!(*transport.submits.lock().unwrap(), []);
     }
 }
 
@@ -852,7 +1011,7 @@ fn a_pass_stops_a_timer_that_has_no_use() {
     // The next receipt check comes before the routine mail.
     assert_eq!(
         wake(&scene),
-        Some(now.plus(scene.settings.receipts.check_offsets[1]))
+        Some(now.plus(scene.settings.receipts.check_ages[1]))
     );
     assert_eq!(machine.calls().last(), Some(&stop));
 }
@@ -1352,6 +1511,30 @@ fn an_alert_about_the_owner_gives_no_second_one_when_its_own_delivery_fails() {
 }
 
 #[test]
+fn an_alert_has_only_the_flushes_that_keep_it() {
+    let machine = Machine::new();
+    let settings = machine.mailbox().settings;
+    let alerts = machine.failure_alerts(&settings, delivery_tests::arrival());
+    // The first alert also creates the mailbox of the owner, with five parents of its folders and
+    // the content and the name of two files.
+    let creation = 5 + 2 * 2;
+    // The content and the name of the schedule with the reservation, of the message, of the index
+    // and of the last schedule.
+    let store = 4 * 2;
+    for (recipient, expected) in [(MAILBOX, creation + store), (SECOND_MAILBOX, store)] {
+        let change = ConditionChange::Open {
+            recipient: MailboxId::try_from(recipient).unwrap(),
+            text:      "the reason".to_owned(),
+        };
+        let (stored, flushes) =
+            fixture::with_flushes(FlushMode::Counted, || alerts.after_delivery(change));
+        stored.unwrap();
+        assert_eq!(flushes, expected, "{recipient}");
+    }
+    assert_eq!(marks(&machine), [2, 0]);
+}
+
+#[test]
 fn a_cleanup_removes_the_mark_of_a_recipient_that_ended() {
     let machine = Machine::new();
     let (scene, second) = (machine.mailbox(), machine.second_mailbox());
@@ -1414,6 +1597,27 @@ fn a_pass_with_no_processor_time_and_no_progress_waits() {
     assert_eq!(transport.count(), 0);
     let next = delivery_tests::due().plus(scene.settings.repair_interval);
     assert_eq!(wake(&scene), Some(next));
+}
+
+#[test]
+fn a_refusal_stops_other_mail_even_when_the_claim_cannot_be_read() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("routine", delivery_tests::arrival());
+    scene.add_urgent("urgent", delivery_tests::arrival());
+    let transport = ScriptedTransport {
+        on_permission: &|| scene.make_claim_unreadable(),
+        ..ScriptedTransport::with(&[REFUSED], &[])
+    };
+    let result = machine.pass_on(&scene, PassRoute::On(&transport), delivery_tests::due());
+    assert!(
+        matches!(
+            result,
+            Err(PassError::Delivery(DeliveryError::AfterRefusal(_)))
+        ),
+        "{result:?}"
+    );
+    assert_eq!((transport.count(), scene.unclaimed()), (1, 1));
 }
 
 #[test]

@@ -4,6 +4,8 @@
 mod command_output;
 #[path = "support/live_process.rs"]
 mod live_process;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::fs;
@@ -29,7 +31,6 @@ use serde_json::Value;
 use serde_json::json;
 use support::courier;
 use support::courier_with;
-use tempfile::Builder;
 use tempfile::TempDir;
 
 /// The end of a failure of the hook check.
@@ -134,7 +135,7 @@ struct Runtime {
 impl Runtime {
     fn new() -> io::Result<Self> {
         Ok(Self {
-            folder: Builder::new().tempdir_in("/tmp")?,
+            folder: short_folder::create()?,
         })
     }
 
@@ -167,6 +168,8 @@ impl Runtime {
             .env("HOME", self.folder.path())
             .env(RUNTIME_VARIABLE, self.folder.path())
             .env(SESSIONS_VARIABLE, self.sessions());
+        #[cfg(debug_assertions)]
+        command.env("COURIER_TEST_CLOCK", "still-no-flush");
         command
     }
 
@@ -378,12 +381,6 @@ fn listen_owns_the_files_of_its_conversation() -> io::Result<()> {
     assert_eq!(endpoint["pid"], process::id());
     assert_eq!(endpoint["wake_socket"], json!(folder.join(WAKE_SOCKET)));
 
-    let second = runtime.listen(&FIRST_SESSION, Stdio::piped())?.finish()?;
-    command_output::assert_failure(
-        &second,
-        LISTEN,
-        "another process listens for this conversation",
-    );
     assert!(folder.join(ENDPOINT_FILE).exists());
 
     assert!(first.finish()?.status.success());

@@ -14,6 +14,7 @@ use super::arming;
 use super::arming::PreparedWake;
 use super::capacity;
 use super::capacity::Admission;
+use super::constants::FIRST_GENERATION;
 use super::constants::MAILBOXES_FOLDER;
 use super::damaged::ItemPlace;
 use super::index::Index;
@@ -24,6 +25,7 @@ use super::receipts;
 use super::receipts::Room;
 use super::record::RecordError;
 use super::repeat;
+use super::repeat::CopyChange;
 use super::repeat::RepeatDecision;
 use super::result;
 use super::result::MessageFacts;
@@ -35,12 +37,17 @@ use super::schedule::NoticeRequest;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
+use super::schedule::StoredSchedule;
+use super::schedule::WriterState;
 use super::settlement;
 use super::settlement::Books;
 use super::settlement::PublishedFile;
 use super::settlement::Terms;
+use super::transfer;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::config::Settings;
+use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Hold;
@@ -127,12 +134,13 @@ pub(super) enum Reserved {
 
 /// The room that this writer holds for one message.
 pub(super) struct Place {
-    entry:    IndexEntry,
+    copy_change: CopyChange,
+    entry:       IndexEntry,
     /// The content of the message file.
-    bytes:    Vec<u8>,
-    due:      Timestamp,
+    bytes:       Vec<u8>,
+    due:         Timestamp,
     /// The schedule with the reservation.
-    schedule: Schedule,
+    schedule:    Schedule,
 }
 
 /// What `store` did before its end.
@@ -208,10 +216,11 @@ fn open_and_admit(
 }
 
 /// Stores one message, or refuses it and leaves the mailbox without it. After
-/// `AdmitRefusal::Unsettled` the mailbox has the message.
+/// `AdmitRefusal::Unsettled` the mailbox can have the message.
 ///
-/// A refusal can come up to `SETTLEMENT_TIME` after the deadline of `budget`, because the message
-/// must leave the records first.
+/// Each removal gets up to `SETTLEMENT_TIME` from its start. A caller can limit all removals with
+/// `Deadline::settled_within`. A step in progress can delay the refusal past that end.
+/// A later pass removes a reservation that a stopped writer left without a message.
 pub(super) fn admit(
     mailbox: &Mailbox,
     request: &AdmitRequest,
@@ -242,7 +251,7 @@ pub(super) fn admit(
             })
         },
         Err(refusal) => {
-            let withdrawn = withdraw(mailbox, &place, request, settings);
+            let withdrawn = withdraw(mailbox, &place, request, settings, budget.deadline);
             match (withdrawn, progress.publication) {
                 (Ok(Withdrawn::Removed), _) => {
                     arming::retire(progress.armed, timers, budget);
@@ -257,6 +266,26 @@ pub(super) fn admit(
             }
         },
     }
+}
+
+/// Direct mail has no reservation. Check a supplied ID without creating a mailbox.
+pub(crate) fn check_direct_id(
+    recipient: &MailboxId,
+    id: MessageId,
+    budget: &mut Budget,
+) -> Result<(), AdmitRefusal> {
+    let mailbox = Mailbox::at(&super::root()?, recipient);
+    if let StoredSchedule::Present(schedule) = mailbox.stored_schedule(budget)? {
+        check_moved_id(&mailbox.folder, &schedule, id)?;
+    }
+    Ok(())
+}
+
+fn check_moved_id(folder: &Path, schedule: &Schedule, id: MessageId) -> Result<(), AdmitRefusal> {
+    if schedule.writer_generation > FIRST_GENERATION && transfer::is_moved(folder, id)? {
+        return Err(AdmitRefusal::IdReused);
+    }
+    Ok(())
 }
 
 /// Checks the time of a new message. No receipt can protect a message with a refused time.
@@ -300,9 +329,15 @@ pub(super) fn reserve(
     if let Some(result) = stored_result(mailbox, (&schedule, &index), message, budget)? {
         return Ok(Reserved::AlreadyStored(result));
     }
+    if schedule.writer_state() == WriterState::Stopped {
+        return Err(AdmitRefusal::StaleGeneration);
+    }
+    check_moved_id(lock.folder(), &schedule, message.id)?;
     check_time(message.sent_at, now, settings)?;
-    match earlier_writer(mailbox, &schedule, message.id, budget)? {
-        EarlierWriter::Absent => {},
+    // A retry takes over the count of the reservation it replaces.
+    // Without a reservation, an earlier count stays.
+    let mut copy_change = match earlier_writer(mailbox, &schedule, message.id, budget)? {
+        EarlierWriter::Absent => CopyChange::Unchanged,
         EarlierWriter::Stopped => {
             // The owner of the mailbox can have removed the damaged file of the message.
             schedule.clear_notice(MailboxCondition::Damaged {
@@ -310,6 +345,7 @@ pub(super) fn reserve(
                 place:   ItemPlace::Pending,
             });
             schedule.release_reservation(message.id, &index, (*quiet).into());
+            CopyChange::Added
         },
         EarlierWriter::Published => {
             let terms = Terms {
@@ -322,8 +358,9 @@ pub(super) fn reserve(
                 Completed::Stored(result) => return Ok(Reserved::AlreadyStored(result)),
                 Completed::Lost(records) => (schedule, index) = *records,
             }
+            CopyChange::Added
         },
-    }
+    };
     match capacity::admission(&schedule, entry.priority, entry.bytes, settings) {
         Admission::Fits => {},
         Admission::UrgentReserveFull => return Err(AdmitRefusal::UrgentReserveFull),
@@ -334,9 +371,8 @@ pub(super) fn reserve(
                     .then(|| PreparedWake::store_in(&mut schedule, mailbox, now, settings))
                     .transpose()?;
                 schedule.commit(&lock, version, budget)?;
-                // The commit also stores the end of an earlier reservation, so no later repair
-                // takes the copy back.
-                repeat::take_back(&lock, message.id, settings);
+                // The commit also ends the earlier reservation.
+                copy_change.undo(&lock, message.id, settings, budget.deadline);
                 drop(lock);
                 if let Some(wake) = wake {
                     // The refusal is the result. A later pass sends the notice after an error here.
@@ -360,17 +396,20 @@ pub(super) fn reserve(
         writer:       ProcessIdentity::current(budget)?,
     };
     // The count is the last check, so a message that another check refuses is no copy.
-    if let RepeatDecision::Hold { copy } =
-        repeat::count(&lock, message, *protection, now, settings, budget)
-            .map_err(MailboxError::Repeat)?
-    {
+    let counted = repeat::count(&lock, message, *protection, now, settings, budget)
+        .map_err(MailboxError::Repeat)?;
+    if let RepeatDecision::Hold { copy } = counted.decision {
         return Err(AdmitRefusal::RepeatHeld { copy });
+    }
+    if matches!(counted.change, Ok(CopyChange::Added)) {
+        copy_change = CopyChange::Added;
     }
     let due = schedule.reserve(reservation, (*quiet).into(), now);
     let schedule = schedule
         .commit(&lock, version, budget)
-        .inspect_err(|_| repeat::take_back(&lock, message.id, settings))?;
+        .inspect_err(|_| copy_change.undo(&lock, message.id, settings, budget.deadline))?;
     Ok(Reserved::Place(Box::new(Place {
+        copy_change,
         entry,
         bytes,
         due,
@@ -378,8 +417,9 @@ pub(super) fn reserve(
     })))
 }
 
-/// The result of the message from an earlier call. A delivery stores the receipt before it removes
-/// the index entry, so the receipt comes first.
+/// Checks the message against the record that gives its current result.
+/// A delivery stores the receipt before it removes the index entry, so a receipt with no entry
+/// counts.
 fn stored_result(
     mailbox: &Mailbox,
     (schedule, index): (&Schedule, &Index),
@@ -388,9 +428,11 @@ fn stored_result(
 ) -> Result<Option<StoredResult>, AdmitRefusal> {
     let pages = schedule.receipt_pages;
     let receipt = receipts::find(&mailbox.folder, message.id, pages, budget)?;
-    let (stored, facts) = if let Some(receipt) = receipt {
+    let entry = index.find(message.id);
+    let current = receipt.filter(|record| entry.is_none_or(|entry| record.applies_to(entry)));
+    let (stored, facts) = if let Some(receipt) = current {
         (StoredResult::from(&receipt), MessageFacts::from(receipt))
-    } else if let Some(entry) = index.find(message.id) {
+    } else if let Some(entry) = entry {
         (
             StoredResult::from(entry.state),
             MessageFacts::from_index(entry.clone(), mailbox.id.clone()),
@@ -508,11 +550,16 @@ pub(super) fn store(
             budget,
         )?);
     }
+    // An earlier wake can cover the message, so no timer checks the time after the reservation.
+    budget.deadline.remaining()?;
     let temporary = pending::write_temporary(&mailbox.folder, id, &place.bytes)?;
     loop {
         let lock = mailbox.lock(budget)?;
         let (mut schedule, mut index) = Mailbox::read(&lock, budget)?;
         let version = schedule.version;
+        if schedule.writer_state() == WriterState::Stopped {
+            return Err(AdmitRefusal::StaleGeneration);
+        }
         schedule.require_generation(place.schedule.writer_generation)?;
         if armed.is_none() && !schedule.has_wake_for(reserved, place.due, now) {
             // A pass used the wake. The commit gives a version, and a timer name, to this writer.
@@ -553,28 +600,29 @@ fn arm(
 }
 
 /// Whether a message that did not enter left its reservation.
-enum Withdrawn {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Withdrawn {
     Removed,
     /// The message has its final file, so its reservation stays for the repair.
     Published,
 }
 
-/// Removes a message that did not enter from the copies of its text, and then its reservation. The
-/// records of another writer keep the reservation, and the message is no copy there too.
-fn withdraw(
+/// Undo only this admission’s count before releasing its reservation.
+pub(super) fn withdraw(
     mailbox: &Mailbox,
     place: &Place,
     request: &AdmitRequest,
     settings: &Settings,
+    deadline: Deadline,
 ) -> Result<Withdrawn, MailboxError> {
     let id = place.entry.id;
-    let budget = &mut settlement::budget(settings);
+    let budget = &mut settlement::budget_after(deadline, settings);
     let lock = mailbox.lock(budget)?;
     if pending::is_published(&mailbox.folder, id)? {
         return Ok(Withdrawn::Published);
     }
     // The steps after this one can fail, and the count needs none of them.
-    repeat::take_back(&lock, id, settings);
+    place.copy_change.undo(&lock, id, settings, budget.deadline);
     let (mut schedule, index) = Mailbox::read(&lock, budget)?;
     schedule.require_generation(place.schedule.writer_generation)?;
     let version = schedule.version;

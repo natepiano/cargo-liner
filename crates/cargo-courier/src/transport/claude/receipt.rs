@@ -16,25 +16,24 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use super::body;
-use super::constants::ALLOWANCE_BESIDE_RECORD;
 use super::constants::ENVELOPE_CLOSE;
 use super::constants::ENVELOPE_OPEN;
-use super::constants::JSON_QUOTES;
 use super::constants::MAX_PROJECTS;
 use super::constants::RECORD_FIELD_BYTES;
 use super::constants::TEXT_COPIES;
 use super::constants::TRANSCRIPT_EXTENSION;
 use super::frame;
+use super::matches::Matches;
 use crate::bounded::file_tail;
 use crate::bounded::file_tail::Cursor;
-use crate::bounded::file_tail::RecordLimits;
-use crate::bounded::file_tail::TailStop;
-use crate::bounded::file_tail::Visit;
 use crate::budget::Budget;
 use crate::transport::ExpectedText;
 use crate::transport::ReceiptCheck;
 use crate::transport::RouteError;
-use crate::transport::StopReason;
+use crate::transport::constants::ALLOWANCE_BESIDE_RECORD;
+use crate::transport::constants::JSON_QUOTES;
+use crate::transport::receipt;
+use crate::transport::receipt::Trace;
 
 /// One record of a transcript that holds an input. Each other record has another form.
 #[derive(Deserialize)]
@@ -102,13 +101,6 @@ enum Operation {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Origin {
     Peer,
-}
-
-/// What one record shows about an input.
-enum Trace {
-    Read,
-    Queued,
-    Absent,
 }
 
 /// The input that a submission makes in the transcript of its recipient.
@@ -183,13 +175,20 @@ pub(super) fn transcript_end(
     session: &str,
     budget: &mut Budget,
 ) -> Result<Cursor, RouteError> {
-    let path = transcript(projects, session, budget)?;
+    let path = transcript(projects, session, budget, Matches::All)?;
     Ok(file_tail::cursor_at_end(&path, budget)?)
 }
 
 /// What `check` looks for after the submission of `text`.
 pub(in crate::transport) fn expected_text(text: &str) -> ExpectedText {
     ExpectedText::of(&body::encode(text))
+}
+
+/// Whether `record`, one record of a transcript, proves that the conversation `session` read the
+/// input with the body `body`. The record of the input queue is no proof.
+pub(in crate::transport) fn proves_read(record: &[u8], session: &str, body: &ExpectedText) -> bool {
+    let expected = ExpectedInput { session, body };
+    matches!(expected.trace_in(record), Trace::Read)
 }
 
 /// Looks for the input with the body `body` in the records after `cursor`, and moves `cursor` after
@@ -204,69 +203,19 @@ pub(super) fn check(
     budget: &mut Budget,
 ) -> ReceiptCheck {
     let expected = ExpectedInput { session, body };
-    let smallest_check = expected.smallest_check();
-    let readable = budget.reads.remaining();
-    let record_bytes = smallest_check
-        .min(readable)
-        .saturating_sub(ALLOWANCE_BESIDE_RECORD);
-    let limits = RecordLimits {
-        record_bytes: usize::try_from(record_bytes).unwrap_or(usize::MAX),
-    };
-    let mut found = ReceiptCheck::NotFound;
-    loop {
-        let result = file_tail::read_records(cursor, limits, budget, |record| {
-            match expected.trace_in(record) {
-                Trace::Read => {
-                    found = ReceiptCheck::Confirmed;
-                    return Visit::Stop;
-                },
-                Trace::Queued => found = ReceiptCheck::Queued,
-                Trace::Absent => {},
-            }
-            Visit::Continue
-        });
-        let reason = match result {
-            Ok(_) if found == ReceiptCheck::Confirmed => return found,
-            Ok(next) => {
-                *cursor = next;
-                return found;
-            },
-            // The record is too large for the input, so the input can only be after it.
-            Err(TailStop::OversizedRecord(next)) if readable >= smallest_check => {
-                *cursor = next;
-                continue;
-            },
-            Err(TailStop::Allowance(next)) => {
-                *cursor = next;
-                StopReason::Allowance
-            },
-            Err(TailStop::Deadline(next)) => {
-                *cursor = next;
-                StopReason::Deadline
-            },
-            // The record can be the input. The cursor stays before it for a check that can read it.
-            Err(TailStop::OversizedRecord(_)) => StopReason::OversizedRecord,
-            Err(TailStop::Replaced) => StopReason::Replaced,
-            Err(TailStop::Truncated) => StopReason::Truncated,
-            Err(TailStop::PositionLost) => StopReason::PositionLost,
-            Err(TailStop::Compressed) => StopReason::Compressed,
-            Err(TailStop::Io(_)) => StopReason::Unreadable,
-        };
-        return stopped(found, reason);
-    }
-}
-
-/// The answer of a check that found `found` and then stopped for `reason`.
-pub(super) const fn stopped(found: ReceiptCheck, reason: StopReason) -> ReceiptCheck {
-    match found {
-        ReceiptCheck::Queued => ReceiptCheck::QueuedThenStopped(reason),
-        _ => ReceiptCheck::Stopped(reason),
-    }
+    receipt::check(cursor, expected.smallest_check(), budget, |record| {
+        expected.trace_in(record)
+    })
 }
 
 /// Finds the transcript by the ID of the conversation. The name of the project folder does not
 /// help, because the transcript stays in its first folder when the conversation changes its folder.
-fn transcript(projects: &Path, session: &str, budget: &Budget) -> Result<PathBuf, RouteError> {
+pub(super) fn transcript(
+    projects: &Path,
+    session: &str,
+    budget: &Budget,
+    matches: Matches,
+) -> Result<PathBuf, RouteError> {
     let name = format!("{session}.{TRANSCRIPT_EXTENSION}");
     let mut found = None;
     for (index, project) in fs::read_dir(projects)?.enumerate() {
@@ -284,6 +233,9 @@ fn transcript(projects: &Path, session: &str, budget: &Budget) -> Result<PathBuf
                 _ => return Err(error.into()),
             },
         };
+        if matches!(matches, Matches::First) {
+            return Ok(path);
+        }
         if found.as_ref().is_some_and(|other| *other != path) {
             return Err(RouteError::SeveralTranscripts);
         }

@@ -45,7 +45,7 @@ fn workspace_application() -> (App, AbsolutePath) {
     let path = AbsolutePath::from("/tmp/test/loading-workspace");
     let project = RootItem::Rust(RustProject::Workspace(Workspace {
         path: path.clone(),
-        name: Some("loading-workspace".to_string()),
+        name: Some("loading-workspace".to_string()).into(),
         ..crate::project::Workspace::default()
     }));
     let mut app = test_support::make_app_with_color_mode(&[project], ColorMode::Colored);

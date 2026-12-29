@@ -20,10 +20,8 @@ use crate::mailbox::claim::UncertainClaim;
 use crate::mailbox::constants::SETTLEMENT_TIME;
 use crate::mailbox::log::LogSubject;
 use crate::mailbox::pending;
-use crate::mailbox::pending::PendingError;
 use crate::mailbox::record::RecordError;
 use crate::mailbox::settlement;
-use crate::message::StoredMessage;
 use crate::transport::ReceiptCheck;
 
 /// The text of a submission that can have reached the recipient.
@@ -147,8 +145,11 @@ impl DeliveryContext<'_> {
                 return Err(ClaimError::NotReady(delivery).into());
             },
         };
-        let text = match self.bodies(&facts, budget) {
-            Ok(messages) => SubmittedText::Found(self.text(&messages, delivery)),
+        let text = match pending::read_all(&self.mailbox.folder, &facts.messages, budget) {
+            Ok(messages) => {
+                let zone = &self.settings.zone;
+                SubmittedText::Found(super::submission_text(&messages, delivery, zone))
+            },
             // Another process can complete the claim, which removes the messages first.
             Err(error) => match StoredClaim::read(self.mailbox, delivery, budget)? {
                 StoredClaim::Confirmed(_) => return self.finish(delivery, generation, budget),
@@ -163,18 +164,6 @@ impl DeliveryContext<'_> {
             generation,
         };
         self.look_for_proof(awaited, budget)
-    }
-
-    fn bodies(
-        &self,
-        facts: &ClaimFacts,
-        budget: &mut Budget,
-    ) -> Result<Vec<StoredMessage>, PendingError> {
-        facts
-            .messages
-            .iter()
-            .map(|id| pending::read(&self.mailbox.folder, *id, budget))
-            .collect()
     }
 
     /// Does one receipt check and stores what it found, with the position where the next check
@@ -221,7 +210,7 @@ impl DeliveryContext<'_> {
             .remaining()
             .saturating_sub(sent.read_bytes_left);
         let used = budget.reads.used();
-        budget.deadline = Deadline::after(SETTLEMENT_TIME);
+        budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         let (head, stored) = self.stored_state(&lock, facts.delivery, budget)?;
         head.require_generation(generation)?;
@@ -255,15 +244,15 @@ impl DeliveryContext<'_> {
             // Another process can have stored a later position.
             sent.route = stored.route;
         }
-        let offsets = &self.settings.receipts.check_offsets;
+        let ages = &self.settings.receipts.check_ages;
         let elapsed = self.now.since(sent.submitted_at);
-        let passed = offsets.iter().filter(|offset| **offset <= elapsed).count();
+        let passed = ages.iter().filter(|age| **age <= elapsed).count();
         sent.checks_done = passed
             .max(sent.checks_done.saturating_add(1))
             .max(stored.checks_done);
         sent.read_bytes_left = left;
         let next_check_fits = left.saturating_sub(reserve.hard()) > reserve.start();
-        if checks == Checks::Open && sent.checks_done < offsets.len() && next_check_fits {
+        if checks == Checks::Open && sent.checks_done < ages.len() && next_check_fits {
             Checks::Open.claim(facts, sent).save(&lock)?;
             return Ok(Delivered::Submitted);
         }
@@ -288,7 +277,7 @@ impl DeliveryContext<'_> {
         generation: u64,
         budget: &mut Budget,
     ) -> Result<Delivered, DeliveryError> {
-        budget.deadline = Deadline::after(SETTLEMENT_TIME);
+        budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         let (head, stored) = self.stored_state(&lock, delivery, budget)?;
         head.require_generation(generation)?;

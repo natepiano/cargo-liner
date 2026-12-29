@@ -21,8 +21,12 @@ mod recorders;
 mod request;
 #[path = "support/request_replies.rs"]
 mod request_replies;
+#[path = "support/review_claims.rs"]
+mod review_claims;
 #[path = "support/sandbox.rs"]
 mod sandbox;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/staff_record.rs"]
 mod staff_record;
 #[path = "support/temporary_machine.rs"]
@@ -31,7 +35,9 @@ mod temporary_machine;
 use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
+use std::fs::Permissions;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
@@ -40,6 +46,7 @@ use std::process::Output;
 use std::process::Stdio;
 
 use claude_peers::ClaudePeers;
+use claude_peers::SMALL_RECORD;
 use claude_peers::Scene;
 use machine::BUILDER;
 use machine::Machine;
@@ -49,6 +56,14 @@ use mark_names::DIRECT_FAILURES;
 use mark_names::MACHINE_FAILURES;
 use mark_names::SESSION_RECORDS;
 use request::Request;
+use review_claims::claim;
+use review_claims::claim_record;
+use review_claims::failed_notice;
+use review_claims::input_record;
+use review_claims::rejected;
+use review_claims::submitted_text;
+use review_claims::uncertain;
+use review_claims::write_evidence;
 use sandbox::Names;
 use sandbox::Planted;
 use sandbox::Sandbox;
@@ -64,6 +79,7 @@ const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 /// The start of the text of a checksum.
 const CHECKSUM_PREFIX: &str = "sha256:";
 const CLAUDE_ON: &str = "courier.route.claude=on\ncourier.slots.urgent=1\n";
+const COURIER: &str = "staff-s00000000006";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
 const INDEX: &str = "index.json";
 const LISTEN: [&str; 3] = ["listen", "--session", COURIER_SESSION];
@@ -158,6 +174,16 @@ fn assert_all_kept(planted: &[Planted]) -> io::Result<()> {
 fn run(sandbox: &Sandbox, words: &[&str]) -> io::Result<()> {
     let output = sandbox.run(sandbox.command(words), b"")?;
     assert!(output.status.success(), "{words:?}: {output:?}");
+    Ok(())
+}
+
+/// Runs a wake whose cleanup must keep the mailbox because of an unknown entry in `folder`.
+fn assert_cleanup_refused(sandbox: &Sandbox, folder: &Path, case: &str) -> io::Result<()> {
+    let output = sandbox.run(sandbox.command(&WAKE), b"")?;
+    assert!(!output.status.success(), "{case}: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("is no part of a mailbox"), "{stderr}");
+    assert!(stderr.contains(&folder.display().to_string()), "{stderr}");
     Ok(())
 }
 
@@ -537,7 +563,20 @@ fn the_cleanup_removes_only_the_marks_of_absent_recipients() -> io::Result<()> {
 fn an_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
     let sandbox = sandbox_with_mail("")?;
     empty_mailbox(&sandbox)?;
-    let records = [INDEX, REPEAT, SCHEDULE].map(|name| mailbox(&sandbox, name));
+    check_empty_mailbox(&sandbox)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_stopped_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    empty_mailbox(&sandbox)?;
+    run(&sandbox, &["move", "stop", "--mailbox", BUILDER])?;
+    check_empty_mailbox(&sandbox)
+}
+
+fn check_empty_mailbox(sandbox: &Sandbox) -> io::Result<()> {
+    let records = [INDEX, REPEAT, SCHEDULE].map(|name| mailbox(sandbox, name));
     for folder in [
         "",
         "tmp",
@@ -546,7 +585,7 @@ fn an_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
         "receipts",
         "receipts/routine",
     ] {
-        let folder = mailbox(&sandbox, folder);
+        let folder = mailbox(sandbox, folder);
         sandbox.plant(&folder, &UNKNOWN)?;
         // One entry of a kind is sufficient to keep the files.
         for name in [
@@ -555,12 +594,8 @@ fn an_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
             UNKNOWN.file,
             UNKNOWN.folder,
         ] {
-            make_cleanup_due(&sandbox, &Value::Null)?;
-            let output = sandbox.run(sandbox.command(&WAKE), b"")?;
-            assert!(!output.status.success(), "{name}: {output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("is no part of a mailbox"), "{stderr}");
-            assert!(stderr.contains(&folder.display().to_string()), "{stderr}");
+            make_cleanup_due(sandbox, &Value::Null)?;
+            assert_cleanup_refused(sandbox, &folder, name)?;
             for record in &records {
                 assert!(record.exists(), "{name}: {}", record.display());
             }
@@ -572,8 +607,8 @@ fn an_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
             }
         }
     }
-    make_cleanup_due(&sandbox, &Value::Null)?;
-    run(&sandbox, &WAKE)?;
+    make_cleanup_due(sandbox, &Value::Null)?;
+    run(sandbox, &WAKE)?;
     let left = names(&sandbox.machine.mailbox(BUILDER))?;
     assert_eq!(left, BTreeSet::from([".lock".to_owned()]));
     Ok(())
@@ -837,7 +872,7 @@ fn the_claude_route_removes_only_its_own_sockets() -> io::Result<()> {
 #[test]
 #[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
 fn a_link_in_the_place_of_the_run_folder_of_the_state_is_not_followed() -> io::Result<()> {
-    let sandbox = Sandbox::new(CLAUDE_ON, Writable::StateAndSockets)?;
+    let sandbox = Sandbox::with_short_root(CLAUDE_ON, Writable::StateAndSockets)?;
     // The session record of the Courier stays after the end of its peers.
     drop(start_peers(&sandbox)?);
     let listen_in_state = || {
@@ -1045,9 +1080,15 @@ fn a_measurement_removes_only_its_own_folders() -> io::Result<()> {
         file:        "courier-1-2",
         folder:      "courier-1-3",
     };
+    let sockets = Names {
+        file_link:   "c1-0",
+        folder_link: "c1-1",
+        file:        "c1-2",
+        folder:      "c1-3",
+    };
     let temporary = sandbox.temporary_folder();
     let planted = [
-        sandbox.plant(&temporary, &other)?,
+        sandbox.plant(&temporary, &sockets)?,
         sandbox.plant(&state(&sandbox, ""), &other)?,
     ];
     let before = names(&temporary)?;
@@ -1069,15 +1110,16 @@ fn a_measurement_removes_only_its_own_folders() -> io::Result<()> {
 }
 
 /// Sends the urgent `text` to builder direct, with a transcript that gives no proof. It gives the
-/// record for the later checks.
-fn leave_direct_record(
+/// output of the command and the envelope that arrived.
+fn send_without_proof(
     sandbox: &Sandbox,
     peers: &ClaudePeers<'_>,
     text: &str,
-) -> io::Result<PathBuf> {
+) -> io::Result<(Output, String)> {
     // The transcript gets shorter during the delivery, so the first check ends the command.
     let transcript = peers.scene.transcript();
-    fs::write(&transcript, claude_peers::SMALL_RECORD)?;
+    fs::write(&transcript, SMALL_RECORD)?;
+    let mut envelope = String::new();
     let output = sandbox.watch(|| {
         let sender = sandbox
             .command(&urgent(text))
@@ -1085,11 +1127,39 @@ fn leave_direct_record(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        peers.deliver_next_with(|_| fs::write(&transcript, ""))?;
+        peers.deliver_next_with(|arrived| {
+            arrived.clone_into(&mut envelope);
+            fs::write(&transcript, "")
+        })?;
         sender.wait_with_output()
     })?;
     assert!(output.stdout.starts_with(b"PENDING"), "{output:?}");
+    Ok((output, envelope))
+}
+
+/// The record that a direct message left for its later checks.
+fn direct_record(sandbox: &Sandbox) -> io::Result<PathBuf> {
     claim_file(sandbox)?.ok_or_else(|| io::Error::other("no record"))
+}
+
+/// Sends `text` as `send_without_proof` does, and gives its record.
+fn leave_direct_record(
+    sandbox: &Sandbox,
+    peers: &ClaudePeers<'_>,
+    text: &str,
+) -> io::Result<PathBuf> {
+    send_without_proof(sandbox, peers, text)?;
+    direct_record(sandbox)
+}
+
+/// Runs the last check of the direct message in `record`, which must remove the record.
+fn run_last_check(sandbox: &Sandbox, record: &Path) -> io::Result<()> {
+    let mut checked = read_json(record)?;
+    checked["submitted_at"] = json!(PAST);
+    fs::write(record, checked.to_string())?;
+    run(sandbox, &WAKE)?;
+    assert_removed(record);
+    Ok(())
 }
 
 /// A machine whose direct mail can leave a record, and the owner of its alerts.
@@ -1110,13 +1180,50 @@ fn the_end_of_a_direct_record_removes_only_its_own_file() -> io::Result<()> {
     let planted = [sandbox.plant(&delivery, &UNKNOWN)?];
     let before = names(&delivery)?;
 
-    // The last check is due, and it gives a notice.
+    // The last check finds no proof and gives a notice.
     let record = leave_direct_record(&sandbox, &peers, "first")?;
-    let mut checked = read_json(&record)?;
-    checked["submitted_at"] = json!(PAST);
-    fs::write(&record, checked.to_string())?;
-    run(&sandbox, &WAKE)?;
-    assert_removed(&record);
+    run_last_check(&sandbox, &record)?;
+    assert_eq!(names(&delivery)?, before);
+    let notices = sandbox.machine.mailbox(COURIER).join("pending");
+    assert_eq!(names(&notices)?.len(), 1);
+
+    // The end of the record makes the cleanup due. The cleanup finds unknown entries, so it keeps
+    // the mailbox.
+    assert_cleanup_refused(&sandbox, &delivery, "direct record")?;
+    assert_eq!(names(&delivery)?, before);
+
+    // The last check finds the proof.
+    let (_, envelope) = send_without_proof(&sandbox, &peers, "second")?;
+    fs::write(peers.scene.transcript(), SMALL_RECORD)?;
+    peers.record(&envelope)?;
+    run_last_check(&sandbox, &direct_record(&sandbox)?)?;
+    assert_eq!(names(&delivery)?, before);
+    assert_eq!(names(&notices)?.len(), 1);
+
+    // The timer does not start. Its program writes the names of the records before it fails.
+    let log = sandbox.machine.log(SYSTEMD_RUN);
+    let script = format!(
+        "echo '{}'/*.json >> '{}'\nexit 1\n",
+        delivery.display(),
+        log.display()
+    );
+    sandbox.machine.add_recorder(SYSTEMD_RUN, &script)?;
+    send_without_proof(&sandbox, &peers, "third")?;
+    let calls = sandbox.machine.calls(SYSTEMD_RUN)?;
+    let records = calls.lines().last().unwrap_or_default();
+    // With no record the shell writes the `*` of the pattern.
+    assert!(records.contains(".json"), "{calls}");
+    assert!(!records.contains('*'), "{calls}");
+    assert_eq!(names(&delivery)?, before);
+
+    // The schedule cannot be stored after the record. Its folder permits no new name.
+    let folder = sandbox.machine.mailbox(BUILDER);
+    fs::set_permissions(&folder, Permissions::from_mode(0o500))?;
+    let sent = send_without_proof(&sandbox, &peers, "fourth");
+    fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
+    let (output, _) = sent?;
+    let causes = String::from_utf8_lossy(&output.stderr);
+    assert!(causes.contains(SCHEDULE), "{causes}");
     assert_eq!(names(&delivery)?, before);
     assert_all_kept(&planted)
 }
@@ -1155,4 +1262,187 @@ fn a_damaged_direct_record_moves_with_no_change_of_its_neighbours() -> io::Resul
     assert_eq!(names(&alerts)?.len(), 2);
     assert_eq!(names(&damaged)?.len(), before.len() + 2);
     assert_all_kept(&planted)
+}
+
+/// Checks the files of both deliveries after the owner acts on the first one.
+fn review_delivery(
+    end: &Value,
+    action: impl FnOnce(&Sandbox, &str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    let sandbox = Sandbox::new("", Writable::State)?;
+    let machine = &sandbox.machine;
+    let first = Request::new("first");
+    let other = Request::new("other");
+    first.assert_reply(machine, "kept")?;
+    other.assert_reply(machine, "kept")?;
+    let delivery = claim(machine, 0, |id| claim_record(id, &first.id(), end))?;
+    let kept = claim(machine, 1, |id| {
+        claim_record(id, &other.id(), &rejected(None))
+    })?;
+    let pending = mailbox(&sandbox, "pending");
+    let claims = mailbox(&sandbox, "delivery");
+    let planted = [
+        sandbox.plant(&pending, &UNKNOWN)?,
+        sandbox.plant(&claims, &UNKNOWN)?,
+    ];
+    let message = pending.join(format!("{}.json", other.id()));
+    let record = claims.join(format!("{kept}.json"));
+    let before = [fs::read(&message)?, fs::read(&record)?];
+    action(&sandbox, &delivery, &first.id())?;
+    assert_removed(&claims.join(format!("{delivery}.json")));
+    assert_eq!([fs::read(message)?, fs::read(record)?], before);
+    assert_all_kept(&planted)
+}
+
+/// Give the link target the same file name that a removal uses.
+fn copy_outside(sandbox: &Sandbox, file: &Path) -> io::Result<()> {
+    let name = file
+        .file_name()
+        .ok_or_else(|| io::Error::other("no name"))?;
+    fs::copy(file, sandbox.outside_folder().join(name))?;
+    Ok(())
+}
+
+/// A retry keeps a claim until the message moves.
+fn rejected_claim(sandbox: &Sandbox) -> io::Result<PathBuf> {
+    let path = mailbox(sandbox, INDEX);
+    let mut index = read_json(&path)?;
+    let entry = &mut index["entries"][0];
+    let delivery = Uuid::now_v7();
+    entry["state"] = json!("claimed");
+    entry["delivery"] = json!(delivery);
+    let claim = json!({
+        "delivery": delivery, "state": "rejected", "messages": [entry["id"]],
+        "priority": "routine", "attempt": 1, "checks_done": 0,
+        "destination": {
+            "native_id": format!("session:{BUILDER_SESSION}"),
+            "owner": { "kind": "staff", "staff_id": "s00000000001" },
+        },
+        "owner": { "pid": STOPPED, "start": "1" },
+        "retry_at": PAST, "cause": "busy",
+    });
+    fs::write(path, index.to_string())?;
+    let file = mailbox(sandbox, &format!("delivery/{delivery}.json"));
+    fs::write(&file, claim.to_string())?;
+    Ok(file)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn evidence_removes_only_the_messages_and_the_claim_of_its_delivery() -> io::Result<()> {
+    let end = uncertain(&json!({ "kind": "no_stop" }));
+    review_delivery(&end, |sandbox, delivery, message| {
+        let text = submitted_text(&sandbox.machine, message, "first", delivery)?;
+        let evidence = write_evidence(&sandbox.machine, &input_record(&text))?;
+        let file = evidence.to_string_lossy();
+        let words = [
+            "review",
+            "--mailbox",
+            BUILDER,
+            "--delivery",
+            delivery,
+            "--evidence",
+            &file,
+        ];
+        run(sandbox, &words)?;
+        assert_removed(&mailbox(sandbox, &format!("pending/{message}.json")));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_second_start_removes_only_the_pending_name_of_a_moved_text() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    let files = sandbox.machine.pending(BUILDER)?;
+    let text = &files[0];
+    let bytes = fs::read(text)?;
+    let start = ["move", "start", "--mailbox", BUILDER];
+    run(&sandbox, &["move", "stop", "--mailbox", BUILDER])?;
+    run(&sandbox, &start)?;
+    let pending = mailbox(&sandbox, "pending");
+    let moved = mailbox(&sandbox, "moved");
+    let saved = moved.join(text.file_name().unwrap_or_default());
+    fs::hard_link(&saved, text)?;
+    let name = format!("{}.json", Uuid::now_v7());
+    let planted = [
+        sandbox.plant(
+            &pending,
+            &Names {
+                file_link: &name,
+                ..UNKNOWN
+            },
+        )?,
+        sandbox.plant(&moved, &UNKNOWN)?,
+    ];
+    fs::hard_link(pending.join(&name), moved.join(&name))?;
+    for folder in [&pending, &moved] {
+        let output = run_with_folder_link(&sandbox, folder, &start, b"")?;
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+    }
+    run(&sandbox, &start)?;
+    assert_removed(text);
+    assert_eq!(fs::read(saved)?, bytes);
+    assert!(moved.join(name).is_symlink());
+    assert_all_kept(&planted)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_start_refuses_links_in_the_place_of_message_and_claim_folders() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    let claim = rejected_claim(&sandbox)?;
+    let pending = sandbox.machine.pending(BUILDER)?;
+    let start = ["move", "start", "--mailbox", BUILDER];
+    run(&sandbox, &["move", "stop", "--mailbox", BUILDER])?;
+    fs::create_dir_all(mailbox(&sandbox, "moved"))?;
+    for file in [&pending[0], &claim] {
+        copy_outside(&sandbox, file)?;
+    }
+    for name in ["pending", "moved", "delivery"] {
+        let folder = mailbox(&sandbox, name);
+        let output = run_with_folder_link(&sandbox, &folder, &start, b"")?;
+        assert_eq!(output.status.code(), Some(3), "{name}: {output:?}");
+    }
+    run(&sandbox, &start)?;
+    assert_removed(&pending[0]);
+    assert_removed(&claim);
+    Ok(())
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_retry_removes_only_the_claim_of_its_delivery() -> io::Result<()> {
+    review_delivery(&rejected(None), |sandbox, delivery, message| {
+        failed_notice(&sandbox.machine, delivery)?;
+        let file = mailbox(sandbox, &format!("pending/{message}.json"));
+        let before = fs::read(&file)?;
+        let words = [
+            "review",
+            "--mailbox",
+            BUILDER,
+            "--delivery",
+            delivery,
+            "--action",
+            "retry",
+        ];
+        run(sandbox, &words)?;
+        assert_eq!(fs::read(file)?, before);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn recovery_refuses_a_link_to_an_unreferenced_rejected_claim() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    let claim = rejected_claim(&sandbox)?;
+    empty_mailbox(&sandbox)?;
+    copy_outside(&sandbox, &claim)?;
+    let stop = ["move", "stop", "--mailbox", BUILDER];
+    let output = run_with_folder_link(&sandbox, &mailbox(&sandbox, "delivery"), &stop, b"")?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    run(&sandbox, &stop)?;
+    assert_removed(&claim);
+    Ok(())
 }

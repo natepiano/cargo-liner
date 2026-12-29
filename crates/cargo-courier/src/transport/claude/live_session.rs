@@ -6,6 +6,7 @@ use std::io::Error;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -14,12 +15,12 @@ use super::constants::MAX_SEARCH_BYTES;
 use super::constants::NEAR_LIMIT_BYTES;
 use super::constants::RECORD_EXTENSION;
 use super::endpoint::Endpoint;
+use super::matches::Matches;
 use super::session_record;
 use super::session_record::RecordError;
 use super::session_record::SessionRecord;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
-use crate::budget::ReadAllowance;
 use crate::identity::NativeId;
 use crate::process::Liveness;
 use crate::process::ProcessError;
@@ -147,12 +148,9 @@ pub(super) fn find(
     budget: &mut Budget,
 ) -> Result<LiveSession, SessionError> {
     let left = budget.reads.remaining();
-    let mut search_budget = Budget {
-        reads:    ReadAllowance::new(left.min(MAX_SEARCH_BYTES + 1)),
-        deadline: budget.deadline,
-    };
-    let result = search(sessions, session, &mut search_budget);
-    budget.reads.debit(search_budget.reads.used());
+    let result = budget.with_part(MAX_SEARCH_BYTES + 1, Duration::MAX, |part| {
+        search(sessions, session, part, Matches::All)
+    });
     let Search {
         records,
         mut not_found,
@@ -164,7 +162,7 @@ pub(super) fn find(
         },
         result => result?,
     };
-    largest_search.record(search_budget.reads.used());
+    largest_search.record(left - budget.reads.remaining());
 
     let mut found = None;
     for record in records {
@@ -190,13 +188,42 @@ pub(super) fn find(
     found.ok_or(not_found)
 }
 
-/// Reads each record of the folder `sessions` for the conversation `session`.
-fn search(sessions: &Path, session: &str, budget: &mut Budget) -> Result<Search, SessionError> {
+pub(super) enum RecordMatch {
+    Found,
+    Absent,
+}
+
+/// A record alone proves that Claude knows the conversation.
+pub(super) fn find_record(
+    sessions: &Path,
+    session: &str,
+    budget: &mut Budget,
+) -> Result<RecordMatch, SessionError> {
+    let result = search(sessions, session, budget, Matches::First)?;
+    match (result.records.is_empty(), result.not_found) {
+        (false, _) => Ok(RecordMatch::Found),
+        (true, SessionError::NotLive) => Ok(RecordMatch::Absent),
+        (true, error) => Err(error),
+    }
+}
+
+fn search(
+    sessions: &Path,
+    session: &str,
+    budget: &mut Budget,
+    matches: Matches,
+) -> Result<Search, SessionError> {
     let mut records = Vec::new();
     let mut not_found = SessionError::NotLive;
-    for path in record_paths(sessions)? {
+    for path in record_paths(sessions, budget, matches)? {
+        check_deadline(matches, budget)?;
         match session_record::read(&path, budget) {
-            Ok(record) if record.session_id == session => records.push(record),
+            Ok(record) if record.session_id == session => {
+                records.push(record);
+                if matches!(matches, Matches::First) {
+                    break;
+                }
+            },
             // Claude removes the record of a process that ends.
             Ok(_) | Err(RecordError::Absent) => {},
             Err(error) => match SessionError::from(error) {
@@ -208,10 +235,26 @@ fn search(sessions: &Path, session: &str, budget: &mut Budget) -> Result<Search,
     Ok(Search { records, not_found })
 }
 
+/// A failed open can skip the deadline check in the file reader.
+fn check_deadline(matches: Matches, budget: &Budget) -> Result<(), SessionError> {
+    if matches!(matches, Matches::First) {
+        budget
+            .deadline
+            .remaining()
+            .map_err(|error| SessionError::Stopped(error.into()))?;
+    }
+    Ok(())
+}
+
 /// The other files of the folder are not session records.
-fn record_paths(sessions: &Path) -> Result<Vec<PathBuf>, SessionError> {
+fn record_paths(
+    sessions: &Path,
+    budget: &Budget,
+    matches: Matches,
+) -> Result<Vec<PathBuf>, SessionError> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(sessions).map_err(SessionError::Folder)? {
+        check_deadline(matches, budget)?;
         let path = entry.map_err(SessionError::Folder)?.path();
         if path.extension().is_none_or(|name| name != RECORD_EXTENSION) {
             continue;
@@ -250,6 +293,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use anyhow::Context;
     use serde_json::Value;
     use serde_json::json;
     use tempfile::TempDir;
@@ -274,6 +318,7 @@ mod tests {
     use crate::budget::ReadAllowance;
     use crate::budget::tests;
     use crate::shared_fixture;
+    use crate::transport::claude::Conversation;
     use crate::transport::claude::constants::RECORD_LIMITS;
 
     const OTHER_SESSION: &str = "c-2";
@@ -327,6 +372,18 @@ mod tests {
             }
         }
 
+        fn conversation(&self) -> Conversation {
+            let projects = TempDir::new()
+                .context("create the empty projects folder")
+                .unwrap();
+            Conversation::in_folders(
+                self.folder.path(),
+                projects.path(),
+                SESSION,
+                tests::ample().deadline,
+            )
+        }
+
         fn find(&self) -> Result<LiveSession, SessionError> { self.find_with(&mut tests::ample()) }
 
         fn find_with(&self, budget: &mut Budget) -> Result<LiveSession, SessionError> {
@@ -338,6 +395,7 @@ mod tests {
     fn the_running_process_of_the_conversation_is_found() {
         let fixture = Fixture::new();
         fixture.write_record(RECORD, &json!({}));
+        assert_eq!(fixture.conversation(), Conversation::Exists);
         fixture.write_record("2.json", &json!({ "sessionId": OTHER_SESSION }));
         // A damaged record of another process does not hide the conversation.
         fixture.write("3.json", "{");
@@ -350,15 +408,19 @@ mod tests {
 
     #[test]
     fn a_record_without_a_process_that_accepts_messages_is_not_live() {
-        for changes in [
-            json!({ "sessionId": OTHER_SESSION }),
-            json!({ "procStart": "1" }),
-            json!({ "messagingSocketPath": null }),
-            json!({ "messagingSocketPath": SOCKET }),
-            json!({ "messagingSocketPath": "/" }),
+        for (changes, expected) in [
+            (json!({ "sessionId": OTHER_SESSION }), Conversation::Absent),
+            (json!({ "procStart": "1" }), Conversation::Exists),
+            (json!({ "messagingSocketPath": null }), Conversation::Exists),
+            (
+                json!({ "messagingSocketPath": SOCKET }),
+                Conversation::Exists,
+            ),
+            (json!({ "messagingSocketPath": "/" }), Conversation::Exists),
         ] {
             let fixture = Fixture::new();
             fixture.write_record(RECORD, &changes);
+            assert_eq!(fixture.conversation(), expected);
             assert!(
                 matches!(fixture.find(), Err(SessionError::NotLive)),
                 "{changes}"
@@ -372,6 +434,7 @@ mod tests {
         for text in ["", "{}"] {
             let fixture = Fixture::new();
             fixture.write(RECORD, text);
+            assert_eq!(fixture.conversation(), Conversation::Incomplete);
             assert!(matches!(fixture.find(), Err(SessionError::Unreadable(_))));
         }
         let fixture = Fixture::new();
@@ -537,5 +600,6 @@ mod tests {
             fixture.write(&format!("a{number}.json"), "");
         }
         assert!(matches!(fixture.find(), Err(SessionError::TooManyRecords)));
+        assert_eq!(fixture.conversation(), Conversation::Incomplete);
     }
 }

@@ -30,8 +30,10 @@ use rustix::fs::Timestamps;
 
 use super::machine::SYSTEMCTL;
 use super::machine::SYSTEMD_RUN;
+use super::machine::THERE;
 use super::recorded_machine;
 use super::temporary_machine::TemporaryMachine;
+use crate::short_folder;
 
 const BWRAP: &str = "bwrap";
 /// The text of each file that is not of the program.
@@ -48,9 +50,10 @@ const NO_LINK: i32 = 99;
 /// The time of an old entry, in seconds since 1970.
 const OLD: i64 = 1_000_000_000;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
-/// The folder with the sockets of the session. The sandbox has an empty one.
+/// The sandbox hides the session socket folder. It restores only the machine folders below it.
 const SESSION_SOCKETS: &str = "/run/user";
 const SHELL: &str = "/bin/sh";
+const TEMPORARY: &str = "/tmp";
 /// Starts the program in the process of the shell. A temporary file has the ID of its process in
 /// its name, so only this process can put a link there before the program starts.
 const START: &str = r#"
@@ -141,7 +144,17 @@ pub(crate) struct Sandbox {
 impl Sandbox {
     /// A machine with `settings` and with the index of its staff record.
     pub(crate) fn new(settings: &str, writable: Writable) -> io::Result<Self> {
-        let machine = recorded_machine::new(PROGRAM, settings)?;
+        Self::with_machine(recorded_machine::new(PROGRAM, settings)?, writable)
+    }
+
+    /// Without `XDG_RUNTIME_DIR`, the socket path includes the state folder and must stay short.
+    pub(crate) fn with_short_root(settings: &str, writable: Writable) -> io::Result<Self> {
+        let root = short_folder::create()?;
+        let machine = TemporaryMachine::with_root(THERE, PROGRAM, root)?;
+        Self::with_machine(recorded_machine::prepare(machine, settings)?, writable)
+    }
+
+    fn with_machine(machine: TemporaryMachine, writable: Writable) -> io::Result<Self> {
         // `bwrap` can bind only a file that exists.
         for program in [SYSTEMCTL, SYSTEMD_RUN] {
             OpenOptions::new()
@@ -159,6 +172,13 @@ impl Sandbox {
         };
         fs::create_dir(sandbox.machine.state())?;
         fs::create_dir(sandbox.temporary_folder())?;
+        if writable == Writable::StateAndTemporary {
+            for folder in [sandbox.machine.root(), sandbox.machine.runtime()] {
+                if let Ok(relative) = folder.strip_prefix(TEMPORARY) {
+                    fs::create_dir_all(sandbox.temporary_folder().join(relative))?;
+                }
+            }
+        }
         fs::create_dir_all(sandbox.outside_folder().join("nested"))?;
         for file in [
             sandbox.outside_file(),
@@ -174,25 +194,33 @@ impl Sandbox {
 
     fn script(&self, bwrap: &Path, namespace: u32, writable: Writable) -> String {
         let machine = &self.machine;
-        let mut folders = vec![
+        let folders = [
             machine.state(),
             self.outside(),
             machine.log(SYSTEMCTL),
             machine.log(SYSTEMD_RUN),
         ];
-        if writable == Writable::StateAndSockets {
-            folders.push(machine.runtime().to_owned());
-        }
-        let mut options: Vec<_> = folders
-            .iter()
-            .map(|folder| format!("--bind '{0}' '{0}'", folder.display()))
-            .collect();
+        let mut options = Vec::new();
         if writable == Writable::StateAndTemporary {
             let folder = self.temporary_folder();
-            options.push(format!("--bind '{}' /tmp", folder.display()));
+            options.push(format!("--bind '{}' {TEMPORARY}", folder.display()));
         }
         if Path::new(SESSION_SOCKETS).exists() {
             options.push(format!("--tmpfs {SESSION_SOCKETS}"));
+        }
+        // Restore the machine folders after the private mounts. Keep the session bus hidden.
+        options.push(format!("--ro-bind '{0}' '{0}'", machine.root().display()));
+        let sockets = if writable == Writable::StateAndSockets {
+            "--bind"
+        } else {
+            "--ro-bind"
+        };
+        options.push(format!(
+            "{sockets} '{0}' '{0}'",
+            machine.runtime().display()
+        ));
+        for folder in folders {
+            options.push(format!("--bind '{0}' '{0}'", folder.display()));
         }
         format!(
             "#!{SHELL}\n\

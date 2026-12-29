@@ -4,6 +4,8 @@ use std::env;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io;
+use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::symlink;
@@ -24,6 +26,39 @@ use super::support;
 use super::support::ServicePaths;
 use super::support::TonnageProcess;
 use crate::fixture;
+
+fn complete_trace_lines(trace: &Path) -> io::Result<String> {
+    let mut text = fs::read_to_string(trace)?;
+    let end = text.rfind('\n').map_or(0, |newline| newline + 1);
+    text.truncate(end);
+    Ok(text)
+}
+
+#[test]
+fn a_trace_offset_keeps_the_partial_call_for_the_next_read() {
+    let folder = tempfile::tempdir().expect("create the trace directory");
+    let trace = folder.path().join("partial.trace");
+    fs::write(
+        &trace,
+        "42 0.000000000 close(3) = 0\n42 0.000000001 getdents64(4, [], ",
+    )
+    .expect("write the partial trace");
+    let offset = complete_trace_lines(&trace)
+        .expect("read the partial trace")
+        .len();
+    OpenOptions::new()
+        .append(true)
+        .open(&trace)
+        .expect("open the trace")
+        .write_all(b"32768) = 0\n42 0.000000002 close(4) = 0\n")
+        .expect("finish the trace");
+
+    let text = complete_trace_lines(&trace).expect("read the complete trace");
+    let calls: Vec<_> = index::trace_calls(&text[offset..])
+        .map(|(_, _, call)| call)
+        .collect();
+    assert_eq!(calls, ["getdents64(4, [], 32768) = 0", "close(4) = 0"]);
+}
 
 #[test]
 fn a_change_reads_only_the_deepest_tracked_subtree() {
@@ -75,7 +110,7 @@ fn deepest_tracked_subtree() {
     let first = wait_for(&paths, &mut service, |report| {
         drive(report, 0)["state"] == "ready"
     });
-    let mut offset = fs::read_to_string(&trace)
+    let mut offset = complete_trace_lines(&trace)
         .expect("read the first walk trace")
         .len();
     let subtree = ["left/busy", "left/busy/one", "left/busy/two"];
@@ -98,6 +133,7 @@ fn deepest_tracked_subtree() {
                 .all(|(path, size)| bytes(root, path) == *size)
         });
         let (end, reads) = paths.wait_for_progress(&mut service, "finish the last measure", || {
+            // Read the whole file, so a call that strace has not finished keeps the wait open.
             let text = fs::read_to_string(&trace).expect("read the measure trace");
             let batch = &text[offset..];
             if !batch.ends_with(" = 0\n") {
@@ -174,14 +210,14 @@ fn link_across_tracked_folders() {
     fs::rename(&second, &first).expect("move the single name back to the quiet folder");
     check_sizes(&mut service);
 
-    let offset = fs::read_to_string(&trace)
+    let offset = complete_trace_lines(&trace)
         .expect("read the trace before the external link")
         .len();
     fs::hard_link(&first, paths.drive.join("outside")).expect("link outside the measured root");
     // Grow the file in quiet so check_sizes requires a new sample.
     write(&first, 16_384);
     check_sizes(&mut service);
-    let text = fs::read_to_string(&trace).expect("read the external link trace");
+    let text = complete_trace_lines(&trace).expect("read the external link trace");
     let reads = folder_reads(&text[offset..]);
     assert!(!reads.is_empty(), "{reads:?}");
     assert!(
@@ -405,7 +441,7 @@ fn the_measure_worker_waits_for_both_limits() {
             worker_limits(Path::new(&trace));
             return;
         }
-        let folder = fixture::tempdir().expect("create the trace directory");
+        let folder = tempfile::tempdir().expect("create the trace directory");
         let trace = folder.path().join("limits.trace");
         let mut test = Command::new(env::current_exe().expect("locate the test binary"));
         test.args(["--exact", TEST, "--nocapture"]);
@@ -475,13 +511,13 @@ fn measure_roots() {
     assert_eq!(bytes(drive(&before, 1), &inner), du(&inner));
     assert!(sample(initial, &real_inner).is_null());
     assert!(sample(initial, &deep).is_null());
-    let initial_trace = fs::read_to_string(&trace).expect("read the mark trace");
+    let initial_trace = complete_trace_lines(&trace).expect("read the mark trace");
     assert_eq!(initial_trace.matches("FAN_MARK_FILESYSTEM").count(), 1);
     assert_eq!(reads_of(&initial_trace, "nested"), 0);
 
     write(&deep.join("file"), 16_384);
     let changed = sizes(&paths, &mut service, &outer, &left, &inner);
-    let after_change = fs::read_to_string(&trace).expect("read the measure trace");
+    let after_change = complete_trace_lines(&trace).expect("read the measure trace");
     let reads = &after_change[initial_trace.len()..];
     assert_eq!(reads_of(reads, "left"), 1, "{reads}");
     assert_eq!(reads_of(reads, "right"), 0, "{reads}");
@@ -496,7 +532,8 @@ fn measure_roots() {
     // outer_worker reads "." for discovery and again for its own part after each folder change.
     let wait_for_outer_reads = |service: &mut TonnageProcess, offset: usize| {
         paths.wait_for_progress(service, "read the outer root twice", || {
-            let text = fs::read_to_string(&trace).expect("read the trace after the folder change");
+            let text =
+                complete_trace_lines(&trace).expect("read the trace after the folder change");
             (worker_reads(&text[offset..], outer_worker, ".") >= 2).then_some(text.len())
         })
     };
@@ -518,7 +555,7 @@ fn measure_roots() {
     fs::create_dir(paths.drive.join("unrelated")).expect("create a folder outside both roots");
     write(&inner.join("file"), 32_768);
     let nested = sizes(&paths, &mut service, &outer, &left, &inner);
-    let after_nested = fs::read_to_string(&trace).expect("read the handle trace");
+    let after_nested = complete_trace_lines(&trace).expect("read the handle trace");
     assert!(after_nested.contains("open_by_handle_at("));
     let nested_reads = &after_nested[before_nested..];
     assert_eq!(reads_of(nested_reads, "nested"), 0);
@@ -539,7 +576,8 @@ fn measure_roots() {
     // An outer-root publication ensures its worker has processed the earlier event.
     write(&outer.join("barrier"), 4096);
     sizes(&paths, &mut service, &outer, &left, &inner);
-    let after_barrier = fs::read_to_string(&trace).expect("read the trace after the outer update");
+    let after_barrier =
+        complete_trace_lines(&trace).expect("read the trace after the outer update");
     let outer_reads = &after_barrier[before_nested..];
     assert_eq!(
         worker_reads(outer_reads, outer_worker, "."),
@@ -717,14 +755,14 @@ fn rewalk_ownership_in_mode(mode: &str) {
 
     fs::create_dir(&inner).expect("create the nested root");
     write(&inner.join("file"), 8192);
-    let baseline = fs::read_to_string(&trace)
+    let baseline = complete_trace_lines(&trace)
         .expect("read the first walk trace")
         .len();
     request_rewalk(&paths, &inner);
     let fresh = sibling.join("fresh");
     if mode == "index" {
         paths.wait_for_progress(&mut service, "start the sibling read on rewalk", || {
-            let text = fs::read_to_string(&trace).expect("read the rewalk trace");
+            let text = complete_trace_lines(&trace).expect("read the rewalk trace");
             (reads_of(&text[baseline..], "sibling") > 0).then_some(())
         });
         fs::create_dir(&fresh).expect("create a tracked child during the sibling read");
@@ -735,7 +773,7 @@ fn rewalk_ownership_in_mode(mode: &str) {
         &mut service,
         "publish the pending child and retained root",
         || {
-            let text = fs::read_to_string(&trace).expect("read the ownership trace");
+            let text = complete_trace_lines(&trace).expect("read the ownership trace");
             let mut saw_child_pending = mode == "measure";
             let mut saw_root_held = false;
             for report in ownership_reports(&text[baseline..]) {
@@ -866,7 +904,7 @@ fn rewalk_during_first_walk() {
         ],
     ));
     let before_creation = paths.wait_for_progress(&mut service, "start reading the child", || {
-        let text = fs::read_to_string(&trace).ok()?;
+        let text = complete_trace_lines(&trace).ok()?;
         (reads_of(&text, "last") > 0).then_some(text.len())
     });
     fs::create_dir(&inner).expect("create the nested root during the first walk");
@@ -894,7 +932,7 @@ fn rewalk_during_first_walk() {
         // After before_creation, reads_of counts one root read for discovery and one for the
         // completion pass.
         paths.wait_for_progress(&mut service, "start a first-walk completion read", || {
-            let text = fs::read_to_string(&trace).ok()?;
+            let text = complete_trace_lines(&trace).ok()?;
             (reads_of(&text[before_creation..], ".") >= 2).then_some(())
         });
         request_rewalk(&paths, &inner);
@@ -1040,7 +1078,7 @@ fn worker_limits(trace: &Path) {
             drive(report, 0)["state"] == "ready"
         });
         assert_eq!(bytes(drive(&initial, 0), &paths.drive), du(&paths.drive));
-        let baseline = fs::read_to_string(trace)
+        let baseline = complete_trace_lines(trace)
             .expect("read the initial trace")
             .len();
         let file = paths.drive.join("file");
@@ -1052,7 +1090,7 @@ fn worker_limits(trace: &Path) {
             &mut service,
             "process the change without measuring early",
             || {
-                let text = fs::read_to_string(trace).expect("read the trace after the change");
+                let text = complete_trace_lines(trace).expect("read the trace after the change");
                 let added = &text[baseline..];
                 let (written, _, _) = index::trace_calls(added).find(|(_, _, call)| {
                     call.starts_with("write(") && call.contains(&descriptor)
@@ -1070,7 +1108,7 @@ fn worker_limits(trace: &Path) {
                 bytes(drive(report, 0), &paths.drive) == wanted
             });
             let text =
-                fs::read_to_string(trace).expect("read the trace after the scheduled measure");
+                complete_trace_lines(trace).expect("read the trace after the scheduled measure");
             assert_eq!(reads_of(&text[baseline..], "."), 1, "{text}");
         }
     }
@@ -1100,7 +1138,7 @@ fn first_ready_includes_change() {
     // strace prints the zero result before delay_exit releases the worker.
     // Call 6 ends the child read. Call 8 ends the first completion read of the root.
     let before_change = paths.wait_for_progress(&mut service, "start reading the child", || {
-        let text = fs::read_to_string(&trace).ok()?;
+        let text = complete_trace_lines(&trace).ok()?;
         (reads_of(&text, "last") > 0).then_some(text.len())
     });
     write(&paths.drive.join("during-walk"), 8192);
@@ -1108,7 +1146,7 @@ fn first_ready_includes_change() {
         &mut service,
         "read the root again during the completion pass",
         || {
-            let text = fs::read_to_string(&trace).ok()?;
+            let text = complete_trace_lines(&trace).ok()?;
             let worker = reading_worker(&text, "last");
             text[before_change..]
                 .lines()

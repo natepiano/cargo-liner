@@ -29,7 +29,7 @@ Items for a later berth-release plan. Each item came from Phase 4 and was approv
 
 ## Defect: `exited_child_output_ignores_descendants_that_closed_their_pipes` fails intermittently
 
-- **Test:** `cargo-berth::bin/cargo-berth git::child::tests::exited_child_output_ignores_descendants_that_closed_their_pipes` (`crates/cargo-berth/src/git/child.rs:681`).
+- **Test:** `cargo-berth::bin/cargo-berth git::child::tests::exited_child_output_ignores_descendants_that_closed_their_pipes` (`crates/cargo-berth/src/git/child_tests.rs`).
 - **Seen:** 2026-12-05, Phase 4 round 2, run `20261205T125038-453329-b289` on natedev. 1546 of 1547 tests passed. The next run passed with no code change in the Git module.
 - **Error:** `Error: Custom { kind: Other, error: "/bin/sh -c ready=$(sleep 30 >/dev/null 2>&1 & printf ready); test \"$ready\" = ready; printf stdout; printf stderr >&2: child exited with inherited pipe writers still open; terminated the process group before collecting output EOF" }`
 - **Meaning:** the test starts a descendant that closes its pipes. After the child exited, the child code still saw an open pipe writer. The cause is not known.

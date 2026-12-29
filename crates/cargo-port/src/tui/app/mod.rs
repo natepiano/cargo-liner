@@ -2,9 +2,8 @@
 //!
 //! `App` and the subsystems it owns follow a few patterns that recur
 //! across the codebase. New code that fits one of these patterns MUST
-//! follow the named pattern, not invent a variant. The
-//! `docs/app-api.md` plan is the design source of truth; this index
-//! is the in-code map a maintainer hits when reading the code.
+//! follow the named pattern, not invent a variant.
+//! This index helps maintainers find each pattern in the code.
 //!
 //! ## Mutation guard (RAII)
 //! Gate mutating methods through a temporary handle whose `Drop` runs
@@ -282,6 +281,10 @@ use crate::project::Visibility;
 use crate::project::Visibility::Deleted;
 use crate::project::Visibility::Dismissed;
 use crate::project::Visibility::Visible;
+use crate::project::WorktreeEntryLookup;
+use crate::project::WorktreeMemberLookup;
+use crate::project::WorktreeMemberVendoredLookup;
+use crate::project::WorktreeVendoredLookup;
 use crate::scan;
 use crate::scan::BackgroundMsg;
 use crate::scan::DirSizes;
@@ -2394,7 +2397,7 @@ impl App {
     fn build_worktree_detail(&self, item: &RootItem, worktree_index: usize) -> SelectedPaneData {
         match item {
             RootItem::Worktrees(group) => match group.entry(worktree_index) {
-                Some(RustProject::Workspace(ws)) => {
+                WorktreeEntryLookup::Found(RustProject::Workspace(ws)) => {
                     let display_path = ws.display_path();
                     SelectedPaneData::Available(Box::new(panes::build_pane_data_for_workspace_ref(
                         self,
@@ -2402,10 +2405,12 @@ impl App {
                         display_path.as_str(),
                     )))
                 },
-                Some(RustProject::Package(pkg)) => SelectedPaneData::Available(Box::new(
-                    panes::build_pane_data_for_member(self, pkg),
-                )),
-                None => SelectedPaneData::Unavailable,
+                WorktreeEntryLookup::Found(RustProject::Package(pkg)) => {
+                    SelectedPaneData::Available(Box::new(panes::build_pane_data_for_member(
+                        self, pkg,
+                    )))
+                },
+                WorktreeEntryLookup::IndexOutOfRange => SelectedPaneData::Unavailable,
             },
             _ => SelectedPaneData::Unavailable,
         }
@@ -2424,7 +2429,9 @@ impl App {
         let RootItem::Worktrees(worktree_group) = &**item else {
             return SelectedPaneData::Unavailable;
         };
-        let Some(pkg) = worktree_group.member_ref(worktree_index, group_index, member_index) else {
+        let WorktreeMemberLookup::Found(pkg) =
+            worktree_group.member_ref(worktree_index, group_index, member_index)
+        else {
             return SelectedPaneData::Unavailable;
         };
         SelectedPaneData::Available(Box::new(panes::build_pane_data_for_member(self, pkg)))
@@ -2444,7 +2451,7 @@ impl App {
         let RootItem::Worktrees(worktree_group) = &**item else {
             return SelectedPaneData::Unavailable;
         };
-        let Some(vendored) = worktree_group.member_vendored_ref(
+        let WorktreeMemberVendoredLookup::Found(vendored) = worktree_group.member_vendored_ref(
             worktree_index,
             group_index,
             member_index,
@@ -2469,7 +2476,9 @@ impl App {
         let RootItem::Worktrees(worktree_group) = &**item else {
             return SelectedPaneData::Unavailable;
         };
-        let Some(vendored) = worktree_group.vendored_ref(worktree_index, vendored_index) else {
+        let WorktreeVendoredLookup::Found(vendored) =
+            worktree_group.vendored_ref(worktree_index, vendored_index)
+        else {
             return SelectedPaneData::Unavailable;
         };
         SelectedPaneData::Available(Box::new(panes::build_pane_data_for_vendored(
@@ -3142,6 +3151,7 @@ mod tests {
     use crate::lint::LintStatus;
     use crate::project;
     use crate::project::AbsolutePath;
+    use crate::project::CheckoutBisect;
     use crate::project::CheckoutInfo;
     use crate::project::CiPagination;
     use crate::project::CommitDate;
@@ -6496,6 +6506,7 @@ mod tests {
         use crate::project::AheadBehind;
         use crate::project::Cargo;
         use crate::project::CargoParseResult;
+        use crate::project::CheckoutBisect;
         use crate::project::CheckoutInfo;
         use crate::project::CommitDate;
         use crate::project::Comparison;
@@ -6633,7 +6644,7 @@ mod tests {
         ) -> RootItem {
             RootItem::Rust(RustProject::Workspace(Workspace {
                 path: AbsolutePath::from(path),
-                name: Some(name.to_string()),
+                name: Some(name.to_string()).into(),
                 groups,
                 ..Workspace::default()
             }))
@@ -6650,7 +6661,7 @@ mod tests {
                 }),
                 ahead_behind_primary: Comparison::NotCompared,
                 primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                bisect:               None,
+                bisect:               CheckoutBisect::Inactive,
             };
             let repo = RepoInfo {
                 remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -10787,6 +10798,7 @@ mod tests {
         use crate::lint::LintRunPhase;
         use crate::lint::LintRunStatus;
         use crate::project::Cargo;
+        use crate::project::CheckoutBisect;
         use crate::project::CommitDate;
         use crate::project::Comparison;
         use crate::project::ExampleGroup;
@@ -11074,7 +11086,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Untracked,
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -13234,6 +13246,7 @@ mod tests {
         use crate::lint::LintRunStatus;
         use crate::project::AbsolutePath;
         use crate::project::AheadBehind;
+        use crate::project::CheckoutBisect;
         use crate::project::CommitDate;
         use crate::project::Comparison;
         use crate::project::CratesIoRelease;
@@ -13248,6 +13261,7 @@ mod tests {
         use crate::project::ProjectPrData;
         use crate::project::ProjectPrInfo;
         use crate::project::PublishPolicy;
+        use crate::project::PublishStatus;
         use crate::project::PullRequestCompleteness;
         use crate::project::PullRequestGoneReason;
         use crate::project::PullRequestInfo;
@@ -13812,7 +13826,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -13876,7 +13890,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -13948,7 +13962,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -14077,7 +14091,7 @@ mod tests {
             ));
             let workspace = RootItem::Rust(RustProject::Workspace(Workspace {
                 path: AbsolutePath::from(workspace_dir.clone()),
-                name: Some("bevy".to_string()),
+                name: Some("bevy".to_string()).into(),
                 groups: vec![inline_group(vec![Package {
                     path: AbsolutePath::from(member_dir),
                     name: PackageDeclaredName::Named("core".to_string()),
@@ -14132,7 +14146,7 @@ mod tests {
 
             let workspace = RootItem::Rust(RustProject::Workspace(Workspace {
                 path: AbsolutePath::from(workspace_dir.clone()),
-                name: Some("bevy".to_string()),
+                name: Some("bevy".to_string()).into(),
                 groups: vec![inline_group(vec![Package {
                     path: AbsolutePath::from(member_dir.clone()),
                     name: PackageDeclaredName::Named("core".to_string()),
@@ -14692,7 +14706,7 @@ mod tests {
                     .types()
                     .contains(&crate::project::ProjectType::Library)
             );
-            assert!(!cargo.publishable());
+            assert_eq!(cargo.publish_status(), PublishStatus::NotPublishable);
         }
 
         #[test]
@@ -14709,7 +14723,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -14808,7 +14822,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                 },
             );
@@ -14835,7 +14849,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                 },
             );
@@ -14864,7 +14878,7 @@ mod tests {
                         }),
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Untracked,
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -14910,7 +14924,7 @@ mod tests {
                         }),
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Untracked,
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -14955,7 +14969,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Untracked,
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -15106,7 +15120,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Untracked,
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -15168,7 +15182,7 @@ mod tests {
                         }),
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -15841,7 +15855,7 @@ mod tests {
                         ahead_behind_local:   Comparison::NotCompared,
                         ahead_behind_primary: Comparison::NotCompared,
                         primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-                        bisect:               None,
+                        bisect:               CheckoutBisect::Inactive,
                     },
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
@@ -18152,8 +18166,8 @@ mod tests {
             }));
             let mut app = make_app(&[pkg_item]);
 
-            // Before metadata arrival: Cargo::default() → publishable true but
-            // empty types / examples / benches.
+            // Before metadata arrives, `Cargo::default()` sets `PublishStatus::Publishable`.
+            // `Cargo::types()`, `Cargo::examples()`, and `Cargo::benches()` return empty lists.
             let pre_types = app
                 .project_list
                 .rust_info_at_path(project_path.as_path())
@@ -18228,9 +18242,11 @@ mod tests {
                 1,
                 "Example TargetKind populates Cargo.examples"
             );
-            assert!(
-                !cargo.publishable(),
-                "PublishPolicy::Never → Cargo.publishable false after metadata"
+            assert_eq!(
+                cargo.publish_status(),
+                PublishStatus::NotPublishable,
+                "After metadata arrives, Cargo::publish_status returns \
+                 PublishStatus::NotPublishable for PublishPolicy::Never"
             );
         }
 
@@ -19869,7 +19885,7 @@ mod tests {
     fn make_workspace_project(name: Option<&str>, path: &str) -> RootItem {
         RootItem::Rust(RustProject::Workspace(Workspace {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             ..Workspace::default()
         }))
     }
@@ -19881,7 +19897,7 @@ mod tests {
     ) -> RootItem {
         RootItem::Rust(RustProject::Workspace(Workspace {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             groups,
             ..Workspace::default()
         }))
@@ -19945,7 +19961,7 @@ mod tests {
     ) -> Workspace {
         Workspace {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             worktree_status: status_for(worktree_marker, primary_abs_path),
             groups,
             ..Workspace::default()
@@ -20096,7 +20112,7 @@ mod tests {
             ahead_behind_local:   Comparison::NotCompared,
             ahead_behind_primary: Comparison::NotCompared,
             primary_tracked_ref:  TrackedRef::Named("origin/main".to_string()),
-            bisect:               None,
+            bisect:               CheckoutBisect::Inactive,
         };
         let repo = RepoInfo {
             remotes:           RemoteList::Listed(vec![RemoteInfo {

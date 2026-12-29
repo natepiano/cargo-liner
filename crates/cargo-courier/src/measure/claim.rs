@@ -14,6 +14,7 @@ use super::step;
 use super::step::StepError;
 use crate::identity::DeliveryId;
 use crate::mailbox::DELIVERY_FOLDER;
+use crate::mailbox::RECORD_SUFFIX;
 
 /// The content of the claim file at one time.
 pub(super) struct ClaimFile {
@@ -43,7 +44,8 @@ impl ClaimFile {
         let mut claim = self.claim.clone();
         claim["delivery"] = delivery.as_str().into();
         let folder = machine.mailbox(mailbox).join(DELIVERY_FOLDER);
-        fs::write(folder.join(format!("{delivery}.json")), claim.to_string())?;
+        let path = folder.join(format!("{delivery}{RECORD_SUFFIX}"));
+        fs::write(path, claim.to_string())?;
         Ok(())
     }
 
@@ -53,11 +55,11 @@ impl ClaimFile {
         &self,
         machine: &Machine,
         mailbox: &str,
-        count: u32,
+        count: usize,
         step: &str,
     ) -> Result<(), StepError> {
         let paths = claim_paths(machine, mailbox)?;
-        step::require(u32::try_from(paths.len()) == Ok(count), step, paths.len())?;
+        step::require(paths.len() == count, step, paths.len())?;
         for path in paths {
             let mut copy: Value = serde_json::from_slice(&fs::read(path)?)?;
             copy["delivery"] = self.claim["delivery"].clone();

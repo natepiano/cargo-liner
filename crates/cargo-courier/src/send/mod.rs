@@ -13,6 +13,7 @@ pub(crate) mod failure_alert;
 mod failure_alert_tests;
 mod failure_mark;
 mod options;
+mod recipient_search;
 mod refusal;
 mod report;
 
@@ -22,6 +23,7 @@ use body::BodyError;
 pub(crate) use constants::TEXT;
 pub(crate) use constants::URGENT;
 use decision::Draft;
+use failure_alert::FailureAlerts;
 use options::SendOptions;
 pub(crate) use refusal::run_without_settings;
 
@@ -56,6 +58,6 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
     let decision = decision::decide(draft, now, settings);
     // The caller gets the result first, because the store of an alert can take a long time.
     let exit_code = cli::print(&decision.report);
-    decision.tell_owner(now, settings);
+    decision.tell_owner(|alert_time| FailureAlerts::of_this_machine(settings, now, alert_time));
     exit_code
 }

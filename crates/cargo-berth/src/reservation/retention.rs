@@ -54,11 +54,11 @@ use super::replay::ReservationReplayError;
 use super::scoped_patch_evaluation::IntegrationProofSubjectRevision;
 use super::scoped_patch_evaluation::RetainedScopedPatchTargetVerdicts;
 use super::scoped_patch_evaluation::RetainedSuccessorScopedPatchTargetVerdicts;
-use super::scoped_patch_evaluation::ScopedPatchEvaluatorVersion;
+use super::scoped_patch_evaluation::ScopedPatchRules;
 use super::scoped_patch_evaluation::ScopedPatchTargetEvaluationSchedule;
 use super::scoped_patch_evaluation::ScopedPatchVerdictEvidence;
-use super::scoped_patch_evaluation::SuccessorScopedPatchEquivalenceVerdict;
 use super::scoped_patch_evaluation::SuccessorScopedPatchTargetEvaluationSchedule;
+use super::scoped_patch_evaluation::SuccessorScopedPatchVerdictEvidence;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
@@ -612,6 +612,15 @@ pub(crate) enum WorktreeOccupancy<'reservations> {
     NoIncumbent,
     /// Another presented run holds it, in this reservation.
     Incumbent(&'reservations Reservation),
+}
+
+/// The predecessor of a saved successor comparison.
+enum SuccessorComparisonPredecessor<'reservations> {
+    /// The comparison is evidence for the orders of this predecessor.
+    Measured(&'reservations mut Reservation),
+    /// The predecessor is released with `ReleaseRevalidationSubject::None`. This cancels the
+    /// orders that wait for it, so the comparison has no effect.
+    OrdersCancelled,
 }
 
 /// How a resnapshot changes the baseline of the protected phase.
@@ -2017,14 +2026,18 @@ impl ReservationFacts {
                 verdict,
                 witness,
                 evaluator_version,
+                position_rules,
             } => self.apply_scoped_patch_equivalence_check(
                 *reservation_id,
                 *subject,
                 target,
                 &ScopedPatchVerdictEvidence {
-                    verdict:           *verdict,
-                    witness:           witness.clone(),
-                    evaluator_version: *evaluator_version,
+                    verdict: *verdict,
+                    witness: witness.clone(),
+                    rules:   ScopedPatchRules {
+                        evaluator_version: *evaluator_version,
+                        position_rules:    *position_rules,
+                    },
                 },
                 event.projection_generation(),
             ),
@@ -2044,12 +2057,18 @@ impl ReservationFacts {
                 successor_head,
                 verdict,
                 evaluator_version,
+                position_rules,
             } => self.apply_successor_scoped_patch_equivalence_check(
                 *predecessor_reservation_id,
                 *subject,
                 successor_head,
-                *verdict,
-                *evaluator_version,
+                &SuccessorScopedPatchVerdictEvidence {
+                    verdict: *verdict,
+                    rules:   ScopedPatchRules {
+                        evaluator_version: *evaluator_version,
+                        position_rules:    *position_rules,
+                    },
+                },
                 event.projection_generation(),
             ),
             JournalOperation::SuccessorScopedPatchComparisonAttempted {
@@ -2520,13 +2539,9 @@ impl ReservationFacts {
         generation: ProjectionGeneration,
     ) -> Result<(), ReservationReplayError> {
         let reservation = self.scoped_patch_comparison_subject_mut(reservation_id, subject)?;
-        reservation.retained_scoped_patch_target_verdicts.record(
-            subject,
-            target,
-            evidence.verdict,
-            &evidence.witness,
-            evidence.evaluator_version,
-        );
+        reservation
+            .retained_scoped_patch_target_verdicts
+            .record(subject, target, evidence);
         reservation
             .scoped_patch_target_evaluation_schedule
             .record(subject, target, generation);
@@ -2552,17 +2567,18 @@ impl ReservationFacts {
         predecessor_reservation_id: ReservationId,
         subject: IntegrationProofSubjectRevision,
         successor_head: &GitObjectId,
-        verdict: SuccessorScopedPatchEquivalenceVerdict,
-        evaluator_version: ScopedPatchEvaluatorVersion,
+        evidence: &SuccessorScopedPatchVerdictEvidence,
         generation: ProjectionGeneration,
     ) -> Result<(), ReservationReplayError> {
-        let predecessor =
-            self.scoped_patch_comparison_subject_mut(predecessor_reservation_id, subject)?;
+        let SuccessorComparisonPredecessor::Measured(predecessor) =
+            self.successor_comparison_predecessor_mut(predecessor_reservation_id, subject)?
+        else {
+            return Ok(());
+        };
         predecessor.retained_successor_scoped_patch_verdicts.record(
             subject,
             successor_head,
-            verdict,
-            evaluator_version,
+            evidence,
         );
         predecessor
             .successor_scoped_patch_target_evaluation_schedule
@@ -2577,12 +2593,39 @@ impl ReservationFacts {
         successor_head: &GitObjectId,
         generation: ProjectionGeneration,
     ) -> Result<(), ReservationReplayError> {
-        let predecessor =
-            self.scoped_patch_comparison_subject_mut(predecessor_reservation_id, subject)?;
+        let SuccessorComparisonPredecessor::Measured(predecessor) =
+            self.successor_comparison_predecessor_mut(predecessor_reservation_id, subject)?
+        else {
+            return Ok(());
+        };
         predecessor
             .successor_scoped_patch_target_evaluation_schedule
             .record(subject, successor_head, generation);
         predecessor.advance_revision()
+    }
+
+    /// Find the predecessor of a saved successor comparison.
+    ///
+    /// Earlier programs could write the comparison after the release of the same pass (List 3093).
+    /// Return `OrdersCancelled` if the predecessor is released with
+    /// `ReleaseRevalidationSubject::None` and `subject` is its current proof subject.
+    fn successor_comparison_predecessor_mut(
+        &mut self,
+        predecessor_reservation_id: ReservationId,
+        subject: IntegrationProofSubjectRevision,
+    ) -> Result<SuccessorComparisonPredecessor<'_>, ReservationReplayError> {
+        let predecessor = self.reservation(predecessor_reservation_id)?;
+        if predecessor.integration_proof_subject == subject
+            && let ReservationLifecycle::Released { disposition } = &predecessor.lifecycle
+            && matches!(
+                disposition.revalidation_subject(),
+                ReleaseRevalidationSubject::None
+            )
+        {
+            return Ok(SuccessorComparisonPredecessor::OrdersCancelled);
+        }
+        self.scoped_patch_comparison_subject_mut(predecessor_reservation_id, subject)
+            .map(SuccessorComparisonPredecessor::Measured)
     }
 
     fn scoped_patch_comparison_subject_mut(
@@ -3369,6 +3412,84 @@ mod tests {
         Ok(())
     }
 
+    fn integration_events_with_kept_work(
+        work_head: &str,
+        untracked_paths: &[&str],
+    ) -> Result<[JournalEvent; 3], Error> {
+        let scopes = json!([{"kind": "file", "path": "src/lib.rs"}]);
+        Ok([
+            claim_event("presented")?,
+            journal_event(
+                2,
+                &json!({
+                    "op": "merge_extent_observed", "reservation_id": RESERVATION_ID,
+                    "extent": {
+                        "status": "unavailable", "failure": "missing upstream",
+                        "retained_evidence": {
+                            "status": "protected", "scopes": scopes, "kept": scopes,
+                            "key": {
+                                "trunk": TRUNK_OID, "head": PROTECTED_TIP,
+                                "working_tree": {"tracked_paths": [], "untracked_paths": untracked_paths},
+                            },
+                        },
+                    },
+                    "run_status": "editing",
+                }),
+            )?,
+            journal_event(
+                3,
+                &json!({
+                    "op": "integrate_absent_holder", "reservation_id": RESERVATION_ID,
+                    "evidence": {
+                        "work_head": work_head, "target": TRUNK_OID,
+                        "reason": "holder_absent_and_head_integrated",
+                    },
+                }),
+            )?,
+        ])
+    }
+
+    #[test]
+    fn an_older_integration_record_replays_with_kept_work() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let events = integration_events_with_kept_work(PROTECTED_TIP, &[])?;
+        RetainedReservationSet::replay(&events)?;
+        Ok(())
+    }
+
+    #[test]
+    fn kept_work_prevents_live_verification_of_a_clean_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let events = integration_events_with_kept_work(PROTECTED_TIP, &[])?;
+        let replayed = RetainedReservationSet::replay(&events[..2])?;
+        let reservation = replayed.reservation(RESERVATION_ID.parse()?)?;
+        assert!(matches!(
+            reservation.recorded_work_head(),
+            super::RecordedWorkHead::Unverified
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_a_different_head_with_kept_work() -> Result<(), Box<dyn std::error::Error>> {
+        let events = integration_events_with_kept_work(SECOND_TRUNK_OID, &[])?;
+        assert!(matches!(
+            RetainedReservationSet::replay(&events),
+            Err(ReservationReplayError::IntegratedReleaseWithoutEvidence(id)) if id == RESERVATION_ID.parse()?
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_a_pending_path_with_kept_work() -> Result<(), Box<dyn std::error::Error>> {
+        let events = integration_events_with_kept_work(PROTECTED_TIP, &["src/lib.rs"])?;
+        assert!(matches!(
+            RetainedReservationSet::replay(&events),
+            Err(ReservationReplayError::IntegratedReleaseWithoutEvidence(id)) if id == RESERVATION_ID.parse()?
+        ));
+        Ok(())
+    }
+
     fn assert_release_activity(kind: &str) -> Result<(), Box<dyn std::error::Error>> {
         let claim = claim_event("presented")?;
         let release = journal_event(
@@ -3794,6 +3915,7 @@ mod tests {
                 };
                 let mut current = versioned_verdict_operation(domain, current_comparison);
                 current["evaluator_version"] = json!("historical_candidate");
+                current["position_rules"] = json!("shared_history");
                 let legacy = versioned_verdict_operation(domain, legacy_comparison);
                 let decoded: JournalOperation = serde_json::from_value(legacy.clone())?;
                 assert!(
@@ -3907,6 +4029,64 @@ mod tests {
                 assert_eq!(actual, expected);
             },
         }
+    }
+
+    /// Earlier programs wrote the comparison of a successor after a release in the same pass.
+    #[test]
+    fn a_successor_comparison_after_a_release_without_revalidation_changes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for disposition in [
+            json!({"kind": "unchanged_scopes", "evidence": {"target_commit": TRUNK_OID}}),
+            json!({"kind": "abandoned", "evidence": "the work is not needed"}),
+            json!({"kind": "retired_orphan", "evidence": "the worktree is gone"}),
+            json!({"kind": "kept_on_branch", "evidence": "continue tomorrow"}),
+        ] {
+            assert_successor_comparison_changes_nothing_after(&disposition)?;
+        }
+        Ok(())
+    }
+
+    fn assert_successor_comparison_changes_nothing_after(
+        disposition: &Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reservation_id = RESERVATION_ID.parse::<ReservationId>()?;
+        let [claim, checkpoint, ..] = lifecycle_events()?;
+        let release = journal_event(
+            3,
+            &json!({"op": "release", "reservation_id": RESERVATION_ID,
+                "disposition": disposition}),
+        )?;
+        let released = [claim, checkpoint, release];
+        let expected = RetainedReservationSet::replay(&released)?;
+        let checked = versioned_verdict_operation(
+            VerdictDomain::Successor,
+            DurableScopedPatchComparison::Different,
+        );
+        let attempted = json!({"op": "successor_scoped_patch_comparison_attempted",
+            "predecessor_reservation_id": RESERVATION_ID, "subject": 1,
+            "successor_head": TRUNK_OID});
+        for mut comparison in [checked, attempted] {
+            let replay = |comparison: &Value| -> Result<_, Box<dyn std::error::Error>> {
+                let mut events = released.to_vec();
+                events.push(journal_event(4, comparison)?);
+                Ok(RetainedReservationSet::replay(&events))
+            };
+            assert_eq!(
+                replay(&comparison)??.reservation(reservation_id)?,
+                expected.reservation(reservation_id)?,
+                "{disposition}: {comparison}"
+            );
+            comparison["subject"] = json!(2);
+            assert!(
+                matches!(
+                    replay(&comparison)?,
+                    Err(ReservationReplayError::DecisionHasNoGitEvidence(id))
+                        if id == reservation_id
+                ),
+                "a different proof subject stays an error: {disposition}: {comparison}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -5599,6 +5779,7 @@ mod tests {
             &json!({
                 "op": "scoped_patch_equivalence_checked",
                 "evaluator_version": "historical_candidate",
+                "position_rules": "shared_history",
                 "reservation_id": RESERVATION_ID,
                 "subject": subject,
                 "target": TRUNK_OID,
@@ -5617,6 +5798,7 @@ mod tests {
             &json!({
                 "op": "scoped_patch_equivalence_checked",
                 "evaluator_version": "historical_candidate",
+                "position_rules": "shared_history",
                 "reservation_id": RESERVATION_ID,
                 "subject": 1,
                 "target": target,

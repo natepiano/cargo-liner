@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::discovery::WorktreeHealth;
+use super::worktree_status::WorktreeHealth;
 use crate::lint::LintStatus;
 use crate::project::ProjectFields;
 use crate::project::cargo::Package;
@@ -10,6 +10,109 @@ use crate::project::cargo::Workspace;
 use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
 use crate::project::status::Visibility;
+
+pub(crate) enum LiveWorktreeSelection<'a> {
+    NoneLive,
+    MultipleLive,
+    Workspace(&'a Workspace),
+    Package(&'a Package),
+}
+
+pub(crate) enum WorktreeEntryLookup<T> {
+    IndexOutOfRange,
+    Found(T),
+}
+
+impl<T> WorktreeEntryLookup<T> {
+    fn map<U>(self, project: impl FnOnce(T) -> U) -> WorktreeEntryLookup<U> {
+        match self {
+            Self::IndexOutOfRange => WorktreeEntryLookup::IndexOutOfRange,
+            Self::Found(value) => WorktreeEntryLookup::Found(project(value)),
+        }
+    }
+
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Found(value) => Some(value),
+            Self::IndexOutOfRange => None,
+        }
+    }
+}
+
+pub(crate) enum WorktreeMemberLookup<T> {
+    CheckoutOutOfRange,
+    CheckoutIsPackage,
+    GroupOutOfRange,
+    MemberOutOfRange,
+    Found(T),
+}
+
+impl<T> WorktreeMemberLookup<T> {
+    fn map<U>(self, project: impl FnOnce(T) -> U) -> WorktreeMemberLookup<U> {
+        match self {
+            Self::CheckoutOutOfRange => WorktreeMemberLookup::CheckoutOutOfRange,
+            Self::CheckoutIsPackage => WorktreeMemberLookup::CheckoutIsPackage,
+            Self::GroupOutOfRange => WorktreeMemberLookup::GroupOutOfRange,
+            Self::MemberOutOfRange => WorktreeMemberLookup::MemberOutOfRange,
+            Self::Found(value) => WorktreeMemberLookup::Found(project(value)),
+        }
+    }
+
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Found(value) => Some(value),
+            Self::CheckoutOutOfRange
+            | Self::CheckoutIsPackage
+            | Self::GroupOutOfRange
+            | Self::MemberOutOfRange => None,
+        }
+    }
+}
+
+pub(crate) enum WorktreeVendoredLookup<T> {
+    CheckoutOutOfRange,
+    VendoredOutOfRange,
+    Found(T),
+}
+
+impl<T> WorktreeVendoredLookup<T> {
+    fn map<U>(self, project: impl FnOnce(T) -> U) -> WorktreeVendoredLookup<U> {
+        match self {
+            Self::CheckoutOutOfRange => WorktreeVendoredLookup::CheckoutOutOfRange,
+            Self::VendoredOutOfRange => WorktreeVendoredLookup::VendoredOutOfRange,
+            Self::Found(value) => WorktreeVendoredLookup::Found(project(value)),
+        }
+    }
+
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Found(value) => Some(value),
+            Self::CheckoutOutOfRange | Self::VendoredOutOfRange => None,
+        }
+    }
+}
+
+pub(crate) enum WorktreeMemberVendoredLookup<T> {
+    CheckoutOutOfRange,
+    CheckoutIsPackage,
+    GroupOutOfRange,
+    MemberOutOfRange,
+    VendoredOutOfRange,
+    Found(T),
+}
+
+impl<T> WorktreeMemberVendoredLookup<T> {
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Found(value) => Some(value),
+            Self::CheckoutOutOfRange
+            | Self::CheckoutIsPackage
+            | Self::GroupOutOfRange
+            | Self::MemberOutOfRange
+            | Self::VendoredOutOfRange => None,
+        }
+    }
+}
 
 /// A worktree group: primary checkout + linked worktree checkouts.
 ///
@@ -64,20 +167,20 @@ impl WorktreeGroup {
         std::iter::once(&self.primary).chain(self.linked.iter())
     }
 
-    /// Returns the single non-dismissed entry if exactly one is live.
-    pub(crate) fn single_live(&self) -> Option<&RustProject> {
-        if self.live_entry_count() != 1 {
-            return None;
+    /// Deleted entries remain live until the user dismisses them.
+    pub(crate) fn live_selection(&self) -> LiveWorktreeSelection<'_> {
+        let mut live = self
+            .iter_entries()
+            .filter(|entry| entry.visibility() != Visibility::Dismissed);
+        let Some(first) = live.next() else {
+            return LiveWorktreeSelection::NoneLive;
+        };
+        if live.next().is_some() {
+            return LiveWorktreeSelection::MultipleLive;
         }
-        self.iter_entries()
-            .find(|p| !matches!(p.visibility(), Visibility::Dismissed))
-    }
-
-    /// If the only live entry is a workspace, return it.
-    pub(crate) fn single_live_workspace(&self) -> Option<&Workspace> {
-        match self.single_live()? {
-            RustProject::Workspace(ws) => Some(ws),
-            RustProject::Package(_) => None,
+        match first {
+            RustProject::Workspace(workspace) => LiveWorktreeSelection::Workspace(workspace),
+            RustProject::Package(package) => LiveWorktreeSelection::Package(package),
         }
     }
 
@@ -115,39 +218,53 @@ impl WorktreeGroup {
         self.iter_entries().map(ProjectFields::visibility)
     }
 
-    /// Resolve the entry at index `wi` (0 = primary).
-    pub(crate) fn entry(&self, wi: usize) -> Option<&RustProject> {
-        if wi == 0 {
-            Some(&self.primary)
-        } else {
-            self.linked.get(wi - 1)
+    /// Index zero selects the primary checkout. Linked checkouts start at index one.
+    pub(crate) fn entry(&self, index: usize) -> WorktreeEntryLookup<&RustProject> {
+        if index == 0 {
+            return WorktreeEntryLookup::Found(&self.primary);
         }
+        self.linked.get(index - 1).map_or(
+            WorktreeEntryLookup::IndexOutOfRange,
+            WorktreeEntryLookup::Found,
+        )
     }
 
-    /// Resolve a member `Package` inside a worktree workspace entry. Returns
-    /// `None` if the entry is a `Package` (no member-of-workspace).
     pub(crate) fn member_ref(
         &self,
         worktree_index: usize,
         group_index: usize,
         member_index: usize,
-    ) -> Option<&Package> {
-        let RustProject::Workspace(ws) = self.entry(worktree_index)? else {
-            return None;
+    ) -> WorktreeMemberLookup<&Package> {
+        let workspace = match self.entry(worktree_index) {
+            WorktreeEntryLookup::Found(RustProject::Workspace(workspace)) => workspace,
+            WorktreeEntryLookup::Found(RustProject::Package(_)) => {
+                return WorktreeMemberLookup::CheckoutIsPackage;
+            },
+            WorktreeEntryLookup::IndexOutOfRange => {
+                return WorktreeMemberLookup::CheckoutOutOfRange;
+            },
         };
-        ws.groups().get(group_index)?.members().get(member_index)
+        let Some(group) = workspace.groups().get(group_index) else {
+            return WorktreeMemberLookup::GroupOutOfRange;
+        };
+        group.members().get(member_index).map_or(
+            WorktreeMemberLookup::MemberOutOfRange,
+            WorktreeMemberLookup::Found,
+        )
     }
 
-    /// Resolve a vendored package inside a worktree entry.
     pub(crate) fn vendored_ref(
         &self,
         worktree_index: usize,
         vendored_index: usize,
-    ) -> Option<&VendoredPackage> {
-        self.entry(worktree_index)?
-            .rust_info()
-            .vendored()
-            .get(vendored_index)
+    ) -> WorktreeVendoredLookup<&VendoredPackage> {
+        let WorktreeEntryLookup::Found(entry) = self.entry(worktree_index) else {
+            return WorktreeVendoredLookup::CheckoutOutOfRange;
+        };
+        entry.rust_info().vendored().get(vendored_index).map_or(
+            WorktreeVendoredLookup::VendoredOutOfRange,
+            WorktreeVendoredLookup::Found,
+        )
     }
 
     pub(crate) fn member_vendored_ref(
@@ -156,14 +273,27 @@ impl WorktreeGroup {
         group_index: usize,
         member_index: usize,
         vendored_index: usize,
-    ) -> Option<&VendoredPackage> {
-        self.member_ref(worktree_index, group_index, member_index)?
-            .vendored()
-            .get(vendored_index)
+    ) -> WorktreeMemberVendoredLookup<&VendoredPackage> {
+        match self.member_ref(worktree_index, group_index, member_index) {
+            WorktreeMemberLookup::CheckoutOutOfRange => {
+                WorktreeMemberVendoredLookup::CheckoutOutOfRange
+            },
+            WorktreeMemberLookup::CheckoutIsPackage => {
+                WorktreeMemberVendoredLookup::CheckoutIsPackage
+            },
+            WorktreeMemberLookup::GroupOutOfRange => WorktreeMemberVendoredLookup::GroupOutOfRange,
+            WorktreeMemberLookup::MemberOutOfRange => {
+                WorktreeMemberVendoredLookup::MemberOutOfRange
+            },
+            WorktreeMemberLookup::Found(member) => member.vendored().get(vendored_index).map_or(
+                WorktreeMemberVendoredLookup::VendoredOutOfRange,
+                WorktreeMemberVendoredLookup::Found,
+            ),
+        }
     }
 
     /// Display path for a single worktree entry (0 = primary).
-    pub(crate) fn worktree_display_path(&self, wi: usize) -> Option<DisplayPath> {
+    pub(crate) fn worktree_display_path(&self, wi: usize) -> WorktreeEntryLookup<DisplayPath> {
         self.entry(wi).map(ProjectFields::display_path)
     }
 
@@ -173,15 +303,8 @@ impl WorktreeGroup {
         wi: usize,
         gi: usize,
         mi: usize,
-    ) -> Option<DisplayPath> {
-        let RustProject::Workspace(ws) = self.entry(wi)? else {
-            return None;
-        };
-        ws.groups()
-            .get(gi)?
-            .members()
-            .get(mi)
-            .map(ProjectFields::display_path)
+    ) -> WorktreeMemberLookup<DisplayPath> {
+        self.member_ref(wi, gi, mi).map(ProjectFields::display_path)
     }
 
     /// Display path for a vendored package inside a worktree entry.
@@ -189,16 +312,12 @@ impl WorktreeGroup {
         &self,
         wi: usize,
         vi: usize,
-    ) -> Option<DisplayPath> {
-        self.entry(wi)?
-            .rust_info()
-            .vendored()
-            .get(vi)
-            .map(ProjectFields::display_path)
+    ) -> WorktreeVendoredLookup<DisplayPath> {
+        self.vendored_ref(wi, vi).map(ProjectFields::display_path)
     }
 
     /// Owned absolute path for a worktree entry.
-    pub(crate) fn worktree_abs_path(&self, wi: usize) -> Option<AbsolutePath> {
+    pub(crate) fn worktree_abs_path(&self, wi: usize) -> WorktreeEntryLookup<AbsolutePath> {
         self.entry(wi).map(|p| p.path().clone())
     }
 
@@ -208,28 +327,21 @@ impl WorktreeGroup {
         wi: usize,
         gi: usize,
         mi: usize,
-    ) -> Option<AbsolutePath> {
-        let RustProject::Workspace(ws) = self.entry(wi)? else {
-            return None;
-        };
-        ws.groups()
-            .get(gi)?
-            .members()
-            .get(mi)
-            .map(|p| p.path().clone())
+    ) -> WorktreeMemberLookup<AbsolutePath> {
+        self.member_ref(wi, gi, mi).map(|p| p.path().clone())
     }
 
     /// Owned absolute path for a vendored package inside a worktree entry.
-    pub(crate) fn worktree_vendored_abs_path(&self, wi: usize, vi: usize) -> Option<AbsolutePath> {
-        self.entry(wi)?
-            .rust_info()
-            .vendored()
-            .get(vi)
-            .map(|p| p.path().clone())
+    pub(crate) fn worktree_vendored_abs_path(
+        &self,
+        wi: usize,
+        vi: usize,
+    ) -> WorktreeVendoredLookup<AbsolutePath> {
+        self.vendored_ref(wi, vi).map(|p| p.path().clone())
     }
 
     /// Borrowed `Path` for a worktree entry.
-    pub(crate) fn worktree_path_ref(&self, wi: usize) -> Option<&Path> {
+    pub(crate) fn worktree_path_ref(&self, wi: usize) -> WorktreeEntryLookup<&Path> {
         self.entry(wi).map(|p| p.path().as_path())
     }
 
@@ -239,31 +351,25 @@ impl WorktreeGroup {
         wi: usize,
         gi: usize,
         mi: usize,
-    ) -> Option<&Path> {
-        let RustProject::Workspace(ws) = self.entry(wi)? else {
-            return None;
-        };
-        ws.groups()
-            .get(gi)?
-            .members()
-            .get(mi)
-            .map(|p| p.path().as_path())
+    ) -> WorktreeMemberLookup<&Path> {
+        self.member_ref(wi, gi, mi).map(|p| p.path().as_path())
     }
 
     /// Borrowed `Path` for a vendored package inside a worktree entry.
-    pub(crate) fn worktree_vendored_path_ref(&self, wi: usize, vi: usize) -> Option<&Path> {
-        self.entry(wi)?
-            .rust_info()
-            .vendored()
-            .get(vi)
-            .map(|p| p.path().as_path())
+    pub(crate) fn worktree_vendored_path_ref(
+        &self,
+        wi: usize,
+        vi: usize,
+    ) -> WorktreeVendoredLookup<&Path> {
+        self.vendored_ref(wi, vi).map(|p| p.path().as_path())
     }
 
     /// Lint status for a single worktree entry by index (0 = primary).
     pub(crate) fn lint_status_for_worktree(&self, worktree_index: usize) -> LintStatus {
-        self.entry(worktree_index).map_or(LintStatus::NoLog, |p| {
-            p.rust_info().lint_runs.status().clone()
-        })
+        match self.entry(worktree_index) {
+            WorktreeEntryLookup::Found(entry) => entry.rust_info().lint_runs.status().clone(),
+            WorktreeEntryLookup::IndexOutOfRange => LintStatus::NoLog,
+        }
     }
 }
 
@@ -289,6 +395,35 @@ mod tests {
     }
 
     fn p(path: &str) -> PathBuf { crate::project::normalize_test_path(Path::new(path)) }
+
+    #[test]
+    fn projections_keep_the_lookup_failure() {
+        let group = WorktreeGroup::new(pkg("/abs/main"), vec![ws("/abs/linked")]);
+        assert!(matches!(
+            group.live_selection(),
+            LiveWorktreeSelection::MultipleLive
+        ));
+        assert!(matches!(
+            group.worktree_path_ref(2),
+            WorktreeEntryLookup::IndexOutOfRange
+        ));
+        assert!(matches!(
+            group.worktree_member_abs_path(0, 0, 0),
+            WorktreeMemberLookup::CheckoutIsPackage
+        ));
+        assert!(matches!(
+            group.worktree_member_display_path(1, 0, 0),
+            WorktreeMemberLookup::GroupOutOfRange
+        ));
+        assert!(matches!(
+            group.worktree_vendored_path_ref(1, 0),
+            WorktreeVendoredLookup::VendoredOutOfRange
+        ));
+        assert!(matches!(
+            group.member_vendored_ref(2, 0, 0, 0),
+            WorktreeMemberVendoredLookup::CheckoutOutOfRange
+        ));
+    }
 
     #[test]
     fn iter_paths_yields_entries_in_canonical_order() {

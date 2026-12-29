@@ -96,7 +96,7 @@ fn workspace(path: &Path) -> AbsolutePath {
 fn project_entry(path: AbsolutePath) -> ProjectEntry {
     ProjectEntry {
         git_event_visibility: std::sync::Mutex::new(
-            crate::project::GitEventVisibilityCache::default(),
+            crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
         ),
         git_refresh_demand:   GitRefreshDemand::default(),
         label:                path.display().to_string(),

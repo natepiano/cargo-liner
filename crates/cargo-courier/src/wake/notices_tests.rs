@@ -29,7 +29,6 @@ use crate::mailbox;
 use crate::mailbox::AdmitRefusal;
 use crate::mailbox::AdmitRequest;
 use crate::mailbox::DELAY_MINUTES;
-use crate::mailbox::delivery::IndexBuild;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery_tests;
@@ -53,6 +52,7 @@ use crate::message::SenderIdentity;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::routing::CurrentDestination;
+use crate::routing::IndexBuild;
 use crate::routing::RoutingError;
 use crate::transport::ReceiptCheck;
 use crate::transport::StopReason;
@@ -195,7 +195,7 @@ impl Office {
     /// sends the notice.
     fn end_delivery(&self, transport: &ScriptedTransport<'_>) -> Timestamp {
         let mut now = delivery_tests::due();
-        for _ in 0..=self.scene.settings.receipts.check_offsets.len() {
+        for _ in 0..=self.scene.settings.receipts.check_ages.len() {
             self.pass(transport, now);
             now = self.next_pass(now);
             if !self.states().is_empty() {
@@ -1104,10 +1104,16 @@ fn an_attempt_that_comes_to_the_recipient_ends_the_delay() {
         asks,
         ..ScriptedTransport::with(&[REFUSED], &[])
     };
-    for transport in [
-        refuses(Asks::Once),
-        refuses(Asks::Never),
-        ScriptedTransport::new(),
+    let delayed = json!({
+        "kind": "delayed",
+        "since": delivery_tests::due(),
+        "cause": "the recipient refused a message",
+    });
+    let ended = json!({ "kind": "not_delayed" });
+    for (transport, notices, delay) in [
+        (refuses(Asks::Once), 1, &delayed),
+        (refuses(Asks::Never), 1, &delayed),
+        (ScriptedTransport::new(), 0, &ended),
     ] {
         let office = Office::new();
         office.admit(&office.message(SESSION, "body", delivery_tests::arrival()));
@@ -1116,11 +1122,8 @@ fn an_attempt_that_comes_to_the_recipient_ends_the_delay() {
         // The notice is due in the pass with this attempt.
         office.pass(&transport, delivery_tests::after(LATE));
         assert_eq!(transport.count(), 1);
-        assert_eq!(office.counts(), [0, 0, 0], "{:?}", transport.asks);
-        assert_eq!(
-            office.scene.schedule()["delay"],
-            json!({ "kind": "not_delayed" })
-        );
+        assert_eq!(office.counts(), [notices, 0, 0], "{:?}", transport.asks);
+        assert_eq!(&office.scene.schedule()["delay"], delay);
     }
 }
 
@@ -1132,18 +1135,18 @@ fn a_delivery_of_other_mail_keeps_the_delay_of_a_retry_that_waits() {
         &ScriptedTransport::with(&[REFUSED], &[]),
         delivery_tests::due(),
     );
-    // The first retry finds the cause, and the next ones wait for the repair interval.
-    let start = office.scene.settings.delivery.retry_delays[0].as_secs();
+    // The refusal starts the delay. The first retry changes the cause.
+    let first_retry = office.scene.settings.delivery.retry_delays[0].as_secs();
     let interval = office.scene.settings.repair_interval.as_secs();
     let mut alerts = 0;
     for round in 0..=2 * LATE / interval {
-        let seconds = start + round * interval;
+        let seconds = first_retry + round * interval;
         let too_large = ScriptedTransport {
             proof_reads: u64::MAX,
             ..ScriptedTransport::new()
         };
         office.pass(&too_large, delivery_tests::after(seconds));
-        let notices = usize::from(seconds >= start + LATE);
+        let notices = usize::from(seconds >= LATE);
         // The delivery of the other mail ends the alert, so the next try gives a new one.
         alerts += 1;
         assert_eq!(office.counts(), [notices, 0, alerts], "{seconds}");
@@ -1157,7 +1160,7 @@ fn a_delivery_of_other_mail_keeps_the_delay_of_a_retry_that_waits() {
         assert_eq!(office.counts(), [notices, 0, alerts], "{seconds}");
         assert_eq!(
             office.scene.schedule()["delay"]["since"],
-            json!(delivery_tests::after(start))
+            json!(delivery_tests::due())
         );
         assert_eq!(office.markers(), vec![kept.id; notices]);
     }
@@ -1439,10 +1442,15 @@ fn a_prompt_gives_the_notice_about_a_delay_a_later_time() {
             office.pass(&transport, delivery_tests::after(seconds));
         }
         assert_eq!(transport.count(), usize::from(absent_from > 0));
+        // The absence or the refusal starts the delay at the first attempt.
+        assert_eq!(
+            office.scene.schedule()["delay"]["since"],
+            json!(delivery_tests::due())
+        );
         office.scene.record_prompt(delivery_tests::after(300));
         // The mail is due after the quiet period of the prompt.
         let late = 300 + delivery_tests::QUIET.as_secs() + LATE;
-        for (seconds, notices) in [(absent_from + LATE, 0), (late - 1, 0), (late, 1)] {
+        for (seconds, notices) in [(LATE, 0), (late - 1, 0), (late, 1)] {
             office.pass(&transport, delivery_tests::after(seconds));
             assert_eq!(office.counts(), [notices, 0, 0], "{absent_from}: {seconds}");
         }

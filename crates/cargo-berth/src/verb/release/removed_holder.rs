@@ -29,7 +29,7 @@ use crate::reservation::Reservation;
 /// path can hold edits although Git does not list it, for example after `git worktree prune` ran
 /// while its disk was away. A replacement checkout is also at that path.
 ///
-/// A readable holder has a current extent, so it needs no read of the worktree list.
+/// Only an unavailable extent needs a check of the worktree list.
 pub(super) fn holder_worktree_is_removed(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -76,8 +76,9 @@ pub(super) fn removed_holder_evidence(
 
 /// Judge the saved commit of a holder whose worktree is gone.
 ///
-/// Uncommitted files of the last read do not keep the reservation open, because no folder has them
-/// now. The answer names them.
+/// Earlier scopes can contain work outside the recorded commits. Keep the reservation open in this
+/// case. The answer lists uncommitted files from the last read. These files alone do not keep the
+/// reservation open because no folder contains them now.
 pub(super) fn removed_holder_operation(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -96,6 +97,7 @@ pub(super) fn removed_holder_operation(
             diagnostic,
         )
     };
+    let extent = release_repository_context.merge_extent;
     let append = if let IntegrationEvidenceStatus::Integrated { witness, .. } = &evidence {
         match later_work(
             release_repository_context,
@@ -103,6 +105,13 @@ pub(super) fn removed_holder_operation(
             protected_tip,
             current_trunk,
         ) {
+            Ok(None) if extent.has_kept_scopes() => open(
+                IntegrationEvidenceStatus::ObjectUnknown,
+                ReleaseDiagnostic::RemovedHolderWithKeptWork {
+                    root:  reservation.worktree_root().clone(),
+                    paths: extent.kept_path_list(),
+                },
+            ),
             Ok(None) => {
                 proven_release_operation(reservation.id(), protected_tip, witness, evidence.clone())
             },

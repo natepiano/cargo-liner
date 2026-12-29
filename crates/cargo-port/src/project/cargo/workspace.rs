@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::path::Path;
 
+use super::PublishStatus;
 use super::member_group::MemberGroup;
 use super::rust_info::RustInfo;
 use super::rust_info::VendoredPackage;
@@ -18,13 +19,35 @@ use crate::project::paths::PackageLabel;
 use crate::project::paths::RootDirectoryName;
 use crate::project::status::Visibility;
 
+/// An empty `[package] name` gives `Named("")`.
+/// `NotSpecified` alone cannot identify a virtual workspace.
+#[derive(Clone, Default)]
+pub(crate) enum WorkspaceRootPackageName<T> {
+    #[default]
+    NotSpecified,
+    Named(T),
+}
+
+impl WorkspaceRootPackageName<String> {
+    fn as_deref(&self) -> WorkspaceRootPackageName<&str> {
+        match self {
+            Self::NotSpecified => WorkspaceRootPackageName::NotSpecified,
+            Self::Named(name) => WorkspaceRootPackageName::Named(name),
+        }
+    }
+}
+
+impl From<Option<String>> for WorkspaceRootPackageName<String> {
+    fn from(name: Option<String>) -> Self { name.map_or(Self::NotSpecified, Self::Named) }
+}
+
 /// `Workspace` stores [`MemberGroup`] values in `groups` and shared [`RustInfo`] data in `rust`.
 /// `Deref` gives workspaces and packages the same access to `RustInfo`.
 /// Tests can use `..Workspace::default()` for empty fields.
 #[derive(Clone, Default)]
 pub(crate) struct Workspace {
     pub path:            AbsolutePath,
-    pub name:            Option<String>,
+    pub name:            WorkspaceRootPackageName<String>,
     pub worktree_status: WorktreeStatus,
     pub rust:            RustInfo,
     pub groups:          Vec<MemberGroup>,
@@ -33,7 +56,7 @@ pub(crate) struct Workspace {
 impl Workspace {
     pub(super) const fn from_manifest(
         path: AbsolutePath,
-        name: Option<String>,
+        name: WorkspaceRootPackageName<String>,
         worktree_status: WorktreeStatus,
         rust: RustInfo,
     ) -> Self {
@@ -54,17 +77,22 @@ impl Workspace {
 
     /// Cargo package name when present, otherwise directory leaf.
     pub(crate) fn package_label(&self) -> PackageLabel {
-        PackageLabel(self.name.as_deref().map_or_else(
-            || paths::directory_leaf(self.path.as_path()),
-            str::to_string,
-        ))
+        PackageLabel(match self.name.as_deref() {
+            WorkspaceRootPackageName::NotSpecified => paths::directory_leaf(self.path.as_path()),
+            WorkspaceRootPackageName::Named(name) => name.to_string(),
+        })
     }
 }
 
 impl ProjectFields for Workspace {
     fn path(&self) -> &AbsolutePath { &self.path }
 
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn name(&self) -> Option<&str> {
+        match self.name.as_deref() {
+            WorkspaceRootPackageName::NotSpecified => None,
+            WorkspaceRootPackageName::Named(name) => Some(name),
+        }
+    }
 
     fn visibility(&self) -> Visibility { self.rust.project_info.visibility }
 
@@ -85,9 +113,10 @@ impl ProjectFields for Workspace {
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
     fn crates_io_name(&self) -> Option<&str> {
-        self.name
-            .as_deref()
-            .filter(|_| self.rust.cargo.publishable())
+        match self.rust.cargo.publish_status() {
+            PublishStatus::Publishable => self.name(),
+            PublishStatus::NotPublishable => None,
+        }
     }
 }
 
@@ -334,6 +363,20 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::project::Package;
+
+    #[test]
+    fn only_an_unspecified_root_name_uses_the_directory_leaf() {
+        let mut workspace = Workspace {
+            path: AbsolutePath::from("/workspace"),
+            ..Workspace::default()
+        };
+        assert_eq!(workspace.name(), None);
+        assert_eq!(workspace.package_label().0, "workspace");
+
+        workspace.name = Some(String::new()).into();
+        assert_eq!(workspace.name(), Some(""));
+        assert_eq!(workspace.package_label().0, "");
+    }
 
     #[test]
     fn member_uses_workspace_lint_history() {

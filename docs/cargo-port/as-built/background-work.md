@@ -3,7 +3,7 @@
 cargo-port retains worker pools and owner-scoped caches for repeated scans and enrichment.
 It replaces pending work for an owner instead of queuing every request.
 
-Paths below are relative to `crates/cargo-port/src/`.
+Paths below are relative to `crates/cargo-port/src/` unless they begin with `crates/`.
 
 ## Workers and pending requests
 
@@ -33,8 +33,9 @@ Rescan requests for the same root set share a worker and replace its pending req
 
 ## Cache ownership
 
-`scan/source_measurements.rs` caches source measurements and skips unchanged files.
-It avoids parser allocations for prose-only documentation comments.
+`scan/source_measurements.rs` owns the source measurement cache.
+`crates/tui_pane/src/source_file_measurements.rs` reuses cached counts for unchanged files.
+`count_doctest_fences` in `scan/test_counts.rs` avoids parser allocations when documentation comments contain no signs of a code block.
 Retirement removes the owner's retained source data.
 
 `WorkspaceMetadataStore` and metadata dispatch generations reject retired checkout results.
@@ -47,7 +48,7 @@ Watcher retirement removes entries from `projects`, `project_parents`, and `pend
 
 ## Allocator calibration
 
-On GNU/Linux, `main.rs` sets `M_ARENA_MAX` to `GNU_MALLOC_ARENA_LIMIT`, which is 2.
+On GNU/Linux, `tui/terminal/run.rs` sets `M_ARENA_MAX` to `GNU_MALLOC_ARENA_LIMIT`, which is 2.
 This limits retained glibc arenas after repeated parallel scans.
 It does not cap a growing application collection.
 A controlled ten-minute run retained about 192–194 MB after warm-up.

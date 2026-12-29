@@ -13,6 +13,7 @@ use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::Conversation;
 use super::body;
 use super::constants::MAX_PROJECTS;
 use super::constants::RECORD_FIELD_BYTES;
@@ -29,6 +30,7 @@ use crate::shared_fixture;
 use crate::transport::ReceiptCheck;
 use crate::transport::RouteError;
 use crate::transport::StopReason;
+use crate::transport::receipt::stopped;
 
 /// The records of an input that arrived while the conversation was at work.
 const BUSY: &str = include_str!("../../../tests/fixtures/claude_transcript/busy.jsonl");
@@ -91,6 +93,11 @@ fn check(cursor: &mut Cursor, budget: &mut Budget) -> ReceiptCheck {
     receipt::check(cursor, SESSION, &receipt::expected_text(TEXT), budget)
 }
 
+/// Whether `record` alone proves that the conversation read the input.
+fn proves_read(record: &str) -> bool {
+    receipt::proves_read(record.as_bytes(), SESSION, &receipt::expected_text(TEXT))
+}
+
 /// The last record of `records`, with its line end.
 fn last_record(records: &str) -> &str { records.split_inclusive('\n').next_back().unwrap() }
 
@@ -127,8 +134,10 @@ fn an_input_in_the_queue_is_queued_until_the_conversation_reads_it() {
         fixture.append(queue.as_bytes());
         let answer = check(&mut cursor, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::Queued);
+        assert!(!queue.lines().any(proves_read));
 
         fixture.append(last_record(records).as_bytes());
+        assert!(proves_read(last_record(records)));
         let answer = check(&mut cursor, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::Confirmed);
     }
@@ -162,6 +171,7 @@ fn only_a_peer_input_of_the_conversation_is_a_receipt() {
         fixture.append(format!("{record}\n").as_bytes());
         let answer = check(&mut cursor, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::NotFound, "{changes}");
+        assert!(!proves_read(&record.to_string()), "{changes}");
     }
 }
 
@@ -372,7 +382,7 @@ fn a_stop_after_the_queue_row_gives_both_facts() {
             ),
             (ReceiptCheck::NotFound, ReceiptCheck::Stopped(reason)),
         ] {
-            assert_eq!(receipt::stopped(found, reason), expected);
+            assert_eq!(stopped(found, reason), expected);
         }
     }
 }
@@ -393,7 +403,19 @@ fn a_linked_project_folder_has_the_same_transcript() {
 #[test]
 fn a_conversation_needs_exactly_one_transcript() {
     let fixture = Fixture::new(EARLIER);
+    let sessions = fixture.folder.path().join("missing");
+    let look = |id| {
+        Conversation::in_folders(
+            &sessions,
+            fixture.folder.path(),
+            id,
+            tests::ample().deadline,
+        )
+    };
+    assert_eq!(look("c-other"), Conversation::Incomplete);
+    assert_eq!(look(SESSION), Conversation::Exists);
     fixture.add_transcript("other", EARLIER);
+    assert_eq!(look(SESSION), Conversation::Exists);
     let result = fixture.find();
     assert!(matches!(result, Err(RouteError::SeveralTranscripts)));
 

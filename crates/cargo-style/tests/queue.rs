@@ -15,12 +15,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use cell_summary::clear_summaries;
 use cell_summary::drop_ledger_revision;
 use cell_summary::set_commits;
@@ -33,7 +32,8 @@ use serde_json::Value;
 use serde_json::json;
 use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::process;
+use support::test_process;
+use support::test_process::private_directory;
 
 const UNIT: &str = "101";
 
@@ -251,7 +251,7 @@ fn queue_excludes_widened_paths_and_rename_references_held_by_peers() -> TestRes
 /// changes.
 #[test]
 fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-queue-summary-");
+    let fixture = private_directory("cargo-style-queue-summary-");
     let root = fixture.path();
     let state = root.join("state");
     let database = state.join("repo").join(FACT_DATABASE_NAME);
@@ -350,10 +350,10 @@ fn sorted(mut reply: Value) -> Value {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-queue-");
+    let fixture = private_directory("cargo-style-queue-");
     let root = fixture.path();
     for case in oracle_cases(root, group)? {
-        let state = fixture_tempdir("cargo-style-queue-state-");
+        let state = private_directory("cargo-style-queue-state-");
         compare_case(root, state.path(), &case)?;
     }
     Ok(())
@@ -415,8 +415,8 @@ fn run_case(root: &Path, state: &Path, name: &str) -> TestResult<Output> {
     let repo = directory.join("repo");
     let mut before = BTreeMap::new();
     read_entries(&directory, &mut before)?;
-    let output = process::start(
-        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+    let output = test_process::output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
             .current_dir(&directory)
             .env("PATH", search::path()?)
             .env("HOME", root.join("home"))
@@ -432,8 +432,7 @@ fn run_case(root: &Path, state: &Path, name: &str) -> TestResult<Output> {
             .arg(directory.join("ledger.sqlite"))
             .args(["--unit", UNIT, "--state"])
             .arg(directory.join("state.json")),
-    )?
-    .output_with_input(&[])?;
+    )?;
     let mut after = BTreeMap::new();
     read_entries(&directory, &mut after)?;
     assert!(

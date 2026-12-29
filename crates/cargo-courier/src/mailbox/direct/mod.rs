@@ -1,16 +1,21 @@
-//! The later checks of direct mail whose arrival the sending command did not prove.
+//! The repeat count for direct mail and the later checks of mail without proof of arrival.
 //!
 //! The mailbox of the recipient keeps one record for each such message, and the record holds no
 //! body. It ends when a check finds the proof, or when the sender or the owner has a notice.
 
 mod check;
+mod count;
 mod store;
 
 pub(crate) use check::DirectCheck;
 pub(crate) use check::DirectContext;
 pub(crate) use check::DirectNotice;
+pub(crate) use count::DirectCount;
+pub(crate) use count::count;
+pub(crate) use count::take_back;
 use serde::Deserialize;
 use serde::Serialize;
+pub(crate) use store::KeepError;
 pub(crate) use store::UnprovenMail;
 pub(crate) use store::keep;
 #[cfg(test)]
@@ -88,6 +93,10 @@ pub(crate) enum DirectResult {
     Queued,
     /// The process still runs, and nothing shows the message.
     NoRecord,
+    /// The Codex queue accepted the message and keeps it after the process ends.
+    KeptInCodexQueue,
+    /// No reply proves that the Codex queue accepted the message.
+    CodexQueueUnknown,
     /// The check has no answer.
     CheckStopped(Cause),
 }

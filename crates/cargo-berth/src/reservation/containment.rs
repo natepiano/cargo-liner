@@ -1,9 +1,8 @@
 //! Foreign committed work the acting checkout's HEAD already contains.
 //!
-//! A worktree stacked on another branch carries that branch's commits, so their paths are
-//! already part of its history rather than work it could collide with. A foreign holder
-//! therefore protects only what its head would still bring to the acting HEAD, plus its
-//! uncommitted paths.
+//! A stacked worktree already has the paths from its base branch in its history.
+//! A foreign holder protects only the committed changes that its HEAD would still add to the acting
+//! HEAD. Dirty paths and earlier scopes that the current comparison cannot explain stay protected.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -141,8 +140,10 @@ impl<'a> HolderSelection<'a> {
                     && let ReservationProtection::Protected(scopes) =
                         holder.protection_in_worktree(worktree)
                 {
+                    let kept = holder.merge_extent().kept_scopes();
                     for scope in scopes.as_slice() {
-                        if !key.working_tree.tracked_paths.contains(&scope.path)
+                        if !kept.contains(scope)
+                            && !key.working_tree.tracked_paths.contains(&scope.path)
                             && !key.working_tree.untracked_paths.contains(&scope.path)
                             && requested
                                 .as_slice()
@@ -504,7 +505,7 @@ impl ActingHeadContainment {
 
     /// Narrow a foreign holder's extent to paths the acting HEAD does not already contain.
     ///
-    /// A holder whose head was not observed, or whose extent has no key, keeps every scope.
+    /// Keep scopes that the current key cannot explain. Without a key or HEAD, keep all scopes.
     pub(super) fn remaining_protection(
         &self,
         holder: &Reservation,
@@ -548,11 +549,13 @@ impl ActingHeadContainment {
         } else {
             HolderTargetRelation::OtherTarget
         };
+        let kept = holder.merge_extent().kept_scopes();
         scopes
             .as_slice()
             .iter()
             .filter(|scope| {
-                committed_path_remains(observed, &scope.path, holder_target_relation)
+                kept.contains(scope)
+                    || committed_path_remains(observed, &scope.path, holder_target_relation)
                     || left_branch.is_some_and(|(left_scopes, observed)| {
                         left_scopes.as_slice().contains(scope)
                             && observed.is_none_or(|observed| {
@@ -678,7 +681,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Error;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -696,6 +698,8 @@ mod tests {
     use super::automatically_selected_target;
     use super::committed_path_remains;
     use crate::answer::ConflictAuthorization;
+    use crate::fixtures;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::EventId;
@@ -735,7 +739,7 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -756,7 +760,7 @@ mod tests {
             HolderLayout::Independent => ("requested-containment", "main"),
             HolderLayout::Siblings => ("requested-sibling-containment", "first"),
         };
-        let root = cargo_berth_test_support::copy_git_repository_seed(seed, |root| {
+        let root = fixtures::copy_git_repository_seed(seed, |root| {
             git(root, &["init", "--quiet", "--initial-branch", "main"])?;
             git(root, &["config", "user.name", "Test"])?;
             git(root, &["config", "user.email", "test@example.com"])?;
@@ -880,7 +884,7 @@ mod tests {
 
     /// Make one branch for each kind of holder. The acting branch contains `contained`.
     fn drift_repository() -> TempDir {
-        cargo_berth_test_support::copy_git_repository_seed("drift-holder-containment", |root| {
+        fixtures::copy_git_repository_seed("drift-holder-containment", |root| {
             git(root, &["init", "--quiet", "--initial-branch", "main"])?;
             git(root, &["config", "user.name", "Test"])?;
             git(root, &["config", "user.email", "test@example.com"])?;

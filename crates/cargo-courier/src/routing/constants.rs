@@ -34,6 +34,9 @@ pub(super) const INDEX_MODE: u32 = 0o600;
 pub(super) const LAYOUT: u64 = 1;
 /// The wait before the next try to lock the folder of the index.
 pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
+/// The largest reads of one lookup.
+#[cfg(test)]
+pub(crate) const LOOKUP_BYTES: u64 = (HEADER_BYTES + BLOCK_BYTES + ROW_BYTES) as u64;
 /// The largest number of blocks. The ranges of more blocks do not fit the header.
 pub(super) const MOST_BLOCKS: usize = 128;
 /// The largest staff record that a build reads. A build in an attempt also has the read limit of

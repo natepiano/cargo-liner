@@ -56,10 +56,8 @@ def native_retirement():
     """Retire invalid entries and retain sources with readers or current identities."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
-        environment = dict(os.environ, HOME=str(root), XDG_CACHE_HOME=str(root / 'cache'))
-        parent = root / ('Library/Caches' if sys.platform == 'darwin' else 'cache')
-        cache = parent / 'cargo-tile/test-readers/native-fixtures'
-        cache.mkdir(parents=True)
+        cache = root / 'native-fixtures'
+        cache.mkdir()
         setup = Path(__file__).with_name('setup_reader.py')
         retained = set()
         held = []
@@ -115,8 +113,8 @@ def native_retirement():
                         retained.discard(fixture.with_suffix('.source').name)
                         removed.append(fixture)
                 result = subprocess.run(
-                    [sys.executable, '-S', str(setup), 'native-fixture', str(publisher)],
-                    env=environment, check=True, capture_output=True, text=True)
+                    [sys.executable, '-S', str(setup), 'native-fixture', str(publisher), str(cache)],
+                    check=True, capture_output=True, text=True)
                 assert Path(result.stdout.strip()) == published
                 assert {path.name for path in cache.iterdir()} == retained
                 assert published.read_bytes() == b'publisher'
