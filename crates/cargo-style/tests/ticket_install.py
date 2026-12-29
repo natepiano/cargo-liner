@@ -1,11 +1,18 @@
 """Exercise the installer with the artifacts from the enclosing Rust test."""
 
+from enum import Enum
 import os
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
+
+
+class InstallPart(Enum):
+    EMPTY = "empty"
+    PREVIOUS = "previous"
+    SUCCESS = "success"
 
 
 def fault_tools(tools: Path, protocol: bytes, build: bytes) -> Path:
@@ -38,7 +45,7 @@ printf '%s %s\\n' {shlex.quote(protocol.decode())} {shlex.quote(build.decode())}
     return fault_program
 
 
-def install(repo: Path, root: Path, binary: Path, library: Path, part: str) -> None:
+def install(repo: Path, root: Path, binary: Path, library: Path, part: InstallPart) -> None:
     home = root / "cargo"
     directory = home / "bin"
     directory.mkdir(parents=True)
@@ -73,10 +80,10 @@ esac
     command = ["bash", repo / "scripts/install-cargo-style.sh", repo]
     program = directory / "cargo-style"
     extension = directory / library.name
-    if part != "empty":
+    if part is not InstallPart.EMPTY:
         _ = program.write_bytes(b"previous binary")
         _ = extension.write_bytes(b"previous extension")
-    if part == "success":
+    if part is InstallPart.SUCCESS:
         _ = subprocess.run(command, env=dict(env, FAIL="no"), check=True)
         assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == protocol
         print(extension)
@@ -101,7 +108,7 @@ esac
         failed = subprocess.run(command, env=fault_env, capture_output=True)
         assert failed.returncode and cause in failed.stderr, failed
         assert b"Unexpected publication" not in failed.stderr, failed
-        if part == "previous":
+        if part is InstallPart.PREVIOUS:
             assert program.read_bytes() == b"previous binary"
             assert extension.read_bytes() == b"previous extension"
         else:
@@ -110,6 +117,5 @@ esac
 
 if __name__ == "__main__":
     repo, binary, library, root = map(Path, sys.argv[1:-1])
-    part = sys.argv[-1]
-    assert part in ("empty", "previous", "success"), part
+    part = InstallPart(sys.argv[-1])
     install(repo, root, binary, library, part)
