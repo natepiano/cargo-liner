@@ -153,6 +153,7 @@ use std::time::SystemTime;
 use pause_pipe::PausePipe;
 use serde_json::Value;
 use serde_json::from_slice;
+use serde_json::from_str;
 use serde_json::json;
 use serde_json::to_vec;
 use tempfile::TempDir;
@@ -6629,7 +6630,7 @@ fn a_dirty_file_skips_the_clean_merge_comparison() -> TestResult {
     // The command summary omits the installation probe. Count every Git start in the raw trace.
     let mut verbs = Vec::new();
     for line in fs::read_to_string(trace.with_extension("events"))?.lines() {
-        let event: Value = serde_json::from_str(line)?;
+        let event: Value = from_str(line)?;
         if event["event"] == "start" {
             let arguments = required_array(&event, "/argv", "Git start")?;
             let verb = arguments

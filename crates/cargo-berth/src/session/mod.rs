@@ -890,6 +890,25 @@ pub(crate) fn command_selection_needs_publication(ledger_directory: &Path) -> bo
     })
 }
 
+/// Require the saved index and its journal updates to select the same reservation.
+pub(crate) fn saved_mapping_names(
+    ledger_directory: &Path,
+    identity: SessionReservationIdentity,
+) -> bool {
+    let HarnessSessionIdentity::Available {
+        harness_session_id, ..
+    } = HarnessSessionId::from_current_process()
+    else {
+        return false;
+    };
+    let path = identity_mapping_path(ledger_directory);
+    SessionIdentityStore::read_saved(&path).is_ok_and(|mut store| {
+        store.identities.get(&harness_session_id) == Some(&identity)
+            && store.apply_tail(ledger_directory).is_some()
+            && store.identities.get(&harness_session_id) == Some(&identity)
+    })
+}
+
 fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionReservationMapping {
     let HarnessSessionIdentity::Available {
         harness_session_id, ..
@@ -1565,22 +1584,25 @@ impl SessionIdentityStore {
 
     /// Apply the journal records after the saved position, and return their size in bytes.
     fn catch_up(&mut self, ledger_directory: &Path) -> u64 {
-        let Some(saved) = self.journal_position else {
-            return 0;
-        };
+        self.apply_tail(ledger_directory).unwrap_or_default()
+    }
+
+    /// Distinguish an empty tail from a failed read or an invalid position.
+    fn apply_tail(&mut self, ledger_directory: &Path) -> Option<u64> {
+        let saved = self.journal_position?;
         let mut changes = Vec::new();
         let read = ledger::read_session_journal_after(ledger_directory, saved, |event| {
             changes.push(SessionMappingChange::for_event(&event));
         });
         // The ledger read of the same command reports a damaged journal.
         let Ok(SessionJournalTailRead::ReadTo(current)) = read else {
-            return 0;
+            return None;
         };
         for change in changes {
             self.apply(change);
         }
         self.journal_position = Some(current);
-        current.bytes_after(saved)
+        Some(current.bytes_after(saved))
     }
 
     /// Move the saved index to the end of the journal, so later readers have less to read.

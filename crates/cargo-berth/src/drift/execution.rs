@@ -17,13 +17,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::classification;
-use super::classification::CheckedBashFiles;
-use super::classification::ForeignFileCheck;
-use super::classification::HolderReport;
 use super::classification::PreLockForeignPathClassification;
 use super::classification::RefusedRunPathEntry;
 use super::fingerprint;
 use super::git_output::DriftFingerprintError;
+use super::holder_report::CheckedBashFiles;
+use super::holder_report::ForeignFileCheck;
+use super::holder_report::HolderReport;
 use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
 use super::identity::DriftRunValidation;
@@ -179,69 +179,10 @@ pub(crate) enum ForeignHeldFiles {
     Checked(CheckedBashFiles),
     /// A second reconciliation can change the holders before the hook reports an incursion.
     Observed {
-        files:    CheckedBashFiles,
-        worktree: WorktreeId,
-        paths:    HolderPaths,
+        files:        CheckedBashFiles,
+        worktree:     WorktreeId,
+        holder_paths: HolderPaths,
     },
-}
-
-/// Only the transaction that owns the replay can supply an update after drift.
-enum HolderRead {
-    Original,
-    Updated(JournalByteOffset),
-    Unavailable,
-}
-
-struct DriftReplay<'a> {
-    ledger: &'a Ledger,
-    files:  &'a mut ForeignHeldFiles,
-    read:   HolderRead,
-}
-
-impl DriftReplay<'_> {
-    fn discard(&mut self) {
-        self.read = HolderRead::Unavailable;
-        self.ledger.discard_retained_replay();
-    }
-
-    /// The ledger releases the lock before it gives us the final replay.
-    fn classified(&mut self, state: &ReplayedLedgerState<'_>) {
-        if let ForeignHeldFiles::Observed {
-            files,
-            worktree,
-            paths,
-        } = self.files
-        {
-            if let Ok(reservations) = state.reservations() {
-                files.changed_file_holders = HolderReport::collect(reservations, *worktree, paths);
-                self.read = HolderRead::Updated(state.journal_end_offset());
-            } else {
-                self.read = HolderRead::Unavailable;
-            }
-        }
-    }
-
-    fn include_holders(self, snapshot: &ReconciledJournalSnapshot) {
-        let ForeignHeldFiles::Observed {
-            files,
-            worktree,
-            paths,
-        } = self.files
-        else {
-            return;
-        };
-        let journal = self.ledger.journal_path();
-        match self.read {
-            HolderRead::Original
-                if ReplayPosition::matches_length(journal, snapshot.journal_end_offset()) =>
-            {
-                files.changed_file_holders =
-                    HolderReport::collect(snapshot.reservations(), *worktree, paths);
-            },
-            HolderRead::Updated(offset) if ReplayPosition::matches_length(journal, offset) => {},
-            _ => files.changed_file_holders = HolderReport::Unknown,
-        }
-    }
 }
 
 impl ForeignHeldFiles {
@@ -254,7 +195,7 @@ impl ForeignHeldFiles {
 
     /// Drift defers all writes during a merge. Read the paths only for the holder report.
     fn during_merge(repository: &RepositorySnapshot, report: &ReconciliationReport) -> Self {
-        let Ok(paths) =
+        let Ok(holder_paths) =
             HolderPaths::during_merge(repository, report.repository_snapshot.repository_trunk())
         else {
             return Self::Unavailable;
@@ -265,7 +206,7 @@ impl ForeignHeldFiles {
                 changed_file_holders: HolderReport::Unknown,
             },
             worktree: report.invoking_worktree(),
-            paths,
+            holder_paths,
         }
     }
 
@@ -290,7 +231,7 @@ impl ForeignHeldFiles {
         *self = Self::Observed {
             files: mem::take(files),
             worktree,
-            paths: paths.into(),
+            holder_paths: paths.into(),
         };
     }
 
@@ -308,11 +249,65 @@ impl ForeignHeldFiles {
         if let Self::Observed {
             files,
             worktree,
-            paths,
+            holder_paths,
         } = self
         {
             files.changed_file_holders =
-                HolderReport::collect(snapshot.reservations(), *worktree, paths);
+                HolderReport::collect(snapshot.reservations(), *worktree, holder_paths);
+        }
+    }
+}
+
+/// Only the transaction that owns the replay can supply an update after drift.
+enum HolderRead {
+    Original,
+    Updated(JournalByteOffset),
+    Unavailable,
+}
+
+struct DriftReplay<'a> {
+    ledger:             &'a Ledger,
+    foreign_held_files: &'a mut ForeignHeldFiles,
+    holder_read:        HolderRead,
+}
+
+impl DriftReplay<'_> {
+    fn discard(&mut self) {
+        self.holder_read = HolderRead::Unavailable;
+        self.ledger.discard_retained_replay();
+    }
+
+    /// The ledger releases the lock before it gives us the final replay.
+    fn classified(&mut self, state: &ReplayedLedgerState<'_>) {
+        if let ForeignHeldFiles::Observed {
+            files,
+            worktree,
+            holder_paths,
+        } = self.foreign_held_files
+        {
+            if let Ok(reservations) = state.reservations() {
+                files.changed_file_holders =
+                    HolderReport::collect(reservations, *worktree, holder_paths);
+                self.holder_read = HolderRead::Updated(state.journal_end_offset());
+            } else {
+                self.holder_read = HolderRead::Unavailable;
+            }
+        }
+    }
+
+    fn include_holders(self, snapshot: &ReconciledJournalSnapshot) {
+        if !matches!(self.foreign_held_files, ForeignHeldFiles::Observed { .. }) {
+            return;
+        }
+        let journal = self.ledger.journal_path();
+        match self.holder_read {
+            HolderRead::Original
+                if ReplayPosition::matches_length(journal, snapshot.journal_end_offset()) =>
+            {
+                self.foreign_held_files.refresh_holders(snapshot);
+            },
+            HolderRead::Updated(offset) if ReplayPosition::matches_length(journal, offset) => {},
+            _ => self.foreign_held_files.invalidate_holders(),
         }
     }
 }
@@ -650,8 +645,8 @@ pub(crate) fn execute(
     foreign_held_files.keep_paths(dirty_files);
     let mut replay = DriftReplay {
         ledger: &ledger,
-        files:  foreign_held_files,
-        read:   HolderRead::Original,
+        foreign_held_files,
+        holder_read: HolderRead::Original,
     };
     let result = observation.and_then(|prepared| {
         execute_inner(
@@ -2609,9 +2604,9 @@ mod tests {
                 self.request(),
                 &repository,
                 &mut DriftReplay {
-                    ledger: &ledger,
-                    files:  &mut ForeignHeldFiles::Unavailable,
-                    read:   HolderRead::Original,
+                    ledger:             &ledger,
+                    foreign_held_files: &mut ForeignHeldFiles::Unavailable,
+                    holder_read:        HolderRead::Original,
                 },
                 observation.expect("drift should observe the change"),
                 &report,
@@ -2757,9 +2752,9 @@ mod tests {
         fs::remove_file(preflight.ledger.journal_path())?;
         result.keep_paths(observation);
         DriftReplay {
-            ledger: &preflight.ledger,
-            files:  &mut result,
-            read:   HolderRead::Original,
+            ledger:             &preflight.ledger,
+            foreign_held_files: &mut result,
+            holder_read:        HolderRead::Original,
         }
         .include_holders(&preflight.report.journal_snapshot);
         let files = result.checked_files().expect("the first check succeeded");

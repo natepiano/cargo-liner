@@ -715,8 +715,9 @@ A successful new-reservation `claim` has `payload.data.target`; a first-touch `c
 Journal `claim.target` is absent only on records written before claims recorded a target, which replay as `unrecorded`; every claim the engine appends carries it. The `retarget` operation records `reservation_id`, `target`, `source`, and `target_commit`; `unrecorded_targets_pinned` records one `target` for every unrecorded reservation then present.
 
 `cargo-berth check --accept-held` first validates the caller's identity.
-The session map must name the selected reservation. The worktree marker must name its run.
-An explicit `--reservation` must match the selection for this early answer.
+The saved session index must name the selected reservation. The worktree marker must name its run.
+The session must select the same reservation after it applies later journal records without `--reservation`.
+An explicit `--reservation` must match both selections.
 The reservation must be active with `race_extent.status` equal to `editing`.
 Each requested path must have a file scope in that reservation. A file that drift added qualifies.
 Neither a tree request nor a tree scope qualifies.
@@ -725,6 +726,10 @@ When these conditions hold, the command returns `clear` and exits with code 0 be
 This applies even if another worktree protects a file or the repository has a default answer.
 `payload.data.acquisition` gives `kind: "already_held"`, `reservation_id`, `coordination_run_id` and `phase_start_head`.
 Both `marker_publication.status` and `session_mapping_publication.status` are `published`.
+The early answer gives this message.
+
+> The selected reservation already declares these files. cargo-berth skipped the conflict check.
+
 The early answer takes no lock and writes nothing.
 At startup, both `check` and `board` can save a replay checkpoint or the session index.
 The ordinary check runs if the read fails or a record has an unknown format or an incomplete last line.
@@ -1145,7 +1150,8 @@ Without that snapshot, the hook keeps `foreign_held_files` and omits `changed_fi
 The hook also omits the report if the snapshot lacks local history or the journal length check fails.
 Use the board when `changed_file_holders` is absent.
 
-The holder report uses the final reservation state and the paths from one Git status read.
+After any Git status recheck, the hook saves one set of paths.
+The holder report uses that set and the final reservation state.
 During an open merge, drift defers the foreign file check.
 The hook can still give `changed_file_holders` without `foreign_held_files`.
 

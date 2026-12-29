@@ -58,12 +58,12 @@ struct HookContextNoticeDetail<'notice> {
 /// The field is serde-only: [`FeedbackEffect`] is what callers name it by.
 #[derive(Serialize)]
 struct BerthVerdict<'notice> {
-    stop:        bool,
+    stop:               bool,
     /// Every cause of the stop. A notice has none, so its answer omits the field.
     #[serde(skip_serializing_if = "Option::is_none")]
-    stop_causes: Option<&'notice StopCauses>,
+    stop_causes:        Option<&'notice StopCauses>,
     #[serde(flatten)]
-    files:       Option<&'notice CheckedBashFiles>,
+    checked_bash_files: Option<&'notice CheckedBashFiles>,
 }
 
 impl<'notice> BerthVerdict<'notice> {
@@ -72,9 +72,9 @@ impl<'notice> BerthVerdict<'notice> {
         foreign_held_files: &'notice ForeignHeldFiles,
     ) -> Self {
         Self {
-            stop:        matches!(effect, FeedbackEffect::Stop(_)),
-            stop_causes: effect.stop_causes(),
-            files:       foreign_held_files.checked_files(),
+            stop:               matches!(effect, FeedbackEffect::Stop(_)),
+            stop_causes:        effect.stop_causes(),
+            checked_bash_files: foreign_held_files.checked_files(),
         }
     }
 }

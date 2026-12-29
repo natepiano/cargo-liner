@@ -193,7 +193,7 @@ fn execute_at(
             recovery_command_line,
         )
     {
-        return OutputEnvelope::clear_check(accepted.scopes, accepted.acquisition, None);
+        return OutputEnvelope::accepted_files(accepted.scopes, accepted.acquisition);
     }
     let output = match inputs
         .and_then(|inputs| inputs.decide(&repository, selection, recovery_command_line))
@@ -441,19 +441,19 @@ fn render_acquisition(
     }
 }
 
+struct AcceptedFiles {
+    acquisition: ReservationAcquisition,
+    scopes:      ReservationScopeSet,
+}
+
 struct CheckInputs {
     configuration:      BerthConfig,
     reservations:       ReservationFacts,
-    position:           ReplayPosition,
+    replay_position:    ReplayPosition,
     path_case:          PathCase,
     acquisition_scopes: ReservationScopeSet,
     scopes:             ReservationScopeSet,
     caller_identity:    ResolvedEditAuthorization,
-}
-
-struct AcceptedFiles {
-    acquisition: ReservationAcquisition,
-    scopes:      ReservationScopeSet,
 }
 
 impl CheckInputs {
@@ -476,9 +476,9 @@ impl CheckInputs {
                 ));
             },
         };
-        let (reservations, position) = ledger
-            .with_validated_reservation_facts(|facts, position| {
-                (facts.cloned().map_err(Clone::clone), position)
+        let (reservations, replay_position) = ledger
+            .with_validated_reservation_facts(|facts, replay_position| {
+                (facts.cloned().map_err(Clone::clone), replay_position)
             })
             .map_err(CheckDecisionError::Ledger)?;
         let path_case = PathCase::read(worktree_context.common_git_directory())
@@ -493,7 +493,7 @@ impl CheckInputs {
         Ok(Self {
             configuration,
             reservations,
-            position,
+            replay_position,
             path_case,
             acquisition_scopes,
             scopes,
@@ -508,7 +508,8 @@ impl CheckInputs {
         selection: CheckReservationSelection,
         recovery: &RecoveryCommandLine,
     ) -> Option<AcceptedFiles> {
-        if !ReplayPosition::matches_length(ledger.journal_path(), self.position.end_offset()) {
+        if !ReplayPosition::matches_length(ledger.journal_path(), self.replay_position.end_offset())
+        {
             return None;
         }
         let held = CheckAcquisitionDecision::accept_declared(

@@ -49,10 +49,10 @@ pub(super) struct ObservedState<'reader> {
 /// The file form of one remembered quiet answer.
 #[derive(Debug, Deserialize, Serialize)]
 struct QuietNote {
-    digest:     StateDigest,
-    written_at: SystemTime,
+    digest:             StateDigest,
+    written_at:         SystemTime,
     #[serde(flatten)]
-    files:      CheckedBashFiles,
+    checked_bash_files: CheckedBashFiles,
 }
 
 impl<'reader> ObservedState<'reader> {
@@ -80,11 +80,11 @@ impl<'reader> ObservedState<'reader> {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<QuietNote>(&bytes).ok())
             .filter(|quiet_note| {
-                quiet_note.files.can_reuse()
+                quiet_note.checked_bash_files.can_reuse()
                     && quiet_note.digest == self.digest
                     && quiet_note.is_current(SystemTime::now())
             })
-            .map(|quiet_note| quiet_note.files)
+            .map(|quiet_note| quiet_note.checked_bash_files)
     }
 
     /// Remember the foreign-held files and the holder report for the state from before the check.
@@ -93,16 +93,16 @@ impl<'reader> ObservedState<'reader> {
     /// covers gives the next call another digest, so this note does not apply to that call. The
     /// module text names what the digest leaves out. The caller skips this note when a retry
     /// needs the prior baseline.
-    pub(super) fn remember_quiet_answer(&self, files: &CheckedBashFiles) {
-        if !files.can_reuse() {
+    pub(super) fn remember_quiet_answer(&self, checked_bash_files: &CheckedBashFiles) {
+        if !checked_bash_files.can_reuse() {
             return;
         }
         publication::publish_record(
             &self.note_path(),
             &QuietNote {
-                digest:     self.digest,
-                written_at: SystemTime::now(),
-                files:      files.clone(),
+                digest:             self.digest,
+                written_at:         SystemTime::now(),
+                checked_bash_files: checked_bash_files.clone(),
             },
         );
     }
@@ -142,7 +142,7 @@ mod tests {
         let quiet_note = QuietNote {
             digest: StateDigest::default(),
             written_at,
-            files: CheckedBashFiles::default(),
+            checked_bash_files: CheckedBashFiles::default(),
         };
 
         assert!(quiet_note.is_current(written_at));

@@ -4,7 +4,8 @@
 
 After Bash, `changed_file_holders` can replace the board read for dirty paths.
 The hook reuses Git status and the reservation facts. A widen supplies the final replay of its transaction.
-First-touch acquisition discards the replay. The hook starts no new ledger read for the holder report.
+First-touch acquisition discards the replay. The holder report adds no journal content read or replay.
+The hook can read journal metadata for the report.
 A later incursion check in the same call can supply the report from its snapshot.
 If the report is absent, the front end still needs the board.
 Before an edit, `check --accept-held` can replace the board read for files that the selected reservation already declares.

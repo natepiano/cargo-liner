@@ -1,8 +1,6 @@
 //! Atomic ordinary, named and first-touch reservation acquisition.
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,7 +8,6 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::from_slice;
 
 use super::ClaimAnswerPolicy;
 use super::authorization;
@@ -120,7 +117,6 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 use crate::session;
 use crate::session::FirstTouchSessionReservationMapping;
-use crate::session::HarnessSessionId;
 use crate::session::HarnessSessionIdentity;
 use crate::session::PreparedSessionMappingPublication;
 use crate::session::PreparedSessionSelection;
@@ -556,6 +552,40 @@ pub(in crate::verb) enum CheckAcquisitionDecision {
     NeedsLockedDecision,
 }
 
+impl CheckAcquisitionDecision {
+    /// A drift file counts here. A tree or a sibling's file does not.
+    pub(in crate::verb) fn accept_declared(
+        reservations: &ReservationFacts,
+        repository_trunk: &IntegrationTarget,
+        scopes: &ReservationScopeSet,
+        selection: CheckReservationSelection,
+        identity: ResolvedEditAuthorization,
+        path_case: PathCase,
+        context: &WorktreeContext,
+    ) -> Option<HeldCheckAcquisition> {
+        let reservation = selected_active_reservation(reservations, selection, identity)?;
+        if reservation.run_status() != ReservationRunStatus::Editing
+            || !scopes.as_slice().iter().all(|asked| {
+                asked.kind == ScopeKind::File
+                    && reservation
+                        .declared_race_scopes()
+                        .as_slice()
+                        .iter()
+                        .any(|held| held.kind == ScopeKind::File && held.contains(asked, path_case))
+            })
+            || !selection_is_published(context, reservation)
+        {
+            return None;
+        }
+        Some(HeldCheckAcquisition::new(
+            reservation,
+            repository_trunk,
+            scopes.clone(),
+            selection,
+        ))
+    }
+}
+
 /// The reservation selected by the lock-free check before any publication.
 pub(in crate::verb) struct HeldCheckAcquisition {
     committed:           Box<CommittedReservationAcquisition>,
@@ -658,68 +688,13 @@ fn selected_active_reservation(
     Some(reservation)
 }
 
-/// A command selection or a journal update can precede publication of the session map.
-#[derive(Deserialize)]
-struct PublishedSelections {
-    identities: BTreeMap<HarnessSessionId, SessionReservationIdentity>,
-}
-
-impl PublishedSelections {
-    fn names(context: &WorktreeContext, reservation: &Reservation) -> bool {
-        let HarnessSessionIdentity::Available {
-            harness_session_id, ..
-        } = session::current_process_harness_session()
-        else {
-            return false;
-        };
-        let run = reservation.actor().run;
-        if !matches!(context.existing_coordination_run(), Ok(ExistingCoordinationRun::Present(marker)) if marker == run)
-        {
-            return false;
-        }
-        let path = session::identity_mapping_path(&context.ledger_directory());
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| from_slice::<Self>(&bytes).ok())
-            .is_some_and(|map| {
-                map.identities.get(&harness_session_id)
-                    == Some(&SessionReservationIdentity::new(run, reservation.id()))
-            })
-    }
-}
-
-impl CheckAcquisitionDecision {
-    /// A drift file counts here. A tree or a sibling's file does not.
-    pub(in crate::verb) fn accept_declared(
-        reservations: &ReservationFacts,
-        repository_trunk: &IntegrationTarget,
-        scopes: &ReservationScopeSet,
-        selection: CheckReservationSelection,
-        identity: ResolvedEditAuthorization,
-        path_case: PathCase,
-        context: &WorktreeContext,
-    ) -> Option<HeldCheckAcquisition> {
-        let reservation = selected_active_reservation(reservations, selection, identity)?;
-        if reservation.run_status() != ReservationRunStatus::Editing
-            || !scopes.as_slice().iter().all(|asked| {
-                asked.kind == ScopeKind::File
-                    && reservation
-                        .declared_race_scopes()
-                        .as_slice()
-                        .iter()
-                        .any(|held| held.kind == ScopeKind::File && held.contains(asked, path_case))
-            })
-            || !PublishedSelections::names(context, reservation)
-        {
-            return None;
-        }
-        Some(HeldCheckAcquisition::new(
-            reservation,
-            repository_trunk,
-            scopes.clone(),
-            selection,
-        ))
-    }
+fn selection_is_published(context: &WorktreeContext, reservation: &Reservation) -> bool {
+    let run = reservation.actor().run;
+    matches!(context.existing_coordination_run(), Ok(ExistingCoordinationRun::Present(marker)) if marker == run)
+        && session::saved_mapping_names(
+            &context.ledger_directory(),
+            SessionReservationIdentity::new(run, reservation.id()),
+        )
 }
 
 /// Reuse the locked path's coverage rules without publishing state.

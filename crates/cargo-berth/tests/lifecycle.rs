@@ -223,6 +223,7 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 const REFERENCE_QUERY_COUNT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_REFERENCE_QUERY_COUNT";
 const REFERENCE_TRACE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_REFERENCE_TRACE";
 const RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
+const CONFLICT_SESSION: &str = "conflict-session";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
 mod integration_cover {
@@ -1889,6 +1890,10 @@ fn assert_accepted_without_writes(root: &Path, path: &str, session: &str, expect
     assert_success(&output);
     let answer = json_output(&output);
     assert_eq!(answer["status"], "clear");
+    assert_eq!(
+        answer["message"],
+        "The selected reservation already declares these files. cargo-berth skipped the conflict check."
+    );
     let acquisition = &answer["payload"]["data"]["acquisition"];
     assert_eq!(acquisition["kind"], "already_held");
     for key in ["reservation_id", "coordination_run_id", "phase_start_head"] {
@@ -1901,8 +1906,6 @@ fn assert_accepted_without_writes(root: &Path, path: &str, session: &str, expect
     assert_eq!(read_journal(root).len(), lines);
     assert_eq!(snapshot(), before);
 }
-
-const CONFLICT_SESSION: &str = "conflict-session";
 
 fn conflicting_check() -> (TempDir, TempDir, Output, Value) {
     let repository = initialized_repository();
@@ -1991,32 +1994,38 @@ fn accepting_a_drift_file_skips_the_explicit_widen() {
 }
 
 #[test]
-fn an_incomplete_journal_record_preserves_the_ordinary_check() {
+fn an_incomplete_or_unknown_journal_record_preserves_the_ordinary_check() {
     let repository = initialized_repository();
     let root = repository.path();
     let session = "partial-record";
     let claim = run_berth_with_session(root, &["claim", "file:held", "--json"], session);
     assert_success(&claim);
     let journal = root.join(JOURNAL_PATH);
-    let mut bytes = fs::read(&journal).expect("read journal");
-    bytes.extend_from_slice(br#"{"schema_version":"#);
-    let check = |arguments: &[&str]| {
-        fs::write(&journal, &bytes).expect("write an incomplete record");
-        let baseline = empty_bash_baseline(root);
-        let output = run_berth_with_session(root, arguments, session);
-        let saved: Value =
-            from_slice(&fs::read(baseline).expect("read baseline")).expect("decode baseline");
-        (output, saved)
-    };
-    let (ordinary, baseline) = check(&["check", "file:held", "--json"]);
-    let (optional, after) = check(&["check", "--accept-held", "file:held", "--json"]);
-    assert_eq!(optional.status.code(), ordinary.status.code());
-    assert_eq!(json_output(&optional), json_output(&ordinary));
-    assert_eq!(optional.stdout, ordinary.stdout);
-    assert_eq!(optional.stderr, ordinary.stderr);
-    assert_eq!(after, baseline);
-    if ordinary.status.success() {
-        assert!(after["hooked"]["held"].is_string());
+    let original = fs::read(&journal).expect("read journal");
+    for record in [
+        r#"{"schema_version":"#,
+        "{\"schema_version\":3,\"op\":\"future_operation\"}\n",
+    ] {
+        let mut bytes = original.clone();
+        bytes.extend_from_slice(record.as_bytes());
+        let check = |arguments: &[&str]| {
+            fs::write(&journal, &bytes).expect("write the journal record");
+            let baseline = empty_bash_baseline(root);
+            let output = run_berth_with_session(root, arguments, session);
+            let saved: Value =
+                from_slice(&fs::read(baseline).expect("read baseline")).expect("decode baseline");
+            (output, saved)
+        };
+        let (ordinary, baseline) = check(&["check", "file:held", "--json"]);
+        let (optional, after) = check(&["check", "--accept-held", "file:held", "--json"]);
+        assert_eq!(optional.status.code(), ordinary.status.code());
+        assert_eq!(json_output(&optional), json_output(&ordinary));
+        assert_eq!(optional.stdout, ordinary.stdout);
+        assert_eq!(optional.stderr, ordinary.stderr);
+        assert_eq!(after, baseline);
+        if ordinary.status.success() {
+            assert!(after["hooked"]["held"].is_string());
+        }
     }
 }
 
