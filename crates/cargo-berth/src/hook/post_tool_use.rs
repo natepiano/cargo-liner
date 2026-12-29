@@ -142,8 +142,10 @@ enum PostToolUseAnswer {
 enum LiveIncursionState {
     /// The reservations of this report state which incidents are still outstanding.
     Read(Box<ReconciliationReport>),
-    /// The reconciliation failed, so nothing confirms whether the reported incursions still stand.
-    Unverifiable,
+    /// No reconciliation started. The drift report still applies.
+    NotStarted,
+    /// The reconciliation failed after it could have changed the journal.
+    Failed,
 }
 
 impl BashLaunch {
@@ -238,6 +240,7 @@ impl ObservedBashCall {
                 &mut prior_baseline,
             ),
             &reader,
+            foreign_held_files,
         );
         // A lock stopped the drift check or the incursion check.
         // A stopped load looks like an unreadable ledger, so the hook suppresses that error.
@@ -622,6 +625,7 @@ fn restore_current_baseline(prior_baseline: &mut PriorBaseline) {
 fn answer_for(
     output: OutputEnvelope,
     reader: &HookReader,
+    foreign_held_files: &mut ForeignHeldFiles,
 ) -> (
     OutputEnvelope,
     Result<PostToolUseRendering, UndecidedIncursions>,
@@ -631,9 +635,15 @@ fn answer_for(
     if rendering.is_ok() {
         return (output, rendering, ToldIncursions::default());
     }
-    let LiveIncursionState::Read(live_report) = live_incursion_state() else {
-        return (output, rendering, ToldIncursions::default());
+    let live_report = match live_incursion_state() {
+        LiveIncursionState::Read(report) => report,
+        LiveIncursionState::NotStarted => return (output, rendering, ToldIncursions::default()),
+        LiveIncursionState::Failed => {
+            foreign_held_files.invalidate_holders();
+            return (output, rendering, ToldIncursions::default());
+        },
     };
+    foreign_held_files.refresh_holders(&live_report.journal_snapshot);
     let output = output
         .with_retention_maintenance(&live_report.retention_maintenance)
         .with_automatic_releases(&live_report.settlements);
@@ -649,11 +659,12 @@ fn answer_for(
 /// after drift recorded it.
 fn live_incursion_state() -> LiveIncursionState {
     let Ok(directory) = session::command_directory() else {
-        return LiveIncursionState::Unverifiable;
+        return LiveIncursionState::NotStarted;
     };
     match reconcile::reconcile_for_incursion_alert(&directory) {
         Ok(Enrollment::Enrolled(report)) => LiveIncursionState::Read(Box::new(report)),
-        Ok(Enrollment::Unconfigured { .. }) | Err(_) => LiveIncursionState::Unverifiable,
+        Ok(Enrollment::Unconfigured { .. }) => LiveIncursionState::NotStarted,
+        Err(_) => LiveIncursionState::Failed,
     }
 }
 
@@ -680,8 +691,10 @@ mod tests {
     use super::ObservedBashCall;
     use super::PostToolUseAnswer;
     use super::PostToolUseObservationError;
+    use super::answer_for;
     use crate::drift::DriftNotCheckedReason;
     use crate::drift::DriftOutcome;
+    use crate::drift::ForeignHeldFiles;
     use crate::feedback_effect::FeedbackEffect;
     use crate::feedback_effect::StopCause;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
@@ -704,7 +717,8 @@ mod tests {
             None,
         );
 
-        let (output, rendering, _) = super::answer_for(output, &reader);
+        let (output, rendering, _) =
+            answer_for(output, &reader, &mut ForeignHeldFiles::Unavailable);
 
         assert!(matches!(rendering, Ok(PostToolUseRendering::NoFeedback)));
         assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);

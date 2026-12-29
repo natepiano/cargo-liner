@@ -857,6 +857,14 @@ impl RetainedReservationSet {
         Some(reservations)
     }
 
+    /// A partial replay can omit the settled reservations of other worktrees.
+    pub(crate) fn has_settled_history(&self, worktree: WorktreeId) -> bool {
+        match &self.facts.history_coverage {
+            HistoryCoverage::Complete => true,
+            HistoryCoverage::Partial(history) => !history.worktrees.contains(&worktree),
+        }
+    }
+
     /// Whether both sets hold the same settled history. A set with less history can give fewer
     /// facts at the same journal position.
     pub(crate) fn shares_history_with(&self, other: &Self) -> bool {
@@ -1060,9 +1068,20 @@ impl ReservationFacts {
         authorization: ResolvedEditAuthorization,
     ) -> bool {
         let claims = LazyCell::new(CallerClaims::of_current_process);
+        self.has_failed_holder_read(|holder| is_foreign_file_holder(authorization, &claims, holder))
+    }
+
+    /// The report includes other worktrees even when the caller owns their claims.
+    pub(crate) fn has_failed_holder_read_outside(&self, worktree: WorktreeId) -> bool {
+        self.has_failed_holder_read(|holder| {
+            holder.actor().worktree != worktree && is_unreleased(holder)
+        })
+    }
+
+    fn has_failed_holder_read(&self, includes: impl Fn(&Reservation) -> bool) -> bool {
         self.iter().any(|holder| {
             matches!(holder.merge_extent(), MergeExtent::Unavailable { .. })
-                && is_foreign_file_holder(authorization, &claims, holder)
+                && includes(holder)
                 // A removed folder cannot contain uncommitted files.
                 && !matches!(holder.worktree_root().as_ref().try_exists(), Ok(false))
         })

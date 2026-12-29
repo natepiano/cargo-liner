@@ -8,10 +8,10 @@ use std::io::Write;
 
 use serde::Serialize;
 
+use crate::drift::CheckedBashFiles;
 use crate::drift::ForeignHeldFiles;
 use crate::feedback_effect::FeedbackEffect;
 use crate::feedback_effect::StopCauses;
-use crate::ids::ReservationScopePath;
 use crate::presentation::RenderedOutputBlock;
 
 /// Whether one hook event's response object states that the harness continues.
@@ -62,16 +62,19 @@ struct BerthVerdict<'notice> {
     /// Every cause of the stop. A notice has none, so its answer omits the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_causes:        Option<&'notice StopCauses>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    foreign_held_files: Option<&'notice [ReservationScopePath]>,
+    #[serde(flatten)]
+    checked_bash_files: Option<&'notice CheckedBashFiles>,
 }
 
 impl<'notice> BerthVerdict<'notice> {
-    fn new(effect: &'notice FeedbackEffect, foreign_held_files: &'notice ForeignHeldFiles) -> Self {
+    const fn new(
+        effect: &'notice FeedbackEffect,
+        foreign_held_files: &'notice ForeignHeldFiles,
+    ) -> Self {
         Self {
             stop:               matches!(effect, FeedbackEffect::Stop(_)),
             stop_causes:        effect.stop_causes(),
-            foreign_held_files: foreign_held_files.checked_files(),
+            checked_bash_files: foreign_held_files.checked_files(),
         }
     }
 }

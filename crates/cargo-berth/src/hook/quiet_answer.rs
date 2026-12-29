@@ -3,22 +3,23 @@
 //! A `PostToolUse` check loads the live reservation state and the history of its worktree, and more
 //! when an answer needs it. In a large repository that costs time and memory after each Bash call,
 //! although most calls change nothing. After a completed check that tells the reader nothing new,
-//! this module writes a note with a digest of the state of this worktree and the list of the
-//! foreign-held files. When the next call of the same reader finds the same digest, the hook gives
-//! the quiet answer with that list again and loads nothing. A `session_worktree_mismatch` that is
-//! repeated, or that has no work to protect, is the one failed check that writes a note, because
-//! the complete check fails in the same way.
+//! this module writes a note with a digest of the state of this worktree and the foreign-held
+//! files and their holder report. When the next call of the same reader finds the same digest, the
+//! hook gives the quiet answer with both members again and loads nothing. A
+//! `session_worktree_mismatch` that is repeated, or that has no work to protect, is the one failed
+//! check that writes a note, because the complete check fails in the same way.
 //!
 //! An answer that only repeats what the reader was told also writes a note, also when an incursion
 //! is still open. A new claim, a resolved incursion and a new incident each add a journal record,
 //! and the digest contains the length of the journal, so each of them ends the note.
 //!
-//! The note can only shorten a check. A part that cannot be read, a note that cannot be read
-//! and a note older than [`NOTE_LIFETIME`] all lead to the complete check. The age limit covers
-//! what the digest does not contain: the time, and the files and `HEAD` of other worktrees. A
-//! complete check could report a write there at once. The list of the foreign-held files also
-//! depends on the files in the worktree of the holder. With a note, this reader can learn of a
-//! change there up to [`NOTE_LIFETIME`] later, and then the time of the next check is added.
+//! The note can only shorten a check. A part that cannot be read, an unreadable note, a note
+//! without a holder report and a note older than [`NOTE_LIFETIME`] all lead to the complete check.
+//! The age limit covers what the digest does not contain: the time, and the files and `HEAD` of
+//! other worktrees. A complete check could report a write there at once. The list of the
+//! foreign-held files also depends on the files in the worktree of the holder. With a note, this
+//! reader can learn of a change there up to [`NOTE_LIFETIME`] later, and then the time of the next
+//! check is added.
 
 use std::fs;
 use std::path::PathBuf;
@@ -31,8 +32,8 @@ use super::bash_observation;
 use super::constants::NOTE_LIFETIME;
 use super::state_digest::StateDigest;
 use super::told_record::HookReader;
+use crate::drift::CheckedBashFiles;
 use crate::gate_timing::GateStep;
-use crate::ids::ReservationScopePath;
 use crate::ledger::WorktreeContext;
 use crate::ledger::publication;
 use crate::session;
@@ -50,8 +51,8 @@ pub(super) struct ObservedState<'reader> {
 struct QuietNote {
     digest:             StateDigest,
     written_at:         SystemTime,
-    /// The dirty files that other units protected at the time of the check.
-    foreign_held_files: Vec<ReservationScopePath>,
+    #[serde(flatten)]
+    checked_bash_files: CheckedBashFiles,
 }
 
 impl<'reader> ObservedState<'reader> {
@@ -72,31 +73,36 @@ impl<'reader> ObservedState<'reader> {
         })
     }
 
-    /// The foreign-held files of the quiet answer that this reader got for exactly this state
+    /// The foreign-held files and the holder report that this reader got for exactly this state
     /// within [`NOTE_LIFETIME`].
-    pub(super) fn quiet_answer(&self) -> Option<Vec<ReservationScopePath>> {
+    pub(super) fn quiet_answer(&self) -> Option<CheckedBashFiles> {
         fs::read(self.note_path())
             .ok()
             .and_then(|bytes| serde_json::from_slice::<QuietNote>(&bytes).ok())
             .filter(|quiet_note| {
-                quiet_note.digest == self.digest && quiet_note.is_current(SystemTime::now())
+                quiet_note.checked_bash_files.can_reuse()
+                    && quiet_note.digest == self.digest
+                    && quiet_note.is_current(SystemTime::now())
             })
-            .map(|quiet_note| quiet_note.foreign_held_files)
+            .map(|quiet_note| quiet_note.checked_bash_files)
     }
 
-    /// Remember a quiet answer and its foreign-held files for the state from before the check.
+    /// Remember the foreign-held files and the holder report for the state from before the check.
     ///
     /// A change during the check is not certain to be in the answer. A change that the digest
     /// covers gives the next call another digest, so this note does not apply to that call. The
     /// module text names what the digest leaves out. The caller skips this note when a retry
     /// needs the prior baseline.
-    pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
+    pub(super) fn remember_quiet_answer(&self, checked_bash_files: &CheckedBashFiles) {
+        if !checked_bash_files.can_reuse() {
+            return;
+        }
         publication::publish_record(
             &self.note_path(),
             &QuietNote {
                 digest:             self.digest,
                 written_at:         SystemTime::now(),
-                foreign_held_files: foreign_held_files.to_vec(),
+                checked_bash_files: checked_bash_files.clone(),
             },
         );
     }
@@ -125,6 +131,7 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
+    use super::CheckedBashFiles;
     use super::NOTE_LIFETIME;
     use super::QuietNote;
     use super::StateDigest;
@@ -135,7 +142,7 @@ mod tests {
         let quiet_note = QuietNote {
             digest: StateDigest::default(),
             written_at,
-            foreign_held_files: Vec::new(),
+            checked_bash_files: CheckedBashFiles::default(),
         };
 
         assert!(quiet_note.is_current(written_at));

@@ -3901,6 +3901,27 @@ impl OutputEnvelope {
                 "No foreign reservation overlaps the requested paths; the acting run already holds them."
             },
         };
+        Self::successful_check(scopes, acquisition, answered, message)
+    }
+
+    pub(crate) fn accepted_files(
+        scopes: ReservationScopeSet,
+        acquisition: ReservationAcquisition,
+    ) -> Self {
+        Self::successful_check(
+            scopes,
+            acquisition,
+            None,
+            "The selected reservation already declares these files. cargo-berth skipped the conflict check.",
+        )
+    }
+
+    fn successful_check(
+        scopes: ReservationScopeSet,
+        acquisition: ReservationAcquisition,
+        answered: Option<WireOrderedReservationIds>,
+        message: &str,
+    ) -> Self {
         let message = message_with_session_mapping_publication(
             message.to_owned(),
             &acquisition.session_mapping_publication,

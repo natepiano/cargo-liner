@@ -562,6 +562,17 @@ impl Reservation {
         }
     }
 
+    /// Check the board protection without a containment test.
+    pub(crate) fn protects_path_in_worktree(&self, worktree: WorktreeId, path: &[u8]) -> bool {
+        match self.protection_in_worktree(worktree) {
+            ReservationProtection::Clear => false,
+            ReservationProtection::Protected(scopes) => scopes.covers_path(path),
+        }
+    }
+
+    /// Return the activity time that the board uses for freshness.
+    pub(crate) const fn last_activity_at(&self) -> &RecordedAt { &self.last_activity_at }
+
     /// Read the scope belonging to exactly the ground this checkout asks about.
     pub(super) fn protection_in_worktree(
         &self,
@@ -602,12 +613,11 @@ impl Reservation {
 
     /// Publish whether the run still holds declared editing scope.
     pub(crate) fn race_extent(&self) -> RaceExtent {
-        if self.is_active() {
-            RaceExtent::Editing {
+        match self.run_status() {
+            ReservationRunStatus::Editing => RaceExtent::Editing {
                 scopes: self.race_scopes.clone(),
-            }
-        } else {
-            RaceExtent::Ended
+            },
+            ReservationRunStatus::Ended => RaceExtent::Ended,
         }
     }
 

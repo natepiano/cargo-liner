@@ -2029,6 +2029,56 @@ fn assert_director_mapping(root: &Path, selected: &str) {
     );
 }
 
+#[test]
+fn an_explicit_check_restores_the_saved_selection_after_a_later_journal_selection() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--after", &[]));
+    fixture.map_director_to_r15();
+    let index = root.join(SESSION_MAPPING_PATH);
+    let saved = fs::read(&index).expect("read the phase 15 selection");
+    assert_success(&fixture.answer(&fixture.r16, "--after", &[]));
+    let journal = read_journal(root);
+    let selection = journal.last().expect("phase 16 selection");
+    assert_eq!(selection["op"], "select_session_reservation");
+    assert_eq!(selection["session_id"], DIRECTOR_SESSION);
+    assert_eq!(selection["reservation_id"], fixture.r16);
+    fs::write(index, saved).expect("restore the phase 15 selection");
+
+    let explicit = run_berth_with_session(
+        root,
+        &[
+            "check",
+            "--accept-held",
+            "--reservation",
+            &fixture.r15,
+            "file:a.rs",
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    );
+    assert_success(&explicit);
+    let answer = json(&explicit);
+    assert_eq!(answer["status"], "clear");
+    assert_eq!(
+        answer["message"],
+        "No foreign reservation overlaps the requested paths; the acting run already holds them."
+    );
+    let acquisition = &answer["payload"]["data"]["acquisition"];
+    assert_eq!(acquisition["reservation_id"], fixture.r15);
+    assert_eq!(
+        acquisition["session_mapping_publication"]["status"],
+        "published"
+    );
+
+    let next = run_berth_with_session(root, &["check", "file:a.rs", "--json"], DIRECTOR_SESSION);
+    assert_success(&next);
+    assert_eq!(
+        json(&next)["payload"]["data"]["acquisition"]["reservation_id"],
+        fixture.r15
+    );
+}
+
 fn assert_repeated_named_ordering_widens_and_replays(flag: &str) {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
