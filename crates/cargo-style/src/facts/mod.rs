@@ -2,6 +2,7 @@
 
 mod lines;
 mod python_json;
+mod words;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -18,6 +19,8 @@ use sha2::Sha256;
 pub(crate) use self::lines::line_count;
 pub(crate) use self::python_json::python_ascii_json;
 pub(crate) use self::python_json::spaced_python_json;
+pub(crate) use self::words::ascii_names;
+pub(crate) use self::words::ascii_words;
 use crate::constants::MODULE_SITES_FACT;
 use crate::declarations;
 use crate::declarations::DeclaredFile;
@@ -330,14 +333,6 @@ pub(crate) fn names(text: &str) -> BTreeSet<String> {
     .filter(|word| !word.is_empty())
     .map(str::to_owned)
     .collect()
-}
-
-/// ASCII words remain readable when other bytes are not UTF-8.
-pub(crate) fn ascii_names(data: &[u8]) -> BTreeSet<String> {
-    data.split(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-        .filter(|word| !word.is_empty())
-        .map(|word| String::from_utf8_lossy(word).into_owned())
-        .collect()
 }
 
 #[cfg(test)]
