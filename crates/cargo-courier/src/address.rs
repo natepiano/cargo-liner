@@ -9,6 +9,7 @@ use crate::constants::CODEX_CONVERSATION;
 use crate::constants::CONVERSATION_MARK;
 use crate::constants::OTHER_PREFIXES;
 use crate::constants::PROGRAM;
+use crate::constants::SEND_HINT;
 use crate::constants::STAFF_PREFIX;
 use crate::constants::USER;
 use crate::identity;
@@ -78,7 +79,7 @@ pub(crate) enum AddressError {
     /// A conversation address whose ID has another form, such as `undefined`.
     #[error("no conversation has the ID {0}; the ID must be a lower-case UUID")]
     NoConversation(String),
-    #[error("{PROGRAM} does not deliver to `{0}`; use send.py")]
+    #[error("{PROGRAM} does not deliver to `{0}`. {SEND_HINT}")]
     NotDelivered(&'static str),
 }
 

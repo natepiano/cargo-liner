@@ -4,17 +4,17 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::string::FromUtf8Error;
 
-use super::constants::BLANKS;
-use super::constants::FILE_BYTES;
-use crate::bounded;
-use crate::bounded::ReadError;
-use crate::budget::Budget;
 use crate::constants::LINE_BREAKS;
+use crate::support::limited_read;
+use crate::support::limited_read::ReadError;
 use crate::support::regular_file;
+
+const BLANKS: [char; 2] = [' ', '\t'];
+const FILE_BYTES: usize = 65_536;
 
 /// Why no setting of a file is known.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ConfFileError {
+pub(super) enum ConfFileError {
     #[error(transparent)]
     Unreadable(ReadError),
     #[error("the file has more than {FILE_BYTES} bytes")]
@@ -27,7 +27,7 @@ impl From<ReadError> for ConfFileError {
     fn from(error: ReadError) -> Self {
         match error {
             ReadError::TooLarge => Self::TooLarge,
-            error => Self::Unreadable(error),
+            error @ ReadError::Io(_) => Self::Unreadable(error),
         }
     }
 }
@@ -39,9 +39,9 @@ pub(super) struct ConfFile {
 }
 
 impl ConfFile {
-    pub(super) fn read(path: &Path, budget: &mut Budget) -> Result<Self, ConfFileError> {
+    pub(super) fn read(path: &Path) -> Result<Self, ConfFileError> {
         let file = regular_file::open(path).map_err(ReadError::from)?;
-        let bytes = bounded::read_capped(file, FILE_BYTES, budget)?;
+        let bytes = limited_read::file(path, file, FILE_BYTES)?;
         Ok(Self::from(String::from_utf8(bytes)?.as_str()))
     }
 
@@ -105,7 +105,6 @@ mod tests {
     use super::ConfFileError;
     use super::FILE_BYTES;
     use super::SettingLine;
-    use crate::budget::tests;
 
     fn value<'a>(file: &'a ConfFile, key: &str, host: &str) -> Option<&'a str> {
         file.line(key, host).map(|line| line.value)
@@ -153,7 +152,7 @@ mod tests {
         let read = |name: &str, bytes: &[u8]| {
             let path = folder.path().join(name);
             fs::write(&path, bytes).unwrap();
-            ConfFile::read(&path, &mut tests::ample())
+            ConfFile::read(&path)
         };
         let mut bytes = b"a=1\n#".to_vec();
         bytes.resize(FILE_BYTES, b'x');

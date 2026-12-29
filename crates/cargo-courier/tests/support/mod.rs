@@ -1,64 +1,46 @@
+//! Mailbox checks for the executable.
+
+pub(crate) mod machine;
 use std::fs;
-use std::fs::File;
 use std::io;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
-use std::process::Output;
+use std::path::PathBuf;
 
-use tempfile::TempDir;
+use machine::Machine;
 
-use crate::short_folder;
-
-/// Runs the program in an empty home folder with no program of the machine in its `PATH`. The
-/// standard input has the bytes of `input`, and so has the file `input` in the working folder.
-pub(super) fn courier(words: &[&str], input: &[u8]) -> io::Result<Output> {
-    courier_with(words, input, &[])
-}
-
-/// The same with `variables` in place of the paths in the empty home folder.
-pub(super) fn courier_with(
-    words: &[&str],
-    input: &[u8],
-    variables: &[(&str, &Path)],
-) -> io::Result<Output> {
-    let home = TempDir::new()?;
-    let path = |name: &str| home.path().join(name);
-    fs::write(path("input"), input)?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-courier"));
-    command
-        .args(words)
-        .current_dir(home.path())
-        .env_clear()
-        .env("HOME", home.path())
-        .env("PATH", path("bin"))
-        .env("XDG_STATE_HOME", path("state"))
-        .env("XDG_RUNTIME_DIR", path("run"))
-        .env("CONF_DIR", path("config"))
-        .env("STAFF_FILE", path("staff.json"));
-    // The default temporary folder on macOS is too long for the sockets of a measurement.
-    let temporary;
-    if words.first() == Some(&"measure") {
-        temporary = short_folder::create()?;
-        command.env("TMPDIR", temporary.path());
+impl Machine {
+    pub(crate) fn send(&self, address: &str, body: &str) -> std::process::Command {
+        self.command(&["send", "--to", address, "--text", body])
     }
-    #[cfg(debug_assertions)]
-    set_clock(&mut command);
-    command
-        .envs(variables.iter().copied())
-        .stdin(File::open(path("input"))?)
-        .output()
+
+    pub(crate) fn state(&self) -> PathBuf { self.0.path().join("state/cargo-courier") }
+
+    pub(crate) fn mailbox(&self, id: &str) -> PathBuf { self.state().join("mailboxes").join(id) }
 }
 
-#[cfg(debug_assertions)]
-pub(super) fn set_clock(command: &mut Command) {
-    let clock = if command
-        .get_args()
-        .next()
-        .is_some_and(|word| word == "measure")
-    {
-        "measure"
-    } else {
-        "still-no-flush"
-    };
-    command.env("COURIER_TEST_CLOCK", clock);
+pub(crate) fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(folder)?
+        .map(|entry| entry.map(|item| item.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+pub(crate) fn saved(output: &std::process::Output) -> io::Result<String> {
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let (id, _) = text
+        .strip_prefix("SAVED: ")
+        .and_then(|line| line.split_once(" for "))
+        .ok_or_else(|| io::Error::other(text.to_string()))?;
+    uuid::Uuid::parse_str(id).map_err(io::Error::other)?;
+    Ok(id.to_owned())
+}
+
+pub(crate) fn body_pipe(body: &[u8]) -> io::Result<io::PipeReader> {
+    let (input, mut writer) = io::pipe()?;
+    writer.write_all(body)?;
+    Ok(input)
 }
