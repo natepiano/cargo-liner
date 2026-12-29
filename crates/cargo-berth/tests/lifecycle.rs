@@ -13105,21 +13105,73 @@ mod merge_extent {
         assert_board_stage(&fixture, &saved, "outstanding");
     }
 
-    /// No worktree has the target branch, so no cover protects its work and the usual end of
-    /// landed work waits. The end of the old reservation cancels the order of the successor, so no
-    /// comparison for it can follow the release, and the journal opens again (List 3093).
+    fn age_on_uncovered_target(fixture: &Repository, id: &str) {
+        let trunk = fixture.trunk();
+        GIT.run(trunk, ["branch", "integration", "main"]);
+        succeed(&berth(
+            &fixture.holder,
+            &["retarget", id, "--target", "integration", "--json"],
+            FIRST_RUN,
+        ));
+        age_claims(trunk);
+    }
+
+    #[test]
+    fn a_stale_claim_without_commits_ends_without_a_cover() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        age_on_uncovered_target(&fixture, &id);
+        let released = assert_board_stage(&fixture, &id, "released");
+        assert_eq!(
+            snapshot(&released, &id)["lifecycle"]["disposition"]["kind"],
+            "unchanged_scopes"
+        );
+    }
+
+    fn move_integration_to_holder(fixture: &Repository) {
+        GIT.run(
+            fixture.trunk(),
+            ["branch", "--force", "integration", "holder"],
+        );
+    }
+
+    fn land_stale_checkpoint(fixture: &Repository) -> String {
+        let id = save_checkpoint(fixture);
+        age_on_uncovered_target(fixture, &id);
+        move_integration_to_holder(fixture);
+        id
+    }
+
+    #[test]
+    fn a_stale_checkpoint_waits_until_the_first_board_with_a_cover() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        assert_board_stage(&fixture, &id, "outstanding");
+
+        GIT.run(&fixture.outsider, ["switch", "--quiet", "integration"]);
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
+    fn a_stale_checkpoint_waits_after_a_merge_to_main_until_the_uncovered_target_is_renamed() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        let trunk = fixture.trunk();
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "integration"]);
+        assert_board_stage(&fixture, &id, "outstanding");
+
+        GIT.run(trunk, ["branch", "-m", "integration", "renamed"]);
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    /// The revert leaves no change in the scopes. The checkpoint still gives the successor
+    /// a commit to compare until the release cancels the order.
     #[test]
     fn a_stale_release_on_an_uncovered_target_is_followed_by_no_successor_comparison() {
         let fixture = Repository::new();
         let trunk = fixture.trunk();
-        GIT.run(trunk, ["branch", "integration", "main"]);
         let id = save_checkpoint(&fixture);
-        succeed(&berth(
-            &fixture.holder,
-            &["retarget", &id, "--target", "integration", "--json"],
-            FIRST_RUN,
-        ));
-        age_claims(trunk);
+        age_on_uncovered_target(&fixture, &id);
         let successor = claim_after(
             &fixture.outsider,
             "file:branch.rs",
@@ -13127,7 +13179,8 @@ mod merge_extent {
             &id,
             "the saved work lands first",
         );
-        GIT.run(trunk, ["branch", "--force", "integration", "holder"]);
+        GIT.run(&fixture.holder, ["revert", "--no-edit", "HEAD"]);
+        move_integration_to_holder(&fixture);
         assert_board_stage(&fixture, &id, "released");
         // The board shows the successor only in a section for reservations that no order holds.
         assert_board_stage(&fixture, &successor, "active");

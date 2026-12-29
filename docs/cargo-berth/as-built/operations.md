@@ -607,10 +607,9 @@ path.
 Its notice names the dispositions that fit it and the observed tip of the
 branch it is judged at.
 
-A stale reservation with no change left against its target also needs no
-command. A reservation is stale after 24 hours with no owner activity. When no
-path in its scopes differs between its live holder worktree and its judged
-target, reconciliation releases it with disposition `unchanged_scopes`. Commits
+A reservation is stale after 24 hours with no owner activity. Reconciliation can
+release it as `unchanged_scopes` when the live holder and the target have no
+differences in the reserved paths. Commits
 since the merge base, staged, unstaged, and untracked paths (both sides of a
 rename) count as differences. A failed Git read keeps the reservation. An
 unmerged path in these scopes on the claim branch also keeps it. An outstanding
@@ -629,15 +628,33 @@ empty when Git shows no unmerged work of the reservation in the holder worktree
 or on the claim branch. Hook-driven boards do not scan. The disposition cancels
 the reservation's ordering constraints and claims no integration.
 
-When this scan keeps an outstanding reservation for its released work, the answer of
-`board`, `claim` or `check` has this notice:
+When the scan cannot verify the saved work on the target, `board`, `claim` and `check` give this notice.
 
 ```text
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
 
-`release` also records two explicit decisions for a reservation that is active
-or outstanding:
+### Stale work on an uncovered target
+
+If the holder has committed changes in the reserved paths, a present target
+other than the trunk needs a cover. Here the trunk is `main`. Without a
+registered checkout, the board lists the reservation under `target_uncovered`.
+A claim with no work can still end.
+
+- Register a worktree for the target. A live claim there against the parent
+  branch provides cover. Otherwise, `cargo-berth board --json` claims the
+  differences or confirms that none remain. The first scan that verifies
+  cover can release the reservation.
+- A merge into `main` alone leaves the cover check in place while the target
+  exists. Register its checkout or retarget the reservation to `main`.
+- If you delete or rename the target, cargo-berth checks the old name.
+  It uses `main` when that name is absent. The reservation can end when
+  `main` has the work.
+- Use `cargo-berth retarget <id> --target <branch>` to select another branch,
+  including the new name. Run `cargo-berth release <id>` when that branch
+  has the work and any required cover.
+
+Two explicit forms of `release` end an active or outstanding reservation without a cover.
 
 - `release <id> --keep-work --why <text>` records `kept_on_branch` for work that
   stays on its branch for a later phase. The branch and files stay unchanged.

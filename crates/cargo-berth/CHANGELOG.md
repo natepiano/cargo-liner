@@ -215,6 +215,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A stale reservation now protects committed changes until its integration target has a cover (List 7124).
+
 - When Git loses a saved predecessor commit after a negative integration check, the board now asks the user to repair the object. The merge gate gives the `release` command that checks the cause (List 6851).
 
 - The journal opens again after one pass releases an old reservation as `unchanged_scopes` and saves

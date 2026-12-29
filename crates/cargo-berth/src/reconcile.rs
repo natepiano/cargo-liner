@@ -8200,10 +8200,13 @@ fn append_stale_unchanged_releases(
             plan.action.stale_unlanded.push(unlanded);
             continue;
         }
-        // Work that the holder committed in these scopes is unchanged only because the target
-        // contains it, so the target must be confirmed as it is for a merge.
-        if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
-            || !target_holds_claimed_work(repository, reservation))
+        // A cover must protect committed changes before the holder can stop protecting them.
+        let committed =
+            committed_in_scopes(repository, reservation, root.as_ref(), head, path_case);
+        if committed && plan.action.cover_is_missing(reservation.id()) {
+            continue;
+        }
+        if (committed || !target_holds_claimed_work(repository, reservation))
             && matches!(
                 plan.action.confirm_merge(reservation.id()),
                 MergeConfirmation::Withheld
