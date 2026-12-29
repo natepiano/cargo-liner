@@ -231,11 +231,7 @@ pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
         };
         #[cfg(debug_assertions)]
         signal_completed_pass();
-        let mut answer = first.after_checkpoint(second, id, &notices);
-        if matches!(notices, ReleasePassNotices::Complete { .. }) {
-            account_for_marker_sweep(&mut answer);
-        }
-        (answer, notices)
+        (first.after_checkpoint(second, id, &notices), notices)
     } else {
         (
             first.with_release_reservation_state_or_unknown(),
@@ -243,24 +239,6 @@ pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
         )
     };
     first_notices.publish(second_notices, answer)
-}
-
-/// Reconciliation can remove a marker that the checkpoint left in this worktree.
-fn account_for_marker_sweep(answer: &mut OutputEnvelope) {
-    let Some(marker) = answer.release_marker_mut() else {
-        return;
-    };
-    if matches!(
-        marker,
-        CoordinationRunMarkerRetirement::PreservedForActiveReservation
-            | CoordinationRunMarkerRetirement::PreservedDifferentRun
-            | CoordinationRunMarkerRetirement::PreservedMalformed
-    ) && let Ok(directory) = ledger::current_directory()
-        && let Ok(context) = WorktreeContext::discover(&directory)
-        && !Ledger::has_coordination_run_marker(&context)
-    {
-        *marker = CoordinationRunMarkerRetirement::Removed;
-    }
 }
 
 /// A hook or an earlier transaction can end the reservation before a later transaction fails.

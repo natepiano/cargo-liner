@@ -4820,7 +4820,7 @@ impl OutputEnvelope {
     }
 
     /// Only some release answers have a marker field.
-    pub(crate) fn release_marker_mut(&mut self) -> Option<&mut CoordinationRunMarkerRetirement> {
+    fn release_marker_mut(&mut self) -> Option<&mut CoordinationRunMarkerRetirement> {
         match &mut self.payload.facts {
             OutputFacts::Release(
                 ReleasePayload::Checkpointed { marker, .. }
@@ -4856,31 +4856,23 @@ impl OutputEnvelope {
         };
         let alerts = take(&mut latest.payload.alerts);
         let maintenance = take(&mut latest.maintenance_notice);
-        // A settlement can report absence because the first pass removed the marker.
         let first = self.release_marker_mut().cloned();
-        let later = second.release_marker_mut().cloned();
+        // A settlement has no marker result and always reports AlreadyAbsent.
+        let later = second
+            .release_marker_mut()
+            .filter(|marker| !matches!(marker, CoordinationRunMarkerRetirement::AlreadyAbsent))
+            .cloned();
         let mut answer = self.checkpoint_answer(second, id, &alerts);
-        if let Some(CoordinationRunMarkerRetirement::Unavailable { diagnostic }) = &first
-            && (answer.release_marker_mut().is_none()
-                || matches!(later, Some(CoordinationRunMarkerRetirement::Removed)))
+        if let Some(field) = answer.release_marker_mut()
+            && let Some(marker) = later.or_else(|| first.clone())
         {
-            answer = answer.with_notices(
-                "The first pass could not retire the coordination-run marker.",
-                vec![format!(
-                    "The first pass could not retire the coordination-run marker. {diagnostic}"
-                )],
-            );
+            *field = marker;
         }
-        if let Some(field) = answer.release_marker_mut() {
-            match (first, later) {
-                (_, Some(CoordinationRunMarkerRetirement::Removed)) => {
-                    *field = CoordinationRunMarkerRetirement::Removed;
-                },
-                (Some(marker @ CoordinationRunMarkerRetirement::Unavailable { .. }), _)
-                | (Some(marker), None | Some(CoordinationRunMarkerRetirement::AlreadyAbsent))
-                | (_, Some(marker)) => *field = marker,
-                (None, None) => {},
-            }
+        if let Some(CoordinationRunMarkerRetirement::Unavailable { diagnostic }) = &first
+            && answer.release_marker_mut().as_deref() != first.as_ref()
+        {
+            let summary = "The first pass reported an error for the coordination-run marker.";
+            answer = answer.with_notices(summary, vec![format!("{summary} {diagnostic}")]);
         }
         answer.payload.alerts = alerts;
         answer.maintenance_notice = maintenance;

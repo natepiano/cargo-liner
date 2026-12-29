@@ -352,6 +352,11 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
             next["scopes"],
             serde_json::json!([{"kind": "file", "path": path}])
         );
+        assert!(
+            journal_events(root, "widen")
+                .iter()
+                .all(|event| event["reservation_id"] != id)
+        );
         let board = run_berth(root, ["board", "--reservation", &id, "--json"]);
         fixtures::assert_success(&board);
         assert_eq!(
