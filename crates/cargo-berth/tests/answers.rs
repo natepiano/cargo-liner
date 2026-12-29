@@ -4513,7 +4513,8 @@ fn wait_for_path(path: &Path, child: &mut Child) {
     assert!(path.exists(), "git wrapper did not reach its pause point");
 }
 
-/// Release the claim on the trunk in one command.
+/// Claim `src/lib.rs` in the checkout `repository`, on the trunk, and end the claim as
+/// integrated with one `release` command. Return the reservation ID.
 fn integrated_holder_of_the_library(repository: &Path) -> String {
     let holder_id = reservation_id(&claim_explicit(
         repository,

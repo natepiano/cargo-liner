@@ -2924,6 +2924,7 @@ enum UnlandedFileReport {
     AllFiles,
 }
 
+/// A release of a reservation that ended before, with its evidence for the target.
 struct SettledRelease {
     diagnostic:     ReleaseDiagnostic,
     target:         IntegrationTarget,

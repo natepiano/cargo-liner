@@ -1048,8 +1048,7 @@ fn checkpoint_moves(root: &Path, id: &str) -> Vec<Value> {
 fn assert_integrated(root: &Path, ids: &[&str], session: &str) {
     for id in ids {
         let release = berth(root, &["release", id, "--json"], session);
-        assert_success(&release);
-        assert_eq!(json(&release)["status"], "integrated");
+        fixtures::assert_integrated(&release);
     }
 }
 

@@ -6794,7 +6794,8 @@ mod merge_extent {
         let id = claim_shared_files(trunk, holder, &BOTH_FILES);
         copy_both_file_edits(trunk, holder);
         commit(holder, SECOND_FILE, HELD_CONTENT);
-        // Restore the original copy on main after the checkpoint.
+        // Keep the copy on `copied-work` and remove it from main before the checkpoint.
+        // `integrate_shared_history` merges `copied-work` after the checkpoint.
         GIT.run(trunk, ["branch", "copied-work"]);
         GIT.run(trunk, ["reset", "--keep", "HEAD^"]);
         id

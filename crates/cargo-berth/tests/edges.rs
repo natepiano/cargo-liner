@@ -1839,7 +1839,7 @@ fn sequence_rejects_each_invalid_identity_and_carries_alerts() {
             .status
             .success()
     );
-    let stale_mapping = crate::stale_session_index::without_journal_position(&stale_mapping)
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
         .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
 
