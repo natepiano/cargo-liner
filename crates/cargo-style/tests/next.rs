@@ -1073,6 +1073,211 @@ fn next_skips_an_unparsed_rename_when_it_forms_new_work() -> TestResult<()> {
     compare_group("new-proposal-skips-unparsed-rename")
 }
 
+/// Write a child commit without changing the fixture's checkout or index.
+fn proposal_commit(repo: &Path, parent: &str, files: &[(&str, &str)]) -> TestResult<String> {
+    let repository = gix::open(repo)?;
+    let parent = repository.find_commit(gix::ObjectId::from_hex(parent.as_bytes())?)?;
+    let mut commit = parent.decode()?.into_owned()?;
+    let mut tree = repository.edit_tree(commit.tree)?;
+    for &(path, text) in files {
+        tree.upsert(
+            path,
+            gix::objs::tree::EntryKind::Blob,
+            repository.write_blob(text)?,
+        )?;
+    }
+    commit.tree = tree.write()?.detach();
+    commit.parents.clear();
+    commit.parents.push(parent.id);
+    commit.message = "Prepare proposal files\n".into();
+    Ok(repository.write_object(commit)?.to_string())
+}
+
+#[test]
+fn next_separates_conflicting_file_moves() -> TestResult<()> {
+    with_next_fixture("new-proposal-skips-unparsed-rename", |fixture| {
+        let db = Connection::open(fixture.directory.join("ledger.sqlite"))?;
+        db.execute_batch("PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY")?;
+        let parent: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+        let tip = proposal_commit(
+            &fixture.directory.join("repo"),
+            &parent,
+            &[
+                ("crates/alpha/src/third.rs", "fn sample() {}"),
+                ("crates/alpha/src/fourth.rs", "fn sample() {}"),
+                ("crates/alpha/src/fifth.rs", "fn sample() {}"),
+            ],
+        )?;
+        fixture.sync_to(&tip)?;
+        let head = proposal_commit(
+            &fixture.directory.join("repo"),
+            &tip,
+            &[("crates/alpha/src/local.rs/child", "occupied")],
+        )?;
+        let repo = gix::open(fixture.directory.join("repo"))?;
+        repo.reference(
+            repo.head_name()?.ok_or("missing unit branch")?,
+            gix::ObjectId::from_hex(head.as_bytes())?,
+            gix::refs::transaction::PreviousValue::Any,
+            "Occupy the rename destination",
+        )?;
+        let setup = db.unchecked_transaction()?;
+        setup.execute_batch(
+            "UPDATE held_findings SET after='Rename probe.rs to frame.rs.' WHERE finding_id='63f69650d779282e';
+             CREATE TEMP TABLE extra AS SELECT * FROM held_findings WHERE finding_id='ebca579d8012485b';",
+        )?;
+        for (id, file, kind, after) in [
+            ("0000000000000001", "fifth", "type", "u16"),
+            (
+                "0000000000000006",
+                "fifth",
+                "rename",
+                "Rename fifth.rs to typed.rs.",
+            ),
+            (
+                "0000000000000002",
+                "gauge",
+                "restructure",
+                "Move sample into sample.rs.",
+            ),
+            (
+                "0000000000000003",
+                "gauge",
+                "restructure",
+                "Split gauge.rs into parts.rs.",
+            ),
+            (
+                "0000000000000004",
+                "third",
+                "rename",
+                "Rename third.rs to frame.rs.",
+            ),
+            (
+                "0000000000000005",
+                "fourth",
+                "rename",
+                "Rename fourth.rs to local.rs.",
+            ),
+        ] {
+            setup.execute(
+                "UPDATE extra SET finding_id=?,path=?,kind=?,after=?,created_at='2026-12-24'",
+                (id, format!("{ALPHA}/src/{file}.rs"), kind, after),
+            )?;
+            setup.execute("INSERT INTO held_findings SELECT * FROM extra", [])?;
+        }
+        setup.commit()?;
+        let output = fixture.next_without_store()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            reply["ticket"]["finding_ids"],
+            json!([
+                "0000000000000001",
+                "0000000000000002",
+                "0000000000000003",
+                "63f69650d779282e"
+            ]),
+            "{reply}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn next_ticket_yields_only_independent_module_edits() -> TestResult<()> {
+    let directory = test_process::private_directory("cargo-style-yield-");
+    let repo = directory.path();
+    let repository = gix::init(repo)?;
+    let author = gix::actor::SignatureRef {
+        name:  "Next Test".into(),
+        email: "next@example.invalid".into(),
+        time:  "1 +0000",
+    };
+    let parent = repository
+        .commit_as(
+            author,
+            author,
+            "HEAD",
+            "base",
+            repository.empty_tree().id,
+            None::<gix::ObjectId>,
+        )?
+        .to_string();
+    let ledger = repo.join("ledger.sqlite");
+    let db = Connection::open(&ledger)?;
+    db.execute_batch(
+        r#"PRAGMA synchronous=OFF;
+           PRAGMA journal_mode=MEMORY;
+           BEGIN;
+           CREATE TABLE ledger_revision(revision);
+           INSERT INTO ledger_revision VALUES(1);
+           CREATE TABLE ticket_publications(ticket);
+           CREATE TABLE ticket_finding_yields(ticket,finding_id);
+           CREATE TABLE finding_needs(finding_id,path);
+           CREATE TABLE blocked_finding_needs(finding_id,path);
+           CREATE TABLE sync(id,tip);
+           INSERT INTO sync VALUES(1,'');
+           CREATE TABLE held_findings(finding_id,path,kind,before,after);
+           INSERT INTO held_findings VALUES
+             ('63f69650d779282e','crates/alpha/src/group/probe.rs','restructure','','Split the file.'),
+             ('ebca579d8012485b','crates/alpha/src/group/gauge.rs','restructure','','Split the file.');
+           CREATE TABLE tickets(id,state,kind,base,files,finding_ids);
+           INSERT INTO tickets VALUES('1','assigned','proposal','','[]','["63f69650d779282e","ebca579d8012485b"]');
+           COMMIT;"#,
+    )?;
+    let request = json!({"operation":"yield_findings","id":"1","named":["63f69650d779282e"]});
+    for (visibility, extra, base) in [
+        ("", "fn helper() {}", "tip"),
+        ("", "mod inline {}", "tip"),
+        ("", "", "tip"),
+        ("pub(in crate::group) ", "", "tip"),
+        ("", "", ""),
+    ] {
+        let owner = format!("{visibility}mod gauge;\npub mod probe;\n{extra}\n");
+        let tip = proposal_commit(
+            repo,
+            &parent,
+            &[
+                ("crates/alpha/src/group/mod.rs", &owner),
+                ("crates/alpha/src/group/probe.rs", "fn sample() {}"),
+                ("crates/alpha/src/group/gauge.rs", "fn sample() {}"),
+            ],
+        )?;
+        let setup = db.unchecked_transaction()?;
+        setup.execute("UPDATE sync SET tip=?", [&tip])?;
+        setup.execute(
+            "UPDATE tickets SET base=?",
+            [if base.is_empty() { base } else { &tip }],
+        )?;
+        setup.commit()?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
+        command
+            .args(["ticket", "yield-findings", "--repo"])
+            .arg(repo)
+            .arg("--ledger")
+            .arg(&ledger);
+        let output =
+            TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
+        if extra.is_empty() && !base.is_empty() {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let plan: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(plan["kept"], json!(["ebca579d8012485b"]));
+            assert_eq!(plan["freed"][0]["finding_id"], "63f69650d779282e");
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("frees every finding"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
     compare_group("waiver-releases-rank")
