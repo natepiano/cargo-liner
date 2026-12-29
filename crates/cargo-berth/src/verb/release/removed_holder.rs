@@ -3,6 +3,7 @@
 use std::iter;
 use std::path::Path;
 
+use super::ObservedIntegration;
 use super::ReleaseAppend;
 use super::ReleaseNotice;
 use super::ReleasePayloadSeed;
@@ -60,16 +61,20 @@ pub(super) fn removed_holder_evidence(
     ) {
         return evidence;
     }
-    let Some(observed) = release_repository_context
-        .observed_integration
-        .filter(|observed| observed.protected_tip == *protected_tip)
+    let ObservedIntegration::Historical {
+        protected_tip: observed_tip,
+        witness,
+    } = release_repository_context.observed_integration
     else {
         return evidence;
     };
-    match release_repository_context.witness_ancestry(observed.witness.as_ref(), current_trunk) {
-        Ok(Reachability::Ancestor) => observed
-            .witness
-            .revalidate_ancestry(current_trunk, |_| Reachability::Ancestor),
+    if observed_tip != protected_tip {
+        return evidence;
+    }
+    match release_repository_context.witness_ancestry(witness.as_ref(), current_trunk) {
+        Ok(Reachability::Ancestor) => {
+            witness.revalidate_ancestry(current_trunk, |_| Reachability::Ancestor)
+        },
         _ => evidence,
     }
 }

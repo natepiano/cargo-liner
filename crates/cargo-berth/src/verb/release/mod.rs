@@ -108,6 +108,7 @@ use crate::output::ReleaseReservationState;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
+use crate::reconcile::TargetCovers;
 use crate::reconcile::WaitingRewrite;
 use crate::reservation;
 use crate::reservation::AbandonmentReason;
@@ -177,31 +178,23 @@ struct ReleaseTransactionContext<'context> {
     observation:          &'context ReleaseObservation<'context>,
 }
 
-enum ReleaseObservation<'pass> {
-    Current(&'pass ReconciliationReport),
-    Historical(&'pass ReconciliationReport, ObservedIntegration),
+struct ReleaseObservation<'pass> {
+    covers:      &'pass TargetCovers,
+    integration: ObservedIntegration<'pass>,
 }
 
-/// The commit in the history of the target that carries the saved work, as reconciliation found it.
-///
-/// Reconciliation reads the history of the target. The journal does not keep this proof for a
-/// holder whose worktree is removed.
-struct ObservedIntegration {
-    protected_tip: ProtectedReservationTip,
-    witness:       RewrittenIntegrationTrunkCommit,
+/// The journal omits the historical proof for a removed holder.
+#[derive(Clone, Copy)]
+enum ObservedIntegration<'pass> {
+    NoHistoricalProof,
+    Historical {
+        protected_tip: &'pass ProtectedReservationTip,
+        witness:       &'pass RewrittenIntegrationTrunkCommit,
+    },
 }
 
-impl<'pass> ReleaseObservation<'pass> {
-    const fn report(&self) -> &'pass ReconciliationReport {
-        match self {
-            Self::Current(report) | Self::Historical(report, _) => report,
-        }
-    }
-
-    fn from_evidence(
-        report: &'pass ReconciliationReport,
-        evidence: Option<&RepositoryReservationEvidence>,
-    ) -> Self {
+impl<'pass> ObservedIntegration<'pass> {
+    const fn from_evidence(evidence: Option<&'pass RepositoryReservationEvidence>) -> Self {
         let Some(RepositoryReservationEvidence::Outstanding {
             protected_tip,
             integration_status:
@@ -211,15 +204,12 @@ impl<'pass> ReleaseObservation<'pass> {
                 },
         }) = evidence
         else {
-            return Self::Current(report);
+            return Self::NoHistoricalProof;
         };
-        Self::Historical(
-            report,
-            ObservedIntegration {
-                protected_tip: protected_tip.clone(),
-                witness:       witness.clone(),
-            },
-        )
+        Self::Historical {
+            protected_tip,
+            witness,
+        }
     }
 }
 
@@ -394,8 +384,11 @@ fn release_reconciled_request(
         release_request.selection,
         ReleaseSelection::IntegrationCheckpoint
     ) {
-        let output =
-            explicit_release_output(release_request, target_upstreams, &reconciliation_report);
+        let output = explicit_release_output(
+            release_request,
+            target_upstreams,
+            &reconciliation_report.covers,
+        );
         return output.with_alerts(reconciliation_report.alerts);
     }
     let evidence = match observed_evidence(
@@ -406,7 +399,10 @@ fn release_reconciled_request(
         Ok(evidence) => evidence,
         Err(error) => return release_error_output(error).with_alerts(reconciliation_report.alerts),
     };
-    let observation = ReleaseObservation::from_evidence(&reconciliation_report, evidence);
+    let observation = ReleaseObservation {
+        covers:      &reconciliation_report.covers,
+        integration: ObservedIntegration::from_evidence(evidence),
+    };
     let target = reconciliation_report
         .repository_snapshot
         .recorded_target(id);
@@ -416,7 +412,7 @@ fn release_reconciled_request(
             integration_status: IntegrationEvidenceStatus::Integrated { .. },
             ..
         })
-    ) && let Err(cause) = reconciliation_report.cover(target).check()
+    ) && let Err(cause) = observation.covers.decision(target).check()
     {
         return OutputEnvelope::release_target_uncovered(
             id,
@@ -1088,7 +1084,11 @@ fn release_operation_for_request(
                 && matches!(append.operation, JournalOperation::Release { .. })
             {
                 if let ReservationJudgingBranch::ReservationTarget(branch) = judging_branch {
-                    require_release_cover(context.observation, branch, &append.prerequisites)?;
+                    require_release_cover(
+                        context.observation.covers,
+                        branch,
+                        &append.prerequisites,
+                    )?;
                 }
                 if context
                     .target_upstreams
@@ -1106,7 +1106,7 @@ fn release_operation_for_request(
 
 /// Check the commit of the transaction, including a squash that the pass deferred.
 fn require_release_cover(
-    observation: &ReleaseObservation<'_>,
+    covers: &TargetCovers,
     target: &IntegrationTarget,
     prerequisites: &[JournalOperation],
 ) -> Result<(), ReleaseRejection> {
@@ -1118,7 +1118,7 @@ fn require_release_cover(
         _ => None,
     });
     tip.ok_or(CoverCause::TargetChanged)
-        .and_then(|tip| observation.report().cover(target).at_tip(tip))
+        .and_then(|tip| covers.decision(target).at_tip(tip))
         .map_err(|cause| ReleaseRejection::Uncovered(Box::new((target.clone(), cause))))
 }
 
@@ -1256,13 +1256,16 @@ fn holder_head(
 fn explicit_release_output(
     request: &ReleaseRequest,
     target_upstreams: &TargetUpstreams,
-    report: &ReconciliationReport,
+    covers: &TargetCovers,
 ) -> OutputEnvelope {
     match execute_release(
         request,
         ReleaseLifecycleAdmission::AnyRetainedLifecycle,
         target_upstreams,
-        &ReleaseObservation::Current(report),
+        &ReleaseObservation {
+            covers,
+            integration: ObservedIntegration::NoHistoricalProof,
+        },
     ) {
         Ok(Enrollment::Enrolled(output)) => output,
         Ok(Enrollment::Unconfigured {
@@ -1307,10 +1310,7 @@ fn operation_for_state(
         reservation,
         scopes: &landing_scopes,
         merge_extent: reservation.merge_extent(),
-        observed_integration: match context.observation {
-            ReleaseObservation::Historical(_, proof) => Some(proof),
-            ReleaseObservation::Current(_) => None,
-        },
+        observed_integration: context.observation.integration,
     };
     match evidence_state {
         ReservationEvidenceState::Active { .. } => {
@@ -2514,7 +2514,7 @@ struct ReleaseRepositoryContext<'repository> {
     scopes:               &'repository ReservationScopeSet,
     /// The observed paths used when the target lacks the protected tip.
     merge_extent:         &'repository MergeExtent,
-    observed_integration: Option<&'repository ObservedIntegration>,
+    observed_integration: ObservedIntegration<'repository>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -3560,6 +3560,7 @@ mod tests {
     use serde_json::Value;
     use serde_json::json;
 
+    use super::ObservedIntegration;
     use super::OutputEnvelope;
     use super::PendingFiles;
     use super::ReleaseError;
@@ -3873,7 +3874,7 @@ mod tests {
             reservation,
             scopes: reservation.scopes(),
             merge_extent: &extent,
-            observed_integration: None,
+            observed_integration: ObservedIntegration::NoHistoricalProof,
         };
         let tip = tip.parse()?;
         let release_append = evidence_append(

@@ -228,7 +228,7 @@ pub(crate) struct ReconciliationReport {
     pub(crate) stale_unlanded:                Vec<StaleUnlandedReservation>,
     /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
-    covers:                                   TargetCovers,
+    pub(crate) covers:                        TargetCovers,
     /// The holders whose files this pass did not observe.
     pub(crate) unread_holders:                UnreadHolders,
     /// Mapping publication returned by the requesting reconciliation transaction.
@@ -340,10 +340,6 @@ impl ReconciliationReport {
             })
             .collect();
         AlertRouting::new(occasion, self.invoking_worktree, holders)
-    }
-
-    pub(crate) fn cover(&self, target: &IntegrationTarget) -> &CoverState {
-        self.covers.decision(target)
     }
 
     /// Return the observation at which this reservation was judged.
@@ -5064,11 +5060,7 @@ fn build_plan_from_observations(
         trunk_reachability,
         trunk_resolution_calls,
     } = observations;
-    let ReconciledReservations {
-        changes,
-        alert_subjects,
-        snapshots: reservation_snapshots,
-    } = reconcile_observed_reservations(
+    let reconciled = reconcile_observed_reservations(
         reservations,
         ordering_graph,
         LedgerCheckoutIdentity {
@@ -5078,11 +5070,12 @@ fn build_plan_from_observations(
         &worktree_registry,
         repository_evidence_observations,
     )?;
+    let changes = reconciled.changes;
     let cross_target_predecessors = cross_target_predecessor_evidence(
         ordering_graph,
         repository_observation_scope,
         reservations,
-        &reservation_snapshots,
+        &reconciled.snapshots,
         &JudgedTargetTip::repository_trunk(&targets, &repository_trunk),
         &trunk_reachability,
     );
@@ -5090,7 +5083,7 @@ fn build_plan_from_observations(
         repository_trunk,
         targets,
         reservation_targets,
-        reservation_snapshots.clone(),
+        reconciled.snapshots.clone(),
         Vec::new(),
         cross_target_predecessors,
     );
@@ -5113,7 +5106,7 @@ fn build_plan_from_observations(
             retention_deletions: changes.retention_deletions,
             landed_kept_work,
             unrecorded_commits: UnrecordedCommits::default(),
-            alert_subjects,
+            alert_subjects: reconciled.alert_subjects,
             settlements: Vec::new(),
             stale_unlanded: Vec::new(),
             target_upstreams: reconciliation_evidence_context
@@ -5138,7 +5131,7 @@ fn build_plan_from_observations(
         ordering_graph,
         &worktree_registry,
         repository_observation_scope,
-        reservation_snapshots,
+        reconciled.snapshots,
         reconciliation_evidence_context,
         &mut plan,
     )?;
@@ -5655,12 +5648,12 @@ impl CoverState {
 }
 
 #[derive(Default)]
-struct TargetCovers {
+pub(crate) struct TargetCovers {
     branches: BTreeMap<IntegrationTarget, BranchCover>,
 }
 
 impl TargetCovers {
-    fn decision(&self, target: &IntegrationTarget) -> &CoverState {
+    pub(crate) fn decision(&self, target: &IntegrationTarget) -> &CoverState {
         self.branches
             .get(target)
             .map_or(&CoverState::NotRequired, |cover| &cover.state)
@@ -8356,13 +8349,8 @@ fn append_stale_unchanged_releases(
             plan.action.stale_unlanded.push(unlanded);
             continue;
         }
-        if uncovered.keeps_open(
-            &mut plan.action.covers,
-            snapshot,
-            target,
-            reservation,
-            path_case,
-        ) {
+        let covers = &mut plan.action.covers;
+        if uncovered.keeps_open(covers, snapshot, target, reservation, path_case) {
             continue;
         }
         if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
