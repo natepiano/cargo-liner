@@ -310,12 +310,12 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use cargo_berth_test_support::ChildDeadlineExt as _;
-    use cargo_berth_test_support::FixtureCommand as Command;
     use tempfile::tempdir;
 
     use super::MutationLock;
     use super::MutationLockError;
+    use crate::fixtures::FixtureCommand as Command;
+    use crate::git::ChildDeadlineExt as _;
 
     const HOLDER_LOCK_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_LOCK_PATH";
     const HOLDER_READY_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_READY_PATH";

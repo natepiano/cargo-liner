@@ -5,21 +5,18 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::json;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::FixtureCommand;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
 
 const GIT: GitDriver = GitDriver {
     executable:          env!("CARGO_BIN_EXE_cargo-berth"),
@@ -108,9 +105,9 @@ fn build_newer_trunk(root: &Path) {
     let holder = repo.lane("foreign-holder", "main");
     let own = repo.claim(&lane, "file:own.txt", FIRST_RUN, None);
     let foreign = repo.claim(&holder, "file:foreign.txt", SECOND_RUN, None);
-    assert_success(&own);
-    assert_success(&foreign);
-    let id = json(&own)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&own);
+    fixtures::assert_success(&foreign);
+    let id = fixtures::json(&own)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("lane reservation")
         .to_owned();
@@ -138,8 +135,8 @@ fn build_pending_trunk_merge(root: &Path) {
     let lane = repo.lane("pending-merge-lane", "integration");
     drop(repo.lane("pending-merge-requester", "integration"));
     let claimed = repo.claim(&lane, "file:declared.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("lane reservation id")
         .to_owned();
@@ -200,8 +197,8 @@ fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
     let lane = repo.lane("merged-trunk-lane", "integration");
     drop(repo.lane("merge-requester", "integration"));
     let claimed = repo.claim(&lane, "file:shared.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("lane reservation id")
         .to_owned();
@@ -249,7 +246,7 @@ fn build_ended_first_cover(root: &Path) {
     let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
     let first = repo.lane("first-cover-lane", "integration");
     let claimed = repo.claim(&first, "file:first.txt", FIRST_RUN, None);
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     let _ = repo.board();
     let id = repo.cover_claims()[0]["reservation_id"]
         .as_str()
@@ -268,12 +265,12 @@ fn build_merge_extent_lanes(root: &Path) {
     let a = repo.lane("lane-a", "integration");
     let b = repo.lane("lane-b", "integration");
     let claimed = repo.claim(&a, "file:shared.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("lane A reservation id")
         .to_owned();
-    assert_success(&repo.claim(&b, "file:b.txt", SECOND_RUN, None));
+    fixtures::assert_success(&repo.claim(&b, "file:b.txt", SECOND_RUN, None));
     repo.commit_file(&a, "shared.txt", "lane A\n", "lane A work");
     repo.write_recorded_template(root);
     fs::write(root.join(STATE), id).expect("lane id should write");
@@ -283,8 +280,8 @@ fn build_release_lane(root: &Path) {
     let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
     let lane = repo.lane("landed-lane", "integration");
     let claimed = repo.claim(&lane, "file:landed.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("reservation id")
         .to_owned();
@@ -380,16 +377,16 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
     repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let first = repo.claim(&holder, "file:phase.rs", FIRST_RUN, None);
-    assert_success(&first);
+    fixtures::assert_success(&first);
     repo.commit_file(&holder, "phase.rs", "first phase\n", "first phase");
     let later = repo.claim(&holder, "file:later.rs", FIRST_RUN, None);
-    assert_success(&later);
-    let later_id = claim_id(&later);
+    fixtures::assert_success(&later);
+    let later_id = fixtures::claim_id(&later);
     repo.commit_file(&holder, "later.rs", "later phase\n", "later phase");
     let later_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let checkpoint = repo.run(&holder, &["release", &later_id, "--json"]);
-    assert_reservation_open(&checkpoint);
-    assert_eq!(json(&checkpoint)["status"], "outstanding");
+    fixtures::assert_reservation_open(&checkpoint);
+    assert_eq!(fixtures::json(&checkpoint)["status"], "outstanding");
     if !matches!(kept_work, KeptWork::Checkpoint) {
         repo.commit_file(&holder, "later.rs", "kept suffix\n", "kept suffix");
     }
@@ -409,8 +406,8 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
             "--json",
         ],
     );
-    assert_success(&kept);
-    assert_eq!(json(&kept)["status"], "released");
+    fixtures::assert_success(&kept);
+    assert_eq!(fixtures::json(&kept)["status"], "released");
     if !matches!(kept_work, KeptWork::Checkpoint) {
         repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &later_tip]);
         match kept_work {
@@ -450,7 +447,7 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
         repo.git(repo.root(), &["reflog", "expire", "--expire=now", "--all"]);
         repo.git(repo.root(), &["gc", "--prune=now"]);
     }
-    record_checkpoint_fixture(root, &repo, claim_id(&first), kept_tip);
+    record_checkpoint_fixture(root, &repo, fixtures::claim_id(&first), kept_tip);
     if matches!(kept_work, KeptWork::SharedAncestor) {
         fs::write(root.join(FOREIGN_KEPT_ANCESTOR), kept_parent)
             .expect("foreign ancestor should record");
@@ -859,7 +856,7 @@ fn build_lone_phase_after_target_merges(root: &Path) {
 fn recycle_foreign_worktree(repo: &IntegrationRepository) {
     let branch = "recycled-foreign-lane";
     let previous = repo.main_lane(branch);
-    assert_success(&repo.claim(&previous, "file:previous.rs", SECOND_RUN, None));
+    fixtures::assert_success(&repo.claim(&previous, "file:previous.rs", SECOND_RUN, None));
     repo.git(
         repo.root(),
         &[
@@ -870,7 +867,7 @@ fn recycle_foreign_worktree(repo: &IntegrationRepository) {
     );
     repo.git(repo.root(), &["branch", "-d", branch]);
     let replacement = repo.main_lane(branch);
-    assert_success(&repo.claim(&replacement, "file:replacement.rs", SECOND_RUN, None));
+    fixtures::assert_success(&repo.claim(&replacement, "file:replacement.rs", SECOND_RUN, None));
 }
 
 fn build_director_and_phase_on_target(root: &Path) {
@@ -949,12 +946,15 @@ fn build_lone_unit(root: &Path, stage: LoneUnitStage) {
         LoneUnitStage::FileOfAnotherWorktree => {
             let other = repo.main_lane("other-holder");
             let claimed = repo.claim(&other, "file:held.rs", SECOND_RUN, None);
-            assert_success(&claimed);
+            fixtures::assert_success(&claimed);
             let held = "work on a file of another worktree\n";
             repo.commit_file(&holder, "held.rs", held, "foreign file");
             record_checkpoint_fixture(root, &repo, phase, tip);
-            fs::write(root.join(FOREIGN_RESERVATION_ID), claim_id(&claimed))
-                .expect("foreign ID should write");
+            fs::write(
+                root.join(FOREIGN_RESERVATION_ID),
+                fixtures::claim_id(&claimed),
+            )
+            .expect("foreign ID should write");
         },
     }
 }
@@ -962,7 +962,7 @@ fn build_lone_unit(root: &Path, stage: LoneUnitStage) {
 /// Release a reservation whose work is not on the target, so it stays open.
 fn release_unlanded(holder: &Path, reservation: &str) {
     let release = berth(holder, &["release", reservation, "--json"], FIRST_RUN);
-    assert_reservation_open(&release);
+    fixtures::assert_reservation_open(&release);
 }
 
 fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
@@ -972,7 +972,7 @@ fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
     if matches!(stage, SecondUnitStage::CheckpointForLanding) {
         let _ = repo.main_lane(LANDING_LANE);
         let retarget = ["retarget", &unit, "--target", LANDING_LANE, "--json"];
-        assert_success(&berth(&holder, &retarget, FIRST_RUN));
+        fixtures::assert_success(&berth(&holder, &retarget, FIRST_RUN));
     }
     let work = "work of the second unit\n";
     repo.commit_file(&holder, "other.rs", work, "second unit");
@@ -987,7 +987,7 @@ fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
         SecondUnitStage::Abandoned => {
             let _ = repo.board();
             let abandon = ["release", &unit, "--abandon", "--why", "ended", "--json"];
-            assert_success(&berth(&holder, &abandon, FIRST_RUN));
+            fixtures::assert_success(&berth(&holder, &abandon, FIRST_RUN));
         },
     }
     if matches!(stage, SecondUnitStage::CommitAfterCheckpoint) {
@@ -1032,12 +1032,15 @@ fn add_saved_holder(root: &Path) -> PathBuf {
 fn save_checkpoint(root: &Path, holder: &Path) {
     let claim = ["claim", "file:branch.rs", "--run", FIRST_RUN, "--json"];
     let claimed = berth(holder, &claim, FIRST_RUN);
-    assert_success(&claimed);
-    let id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let id = fixtures::claim_id(&claimed);
     commit_work(holder, "branch.rs", "saved work\n");
     let saved = berth(holder, &["release", &id, "--json"], FIRST_RUN);
-    assert_reservation_open(&saved);
-    assert_eq!(json(&saved)["payload"]["reservation_state"], "open");
+    fixtures::assert_reservation_open(&saved);
+    assert_eq!(
+        fixtures::json(&saved)["payload"]["reservation_state"],
+        "open"
+    );
     record_checkpoint_state(root, id, GIT.stdout(holder, ["rev-parse", "HEAD"]));
 }
 
@@ -1049,7 +1052,7 @@ fn commit_work(checkout: &Path, file: &str, contents: &str) {
 
 /// Prepare `cargo-berth` in `checkout` as `run`, without a session.
 pub(super) fn berth_for_run(checkout: &Path, arguments: &[&str], run: &str) -> FixtureCommand {
-    let mut command = berth_command(env!("CARGO_BIN_EXE_cargo-berth"));
+    let mut command = fixtures::berth_command(env!("CARGO_BIN_EXE_cargo-berth"));
     command
         .args(arguments)
         .current_dir(checkout)
@@ -1331,7 +1334,7 @@ fn build_inspectors_p17_with_unlanded_foreign_work(root: &Path) {
         "earlier work\n",
         "record prior checkpoint",
     );
-    assert_reservation_open(&repo.run(&holder, &["release", &earlier, "--json"]));
+    fixtures::assert_reservation_open(&repo.run(&holder, &["release", &earlier, "--json"]));
     let landing = claim_for_session(&holder, "landing.rs", "inspectors.phase-landing");
     repo.commit_file(repo.root(), "trunk.rs", "landed work\n", "advance trunk");
     merge_for_rename_fixture(&repo, &holder, "main");
@@ -1339,7 +1342,7 @@ fn build_inspectors_p17_with_unlanded_foreign_work(root: &Path) {
     claim_for_session(&holder, "cable_motion.rs", "inspectors.phase-cables");
     let imported = repo.main_lane("unlanded-cables");
     let cables = repo.claim(&imported, "file:cable_motion.rs", SECOND_RUN, None);
-    assert_success(&cables);
+    fixtures::assert_success(&cables);
     repo.commit_file(
         &imported,
         "cable_motion.rs",
@@ -1356,8 +1359,11 @@ fn build_inspectors_p17_with_unlanded_foreign_work(root: &Path) {
     let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     record_checkpoint_fixture(root, &repo, landing, tip);
     fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), director).expect("director ID should write");
-    fs::write(root.join(FOREIGN_RESERVATION_ID), claim_id(&cables))
-        .expect("foreign reservation ID should write");
+    fs::write(
+        root.join(FOREIGN_RESERVATION_ID),
+        fixtures::claim_id(&cables),
+    )
+    .expect("foreign reservation ID should write");
 }
 
 #[derive(Clone, Copy)]
@@ -1404,7 +1410,7 @@ fn build_checkpoint_ownership_refusal(root: &Path, foreign: ForeignCheckoutWork)
     if matches!(foreign, ForeignCheckoutWork::Imported) {
         let foreign = repo.main_lane("checkpoint-foreign-work");
         let claim = repo.claim(&foreign, "file:foreign.rs", SECOND_RUN, None);
-        assert_success(&claim);
+        fixtures::assert_success(&claim);
         repo.commit_file(
             &foreign,
             "foreign.rs",
@@ -1416,8 +1422,11 @@ fn build_checkpoint_ownership_refusal(root: &Path, foreign: ForeignCheckoutWork)
         merge_for_rename_fixture(&repo, &holder, "checkpoint-foreign-work");
         let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         record_checkpoint_fixture(root, &repo, phase, tip);
-        fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), claim_id(&claim))
-            .expect("foreign claim ID should write");
+        fs::write(
+            root.join(SIBLING_PHASE_RESERVATION_ID),
+            fixtures::claim_id(&claim),
+        )
+        .expect("foreign claim ID should write");
     } else {
         let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         record_checkpoint_fixture(root, &repo, phase, tip);
@@ -1457,8 +1466,8 @@ fn build_foreign_checkpoint_on_trunk_only(root: &Path) {
         "checkpoint foreign work",
     );
     let release = repo.run(&foreign, &["release", &foreign_id, "--json"]);
-    assert_reservation_open(&release);
-    assert_eq!(json(&release)["status"], "outstanding");
+    fixtures::assert_reservation_open(&release);
+    assert_eq!(fixtures::json(&release)["status"], "outstanding");
 
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let phase = claim_for_session(&holder, PHASE_PATH, "holder.phase-1");
@@ -1537,8 +1546,8 @@ fn build_landed_checkpoint_history(root: &Path, history: LandedCheckpointHistory
         "checkpoint earlier phase",
     );
     let release = repo.run(&holder, &["release", &earlier, "--json"]);
-    assert_reservation_open(&release);
-    assert_eq!(json(&release)["status"], "outstanding");
+    fixtures::assert_reservation_open(&release);
+    assert_eq!(fixtures::json(&release)["status"], "outstanding");
     let landing = match history {
         LandedCheckpointHistory::SeparateTargets => repo.lane("phase-landing", "integration"),
         LandedCheckpointHistory::SharedBase | LandedCheckpointHistory::SeparateBases => {
@@ -1628,8 +1637,8 @@ fn claim_scope_for_run_and_session(holder: &Path, scope: &str, run: &str, sessio
         .env_remove("CARGO_BERTH_BYPASS")
         .output()
         .expect("session claim should run");
-    assert_success(&claim);
-    claim_id(&claim)
+    fixtures::assert_success(&claim);
+    fixtures::claim_id(&claim)
 }
 
 pub(super) const ACTIVE_WITH_LATER_PHASE_AND_MISSING_TARGET: LedgerTemplate = LedgerTemplate {
@@ -1673,8 +1682,8 @@ fn build_two_outstanding_in_one_checkout(root: &Path) {
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let _requester = repo.main_lane("conflict-requester");
     let first = repo.claim(&holder, "file:first.rs", FIRST_RUN, None);
-    assert_success(&first);
-    let oldest = claim_id(&first);
+    fixtures::assert_success(&first);
+    let oldest = fixtures::claim_id(&first);
     repo.commit_file(
         &holder,
         "first.rs",
@@ -1683,8 +1692,8 @@ fn build_two_outstanding_in_one_checkout(root: &Path) {
     );
     let first_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let second = repo.claim(&holder, "file:second.rs", FIRST_RUN, None);
-    assert_success(&second);
-    let newer = claim_id(&second);
+    fixtures::assert_success(&second);
+    let newer = fixtures::claim_id(&second);
     repo.commit_file(
         &holder,
         "second.rs",
@@ -1693,8 +1702,8 @@ fn build_two_outstanding_in_one_checkout(root: &Path) {
     );
     for id in [&oldest, &newer] {
         let released = repo.run(&holder, &["release", id, "--json"]);
-        assert_reservation_open(&released);
-        assert_eq!(json(&released)["status"], "outstanding");
+        fixtures::assert_reservation_open(&released);
+        assert_eq!(fixtures::json(&released)["status"], "outstanding");
     }
     record_checkpoint_fixture(root, &repo, oldest, first_tip);
 }
@@ -1771,30 +1780,34 @@ fn build_shared_phase_history(root: &Path, earlier: EarlierPhase) {
         repo.main_lane(CHECKPOINT_LANE)
     };
     let claim = repo.claim(&holder, "file:phase.rs", FIRST_RUN, None);
-    assert_success(&claim);
-    let reservation_id = claim_id(&claim);
+    fixtures::assert_success(&claim);
+    let reservation_id = fixtures::claim_id(&claim);
     if matches!(earlier, EarlierPhase::SharedStart) {
-        assert_success(&repo.claim(&holder, "file:later.rs", FIRST_RUN, None));
+        fixtures::assert_success(&repo.claim(&holder, "file:later.rs", FIRST_RUN, None));
     }
     repo.commit_file(&holder, "phase.rs", "first phase\n", "first phase");
     let checkpoint_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let later_path = match earlier {
         EarlierPhase::Active | EarlierPhase::MissingTarget => {
-            assert_success(&repo.claim(&holder, "file:later.rs", FIRST_RUN, None));
+            fixtures::assert_success(&repo.claim(&holder, "file:later.rs", FIRST_RUN, None));
             "later.rs"
         },
         EarlierPhase::SharedStart => "later.rs",
         EarlierPhase::Checkpointed => {
-            assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+            fixtures::assert_reservation_open(
+                &repo.run(&holder, &["release", &reservation_id, "--json"]),
+            );
             repo.git(repo.root(), &["config", "core.ignorecase", "true"]);
-            assert_success(&repo.claim(&holder, "file:LATER.rs", SECOND_RUN, None));
+            fixtures::assert_success(&repo.claim(&holder, "file:LATER.rs", SECOND_RUN, None));
             "later.rs"
         },
         EarlierPhase::EditedBeforeOverlap => {
-            assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+            fixtures::assert_reservation_open(
+                &repo.run(&holder, &["release", &reservation_id, "--json"]),
+            );
             fs::write(holder.join("phase.rs"), "first phase pending edit\n")
                 .expect("pending edit should write");
-            assert_success(&repo.claim(&holder, "file:phase.rs", SECOND_RUN, None));
+            fixtures::assert_success(&repo.claim(&holder, "file:phase.rs", SECOND_RUN, None));
             "phase.rs"
         },
     };
@@ -1820,14 +1833,14 @@ fn build_interleaved_older_phase(root: &Path) {
     let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
     repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
     let holder = repo.main_lane(CHECKPOINT_LANE);
-    assert_success(&repo.claim(&holder, "file:b.rs", FIRST_RUN, None));
+    fixtures::assert_success(&repo.claim(&holder, "file:b.rs", FIRST_RUN, None));
     repo.commit_file(&holder, "b.rs", "older work\n", "older work");
     let boundary = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let claimed = repo.claim(&holder, "file:a.rs", FIRST_RUN, None);
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     repo.commit_file(&holder, "b.rs", "more older work\n", "more older work");
     repo.commit_file(&holder, "a.rs", "newer work\n", "newer work");
-    record_checkpoint_fixture(root, &repo, claim_id(&claimed), boundary);
+    record_checkpoint_fixture(root, &repo, fixtures::claim_id(&claimed), boundary);
 }
 
 fn build_active_after_outstanding_phase(root: &Path) {
@@ -1835,12 +1848,12 @@ fn build_active_after_outstanding_phase(root: &Path) {
     repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let earlier = repo.claim(&holder, "file:b.rs", FIRST_RUN, None);
-    assert_success(&earlier);
-    let earlier = claim_id(&earlier);
+    fixtures::assert_success(&earlier);
+    let earlier = fixtures::claim_id(&earlier);
     repo.commit_file(&holder, "b.rs", "first checkpoint\n", "first checkpoint");
-    assert_reservation_open(&repo.run(&holder, &["release", &earlier, "--json"]));
+    fixtures::assert_reservation_open(&repo.run(&holder, &["release", &earlier, "--json"]));
     let claimed = repo.claim(&holder, "file:a.rs", FIRST_RUN, None);
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     repo.commit_file(
         &holder,
         "b.rs",
@@ -1849,7 +1862,7 @@ fn build_active_after_outstanding_phase(root: &Path) {
     );
     let earlier_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let updated = repo.run(&holder, &["release", &earlier, "--json"]);
-    assert_reservation_open(&updated);
+    fixtures::assert_reservation_open(&updated);
     assert_eq!(
         repo.git_stdout(
             repo.root(),
@@ -1861,7 +1874,7 @@ fn build_active_after_outstanding_phase(root: &Path) {
         earlier_tip
     );
     repo.commit_file(&holder, "a.rs", "newer work\n", "newer work");
-    record_checkpoint_fixture(root, &repo, claim_id(&claimed), earlier_tip);
+    record_checkpoint_fixture(root, &repo, fixtures::claim_id(&claimed), earlier_tip);
 }
 
 fn build_disjoint_foreign_merge(root: &Path) {
@@ -1869,17 +1882,17 @@ fn build_disjoint_foreign_merge(root: &Path) {
     repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let foreign = repo.main_lane("foreign-phase");
-    assert_success(&repo.claim(&foreign, "file:b.rs", SECOND_RUN, None));
+    fixtures::assert_success(&repo.claim(&foreign, "file:b.rs", SECOND_RUN, None));
     repo.commit_file(&foreign, "b.rs", "foreign work\n", "foreign work");
     let foreign_tip = repo.git_stdout(&foreign, &["rev-parse", "HEAD"]);
     let claimed = repo.claim(&holder, "file:a.rs", FIRST_RUN, None);
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     repo.commit_file(&holder, "a.rs", "holder work\n", "holder work");
     repo.git(
         &holder,
         &["merge", "--quiet", "--no-ff", "--no-edit", "foreign-phase"],
     );
-    record_checkpoint_fixture(root, &repo, claim_id(&claimed), foreign_tip);
+    record_checkpoint_fixture(root, &repo, fixtures::claim_id(&claimed), foreign_tip);
 }
 
 pub(super) const ACTIVE_WITH_FOREIGN_KEPT_RELEASE: LedgerTemplate = LedgerTemplate {
@@ -1911,13 +1924,13 @@ fn build_foreign_kept_release(root: &Path, checkpoint: ForeignCheckpoint) {
     repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
     let foreign = repo.main_lane("foreign-phase");
     let claimed = repo.claim(&foreign, "file:b.rs", SECOND_RUN, None);
-    assert_success(&claimed);
-    let foreign_id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let foreign_id = fixtures::claim_id(&claimed);
     if matches!(checkpoint, ForeignCheckpoint::Landed) {
         repo.commit_file(&foreign, "b.rs", "checkpoint work\n", "foreign checkpoint");
         let release = repo.run(&foreign, &["release", &foreign_id, "--json"]);
-        assert_reservation_open(&release);
-        assert_eq!(json(&release)["status"], "outstanding");
+        fixtures::assert_reservation_open(&release);
+        assert_eq!(fixtures::json(&release)["status"], "outstanding");
         repo.git(
             repo.root(),
             &["merge", "--quiet", "--ff-only", "foreign-phase"],
@@ -1936,17 +1949,17 @@ fn build_foreign_kept_release(root: &Path, checkpoint: ForeignCheckpoint) {
             "--json",
         ],
     );
-    assert_success(&kept);
-    assert_eq!(json(&kept)["status"], "released");
+    fixtures::assert_success(&kept);
+    assert_eq!(fixtures::json(&kept)["status"], "released");
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let claimed = repo.claim(&holder, "file:a.rs", FIRST_RUN, None);
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     repo.commit_file(&holder, "a.rs", "holder work\n", "holder work");
     repo.git(
         &holder,
         &["merge", "--quiet", "--no-ff", "--no-edit", "foreign-phase"],
     );
-    record_checkpoint_fixture(root, &repo, claim_id(&claimed), kept_tip);
+    record_checkpoint_fixture(root, &repo, fixtures::claim_id(&claimed), kept_tip);
 }
 
 fn build_backdated_foreign_start(root: &Path) {
@@ -1955,7 +1968,7 @@ fn build_backdated_foreign_start(root: &Path) {
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let foreign = repo.main_lane("foreign-phase");
     let foreign_claim = repo.claim(&foreign, "file:phase.rs", SECOND_RUN, None);
-    assert_success(&foreign_claim);
+    fixtures::assert_success(&foreign_claim);
     repo.commit_file(&foreign, "phase.rs", "foreign work\n", "foreign work");
     let foreign_tip = repo.git_stdout(&foreign, &["rev-parse", "HEAD"]);
     repo.commit_file(&holder, "other.rs", "holder boundary\n", "holder boundary");
@@ -1969,19 +1982,19 @@ fn build_backdated_foreign_start(root: &Path) {
             "--head",
             &foreign_tip,
             "--override",
-            &claim_id(&foreign_claim),
+            &fixtures::claim_id(&foreign_claim),
             "--overlap-why",
             "reviewed phase overlap",
             "--json",
         ],
     );
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     repo.git(
         &holder,
         &["merge", "--quiet", "--no-ff", "--no-edit", "foreign-phase"],
     );
     repo.commit_file(&holder, "phase.rs", "holder work\n", "holder work");
-    record_checkpoint_fixture(root, &repo, claim_id(&claimed), foreign_tip);
+    record_checkpoint_fixture(root, &repo, fixtures::claim_id(&claimed), foreign_tip);
 }
 
 fn build_checkpoint_before_backdated_claim(root: &Path) {
@@ -1989,18 +2002,18 @@ fn build_checkpoint_before_backdated_claim(root: &Path) {
     repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let claim = repo.claim(&holder, "file:phase.rs", FIRST_RUN, None);
-    assert_success(&claim);
-    let reservation_id = claim_id(&claim);
+    fixtures::assert_success(&claim);
+    let reservation_id = fixtures::claim_id(&claim);
     repo.commit_file(&holder, "phase.rs", "first phase\n", "first phase");
     let checkpoint_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-    assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+    fixtures::assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
     repo.commit_file(
         &holder,
         "phase.rs",
         "more first phase work\n",
         "more first phase work",
     );
-    assert_success(&repo.run(
+    fixtures::assert_success(&repo.run(
         &holder,
         &[
             "claim",
@@ -2031,8 +2044,8 @@ fn build_checkpoint_with_foreign_merge(root: &Path) {
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let outsider = repo.main_lane("foreign-phase");
     let claim = repo.claim(&holder, "file:phase.rs", FIRST_RUN, None);
-    assert_success(&claim);
-    let reservation_id = claim_id(&claim);
+    fixtures::assert_success(&claim);
+    let reservation_id = fixtures::claim_id(&claim);
     repo.commit_file(
         &holder,
         "phase.rs",
@@ -2040,8 +2053,8 @@ fn build_checkpoint_with_foreign_merge(root: &Path) {
         "first phase",
     );
     let checkpoint_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-    assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
-    assert_success(&repo.run(
+    fixtures::assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+    fixtures::assert_success(&repo.run(
         &outsider,
         &[
             "claim",
@@ -2072,14 +2085,14 @@ fn build_checkpoint_with_later_work(root: &Path, target: &str) {
     let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
     let lane = repo.lane(CHECKPOINT_LANE, target);
     let claimed = repo.claim(&lane, "file:checkpoint.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let reservation_id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let reservation_id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("reservation id")
         .to_owned();
     repo.commit_file(&lane, "checkpoint.txt", "checkpoint\n", "checkpoint work");
     let checkpoint_tip = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
-    assert_reservation_open(&repo.run(&lane, &["release", &reservation_id, "--json"]));
+    fixtures::assert_reservation_open(&repo.run(&lane, &["release", &reservation_id, "--json"]));
     repo.commit_file(&lane, "later.txt", "later\n", "later work");
     record_checkpoint_fixture(root, &repo, reservation_id, checkpoint_tip);
 }

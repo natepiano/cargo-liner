@@ -3487,7 +3487,6 @@ mod tests {
     use std::error::Error;
     use std::path::Path;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
     use serde_json::json;
 
@@ -3501,9 +3500,11 @@ mod tests {
     use super::integrated_release_operation;
     use super::revalidate_integrated_evidence;
     use crate::edge::CrossTargetPredecessorEvidence;
+    use crate::fixtures;
     use crate::git::BlockingCheckpointClaim;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::Reachability;
     use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
     use crate::git::UnprovedEndedWork;
@@ -3653,11 +3654,11 @@ mod tests {
     }
 
     fn git(checkout: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .current_dir(checkout)
             .args(args)
             .bounded_output()?;
-        cargo_berth_test_support::assert_success(&output);
+        fixtures::assert_success(&output);
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 

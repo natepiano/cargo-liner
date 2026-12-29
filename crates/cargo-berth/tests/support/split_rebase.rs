@@ -2,12 +2,11 @@
 
 use std::path::Path;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::DirectorySnapshot;
-
 use super::BERTH_EXECUTABLE;
 use super::GIT;
 use super::git_command;
+use crate::fixtures::DirectorySnapshot;
+use crate::git::CommandDeadlineExt as _;
 
 /// Stop at the first commit and uncommit it while preserving update-ref todo entries.
 pub(super) fn stop_for_split(holder: &Path, editor: &Path, trunk: &str) {

@@ -5,6 +5,11 @@
 
 //! Behavior tests for liveness.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/absent_holder_templates.rs"]
 mod absent_holder_templates;
 #[path = "support/liveness_fixtures.rs"]
@@ -28,14 +33,12 @@ use liveness_fixtures::BEFORE_UNRESOLVED_TRUNK_ALERT_SURVIVES_AND_DEFERS_INTEGRA
 use liveness_fixtures::BERTH_EXECUTABLE;
 use liveness_fixtures::DirectReleaseWaitsForACoverAtAPresentIntegrationTargetHistory;
 use liveness_fixtures::ExpectedRetirementAdvice;
-use liveness_fixtures::FIRST_RUN;
 use liveness_fixtures::GIT;
 use liveness_fixtures::HISTORY_ASSERT_CHECK_SESSION_REJECTIONS_PREPARED;
 use liveness_fixtures::HISTORY_ASSERT_MARKER_CLAIM_REVALIDATION_PREPARED;
 use liveness_fixtures::HISTORY_ASSERT_STALE_MARKER_CHECK_AND_NEW_CLAIM_PREPARED;
 use liveness_fixtures::HISTORY_DIRECT_RELEASE_WAITS_FOR_A_COVER_AT_A_PRESENT_INTEGRATION_TARGET_CHECKPOINT;
 use liveness_fixtures::INITIAL_INTEGRATION_PAIR;
-use liveness_fixtures::IntegrationRepository;
 use liveness_fixtures::MARKER_PATH;
 use liveness_fixtures::OrphanAlertAndManualRecoveryUseTheReservationTargetState;
 use liveness_fixtures::Output;
@@ -53,20 +56,16 @@ use liveness_fixtures::ReleasedIntegrationTargetWitnessCanBeReplacedState;
 use liveness_fixtures::RetargetRefusesReleasedReservationHistory;
 use liveness_fixtures::RetireOrphanReplacesLostIntegrationEvidenceAndSurvivesReplayHistory;
 use liveness_fixtures::RewrittenIntegrationReplacementValidatesEvidenceState;
-use liveness_fixtures::SECOND_RUN;
 use liveness_fixtures::TempDir;
 use liveness_fixtures::UnresolvedTrunkAlertSurvivesAndDefersIntegratedAsRecoveryState;
 use liveness_fixtures::assert_integrated_as_lacks_the_work;
 use liveness_fixtures::assert_retire_orphan_is_already_resolved;
-use liveness_fixtures::assert_success;
-use liveness_fixtures::berth_command;
 use liveness_fixtures::commit_file;
 use liveness_fixtures::commit_rewritten_trunk_without_hooks;
 use liveness_fixtures::fs;
 use liveness_fixtures::git;
 use liveness_fixtures::git_stdout;
 use liveness_fixtures::initialized_repository;
-use liveness_fixtures::json;
 use liveness_fixtures::json_output;
 use liveness_fixtures::lose_the_integration_witness;
 use liveness_fixtures::lost_evidence_alert;
@@ -74,6 +73,13 @@ use liveness_fixtures::replace_the_integration_evidence;
 use liveness_fixtures::reservation_id;
 use liveness_fixtures::run_berth;
 use liveness_fixtures::run_berth_with_session;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
 
 #[path = "support/loose_refs.rs"]
 mod loose_refs;
@@ -115,24 +121,27 @@ pub use std::thread;
 pub use std::time::Duration;
 pub use std::time::Instant;
 
-use cargo_berth_test_support::BLOCKED_BY_ORDERING_EXIT_CODE;
-pub use cargo_berth_test_support::FixtureCommand as Command;
-use cargo_berth_test_support::RESERVATION_UNJUDGED_EXIT_CODE;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::remove_loose_object;
-pub use cargo_berth_test_support::reservation_row;
-use cargo_berth_test_support::worktree_identity_and_marker_run;
 use held_mutation_lock::run_contended_berth;
 use lock_contention::LOCK_CONTENTION_TOLERANCE;
 use pause_pipe::PausePipe;
 use serde_json::Value;
 pub use tempfile::tempdir;
 use timing::POLL_INTERVAL;
+
+use crate::fixtures::BLOCKED_BY_ORDERING_EXIT_CODE;
+pub use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::RESERVATION_UNJUDGED_EXIT_CODE;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::journal_events;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::read_journal;
+use crate::fixtures::remove_loose_object;
+pub use crate::fixtures::reservation_row;
+use crate::fixtures::use_git_read_subprocess;
+use crate::fixtures::worktree_identity_and_marker_run;
+use crate::git::TestProcessGroup;
 
 const ABSENT_TARGET_LANE: &str = "absent-target-lane";
 
@@ -171,7 +180,7 @@ const PAUSED_GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 
 struct PausedBerthProcess {
-    child:             cargo_berth_test_support::TestProcessGroup,
+    child:             TestProcessGroup,
     pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
@@ -196,21 +205,19 @@ impl PausedBerthProcess {
                 .chain(std::env::split_paths(&original_path)),
         )
         .expect("wrapped PATH should join");
-        let child = cargo_berth_test_support::TestProcessGroup::spawn(
-            cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-                "CARGO_BIN_EXE_cargo-berth"
-            )))
-            .args(arguments)
-            .current_dir(repository_root)
-            .env("PATH", wrapped_path)
-            .env(PAUSE_MODE_ENVIRONMENT, pause_mode)
-            .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-            .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
-            .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
-            .env_remove(RUN_ENVIRONMENT)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
+        let child = TestProcessGroup::spawn(
+            use_git_read_subprocess(&mut berth_command(env!("CARGO_BIN_EXE_cargo-berth")))
+                .args(arguments)
+                .current_dir(repository_root)
+                .env("PATH", wrapped_path)
+                .env(PAUSE_MODE_ENVIRONMENT, pause_mode)
+                .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
+                .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
+                .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
+                .env_remove(RUN_ENVIRONMENT)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
         )
         .expect("cargo-berth should start with paused git");
         Self {

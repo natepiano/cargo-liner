@@ -28,10 +28,11 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use crate::DirectorySnapshot;
-use crate::constants::JOURNAL_PATH;
-use crate::fixture_cache_root;
-use crate::fixture_tempdir;
+use super::directory_snapshot::DirectorySnapshot;
+use super::fixture_cache;
+use super::fixture_directory;
+use super::integration_constants::JOURNAL_PATH;
+use super::recorded_history;
 
 /// Beside a template's builds, the file whose lock one builder at a time holds.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
@@ -79,10 +80,10 @@ pub struct LedgerTemplate {
 }
 
 /// One renewal map shared by identity files, journal actors and pending markers.
-pub(crate) struct IdentityRenewal(Vec<(String, String)>);
+pub(super) struct IdentityRenewal(Vec<(String, String)>);
 
 impl IdentityRenewal {
-    pub(crate) fn read(root: &Path) -> Self {
+    pub(super) fn read(root: &Path) -> Self {
         let mut paths = vec![
             root.join(REPOSITORY_IDENTITY_PATH),
             root.join(WORKTREE_IDENTITY_PATH),
@@ -108,7 +109,7 @@ impl IdentityRenewal {
     }
 
     /// Renew one owner consistently across a repository and its external worktrees.
-    pub(crate) fn apply_pair(
+    pub(super) fn apply_pair(
         self,
         repository: &mut DirectorySnapshot,
         worktrees: &mut DirectorySnapshot,
@@ -123,7 +124,7 @@ impl IdentityRenewal {
         }
     }
 
-    pub(crate) fn apply(self, snapshot: &mut DirectorySnapshot) {
+    pub(super) fn apply(self, snapshot: &mut DirectorySnapshot) {
         for (old, new) in self.0 {
             assert!(
                 !snapshot.replace_text(&old, &new).is_empty(),
@@ -207,7 +208,7 @@ impl RepositoryTemplate {
     #[must_use]
     pub fn before_run_directory(self) -> PathBuf {
         let binary = env::current_exe().expect("builder path should resolve");
-        fixture_cache_root()
+        fixture_cache::fixture_cache_root()
             .join("before-run")
             .join(self.key(&binary))
     }
@@ -234,7 +235,7 @@ impl LedgerTemplate {
     /// Panics when the fixture cannot be built, copied or relocated.
     #[must_use]
     pub fn instantiate(self) -> TempDir {
-        let repository = fixture_tempdir("repository-");
+        let repository = fixture_directory::fixture_tempdir("repository-");
         self.restore_into(repository.path());
         repository
     }
@@ -244,6 +245,17 @@ impl LedgerTemplate {
     /// # Panics
     /// Panics when the template cannot be built, copied, or relocated.
     pub fn restore_into(self, root: &Path) { self.restore_from(&self.built_root(), root); }
+
+    /// Restore this template's complete build in `directory` into `root` with fresh owners.
+    ///
+    /// # Panics
+    /// Panics when `directory` holds no complete build of this template, or the copy fails.
+    pub(crate) fn restore_prebuilt_into(self, directory: &Path, root: &Path) {
+        let template_root = self
+            .prebuilt_root(directory)
+            .expect("setup should complete the build");
+        self.restore_from(&template_root, root);
+    }
 
     /// Restore the build at `template_root`, which must be canonical: Git records
     /// a linked worktree by its canonical path, and only that text is relocated.
@@ -278,7 +290,7 @@ impl LedgerTemplate {
 
     /// The root of this template's build for the running test binary, built
     /// under the build lock when no complete build exists.
-    fn built_root(self) -> PathBuf {
+    pub(crate) fn built_root(self) -> PathBuf {
         if self.build_timing == TemplateBuildTiming::BeforeRun
             && let Some(directory) = env::var_os("CARGO_BERTH_PREBUILT_TEMPLATES")
             && let Some(root) = self.prebuilt_root(Path::new(&directory))
@@ -290,7 +302,7 @@ impl LedgerTemplate {
         let test_binary =
             fs::canonicalize(env::current_exe().expect("test binary path should resolve"))
                 .expect("test binary should canonicalize");
-        let builds = fixture_cache_root()
+        let builds = fixture_cache::fixture_cache_root()
             .join(
                 test_binary
                     .file_name()
@@ -323,7 +335,7 @@ impl LedgerTemplate {
         let embedded = fs::canonicalize(repository.path().join(".git/fixture-worktrees"))
             .expect("embedded worktree parent should resolve");
         let destination = fs::canonicalize(worktrees).expect("worktree parent should resolve");
-        crate::relocate_tree(
+        recorded_history::relocate_tree(
             repository.path(),
             &[(
                 embedded.to_string_lossy().into_owned(),
@@ -419,204 +431,4 @@ fn remove_stale_builds(builds: &Path) {
             }
             .expect("stale template build should remove");
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::unix::fs::symlink;
-
-    use tempfile::tempdir;
-
-    use super::*;
-    use crate::CommandDeadlineExt as _;
-    use crate::FIXTURE_CACHE_ROOT_ENV;
-    use crate::FixtureCommand as Command;
-    use crate::git_driver;
-
-    const RESTORE_PROBE_GIT: &str = "CARGO_BERTH_RESTORE_PROBE_GIT";
-    const UNCHANGED_TEMPLATE_FILES: [(&str, &str); 2] = [
-        ("formatted.json", "{\n  \"unchanged\": true\n}\n"),
-        ("malformed.json", "{ malformed fixture JSON\n"),
-    ];
-
-    #[test]
-    fn template_restore_needs_no_git_and_preserves_clean_and_dirty_indexes() {
-        let templates = [
-            index_template("clean-index", build_clean_index),
-            index_template("dirty-index", build_dirty_index),
-        ];
-        if let Some(git) = env::var_os(RESTORE_PROBE_GIT) {
-            for (template, expected) in templates
-                .into_iter()
-                .zip(["", "M  staged.txt\n M working.txt\n"])
-            {
-                let repository = fixture_tempdir("restore-");
-                template.repository.restore_into(repository.path());
-                let output = git_driver::fixture_git_command_with_program(&git)
-                    .current_dir(repository.path())
-                    .args(["status", "--porcelain", "--untracked-files=all"])
-                    .bounded_output()
-                    .expect("Git should inspect the restored index");
-                assert!(output.status.success(), "{output:?}");
-                assert_eq!(
-                    String::from_utf8(output.stdout).expect("status should be UTF-8"),
-                    expected
-                );
-            }
-            return;
-        }
-        for template in templates {
-            template.built_root();
-        }
-        let git = env::split_paths(&env::var_os("PATH").expect("PATH should exist"))
-            .map(|directory| directory.join("git"))
-            .find(|path| path.is_file())
-            .expect("Git should be on PATH")
-            .canonicalize()
-            .expect("Git should canonicalize");
-        let empty_path = tempdir().expect("empty PATH directory should exist");
-        let output = Command::new(env::current_exe().expect("test binary should resolve"))
-            .args(["--exact", "repository_template::tests::template_restore_needs_no_git_and_preserves_clean_and_dirty_indexes", "--nocapture"])
-            .env(FIXTURE_CACHE_ROOT_ENV, fixture_cache_root())
-            .env("PATH", empty_path.path())
-            .env(RESTORE_PROBE_GIT, git)
-            .bounded_output()
-            .expect("restore probe should start");
-        assert!(output.status.success(), "{output:?}");
-    }
-
-    fn index_template(name: &'static str, build: fn(&Path)) -> LedgerTemplate {
-        LedgerTemplate {
-            repository:   RepositoryTemplate {
-                executable: "/bin/sh",
-                name,
-                build,
-            },
-            ledger:       LedgerFixture::Empty,
-            build_timing: TemplateBuildTiming::InTest,
-        }
-    }
-
-    fn build_clean_index(root: &Path) {
-        run_index_git(root, &["init", "--initial-branch=main"]);
-        for name in ["staged.txt", "working.txt", "unchanged.txt"] {
-            fs::write(root.join(name), "original\n").expect("tracked file should write");
-        }
-        run_index_git(root, &["add", "."]);
-        run_index_git(
-            root,
-            &[
-                "-c",
-                "user.name=Template Test",
-                "-c",
-                "user.email=template@example.invalid",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "commit",
-                "-m",
-                "initial",
-            ],
-        );
-    }
-
-    fn build_dirty_index(root: &Path) {
-        build_clean_index(root);
-        fs::write(root.join("staged.txt"), "staged change\n").expect("staged file should write");
-        run_index_git(root, &["add", "staged.txt"]);
-        fs::write(root.join("working.txt"), "working change\n").expect("working file should write");
-    }
-
-    fn run_index_git(root: &Path, arguments: &[&str]) {
-        let output = git_driver::fixture_git_command()
-            .current_dir(root)
-            .args(arguments)
-            .bounded_output()
-            .expect("fixture Git should start");
-        assert!(output.status.success(), "{arguments:?}: {output:?}");
-    }
-
-    #[test]
-    fn before_run_template_restores_its_linked_worktree_through_a_linked_directory() {
-        let template = index_template("linked-worktree", |root| {
-            build_clean_index(root);
-            run_index_git(root, &["worktree", "add", "--quiet", "linked"]);
-        });
-        let template = LedgerTemplate {
-            build_timing: TemplateBuildTiming::BeforeRun,
-            ..template
-        };
-        let real = fixture_tempdir("before-run-real-");
-        let links = tempdir().expect("link parent should exist");
-        let linked = links.path().join("before-run");
-        symlink(real.path(), &linked).expect("directory link should write");
-        template.prepare_before_run(&linked);
-        let template_root = template
-            .prebuilt_root(&linked)
-            .expect("setup should complete the build");
-        let repository = fixture_tempdir("restore-");
-        template.restore_from(&template_root, repository.path());
-        let output = git_driver::fixture_git_command()
-            .current_dir(repository.path())
-            .args(["worktree", "list", "--porcelain"])
-            .bounded_output()
-            .expect("Git should list the restored worktrees");
-        assert!(output.status.success(), "{output:?}");
-        let listed = String::from_utf8(output.stdout).expect("worktree list should be UTF-8");
-        let copy = fs::canonicalize(repository.path()).expect("copy should canonicalize");
-        assert!(
-            listed.contains(&format!("worktree {}\n", copy.join("linked").display())),
-            "the copy's linked worktree must name the copy: {listed}"
-        );
-    }
-
-    #[test]
-    fn before_run_template_builds_itself_when_setup_did_not_supply_it() {
-        let template = LedgerTemplate {
-            repository:   RepositoryTemplate {
-                executable: "/bin/sh",
-                name:       "missing-before-run-build",
-                build:      |root| {
-                    fs::write(root.join("history"), "the required setup")
-                        .expect("setup should write");
-                    fs::create_dir_all(root.join(".git/fixture-worktrees"))
-                        .expect("embedded worktree parent should exist");
-                    for (name, content) in UNCHANGED_TEMPLATE_FILES {
-                        fs::write(root.join(name), content).expect("template file should write");
-                    }
-                },
-            },
-            ledger:       LedgerFixture::Empty,
-            build_timing: TemplateBuildTiming::BeforeRun,
-        };
-        let test_binary =
-            fs::canonicalize(env::current_exe().expect("test binary path should resolve"))
-                .expect("test binary should canonicalize");
-        let builds = fixture_cache_root()
-            .join(
-                test_binary
-                    .file_name()
-                    .expect("test binary should have a name"),
-            )
-            .join(template.repository.name);
-        if builds.exists() {
-            fs::remove_dir_all(&builds).expect("previous fallback build should remove");
-        }
-        let root = template.built_root();
-        assert!(
-            root.starts_with(fs::canonicalize(builds).expect("fallback directory should exist"))
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("history")).expect("setup should exist"),
-            "the required setup"
-        );
-        let worktrees = tempdir().expect("external worktree parent should exist");
-        let repository = template.instantiate_with_external_worktrees(worktrees.path());
-        for (name, content) in UNCHANGED_TEMPLATE_FILES {
-            assert_eq!(
-                fs::read(repository.path().join(name)).expect("template file should read"),
-                content.as_bytes(),
-                "relocation must preserve the exact bytes of {name}"
-            );
-        }
-    }
 }

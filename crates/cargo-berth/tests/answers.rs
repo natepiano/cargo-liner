@@ -5,6 +5,11 @@
 
 //! Built-binary tests for overlap answers, which record in the claim that carries them.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/answers_fixtures.rs"]
 mod answers_fixtures;
 #[path = "support/pause_pipe.rs"]
@@ -17,7 +22,6 @@ mod stale_session_index;
 use answers_fixtures::AnsweredHolders;
 use answers_fixtures::BERTH_EXECUTABLE;
 use answers_fixtures::CONFIGURATION_PATH;
-use answers_fixtures::FIRST_RUN;
 use answers_fixtures::GIT;
 use answers_fixtures::RUN_ENVIRONMENT;
 use answers_fixtures::RecordedOrders;
@@ -34,12 +38,16 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use answers_fixtures::set_default_answer;
 use answers_fixtures::two_holders_of_the_library;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
+
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::use_git_read_subprocess;
+use crate::git::TestProcessGroup;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
@@ -60,20 +68,21 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::FixtureCommand as Command;
-use cargo_berth_test_support::HOLDER_MERGE_EXTENT_OBSERVED;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::observes_merge_extent_of;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::reservation_row;
-use cargo_berth_test_support::spawn_hook_verb;
 use overlap_refusal::assert_one_refusal_appended;
 use pause_pipe::PausePipe;
 use tempfile::TempDir;
 use tempfile::tempdir;
+
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::HOLDER_MERGE_EXTENT_OBSERVED;
+use crate::fixtures::berth_command;
+use crate::fixtures::journal_events;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::observes_merge_extent_of;
+use crate::fixtures::read_journal;
+use crate::fixtures::reservation_row;
+use crate::fixtures::spawn_hook_verb;
 
 const AFTER_EVERY_HOLDER_REASON: &str = "the requester builds on both holders";
 
@@ -103,7 +112,7 @@ impl<'text> AnswerReasons<'text> {
 }
 
 struct PausedBerthProcess {
-    child:             cargo_berth_test_support::TestProcessGroup,
+    child:             TestProcessGroup,
     pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
@@ -128,20 +137,18 @@ impl PausedBerthProcess {
                 .chain(std::env::split_paths(&original_path)),
         )
         .expect("wrapped PATH should join");
-        let child = cargo_berth_test_support::TestProcessGroup::spawn(
-            cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-                "CARGO_BIN_EXE_cargo-berth"
-            )))
-            .args(arguments)
-            .current_dir(repository_root)
-            .env("PATH", wrapped_path)
-            .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-            .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
-            .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
-            .env_remove(RUN_ENVIRONMENT)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
+        let child = TestProcessGroup::spawn(
+            use_git_read_subprocess(&mut berth_command(env!("CARGO_BIN_EXE_cargo-berth")))
+                .args(arguments)
+                .current_dir(repository_root)
+                .env("PATH", wrapped_path)
+                .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
+                .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
+                .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
+                .env_remove(RUN_ENVIRONMENT)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
         )
         .expect("cargo-berth should start with paused git");
         Self {

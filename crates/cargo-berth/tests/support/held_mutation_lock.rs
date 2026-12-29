@@ -6,9 +6,9 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
-use cargo_berth_test_support::FixtureCommand;
 use tempfile::tempdir;
 
+use crate::fixtures::FixtureCommand;
 use crate::timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 
 pub(super) const MUTATION_LOCK_READY_ENVIRONMENT: &str =
