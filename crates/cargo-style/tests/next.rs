@@ -36,7 +36,16 @@ use support::TestResult;
 use support::test_process;
 use support::test_process::TestProcess;
 
+const ALPHA: &str = "crates/alpha";
+const ALPHA_LIB: &str = "crates/alpha/src/lib.rs";
+const ALPHA_OTHER: &str = "crates/alpha/src/other.rs";
+const EARLIER_TIME: &str = "2026-01-01T00:00:00.000001+00:00";
+const LISTED_RULE: &str = "local:docs/style/listed.md";
+const NAMES_RULE: &str = "local:docs/style/names.md";
+const NEWER_JUDGMENT: &str = "2026-01-01T00:00:00.000003+00:00";
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
+const STRUCTURE_RULE: &str = "local:docs/style/structure.md";
+const TICKET_CREATED: &str = "2026-01-01T00:00:00.000002+00:00";
 
 #[derive(Deserialize)]
 struct StageReport {
@@ -442,6 +451,328 @@ fn next_reads_proposal_cells_scope_needs_and_widened_paths() -> TestResult<()> {
 #[test]
 fn next_drops_or_keeps_queued_tickets() -> TestResult<()> { compare_group("queued") }
 
+fn waiting_reads(root: &Path) -> TestResult<NextCase> {
+    oracle_cases(root, "queued")?
+        .into_iter()
+        .find(|case| case.name == "extra-drop")
+        .ok_or_else(|| "missing the two queued reads".into())
+}
+
+fn queued_reply(root: &Path, case: &NextCase) -> TestResult<Value> {
+    let output = run_next(root, &root.join(&case.name), &case.unit, StaffSource::Local)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn record_queued_cells(
+    directory: &Path,
+    ticket: &str,
+    created: &str,
+    cells: &[(&str, &str, &str)],
+) -> TestResult<()> {
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute(
+        "UPDATE tickets SET created_at=?1 WHERE id=?2",
+        [created, ticket],
+    )?;
+    let tip: String = ledger.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+    for &(rule, path, recorded) in cells {
+        let fingerprint = git(
+            &directory.join("repo"),
+            &["rev-parse", &format!("{tip}:{path}")],
+        )?;
+        let inserted = ledger.execute(
+            r#"INSERT INTO judgments (rule, rule_blob, input_scope, input_fingerprint, path,
+                   "commit", verdict, verdict_detail, ticket, worker, recorded_at)
+               SELECT pin.key, pin.value, CASE WHEN t.crate=?2 THEN 'crate' ELSE 'file' END,
+                      ?1, ?2, ?3, 'clean', '', '0', 'fixture', ?4
+               FROM tickets t, json_each(t.rule_blobs) pin WHERE t.id=?5 AND pin.key=?6"#,
+            [fingerprint.as_str(), path, &tip, recorded, ticket, rule],
+        )?;
+        assert_eq!(inserted, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn next_drops_a_read_after_each_cell_has_a_newer_judgment() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-read-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "1",
+        TICKET_CREATED,
+        &[(NAMES_RULE, ALPHA_LIB, NEWER_JUDGMENT)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"1","reason":"each cell has a newer judgment"})
+    );
+    assert_eq!(reply["ticket"]["id"], "2");
+    Ok(())
+}
+
+#[test]
+fn next_takes_the_second_queued_read_after_the_first_merges() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-merge-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    let first = queued_reply(root, &case)?;
+    assert_eq!(first["ticket"]["id"], "1");
+    assert!(
+        first["effects"]
+            .as_array()
+            .ok_or("no effects")?
+            .iter()
+            .all(|effect| effect["kind"] != "ticket_drop")
+    );
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    assert_eq!(
+        ledger.execute("UPDATE tickets SET state='merged' WHERE id='1'", [])?,
+        1
+    );
+    let second = queued_reply(root, &case)?;
+    assert_eq!(second["ticket"]["id"], "2");
+    assert_eq!(second["ticket"]["origin"], "retained");
+    Ok(())
+}
+
+#[test]
+fn next_takes_a_read_added_after_the_judgment() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-manual-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "1",
+        TICKET_CREATED,
+        &[(NAMES_RULE, ALPHA_LIB, EARLIER_TIME)],
+    )?;
+    assert_eq!(queued_reply(root, &case)?["ticket"]["id"], "1");
+    Ok(())
+}
+
+#[test]
+fn next_takes_a_read_when_only_one_judgment_is_newer() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-mixed-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    ledger.execute_batch(
+        "UPDATE tickets SET files=json_insert(files,'$[#]',(SELECT files->>0 FROM tickets WHERE id='2')) WHERE id='1';
+         UPDATE tickets SET state='merged' WHERE id='2';",
+    )?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "1",
+        TICKET_CREATED,
+        &[
+            (NAMES_RULE, ALPHA_LIB, NEWER_JUDGMENT),
+            (NAMES_RULE, ALPHA_OTHER, EARLIER_TIME),
+        ],
+    )?;
+    assert_eq!(queued_reply(root, &case)?["ticket"]["id"], "1");
+    Ok(())
+}
+
+#[test]
+fn next_drops_structure_after_each_explicit_cell_has_a_newer_judgment() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-structure-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "reserved-structure-refill-once")?
+        .into_iter()
+        .find(|case| case.name == "reserved-structure-replacement")
+        .ok_or("missing the queued structure ticket")?;
+    let directory = root.join(&case.name);
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute(
+        "UPDATE tickets SET files=json_insert(files,'$[#]',?1) WHERE id='1'",
+        [ALPHA_OTHER],
+    )?;
+    record_queued_cells(
+        &directory,
+        "1",
+        TICKET_CREATED,
+        &[(STRUCTURE_RULE, ALPHA_LIB, NEWER_JUDGMENT)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"1","reason":"each cell has a newer judgment"})
+    );
+    assert_eq!(reply["ticket"]["id"], "2");
+    Ok(())
+}
+
+#[test]
+fn next_keeps_equal_times_with_and_without_fractional_seconds() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-equal-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    let directory = root.join(&case.name);
+    let whole = "2026-01-01T00:00:00+00:00";
+    let fractional = "2026-01-01T00:00:00.000000+00:00";
+    record_queued_cells(
+        &directory,
+        "1",
+        whole,
+        &[(NAMES_RULE, ALPHA_LIB, fractional)],
+    )?;
+    record_queued_cells(
+        &directory,
+        "2",
+        fractional,
+        &[(NAMES_RULE, ALPHA_OTHER, whole)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(reply["ticket"]["id"], "1");
+    assert!(
+        reply["effects"]
+            .as_array()
+            .ok_or("no effects")?
+            .iter()
+            .all(|effect| effect["kind"] != "ticket_drop")
+    );
+    Ok(())
+}
+
+#[test]
+fn next_checks_only_the_canonical_rule_of_a_listed_ticket() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-listed-");
+    let root = fixture.path();
+    let [case] = oracle_cases(root, "retained-listed")?
+        .try_into()
+        .map_err(|_: Vec<NextCase>| "expected one listed ticket")?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "7",
+        TICKET_CREATED,
+        &[(LISTED_RULE, ALPHA_LIB, NEWER_JUDGMENT)],
+    )?;
+    assert_eq!(
+        queued_reply(root, &case)?["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"7","reason":"each cell has a newer judgment"})
+    );
+    Ok(())
+}
+
+#[test]
+fn next_checks_the_crate_when_a_structure_ticket_has_no_explicit_cells() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-crate-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "reserved-structure-refill-once")?
+        .into_iter()
+        .find(|case| case.name == "reserved-structure-replacement")
+        .ok_or("missing the queued structure ticket")?;
+    let directory = root.join(&case.name);
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute("UPDATE tickets SET cells='[]' WHERE id='1'", [])?;
+    record_queued_cells(
+        &directory,
+        "1",
+        TICKET_CREATED,
+        &[(STRUCTURE_RULE, ALPHA, NEWER_JUDGMENT)],
+    )?;
+    assert_eq!(
+        queued_reply(root, &case)?["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"1","reason":"each cell has a newer judgment"})
+    );
+    Ok(())
+}
+
+#[test]
+fn next_checks_the_second_ticket_before_assigning_the_first_with_two_places() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-two-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "queued")?
+        .into_iter()
+        .find(|case| case.name == "extra-kept")
+        .ok_or("missing the two-place case")?;
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    ledger.execute(
+        "UPDATE tickets SET created_at=?1 WHERE id='1'",
+        [EARLIER_TIME],
+    )?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "2",
+        TICKET_CREATED,
+        &[(NAMES_RULE, ALPHA_OTHER, NEWER_JUDGMENT)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"2","reason":"each cell has a newer judgment"})
+    );
+    assert_eq!(reply["ticket"]["id"], "1");
+    Ok(())
+}
+
+fn queued_proposal_reply(status: Option<&str>) -> TestResult<Value> {
+    let fixture = test_process::private_directory("cargo-style-queued-decision-");
+    let root = fixture.path();
+    let [case] = oracle_cases(root, "queued-proposal-drops-extras")?
+        .try_into()
+        .map_err(|_: Vec<NextCase>| "expected one queued proposal")?;
+    let directory = root.join(&case.name);
+    let path = directory.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let issue = directory.join("proposals/decision.md");
+    state["proposals"] = json!({});
+    if let Some(status) = status {
+        let saved = fs::read_to_string(&issue)?;
+        let (_, body) = saved.split_once("\n---\n").ok_or("missing proposal body")?;
+        let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+        let (rule, blob): (String, String) = ledger.query_row(
+            "SELECT rule,rule_blob FROM held_findings WHERE build_ticket='7'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        state["proposals"][issue.to_str().ok_or("invalid proposal path")?] = json!({
+            "fields": {
+                "status": [status], "tags": ["proposal", "style"], "plan": ["approved"],
+                "unit": [case.unit], "production_id": [state["production_id"]],
+                "style_rule": [rule], "style_crate": [ALPHA], "style_rule_blob": [blob]
+            },
+            "body": body
+        });
+        if status == "open" {
+            fs::write(&issue, saved.replace("status: open", "status: closed"))?;
+        }
+    }
+    fs::write(path, serde_json::to_vec(&state)?)?;
+    queued_reply(root, &case)
+}
+
+#[test]
+fn next_drops_a_proposal_when_the_supplied_decision_is_closed() -> TestResult<()> {
+    let reply = queued_proposal_reply(Some("closed"))?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"7","reason":"a decision is closed"})
+    );
+    assert_eq!(reply["ticket"]["id"], "8");
+    Ok(())
+}
+
+#[test]
+fn next_takes_an_open_supplied_decision_when_the_saved_file_says_closed() -> TestResult<()> {
+    assert_eq!(queued_proposal_reply(Some("open"))?["ticket"]["id"], "7");
+    Ok(())
+}
+
+#[test]
+fn next_keeps_a_queued_proposal_without_a_supplied_record() -> TestResult<()> {
+    assert_eq!(queued_proposal_reply(None)?["ticket"]["id"], "7");
+    Ok(())
+}
+
 #[test]
 fn next_resumes_assigned_tickets_at_capacity() -> TestResult<()> {
     compare_groups(["resume-capacity", "resume-pending-sync"])
@@ -589,7 +920,7 @@ fn next_fills_decision_batches_to_their_limits() -> TestResult<()> {
 }
 
 #[test]
-fn next_drops_extra_tickets_for_a_queued_proposal() -> TestResult<()> {
+fn next_keeps_a_queued_read_after_assigning_a_proposal() -> TestResult<()> {
     compare_group("queued-proposal-drops-extras")
 }
 
