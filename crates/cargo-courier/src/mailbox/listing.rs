@@ -1,0 +1,42 @@
+use std::fs;
+use std::fs::DirEntry;
+use std::io;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use jiff::civil::Date;
+
+use super::MailName;
+use crate::outcome;
+
+pub(crate) fn entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<DirEntry>> + '_> {
+    let entries = match outcome::at("list", path, fs::read_dir(path)) {
+        Ok(list) => Some(list),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok(entries
+        .into_iter()
+        .flatten()
+        .map(move |entry| outcome::at("list", path, entry)))
+}
+
+pub(crate) fn archive_date(entry: &DirEntry) -> Option<Date> {
+    let name = entry.file_name();
+    let text = name.to_str()?;
+    text.parse::<Date>()
+        .ok()
+        .filter(|date| date.to_string() == text)
+}
+
+pub(crate) fn files(
+    path: &Path,
+) -> io::Result<impl Iterator<Item = io::Result<(MailName, DirEntry)>> + '_> {
+    Ok(entries(path)?.filter_map(|item| match item {
+        Ok(entry) => Some(Ok((
+            MailName::try_from(entry.file_name().to_str()?).ok()?,
+            entry,
+        ))),
+        Err(error) => Some(Err(error)),
+    }))
+}

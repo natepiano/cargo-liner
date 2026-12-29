@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use super::arguments::Arguments;
+use super::arguments::HUMAN;
 use super::arguments::TEXT;
 use super::arguments::TO;
 use super::arguments::URGENT;
@@ -20,19 +21,25 @@ use crate::outcome::Problem;
 use crate::read;
 use crate::routing;
 use crate::send;
+use crate::status;
 
+const STATUS: &str = "status";
 const SEND: &str = "send";
 enum Command {
     Send(NativeId),
     Read,
+    Status,
 }
 
 fn usage() -> String {
     format!(
         "Usage: {PROGRAM} <command> [options]
-  {SEND} {TO} NAME [{URGENT}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
-  {READ}   Prints the due messages of the calling agent and moves them to {READ}/.
-  {WAIT}   Only for hook: waits beside the agent and wakes it when mail is due."
+  {SEND} {TO} NAME [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
+  {READ}   Prints due mail and archives it. Moves invalid mail to damaged/.
+  {STATUS} ID   Shows waiting, read or unknown mail.
+  {WAIT}   Only for hook: waits beside the agent and wakes it when mail is due.
+
+Routine mail waits for the quiet period. {HUMAN} permits repeated urgent mail."
     )
 }
 
@@ -47,6 +54,7 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
             Ok(id) => Command::Send(id),
             Err(error) => return output::report(error.outcome(), error),
         },
+        Some(STATUS) => Command::Status,
         Some(READ) => Command::Read,
         _ => {
             output::error(usage());
@@ -55,7 +63,9 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
     };
     let args = Arguments::new(words);
     let settings = Settings::load().map_err(|fault| {
-        if let Err(error) = notice::store(&fault) {
+        if !matches!(command, Command::Status)
+            && let Err(error) = notice::settings(&fault, routing::sender_id())
+        {
             output::error(outcome::one_line(&format!(
                 "cannot store the settings notice: {error}"
             )));
@@ -63,15 +73,17 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
         Problem::refuse(fault)
     });
     if settings.is_ok()
-        && let Err(error) = notice::clear()
+        && let Err(error) = notice::clear_settings()
     {
         output::error(format_args!("cannot clear the settings notice: {error}"));
     }
+    let report = |result: Result<(Outcome, String), Problem>| match result {
+        Ok((outcome, detail)) => output::report(outcome, detail),
+        Err(error) => output::report(error.outcome(), error),
+    };
     match command {
-        Command::Send(id) => match settings.and_then(|settings| send::run(&args, &settings, id)) {
-            Ok(report) => output::report(Outcome::Saved, report),
-            Err(error) => output::report(error.outcome(), error),
-        },
+        Command::Send(id) => report(settings.and_then(|settings| send::run(&args, &settings, id))),
+        Command::Status => report(settings.and_then(|settings| status::run(&args, &settings))),
         Command::Read => match settings.and_then(|settings| read::run(&args, &settings)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

@@ -2,9 +2,19 @@
 
 ## Unreleased
 
+- Signal Codex directly on Linux only for urgent mail without a waiter. Require `size.short.seconds` in `waits.conf`.
+- On Linux, omit `, not live` for a waiter, an empty direct scan, or a successful Codex signal. Append it otherwise.
+- Schedule routine mail with the quiet period of the recipient.
+- Require both batch periods and the settings in `send_repeat_guard.conf`.
+- Hold repeated urgent mail with exit code 3. Permit a repeat with `--human`.
+- Report a full mailbox to the alert duty holder. Later refusals of the same priority send no notice until a store succeeds, unless a store and a refusal overlap.
+- Name the caller in notices and empty each mark under its lock.
+- Move damaged mail to `damaged/`. Keep unreadable files in `new/`.
+- Add `status ID` to report waiting, read, damaged or missing mail.
 - Add `wait` for Linux. Only the hook starts it beside one agent.
   It wakes Claude or queues a message for Codex when mail is due.
   Quiet time and a pause delay routine signals. Urgent signals ignore both.
+
 - Add `send` to save one message from standard input or `--text` and report its ID, recipient and due time.
 - Require an agent ID for `send`. Use the staff name or the conversation address as the sender name.
 - Report `SAVED` with exit code 0, `FAILED` with 1 and `REFUSED` with 2.
@@ -17,3 +27,4 @@
 - Match machine aliases exactly. Compare only host names by their first part.
 - Resolve current names, former names and conversation addresses directly from the staff record.
 - Report a settings fault once per command. Send one urgent notice to the current duty holder until the settings are valid again.
+- Retry a failed settings notice on the next `send` or `read`. `status` never sends a settings notice.

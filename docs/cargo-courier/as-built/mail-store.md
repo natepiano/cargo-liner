@@ -5,9 +5,9 @@ A new conversation for the same member can read mail that arrived during the pre
 Only an agent can send mail. The command checks `CODEX_THREAD_ID` first.
 It uses `CLAUDE_CODE_SESSION_ID` only when `CODEX_THREAD_ID` is absent or empty.
 A missing or invalid ID stops the send before any file write, including a change to the settings notice.
-The program reads the schema 2 staff record once for a normal command.
+The sender reads the schema 2 staff record once to resolve the address and identify the sender.
 It uses the staff name for a known sender and the conversation address for a sender without a staff row.
-Only a service notice has the identity kind `unavailable` and the reason `service_notice`.
+Only a service notice without a valid caller has the identity kind `unavailable` and the reason `service_notice`.
 It checks the address, sender and body before it creates a mailbox.
 For a current or former name, only members who are not workers enter the candidate list.
 If only workers match, the command refuses the send and recommends `send.py`.
@@ -23,12 +23,27 @@ The check consumes no bytes. Data that arrives later cannot affect the decision.
 3. Take an exclusive file lock without a timeout.
 4. Count regular mail files of the selected priority in `new/`.
 5. Add their byte sizes to the size of the complete JSON message.
-6. Refuse the write if another file would exceed either limit.
+6. Check the repeat guard and the limits.
 7. Create a unique file in `tmp/` with mode 0600.
 8. Write the complete message.
 9. Rename the file into `new/`.
 
-The same lock protects the count and the rename.
+The same lock protects the due time, repeat check, count and rename.
+Urgent mail uses the send time.
+Routine mail adds the quiet period from `send.conf` to the send time in milliseconds.
+Producers and test producers use `producer_batch_minutes`. Other members use `session_batch_minutes`.
+Both values must be at least 0.001 minutes. The delay in milliseconds cannot exceed `jiff::Timestamp::MAX.as_millisecond() / 2`.
+The capacity scan also finds the earliest future routine time. That time takes precedence.
+
+The urgent repeat guard uses `window_seconds` and `repeat_count` from `send_repeat_guard.conf`.
+The minimum values are one second and three copies.
+The guard selects urgent names by the time in the version 7 UUID.
+It checks `new/` and only the local dates of `read/` that intersect the window.
+It opens only candidate files and skips damaged or unreadable copies.
+It compares bodies and staff IDs. Without two staff IDs, it compares conversation IDs.
+If the next copy reaches the limit, the command prints `HELD`, saves no message and returns 3.
+Valid settings can still cause the command to empty the settings mark.
+Only `--human` bypasses this guard for an urgent send.
 Two writers cannot both reserve the last place.
 The program never replaces the lock file. A replacement would permit two separate locks.
 The mailbox and `new/` can exist before the first send.
@@ -36,7 +51,16 @@ The mailbox and `new/` can exist before the first send.
 The priority selects a separate count and byte limit.
 Routine mail cannot consume urgent capacity.
 Future messages count because they already occupy space.
-The program never deletes mail to obtain space.
+The program never removes a file.
+A capacity refusal releases the mailbox lock before the program sends an urgent notice.
+The notice names the mailbox, priority and limit. It uses the configured urgent limits.
+The program never sends this notice for the duty holder or in response to another notice.
+A failure to store the notice adds one error line and preserves `REFUSED`.
+Each mailbox has separate marks for routine and urgent mail.
+A successful routine store empties only `full-notice-routine`.
+A successful urgent store empties only `full-notice-urgent`.
+The sender releases the mailbox lock before it empties the mark.
+If a store and a refusal overlap, the program can send one extra notice or no notice for that refusal.
 
 The rename makes the complete file visible in one operation.
 An interrupted write can leave a partial file in `tmp/`.
@@ -51,12 +75,53 @@ A caller can otherwise send the same message twice.
 Before publication, a refusal gives `REFUSED` and code 2. A system error gives `FAILED` and code 1.
 The `Outcome` enum in `src/outcome.rs` pairs each word with its exit code.
 
+## Direct signals
+
+After a successful store, `send` releases the mailbox lock and clears the notice mark for that priority.
+On Linux, it opens `waiter.lock` for reading without creating it or following a symbolic link.
+It asks `F_GETLK` about a write lock over the whole file. It never takes that lock.
+A holder means the waiter handles the mail. An absent file or a free lock means no waiter.
+
+Without a waiter, routine mail always gives `, not live`.
+Only urgent mail can trigger a direct signal.
+For urgent mail without a waiter, `send` uses the Codex home and current thread from the staff row.
+It uses the same family rule as the conversation lookup.
+
+1. Take the exclusive lock for all Codex signals under the state root.
+2. Check the waiter lock again. A waiter that started during the lock wait handles the mail.
+3. If the system clock shows a time before the message is due, return `, not live`.
+4. Scan the mailbox with a separate inotify descriptor and `Pause::Inactive`.
+5. Skip the signal if the scan finds no new due mail.
+6. Signal the thread with the count and the time limit from `waits.conf` (`size.short.seconds`).
+7. Record the names only after the signal succeeds.
+
+A waiter at the second check counts as live.
+A pause or quiet time cannot delay urgent mail.
+An empty scan counts as live. Usually another process already read the urgent message or sent its signal.
+
+A waiter records the names in a batch before it signals Codex.
+The signal can fail, or the waiter can stop before it signals Codex.
+If no waiter holds the lock at the check, the direct scan finds no new mail from that batch.
+Then `send` omits `, not live` if the scan finds no other new due mail.
+This can affect every message in the batch.
+Later scans do not signal those names again.
+The mail stays in `new/` until the recipient reads it.
+
+A failed direct signal leaves the mail in `new/` and records no names.
+If the command cannot record an accepted signal, it reports the error and still counts the recipient as live.
+A later waiter can then signal the same mail again.
+A waiter query or signal error produces one line on standard error.
+The command keeps `SAVED` and exit code 0.
+On Linux, `send` omits `, not live` when it finds a waiter, finds no new due mail in the direct scan, or signals Codex.
+In all other cases, including on other systems, `send` adds the suffix.
+Settings and full mailbox notices never request a direct signal.
+
 ## Names and reading
 
 `MailName` reads and writes `<due>-<priority>-<id>`.
 The due time is a decimal number of milliseconds since the Unix epoch.
-The caller supplies this time separately from the send time.
-The priority is `routine` or `urgent`. The ID is a canonical version 7 UUID.
+The sender reports this time in the user zone.
+The priority is `routine` or `urgent`. The ID is a canonical version 7 UUID with the RFC 4122 variant.
 Other names do not enter the count, the batch or the archive.
 
 A nonempty `CODEX_THREAD_ID` must select one staff row.
@@ -64,11 +129,16 @@ The reader uses `CLAUDE_CODE_SESSION_ID` for selection only when `CODEX_THREAD_I
 When both variables have a value, the reader checks for a conflict before it opens a mailbox.
 Different staff IDs stop the command.
 The reader locks the archive directory to exclude a second reader during output.
-It takes the mailbox lock only to list due files and move the batch. A slow output stream cannot delay senders.
+It takes the mailbox lock only to list due files, move damaged files and archive the batch. A slow output stream cannot delay senders.
 The reader sorts due names by numeric due time, then message ID.
 It reads the JSON and checks the ID, priority and recipient against the file and mailbox.
 For each file error, the reader reports the operation, path and cause on one line of standard error.
-It skips unreadable or invalid mail without using a batch place. The file still counts against mailbox capacity.
+Unreadable or invalid mail uses no batch place.
+A system error leaves the file in `new/`, where it still counts against capacity.
+Invalid JSON, a field mismatch or a file larger than 40 MiB causes a move to `damaged/`.
+The limit allows two names from the 16 MiB staff record, the escaped body and the JSON fields.
+The move preserves the name and frees capacity. The error names the destination and the cause.
+A failed move leaves the file in `new/`.
 An error in one file does not stop the reader or change the exit code. A mailbox error stops the reader.
 The group heading uses the first name for each staff ID across all conversations.
 
@@ -81,12 +151,26 @@ A stop after output can cause a later read to print a message again.
 If one archive rename fails, the reader leaves that file in `new/` and continues with the other files.
 The archive uses the local read date and the original file name.
 
+## Status
+
+`status ID` requires valid settings and a canonical version 7 UUID.
+It scans all mailboxes in three passes to include files that move during the search.
+The file name alone identifies the message.
+It checks `new/`, then `read/`, then `damaged/`. It creates no folder and opens no message.
+It skips archive dates more than one day before the local date of the ID.
+Waiting and archived mail give `WAITS` with the due time and `READ` with the archive date.
+Both return 0. Missing and damaged mail give `UNKNOWN` and return 2.
+The damaged result names the damage. A malformed ID gives `REFUSED`.
+
 ## Settings faults
 
 The first error stops the command.
-`send` reports the fault once on standard output. `read` reports it once on standard error. The program locks `settings-notice` under the state root.
+`send` and `status` report the fault once on standard output. `read` reports it once on standard error. Only `send` and `read` send fault notices. The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
-If another command removed the mark during the lock wait, the program opens the current path again.
+All marks keep their original files.
+Both notices use `cargo-courier, started by <agent>` and the conversation identity with no reply address.
+The agent name comes from the staff row or the conversation address.
+Without a valid ID, the sender name ends with `started by an unknown caller`.
 
 An empty mark permits one urgent notice.
 The program reads the duty separately so another invalid setting cannot hide it.
@@ -98,7 +182,7 @@ The notice has independent limits because the mailbox settings can contain the f
 The program writes the message ID to the mark after publication.
 A failure before publication leaves the mark empty for the next attempt.
 A stop between publication and the mark write can cause a duplicate notice.
-The next command with valid settings removes the mark under its lock.
+The next command with valid settings empties an existing mark under its lock.
 
 ## Checks
 
@@ -118,6 +202,6 @@ Paths in this table start at `crates/cargo-courier/`.
 | Message fields, sender identities and unknown fields | `src/message/mod.rs` tests |
 | Labels, reply addresses and IDs | `src/message/notice_tests.rs` |
 | Host overrides, file size and ranges | `src/config/conf_file.rs` and `src/config/rule.rs` tests |
-| Faults, duty selection and mark removal | `tests/settings.rs` |
+| Faults, duty selection and mark reuse | `tests/settings.rs` |
 
 The checks inspect the final files. They do not simulate a power failure.

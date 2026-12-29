@@ -106,7 +106,7 @@ fn a_sender_without_a_staff_record_has_no_address_in_the_reply_line() {
         (
             Sender::delivery_service(),
             "unavailable (the delivery service wrote this notice)",
-            "delivery service",
+            "cargo-courier, started by an unknown caller",
             "unavailable",
         ),
     ] {
@@ -190,7 +190,7 @@ fn a_group_tells_two_senders_with_one_name_apart() {
     assert_eq!(
         text.lines().next(),
         Some(
-            "Grouped messages: 4 from builder (codex:a-1), builder (session:b-2), delivery service"
+            "Grouped messages: 4 from builder (codex:a-1), builder (session:b-2), cargo-courier, started by an unknown caller"
         )
     );
 }

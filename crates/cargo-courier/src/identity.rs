@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 use uuid::Uuid;
+use uuid::Variant;
 use uuid::Version;
 
 use crate::constants::CLAUDE_CONVERSATION;
@@ -58,6 +59,8 @@ impl IdentityError {
 pub(crate) struct MessageId(Uuid);
 
 impl MessageId {
+    pub(crate) const fn millis(self) -> u64 { self.0.as_u64_pair().0 >> 16 }
+
     pub(crate) fn new() -> Self { Self(Uuid::now_v7()) }
 }
 
@@ -247,7 +250,9 @@ pub(crate) fn canonical_uuid(text: &str) -> Option<Uuid> {
 }
 
 fn time_ordered_uuid(text: &str) -> Option<Uuid> {
-    canonical_uuid(text).filter(|uuid| uuid.get_version() == Some(Version::SortRand))
+    canonical_uuid(text).filter(|uuid| {
+        uuid.get_variant() == Variant::RFC4122 && uuid.get_version() == Some(Version::SortRand)
+    })
 }
 
 fn conversation(id: &str) -> Option<String> {

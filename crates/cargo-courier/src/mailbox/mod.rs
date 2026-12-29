@@ -1,32 +1,44 @@
+mod constants;
 mod durable;
+mod listing;
 mod lock;
 mod name;
+mod repeat_guard;
+mod store;
 
-use std::fs;
-use std::fs::DirEntry;
 use std::fs::File;
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 
+use constants::MAIL_BYTES;
+pub(crate) use constants::MAILBOXES_FOLDER;
 pub(crate) use durable::folder;
+pub(crate) use listing::archive_date;
+pub(crate) use listing::entries;
+pub(crate) use listing::files;
 pub(crate) use lock::LockMode;
 pub(crate) use lock::lock;
 pub(crate) use name::MailName;
+pub(crate) use store::Delivery;
+use store::MailError;
+pub(crate) use store::StoreResult;
 
 use crate::cli::output;
-use crate::config::Limits;
-use crate::constants;
+use crate::constants::DAMAGED;
 use crate::constants::LOCK;
 use crate::constants::NEW;
 use crate::constants::READ;
 use crate::constants::TMP;
+use crate::constants::state_root;
+use crate::identity::Priority;
 use crate::identity::StaffId;
 use crate::message::StoredMessage;
 use crate::outcome;
 use crate::outcome::Problem;
+use crate::support::limited_read;
+use crate::support::limited_read::ReadError;
 use crate::support::regular_file;
-
-pub(crate) const MAILBOXES_FOLDER: &str = "mailboxes";
 
 pub(crate) struct Mailbox {
     root:  PathBuf,
@@ -34,8 +46,12 @@ pub(crate) struct Mailbox {
 }
 
 impl Mailbox {
+    pub(crate) fn full_mark(&self, priority: Priority) -> PathBuf {
+        self.root.join(format!("full-notice-{priority}"))
+    }
+
     pub(crate) fn open(owner: &StaffId) -> Result<Self, Problem> {
-        let state = constants::state_root().map_err(Problem::refuse)?;
+        let state = state_root().map_err(Problem::refuse)?;
         let boxes = state.join(MAILBOXES_FOLDER);
         let root = boxes.join(owner.to_string());
         for path in [&state, &boxes, &root] {
@@ -58,63 +74,12 @@ impl Mailbox {
         Ok(archive)
     }
 
-    fn files(&self, mut visit: impl FnMut(MailName, DirEntry) -> io::Result<()>) -> io::Result<()> {
-        let path = self.root.join(NEW);
-        for entry in outcome::at("list", &path, fs::read_dir(&path))? {
-            let entry = outcome::at("list", &path, entry)?;
-            if let Some(text) = entry.file_name().to_str()
-                && let Ok(name) = MailName::try_from(text)
-            {
-                visit(name, entry)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn store(
-        &self,
-        message: &StoredMessage,
-        due: u64,
-        limits: Limits,
-    ) -> Result<(), Problem> {
-        if self.owner != message.recipient {
-            return Err(Problem::refuse("wrong mailbox"));
-        }
-        let bytes = serde_json::to_vec(message).map_err(Problem::refuse)?;
-        let _guard = lock(&self.root.join(LOCK), LockMode::Create)?;
-        let mut total = bytes.len() as u64;
-        let mut count = 0u64;
-        self.files(|name, entry| {
-            if name.priority != message.priority {
-                return Ok(());
-            }
-            let info = outcome::at("inspect", &entry.path(), entry.metadata())?;
-            if info.is_file() {
-                total = total.saturating_add(info.len());
-                count += 1;
-            }
-            Ok(())
-        })?;
-        if count >= limits.messages || total > limits.bytes {
-            return Err(Problem::Refused(format!(
-                "the {} mailbox for {} is full",
-                message.priority, self.owner
-            )));
-        }
-        let name = MailName {
-            due,
-            id: message.id,
-            priority: message.priority,
-        };
-        durable::publish(&self.root, &name.to_string(), &bytes)?;
-        Ok(())
-    }
-
     pub(crate) fn due(&self, now: u64) -> io::Result<Vec<MailName>> {
         let guard = lock(&self.root.join(LOCK), LockMode::Create)?;
         let mut names = Vec::new();
         let mut errors = Vec::new();
-        self.files(|name, entry| {
+        for item in files(&self.root.join(NEW))? {
+            let (name, entry) = item?;
             if name.due <= now {
                 match outcome::at("inspect", &entry.path(), entry.file_type()) {
                     Ok(kind) if kind.is_file() => names.push(name),
@@ -122,8 +87,7 @@ impl Mailbox {
                     Err(error) => errors.push(error),
                 }
             }
-            Ok(())
-        })?;
+        }
         drop(guard);
         errors.into_iter().for_each(output::error);
         Ok(names)
@@ -131,17 +95,54 @@ impl Mailbox {
 
     fn path(&self, name: &MailName) -> PathBuf { self.root.join(NEW).join(name.to_string()) }
 
-    pub(crate) fn read(&self, name: &MailName) -> io::Result<StoredMessage> {
-        let path = self.path(name);
-        let file = regular_file::open(&path)?;
-        let parsed = serde_json::from_reader(io::BufReader::new(file));
-        let message: StoredMessage = outcome::at("read", &path, parsed.map_err(Into::into))?;
+    fn load(&self, name: &MailName, path: &Path) -> Result<StoredMessage, MailError> {
+        let file = regular_file::open(path)?;
+        let oversized = || MailError::Damaged(format!("file exceeds {MAIL_BYTES} bytes"));
+        if outcome::at("inspect", path, file.metadata())?.len() > MAIL_BYTES as u64 {
+            return Err(oversized());
+        }
+        let bytes = limited_read::file(path, file, MAIL_BYTES).map_err(|error| match error {
+            ReadError::Io(error) => MailError::System(error),
+            ReadError::TooLarge => oversized(),
+        })?;
+        let message: StoredMessage = serde_json::from_slice(&bytes)
+            .map_err(|error| MailError::Damaged(error.to_string()))?;
         let matches_name = message.id == name.id && message.priority == name.priority;
         if !matches_name || message.recipient != self.owner {
-            let reason = io::Error::other("the message does not match its mailbox or file name");
-            return outcome::at("read", &path, Err(reason));
+            return Err(MailError::Damaged(
+                "the message does not match its mailbox or file name".to_owned(),
+            ));
         }
         Ok(message)
+    }
+
+    fn quarantine(&self, source: &Path, name: &MailName) -> io::Result<PathBuf> {
+        let _guard = lock(&self.root.join(LOCK), LockMode::Create)?;
+        let damaged = self.root.join(DAMAGED);
+        folder(&damaged)?;
+        let destination = damaged.join(name.to_string());
+        durable::move_file(source, &destination)?;
+        Ok(destination)
+    }
+
+    pub(crate) fn read(&self, name: &MailName) -> io::Result<StoredMessage> {
+        let path = self.path(name);
+        match self.load(name, &path) {
+            Ok(message) => Ok(message),
+            Err(MailError::System(error)) => Err(error),
+            Err(MailError::Damaged(reason)) => {
+                let detail = match self.quarantine(&path, name) {
+                    Ok(destination) => {
+                        format!("moved damaged mail to {}: {reason}", destination.display())
+                    },
+                    Err(error) => format!(
+                        "damaged mail remains in {}: {reason}. {error}",
+                        path.display()
+                    ),
+                };
+                Err(io::Error::other(outcome::one_line(&detail)))
+            },
+        }
     }
 
     pub(crate) fn keep(&self, names: &[MailName], date: &str) -> io::Result<()> {

@@ -18,6 +18,8 @@ use support::machine::READER;
 use support::machine::SENDER;
 use support::saved;
 
+const DAY_MS: i64 = 86_400_000;
+
 fn refused(output: &Output) {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.starts_with(b"REFUSED:"), "{output:?}");
@@ -33,28 +35,23 @@ fn send_keeps_one_complete_private_file() -> Result<(), Box<dyn std::error::Erro
     let id = saved(&output)?;
     let after = jiff::Timestamp::now().as_millisecond();
     assert_eq!(uuid::Uuid::parse_str(&id)?.get_version_num(), 7);
+    assert!(!machine.state().join("settings-notice").try_exists()?);
     let mailbox = machine.mailbox(INBOX);
     let files = entries(&mailbox.join("new"))?;
     assert_eq!(files.len(), 1);
     let file = &files[0];
     let mail: Value = serde_json::from_slice(&fs::read(file)?)?;
-    let sent = mail["sent_at"]
-        .as_str()
-        .ok_or("missing time")?
-        .parse::<jiff::Timestamp>()?
-        .as_millisecond();
+    let sent = sent_time(&mail)?;
     assert!((before..=after).contains(&sent));
-    assert_eq!(file, &mailbox.join(format!("new/{sent}-routine-{id}")));
-    let (millis, _) = file
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.split_once('-'))
-        .ok_or("missing due time")?;
-    let due = jiff::Timestamp::from_millisecond(millis.parse()?)?.to_zoned(jiff::tz::TimeZone::UTC);
+    assert_eq!(
+        file,
+        &mailbox.join(format!("new/{}-routine-{id}", sent + 900_000))
+    );
+    let due = jiff::Timestamp::from_millisecond(due_time(file)?)?.to_zoned(jiff::tz::TimeZone::UTC);
     let time = due.strftime("%Y-%m-%d %H:%M");
     assert_eq!(
         String::from_utf8(output.stdout)?,
-        format!("SAVED: {id} for reader, due {time} UTC\n")
+        format!("SAVED: {id} for reader, due {time} UTC, not live\n")
     );
     assert_eq!(
         mail,
@@ -96,6 +93,7 @@ fn send_keeps_one_complete_private_file() -> Result<(), Box<dyn std::error::Erro
 fn refused_addresses_leave_the_mailbox_tree_absent() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     let tree = machine.state().join("mailboxes");
+    let before = machine.snapshot()?;
     assert!(!tree.try_exists()?);
     let worker = &["is a worker", "send.py"][..];
     for (address, details) in [
@@ -111,6 +109,7 @@ fn refused_addresses_leave_the_mailbox_tree_absent() -> io::Result<()> {
     ] {
         let output = machine.send(address, "draft").output()?;
         refused(&output);
+        assert_eq!(machine.snapshot()?, before);
         for &detail in details {
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains(detail),
@@ -155,8 +154,27 @@ fn each_priority_has_its_own_count_and_byte_limits() -> io::Result<()> {
         let settings = fs::read_to_string(&path)?;
         fs::write(path, settings.replace(limit, &format!("{key}={bound}")))?;
         refused(&send(urgent)?);
+        let full = machine.snapshot()?;
+        refused(&send(urgent)?);
+        assert_eq!(machine.snapshot()?, full);
         assert_eq!(entries(&folder)?, first);
-        let other = saved(&send(!urgent)?)?;
+        let other = if urgent {
+            saved(&send(false)?)?
+        } else {
+            let mark = machine.mailbox(INBOX).join("full-notice-routine");
+            let notice_id = fs::read(&mark)?;
+            assert_ne!(notice_id, [] as [u8; 0]);
+            let duty_mail = machine.mailbox("s00000000005").join("new");
+            let notices = entries(&duty_mail)?;
+            assert_eq!(notices.len(), 1);
+            let id = saved(&send(true)?)?;
+            assert_eq!(fs::read(&mark)?, notice_id);
+            let after_store = machine.snapshot()?;
+            refused(&send(false)?);
+            assert_eq!(machine.snapshot()?, after_store);
+            assert_eq!(entries(&duty_mail)?, notices);
+            id
+        };
         let files = entries(&folder)?;
         assert_eq!(files.len(), 2);
         assert!(files.contains(&first[0]));
@@ -199,6 +217,10 @@ fn sixteen_senders_share_three_places() -> io::Result<()> {
         }
     }
     assert_eq!((reported.len(), refusals), (3, 13));
+    check_saved_ids(&machine, reported)
+}
+
+fn check_saved_ids(machine: &Machine, mut reported: Vec<String>) -> io::Result<()> {
     reported.sort_unstable();
     let files = entries(&machine.mailbox(INBOX).join("new"))?;
     let mut ids = Vec::new();
@@ -269,7 +291,9 @@ fn both_body_sources_accept_the_byte_limit_and_refuse_one_more_byte() -> io::Res
                 machine.send("reader", body).output()
             }
         };
+        let before = machine.snapshot()?;
         refused(&send("éabc")?);
+        assert_eq!(machine.snapshot()?, before);
         assert!(!machine.state().join("mailboxes").try_exists()?);
         let id = saved(&send("éab")?)?;
         let mail = only_message(&machine)?;
@@ -297,9 +321,11 @@ fn text_accepts_null_and_an_open_empty_pipe() -> io::Result<()> {
 fn invalid_send_arguments_and_missing_identity_leave_no_mailbox() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     let tree = machine.state().join("mailboxes");
+    let before = machine.snapshot()?;
     let mut conflict = machine.send("reader", "first body");
     conflict.stdin(support::body_pipe(b"second body")?);
     refused(&conflict.output()?);
+    assert_eq!(machine.snapshot()?, before);
     assert!(!tree.try_exists()?);
 
     for (option, value) in [("--file", "-"), ("--from", "alias")] {
@@ -308,6 +334,7 @@ fn invalid_send_arguments_and_missing_identity_leave_no_mailbox() -> io::Result<
             .stdin(support::body_pipe(b"valid body")?)
             .output()?;
         refused(&output);
+        assert_eq!(machine.snapshot()?, before);
         let error = String::from_utf8_lossy(&output.stdout);
         assert!(
             error.contains("unknown option") && error.contains(option),
@@ -323,6 +350,7 @@ fn invalid_send_arguments_and_missing_identity_leave_no_mailbox() -> io::Result<
     }
     let output = anonymous.output()?;
     refused(&output);
+    assert_eq!(machine.snapshot()?, before);
     let error = String::from_utf8_lossy(&output.stdout);
     for variable in variables {
         assert!(error.contains(variable), "{error}");
@@ -362,6 +390,176 @@ fn a_closed_output_pipe_preserves_the_store_and_reports_the_id() -> io::Result<(
     assert!(
         error.to_ascii_lowercase().contains("saved") && error.contains(id),
         "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_a_human_can_send_the_third_recent_urgent_copy() -> io::Result<()> {
+    for archive in [false, true] {
+        let machine = Machine::new(&[("window_seconds=1800", "window_seconds=86400")])?;
+        let urgent = |body: &str| {
+            let mut command = machine.send("reader", body);
+            command.arg("--urgent");
+            command
+        };
+        let first = saved(&urgent("same").output()?)?;
+        let second = saved(&urgent("same").output()?)?;
+        if archive {
+            let output = machine.command(&["read"]).output()?;
+            assert!(output.status.success(), "{output:?}");
+            check_saved_ids(&machine, Vec::new())?;
+        }
+        let before = machine.snapshot()?;
+        let output = urgent("same").output()?;
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stdout.starts_with(b"HELD: "), "{output:?}");
+        assert_eq!(machine.snapshot()?, before);
+        let mut ids = if archive {
+            Vec::new()
+        } else {
+            vec![first, second]
+        };
+        ids.push(saved(&urgent("same").arg("--human").output()?)?);
+        ids.push(saved(&urgent("different").output()?)?);
+        ids.push(saved(
+            &urgent("same").env_remove("CODEX_THREAD_ID").output()?,
+        )?);
+        for _ in 0..3 {
+            ids.push(saved(&machine.send("reader", "same").output()?)?);
+        }
+        check_saved_ids(&machine, ids)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_old_urgent_copy_does_not_count_toward_the_limit() -> io::Result<()> {
+    let machine = Machine::new(&[("window_seconds=1800", "window_seconds=86400")])?;
+    let send = || machine.send("reader", "same").arg("--urgent").output();
+    let recent = saved(&send()?)?;
+    let old_time = jiff::Timestamp::now().as_millisecond() - 2 * DAY_MS;
+    let time = jiff::Timestamp::from_millisecond(old_time).map_err(io::Error::other)?;
+    let timestamp = uuid::Timestamp::from_unix_time(
+        u64::try_from(old_time / 1000).map_err(io::Error::other)?,
+        u32::try_from(old_time % 1000).map_err(io::Error::other)? * 1_000_000,
+        0,
+        0,
+    );
+    let old = uuid::Uuid::new_v7(timestamp).to_string();
+    let mail = json!({
+        "id": old, "from": {"name":"writer", "identity":{
+            "kind":"staff", "staff_id":"s00000000001", "native_id":format!("codex:{SENDER}")
+        }},
+        "to":"reader", "recipient":INBOX, "sent_at":time.to_string(),
+        "priority":"urgent", "body":"same"
+    });
+    let folder = machine.mailbox(INBOX).join("new");
+    fs::write(
+        folder.join(format!("{old_time}-urgent-{old}")),
+        serde_json::to_vec(&mail)?,
+    )?;
+    let next = saved(&send()?)?;
+    check_saved_ids(&machine, vec![old, recent, next])?;
+    let output = machine.command(&["read"]).output()?;
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+fn sent_time(mail: &Value) -> io::Result<i64> {
+    let time = mail["sent_at"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing time"))?
+        .parse::<jiff::Timestamp>()
+        .map_err(io::Error::other)?;
+    Ok(time.as_millisecond())
+}
+
+fn due_time(path: &std::path::Path) -> io::Result<i64> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once('-'))
+        .ok_or_else(|| io::Error::other("missing due time"))?
+        .0
+        .parse()
+        .map_err(io::Error::other)
+}
+
+#[test]
+fn quiet_period_depends_on_recipient_and_priority() -> io::Result<()> {
+    for (kind, urgent, delay) in [
+        ("producer", false, 150_000),
+        ("test_producer", false, 150_000),
+        ("unit", false, 75_000),
+        ("producer", true, 0),
+        ("unit", true, 0),
+    ] {
+        let machine = Machine::new(&[
+            ("producer_batch_minutes=15", "producer_batch_minutes=2.5"),
+            ("session_batch_minutes=15", "session_batch_minutes=1.25"),
+        ])?;
+        let path = machine.0.path().join("staff.json");
+        let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        staff["rows"][1]["kind"] = json!(kind);
+        fs::write(path, serde_json::to_vec(&staff)?)?;
+        let mut command = machine.send("reader", "draft");
+        if urgent {
+            command.arg("--urgent");
+        }
+        let before = jiff::Timestamp::now().as_millisecond();
+        let output = command.output()?;
+        let after = jiff::Timestamp::now().as_millisecond();
+        saved(&output)?;
+        let files = entries(&machine.mailbox(INBOX).join("new"))?;
+        assert_eq!(files.len(), 1);
+        let due = due_time(&files[0])?;
+        let mail: Value = serde_json::from_slice(&fs::read(&files[0])?)?;
+        assert_eq!(due, sent_time(&mail)? + delay, "{kind} {urgent}");
+        assert!(
+            (before + delay..=after + delay).contains(&due),
+            "{kind} {urgent} {due}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn routine_mail_uses_the_earliest_future_routine_due_time() -> io::Result<()> {
+    let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=5760")])?;
+    let folder = machine.mailbox(INBOX).join("new");
+    let now = jiff::Timestamp::now().as_millisecond();
+    let earliest = now + 2 * DAY_MS;
+    for (priority, due) in [
+        ("routine", now + 3 * DAY_MS),
+        ("routine", earliest),
+        ("routine", now - DAY_MS),
+        ("urgent", now + DAY_MS),
+    ] {
+        let mut send = machine.send("reader", "draft");
+        if priority == "urgent" {
+            send.arg("--urgent");
+        }
+        let id = saved(&send.output()?)?;
+        let suffix = format!("-{priority}-{id}");
+        let path = entries(&folder)?
+            .into_iter()
+            .find(|path| path.to_string_lossy().ends_with(&suffix))
+            .ok_or_else(|| io::Error::other(id))?;
+        fs::rename(path, folder.join(format!("{due}{suffix}")))?;
+    }
+    let output = machine.send("reader", "last").output()?;
+    let id = saved(&output)?;
+    assert!(folder.join(format!("{earliest}-routine-{id}")).is_file());
+    let due = jiff::Timestamp::from_millisecond(earliest)
+        .map_err(io::Error::other)?
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    let time = due.strftime("%Y-%m-%d %H:%M");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("SAVED: {id} for reader, due {time} UTC, not live\n")
     );
     Ok(())
 }

@@ -8,7 +8,7 @@ use crate::identity::Priority;
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct MailName {
     pub(crate) due:      u64,
-    pub(super) id:       MessageId,
+    pub(crate) id:       MessageId,
     pub(crate) priority: Priority,
 }
 

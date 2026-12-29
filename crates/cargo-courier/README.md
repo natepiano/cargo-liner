@@ -7,8 +7,9 @@ The program does not start a session or send mail to another machine.
 ## Commands
 
 ```text
-cargo-courier send --to NAME [--urgent] [--text TEXT]
+cargo-courier send --to NAME [--urgent] [--human] [--text TEXT]
 cargo-courier read
+cargo-courier status ID
 cargo-courier --help
 cargo-courier --version
 ```
@@ -49,16 +50,36 @@ A conversation without a row supplies its own address as the name.
 `--urgent` or the exact prefix `URGENT:` makes the message urgent.
 For a director, the prefixes are `URGENT:`, `FAULT:`, `OUTAGE:` and `BLOCKED:` in any letter case.
 The prefix must start at the first character. All other messages have routine priority.
-Both priorities become due at the time of the send.
+Urgent mail is due immediately. Routine mail waits for the quiet period of the recipient.
+A producer or test producer uses `producer_batch_minutes`. Other recipients use `session_batch_minutes`.
+If routine mail already waits for a future time, the new message uses the earliest such time.
+
+The repeat guard counts urgent copies from the same sender with the same body in the configured window.
+The count includes archived copies and the proposed message.
+At `repeat_count`, the command prints `HELD` and saves no message.
+Use `--human` to permit this copy. All other checks still apply.
+
+A full mailbox causes a refusal and one urgent notice per priority to the alert duty holder.
+The notice identifies the recipient, priority and limit.
+A successful store empties only the mark for its priority in that mailbox.
+If a store and a refusal overlap, there can be one extra notice or no notice for that refusal.
+A full mailbox of the duty holder causes no notice. A notice never causes another notice.
 
 A successful send prints one line.
 
 ```text
-SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>
+SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>[, not live]
 ```
 
 The name comes from the staff record, even when the address uses a former name.
 The due time uses the configured time zone.
+On Linux, a running waiter signals the recipient when mail is due.
+Without a waiter, only an urgent message makes `send` signal a Codex agent directly.
+Routine mail without a waiter always gives `, not live`.
+The staff row must supply the Codex home folder and current thread.
+On Linux, `send` omits `, not live` when it finds a waiter, finds no new due mail in the direct scan, or signals Codex.
+In all other cases, including on other systems, `send` adds the suffix.
+A signal error goes to standard error. The message stays saved and the command returns 0.
 `SAVED` means the message is complete in the mailbox. The program does not wait for the disk.
 In the first seconds after `SAVED`, a power failure or system crash can lose the message or leave an empty file in `new/`.
 `read` reports the path of an empty file on standard error and continues with the next message.
@@ -90,7 +111,24 @@ If the command cannot read or move a file, it leaves that file in `new/`.
 A later read can print a message again if the move failed.
 An error in one mail file alone gives exit code 0. A mailbox error stops the command.
 
-The command moves only the messages it printed, after a successful output write and flush.
+The command archives the messages it printed after it writes and flushes the output.
+It moves invalid or oversized mail to `damaged/` under the original name.
+The same rule applies when the ID, priority or recipient does not match.
+The error gives the new path and cause. A successful move frees mailbox capacity.
+
+### Status
+
+Use `cargo-courier status ID` with the version 7 UUID from `SAVED`.
+The command checks file names without opening messages or creating folders.
+
+| Result | Meaning |
+| --- | --- |
+| `WAITS: <ID>, due <time>` | The message waits in a mailbox. |
+| `READ: <ID>, <date>` | The reader archived the message on this local date. |
+| `UNKNOWN: <ID>` | No mailbox contains the message. |
+| `UNKNOWN: <ID>, damaged` | The reader moved the message to `damaged/`. |
+
+A malformed ID gives `REFUSED`.
 
 ### Wait
 
@@ -99,13 +137,14 @@ When mail is due, the waiter wakes a Claude session or queues a message for Code
 Quiet time and a pause delay routine signals. Urgent signals ignore both.
 For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
 
-### Exit codes for send and read
+### Exit codes for send, read and status
 
 | Code | Meaning |
 | --- | --- |
 | 0 | The command succeeded. A saved message keeps this code even if the result write fails. |
 | 1 | A disk or system error stopped the command. A failed send prints `FAILED:`. |
-| 2 | The command lacks valid input, settings or mailbox capacity. A refused send prints `REFUSED:`. |
+| 2 | The command lacks valid input, settings or mailbox capacity. A refused send prints `REFUSED:`. This code also applies to `UNKNOWN`. |
+| 3 | The repeat guard held the message. |
 
 ## Files
 
@@ -127,6 +166,9 @@ The program creates directories with mode 0700 and files with mode 0600.
 ```text
 mailboxes/<staff ID>/
     lock
+    full-notice-routine
+    full-notice-urgent
+    damaged/<due>-<priority>-<message ID>
     tmp/<unique ID>
     new/<due>-<priority>-<message ID>
     read/<YYYY-MM-DD>/<due>-<priority>-<message ID>
@@ -134,12 +176,12 @@ settings-notice
 ```
 
 The due time counts milliseconds since the Unix epoch.
-The priority is `routine` or `urgent`. The message ID is a version 7 UUID.
+The priority is `routine` or `urgent`. The message ID is a version 7 UUID with the RFC 4122 variant.
 The archive date uses the time zone of the reader at the time of the read.
 Files with other names in `new/` do not count as mail.
 An interrupted write can leave a file in `tmp/`. The program never deletes mail.
 
-Each file contains one JSON object. Unknown fields make a message invalid.
+Each valid mail file contains one JSON object. Unknown fields make a message invalid.
 
 | Field | Content |
 | --- | --- |
@@ -157,7 +199,10 @@ Only a service notice uses the `unavailable` identity. Its `reason` is `service_
 
 ## Settings
 
-Put the three UTF-8 files in `$CONF_DIR` or `~/.claude/config`.
+The commands `send`, `read` and `status` require the settings below.
+The `wait` command starts before the program loads settings and uses none of them.
+
+Put the five UTF-8 files in `$CONF_DIR` or `~/.claude/config`.
 Each file has a limit of 65,536 bytes. Each setting needs a line of the form `key=value`.
 The first occurrence of a key wins.
 A `key.host` line takes precedence over `key`.
@@ -177,6 +222,11 @@ Use whole numbers for counts and sizes. A positive integer can be at most 18,446
 | | `courier.mailbox.urgent_messages` | 1 to 512 messages |
 | | `courier.mailbox.urgent_bytes` | Positive number of file bytes |
 | | `courier.alert.duty` | Nonempty duty name |
+| | `producer_batch_minutes` | At least 0.001 minutes, up to `jiff::Timestamp::MAX.as_millisecond() / 2` milliseconds |
+| | `session_batch_minutes` | Same range as for producers |
+| `send_repeat_guard.conf` | `window_seconds` | Whole seconds, at least 1 |
+| | `repeat_count` | Whole number, at least 3 |
+| `waits.conf` | `size.short.seconds` | Whole seconds for a direct Codex signal, at least 1 |
 | `user_zone.conf` | `zone` | Name of an available zone file, such as `UTC` |
 | `machines.conf` | `aliases` | One or more machine aliases separated by spaces |
 | | `<alias>.hosts` | One or more host names for each alias, separated by spaces |
@@ -186,11 +236,11 @@ The two priorities have independent limits. Each file in `new/` counts at its fu
 
 ### Settings notice
 
-Both commands stop at the first settings fault and report the file and cause.
-`send` writes the fault once on standard output in the `REFUSED` line.
+`send`, `read` and `status` stop at the first settings fault and report the file and cause.
+`send` or `status` writes the fault once on standard output in the `REFUSED` line.
 `read` writes the fault once on standard error.
 For a missing or invalid setting, the error names the key.
-The program also sends one urgent notice to the holder of `courier.alert.duty`.
+For `send` and `read`, the program also sends one urgent notice to the holder of `courier.alert.duty`.
 Duty selection skips rows with `worktree.state` equal to `removed` or `doc.state` equal to `wrapped`.
 Other state values and missing states do not exclude a row.
 If it cannot read that duty, it uses `message-owner-notices`.
@@ -198,4 +248,9 @@ Only this notice uses built-in limits of 8 urgent messages and 262,144 bytes.
 
 The program writes `settings-notice` after it stores the notice.
 A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
-The next command tries again. A command with valid settings removes the mark.
+The next `send` or `read` tries again. `status` never sends a settings notice. A command with valid settings empties the mark under its lock.
+The program never removes a file.
+Both notices use the sender name `cargo-courier, started by <agent>`.
+The agent name comes from the staff row or the conversation address.
+The caller supplies the native ID. The reply address stays unavailable.
+Without a valid ID, the name ends with `started by an unknown caller` and the identity stays unavailable.

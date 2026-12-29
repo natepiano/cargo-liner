@@ -42,6 +42,17 @@ pub(crate) struct StaffRow {
     doc:             Option<MemberFolder>,
 }
 
+enum AgentFamily {
+    Known(Family),
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum CodexAccount<'a> {
+    Ready { home: &'a Path, thread: &'a str },
+    Unavailable,
+}
+
 impl StaffRow {
     pub(super) fn holds(&self, duty: &str) -> bool {
         self.worktree
@@ -65,22 +76,56 @@ impl StaffRow {
         if self.current_session != *session {
             return false;
         }
-        let family = self.family.or_else(|| {
-            let folder = Path::new(self.home.as_deref()?).file_name()?.to_str()?;
-            if folder.starts_with(".claude") {
-                Some(Family::Claude)
-            } else if folder.starts_with(".codex") {
-                Some(Family::Codex)
-            } else {
-                None
+        match self.family() {
+            AgentFamily::Known(family) => family == id.family(),
+            AgentFamily::Unknown => true,
+        }
+    }
+
+    fn family(&self) -> AgentFamily {
+        if let Some(family) = self.family {
+            return AgentFamily::Known(family);
+        }
+        let folder = self
+            .home
+            .as_deref()
+            .map(Path::new)
+            .and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str);
+        match folder {
+            Some(name) if name.starts_with(".claude") => AgentFamily::Known(Family::Claude),
+            Some(name) if name.starts_with(".codex") => AgentFamily::Known(Family::Codex),
+            _ => AgentFamily::Unknown,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn codex_account(&self) -> CodexAccount<'_> {
+        if let Some(home) = self.home.as_deref()
+            && !home.is_empty()
+            && !self.current_session.is_empty()
+            && matches!(self.family(), AgentFamily::Known(Family::Codex))
+        {
+            CodexAccount::Ready {
+                home:   Path::new(home),
+                thread: &self.current_session,
             }
-        });
-        family.is_none_or(|known| known == id.family())
+        } else {
+            CodexAccount::Unavailable
+        }
     }
 
     fn base_kind(&self) -> &str { self.kind.strip_prefix("test_").unwrap_or(&self.kind) }
 
     pub(super) fn is_worker(&self) -> bool { self.base_kind() == "worker" }
+
+    pub(crate) fn delay_ms(&self, settings: &Settings) -> u64 {
+        if self.base_kind() == "producer" {
+            settings.producer_delay_ms
+        } else {
+            settings.session_delay_ms
+        }
+    }
 
     pub(crate) fn role(&self) -> RecipientRole {
         match self.base_kind() {
