@@ -8043,6 +8043,31 @@ mod merge_extent {
     }
 
     #[test]
+    fn an_empty_orphan_plan_hold_names_the_board_that_can_retire_it() {
+        let (fixture, id) = checkpoint_gap_plan_hold();
+        let root = fixture.trunk();
+        GIT.run_without_hooks(root, ["branch", "integration", "holder"]);
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-edit", "holder"]);
+        succeed(&berth(
+            &fixture.holder,
+            &["retarget", &id, "--target", "integration", "--json"],
+            FIRST_RUN,
+        ));
+        let clean = assert_board_stage(&fixture, &id, "active");
+        assert_eq!(snapshot(&clean, &id)["merge_extent"]["status"], "empty");
+        remove_holder(&fixture);
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "plan.md",
+            &id,
+            &format!(
+                "Reservation {id} has no worktree. Run `cargo-berth board` to check whether it can retire."
+            ),
+        );
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
     fn accepting_held_files_transfers_a_plan_hold_to_the_next_phase() {
         let (fixture, hold) = checkpoint_gap_plan_hold();
         claim(&fixture.outsider, "file:other.rs", THIRD_RUN);
@@ -13672,6 +13697,28 @@ mod merge_extent {
         );
     }
 
+    fn traced_orphan_pass(fixture: &Repository, verb: &str, expected_merges: usize) -> Value {
+        let trace = fixture.worktrees.path().join(verb);
+        let output = capture_git_trace(
+            berth_command(BERTH)
+                .args([verb, "--json"])
+                .current_dir(fixture.trunk()),
+            &trace,
+        )
+        .expect("trace Git commands");
+        succeed(&output);
+        let commands = fs::read_to_string(trace).expect("read Git commands");
+        assert_eq!(
+            commands
+                .lines()
+                .filter(|line| line.starts_with("merge-tree "))
+                .count(),
+            expected_merges,
+            "{commands}"
+        );
+        json(&output)
+    }
+
     #[test]
     fn a_merged_active_orphan_waits_for_the_target_checkout() {
         let fixture = Repository::new();
@@ -13683,28 +13730,7 @@ mod merge_extent {
         let observed = assert_board_stage(&fixture, &id, "active");
         assert_eq!(snapshot(&observed, &id)["merge_extent"]["status"], "empty");
         remove_holder(&fixture);
-        let traced = |verb: &str, expected_merges: usize| {
-            let trace = fixture.worktrees.path().join(verb);
-            let output = capture_git_trace(
-                berth_command(BERTH)
-                    .args([verb, "--json"])
-                    .current_dir(root),
-                &trace,
-            )
-            .expect("trace Git commands");
-            succeed(&output);
-            let commands = fs::read_to_string(trace).expect("read Git commands");
-            assert_eq!(
-                commands
-                    .lines()
-                    .filter(|line| line.starts_with("merge-tree "))
-                    .count(),
-                expected_merges,
-                "{commands}"
-            );
-            json(&output)
-        };
-        let drift = traced("drift", 0);
+        let drift = traced_orphan_pass(&fixture, "drift", 0);
         assert!(
             drift["payload"]["alerts"]
                 .as_array()
@@ -13713,7 +13739,7 @@ mod merge_extent {
                 .all(|alert| alert["kind"] != "target_uncovered"),
             "{drift}"
         );
-        let waiting = traced("board", 1);
+        let waiting = traced_orphan_pass(&fixture, "board", 1);
         assert_eq!(
             snapshot(&waiting, &id)["lifecycle"]["stage"],
             "active",
@@ -13740,6 +13766,7 @@ mod merge_extent {
         );
         save_cover_files(&fixture.holder, &["branch.rs", "tracked.rs"]);
         move_integration_to_holder(&fixture);
+        traced_orphan_pass(&fixture, "drift", 0);
         let before = assert_board_stage(&fixture, &waiting, "active");
         assert_eq!(
             snapshot(&before, &waiting)["merge_extent"]["retained_evidence"]["status"],
@@ -15273,13 +15300,51 @@ mod merge_extent {
             &["retarget", &id, "--target", "integration", "--json"],
             THIRD_RUN,
         ));
-        assert_every_edit_refused(
+        let refused = berth(
             &fixture.outsider,
-            "branch.rs",
-            &id,
-            &format!(
-                "Reservation {id} has no worktree. Run `cargo-berth board` to check whether it can retire."
-            ),
+            &["check", "file:branch.rs", "--json"],
+            SECOND_RUN,
+        );
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        let answer = json(&refused);
+        assert!(
+            !answer
+                .to_string()
+                .contains("to check whether it can retire"),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_check_protects_a_later_orphan_commit_before_the_board_compares_the_target() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        GIT.run_without_hooks(root, ["branch", "integration"]);
+        save_cover_files(root, &["other.rs"]);
+        let id = claim_on_integration(&fixture.holder, FIRST_RUN, "branch.rs");
+        let clean = assert_board_stage(&fixture, &id, "active");
+        assert_eq!(snapshot(&clean, &id)["merge_extent"]["status"], "empty");
+        save_cover_files(&fixture.holder, &["branch.rs"]);
+        remove_holder(&fixture);
+
+        let refused = berth(
+            &fixture.outsider,
+            &["check", "file:branch.rs", "--json"],
+            SECOND_RUN,
+        );
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        assert_eq!(json(&refused)["blocked_by"], json!([id]));
+        let events = fixtures::read_journal(root);
+        let latest = events
+            .iter()
+            .rev()
+            .find(|event| fixtures::observes_merge_extent_of(event, &id))
+            .expect("the check must record the unmerged work");
+        let retained = &latest["extent"]["retained_evidence"];
+        assert_eq!(retained["status"], "protected", "{latest}");
+        assert_eq!(
+            scope_paths(&retained["scopes"]),
+            BTreeSet::from(["branch.rs".to_owned()])
         );
     }
 

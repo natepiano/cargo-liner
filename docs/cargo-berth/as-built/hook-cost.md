@@ -490,10 +490,13 @@ The plan hold and the stale reservation stay open without a proof, or while the 
 
 The orphan scan and the stale scan share the comparison of uncovered targets with the trunk.
 Only a direct `board`, a board refresh or a claim that needs space in a full ledger pays this cost.
-Ordinary hooks, `drift`, `claim` and `check` skip it.
+Ordinary hooks, `drift`, `claim` and `check` skip this comparison.
 Equal tips need no process. Other tips share one `git merge-tree --stdin` process per preparation.
 A fatal error can start a new batch for the next tip.
 Each distinct tip needs at most one `git diff` if the internal comparison cannot read the merge result.
+
+Each pass still checks the claim branch of an eligible orphan against its target to protect later commits.
+This separate check can start `git merge-tree` when the tips differ and the history does not prove ancestry.
 
 A pass prepares its answer outside the ledger lock.
 If another process changes the journal before the pass acquires the lock, the pass prepares again.

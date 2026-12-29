@@ -250,7 +250,7 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
-    pub(crate) fn is_active_orphan_without_cover(&self, id: ReservationId) -> bool {
+    pub(crate) fn can_check_orphan_retirement(&self, id: ReservationId) -> bool {
         let snapshot = &self.repository_snapshot;
         self.covers
             .decision(snapshot.recorded_target(id))
@@ -265,6 +265,7 @@ impl ReconciliationReport {
                 .reservation(id)
                 .is_ok_and(|reservation| {
                     matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                        && orphan_retirement_key(reservation.merge_extent()).is_some()
                 })
     }
 
@@ -2069,6 +2070,7 @@ impl Drop for ForeignHolderReadAnswer<'_> {
 }
 
 /// Stale-scope reads run during board maintenance or recovery of a full reservation ledger.
+/// This choice also controls the comparison of an orphan's uncovered target with the trunk.
 #[derive(Clone, Copy)]
 enum StaleScopeReleases {
     Observe,
@@ -8186,23 +8188,13 @@ fn append_orphan_retirements(
         // The planned unavailable extent retains the last proof for the orphan.
         let extent = planned_merge_extent(reservation.id(), &reconciliation.operations)
             .unwrap_or_else(|| reservation.merge_extent());
-        let Some(key) = extent
-            .proved_empty_key()
-            .filter(|key| key.proves_nothing_outstanding())
-        else {
+        let Some(key) = orphan_retirement_key(extent) else {
             continue;
         };
         let tip = snapshot.target_for(reservation.id());
         let JudgedTargetTip::Resolved(target) = tip else {
             continue;
         };
-        let branch = snapshot.recorded_target(reservation.id());
-        if matches!(context.stale_scope_releases, StaleScopeReleases::Defer)
-            && tip != snapshot.repository_trunk()
-            && action.covers.decision(branch).check().is_err()
-        {
-            continue;
-        }
         let work = orphan_branch_work(
             repository,
             reservation,
@@ -8212,15 +8204,21 @@ fn append_orphan_retirements(
         );
         match work {
             OrphanBranchWork::NoCommit | OrphanBranchWork::Landed => {
-                if matches!(context.stale_scope_releases, StaleScopeReleases::Observe)
-                    && uncovered.keeps_open(
+                let keep_open = match context.stale_scope_releases {
+                    StaleScopeReleases::Defer => {
+                        let branch = snapshot.recorded_target(reservation.id());
+                        tip != snapshot.repository_trunk()
+                            && action.covers.decision(branch).check().is_err()
+                    },
+                    StaleScopeReleases::Observe => uncovered.keeps_open(
                         &mut action.covers,
                         &action.object_reader,
                         snapshot,
                         target,
                         reservation,
-                    )
-                {
+                    ),
+                };
+                if keep_open {
                     continue;
                 }
                 let unchanged = matches!(work, OrphanBranchWork::NoCommit)
@@ -8254,6 +8252,12 @@ fn append_orphan_retirements(
         let disposition = ReleaseDisposition::RetiredOrphan(OrphanRetirementReason::derived());
         record_settlement(reconciliation, reservation_id, disposition);
     }
+}
+
+fn orphan_retirement_key(extent: &MergeExtent) -> Option<&MergeExtentKey> {
+    extent
+        .proved_empty_key()
+        .filter(|key| key.proves_nothing_outstanding())
 }
 
 /// The work that the claim branch of an orphan holds after its last observation.

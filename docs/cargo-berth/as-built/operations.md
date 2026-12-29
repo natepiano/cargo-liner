@@ -545,7 +545,8 @@ Without a cover, the target must add no change to the trunk in the reserved file
 If the target and trunk tips match, any pass can retire an eligible orphan.
 Otherwise, only a direct `board`, a board refresh or recovery of a full ledger compares the tips.
 Other passes keep the orphan open without a `target_uncovered` alert for this wait.
-If the orphan blocks a claim, check or edit, run `cargo-berth board` to check whether it can retire.
+If an orphan with a clean, empty observation blocks a claim, check or edit, the refusal names `cargo-berth board`.
+The board checks whether the orphan can retire. Unmerged work keeps its protection.
 A failed comparison keeps the orphan open.
 Even an orphan without commits waits if another commit changed its reserved file on the target and the trunk lacks that change.
 For an active orphan without a checkpoint, `release <id>` after a merge requires the trunk as the target.
