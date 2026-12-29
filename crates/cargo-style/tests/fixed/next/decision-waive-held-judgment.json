@@ -1,19 +1,9 @@
 [
   {
     "after": {
-      "decision_commands": [
-        [
-          "close",
-          "@FIXTURE@/waiver-updates-newest-held-judgment/proposals/decision.md",
-          "--reason",
-          "nothing left to build: every finding is waived"
-        ],
-        [
-          "renumber"
-        ]
-      ],
+      "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/waiver-updates-newest-held-judgment/proposals/decision.md": {
+        "@FIXTURE@/moved-finding-keeps-its-held-judgment/proposals/decision.md": {
           "shared": "decision-1"
         }
       },
@@ -30,10 +20,10 @@
           "line": 1,
           "path": "crates/alpha/src/lib.rs",
           "person_read_by": "",
-          "state": "waived",
-          "updated_at": "2100-01-01T00:00:00.000000+00:00",
-          "waive_provenance": "ledger",
-          "waived_by": "ledger"
+          "state": "filed",
+          "updated_at": "2026-12-23T04:45:03.357285+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
         }
       },
       "judgments": {
@@ -46,10 +36,10 @@
         },
         "2": {
           "path": "crates/alpha/src/lib.rs",
-          "recorded_at": "2100-01-01T00:00:00.000000+00:00",
+          "recorded_at": "2026-12-23T04:45:03.384536+00:00",
           "rule": "local:docs/style/names.md",
-          "verdict": "waived",
-          "verdict_detail": "crates/alpha/src/lib.rs site moved to crates/alpha/src/other.rs in synced commit 33d85cb036ba5dc08c681a58c67230752a17458b"
+          "verdict": "held",
+          "verdict_detail": ""
         }
       },
       "pending_sync": null,
@@ -109,7 +99,7 @@
     "before": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/waiver-updates-newest-held-judgment/proposals/decision.md": {
+        "@FIXTURE@/moved-finding-keeps-its-held-judgment/proposals/decision.md": {
           "shared": "decision-1"
         }
       },
@@ -181,21 +171,6 @@
     "board_reads": 1,
     "effects": [
       {
-        "finding_ids": [
-          "6502ad0ccf65f656"
-        ],
-        "kind": "waive",
-        "reason": "crates/alpha/src/lib.rs site moved to crates/alpha/src/other.rs in synced commit 33d85cb036ba5dc08c681a58c67230752a17458b"
-      },
-      {
-        "issue": "@FIXTURE@/waiver-updates-newest-held-judgment/proposals/decision.md",
-        "kind": "close",
-        "reason": "nothing left to build: every finding is waived"
-      },
-      {
-        "kind": "renumber"
-      },
-      {
         "kind": "advance_ticket_counter",
         "value": 2
       },
@@ -232,18 +207,14 @@
       }
     ],
     "expectation": "parity",
-    "name": "waiver-updates-newest-held-judgment",
+    "name": "moved-finding-keeps-its-held-judgment",
     "notes": [
       {
         "count": 1,
-        "issue": "@FIXTURE@/waiver-updates-newest-held-judgment/proposals/decision.md",
-        "kind": "decision_waive",
-        "reason": "crates/alpha/src/lib.rs site moved to crates/alpha/src/other.rs in synced commit 33d85cb036ba5dc08c681a58c67230752a17458b"
-      },
-      {
-        "issue": "@FIXTURE@/waiver-updates-newest-held-judgment/proposals/decision.md",
-        "kind": "decision_close",
-        "reason": "nothing left to build: every finding is waived"
+        "issue": "@FIXTURE@/moved-finding-keeps-its-held-judgment/proposals/decision.md",
+        "kind": "finding_wait",
+        "path": "crates/alpha/src/lib.rs",
+        "reason": "Code from crates/alpha/src/lib.rs moved to crates/alpha/src/other.rs. It needs a new reading."
       }
     ],
     "observed": {

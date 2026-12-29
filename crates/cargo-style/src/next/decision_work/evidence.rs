@@ -12,6 +12,7 @@ use crate::binding::BindingScan;
 use crate::binding::Pair;
 use crate::coverage::NewerJudgment;
 use crate::coverage::SupersedingJudgments;
+use crate::declaration_reading::DeclarationReader;
 use crate::declaration_reading::FilingEligibility;
 use crate::finding::RuleFindingReader;
 use crate::finding_anchor::FindingAnchor;
@@ -20,6 +21,7 @@ use crate::ledger_read::HeldSite;
 use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
 use crate::next::constants::NO_MAGIC_VALUES_RULE_STEM;
+use crate::next::follow;
 use crate::queue::request::QueueError;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
@@ -92,25 +94,29 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         let tip = self.tip;
         let path = &row.path;
         if source.blob(tip, path)?.is_none() {
-            return Ok(FindingDisposition::Waive(format!(
-                "{path} is not in synced commit {tip}"
-            )));
+            return Ok(FindingDisposition::Wait(follow::missing_file_reason(path)));
         }
         let held = match admission.site {
             SiteReading::Unobserved => return Ok(FindingDisposition::Available),
-            SiteReading::UnreadDeclaration(held) => {
-                if let FindingAnchor::Anchored(anchor) =
-                    RuleFindingReader::prove_anchor(&held.finding.anchor, source)?
-                    && let Some(destination) = self.destination(source, tip, row, &anchor.commit)?
-                {
-                    return Ok(FindingDisposition::Waive(format!(
-                        "{path} site moved to {destination} in synced commit {tip}"
-                    )));
-                }
-                held
-            },
-            SiteReading::ReadDeclaration(held) => held,
+            SiteReading::UnreadDeclaration(held) | SiteReading::ReadDeclaration(held) => held,
         };
+        if let Some(missing) = DeclarationReader::missing_rename_source(source, tip, held)? {
+            return Ok(FindingDisposition::Wait(follow::missing_file_reason(
+                &missing,
+            )));
+        }
+        if matches!(admission.site, SiteReading::UnreadDeclaration(_))
+            && let FindingAnchor::Anchored(anchor) =
+                RuleFindingReader::prove_anchor(&held.finding.anchor, source)?
+        {
+            let destinations = self.destinations(source, tip, row, &anchor.commit)?;
+            if !destinations.is_empty() {
+                let targets = destinations.join(" or ");
+                return Ok(FindingDisposition::Wait(format!(
+                    "Code from {path} moved to {targets}. It needs a new reading."
+                )));
+            }
+        }
         if matches!(admission.rank, FindingRank::Unopposed) {
             return Ok(FindingDisposition::Available);
         }
@@ -156,35 +162,30 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         Ok(self.sites.filing_eligibility(held, self.tip, source)?)
     }
 
-    fn destination(
+    fn destinations(
         &mut self,
         source: &mut FindingSource<'_>,
         tip: &str,
         row: &DecisionFinding,
         read: &str,
-    ) -> Result<Option<String>, QueueError> {
+    ) -> Result<Vec<String>, QueueError> {
         let text = row.text.trim();
         if text.is_empty()
             || source_lines::split_lines(text).count() != 1
-            || self
-                .lines(source, tip, &row.path)?
-                .iter()
-                .any(|line| line.contains(text))
+            || self.lines(source, tip, &row.path)?.contains(text)
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let changed = source.changed_paths(read, tip)?;
-        let mut found = None;
+        let mut found = Vec::new();
         for path in changed.iter().filter(|path| *path != &row.path) {
             if self.lines(source, tip, path)?.contains(text)
                 && !self.lines(source, read, path)?.contains(text)
             {
-                if found.is_some() {
-                    return Ok(None);
-                }
-                found = Some(path.clone());
+                found.push(path.clone());
             }
         }
+        found.sort_unstable();
         Ok(found)
     }
 

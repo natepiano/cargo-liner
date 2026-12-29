@@ -890,7 +890,22 @@ fn next_keeps_the_values_exemption_in_a_spaced_test_attribute() -> TestResult<()
 
 #[test]
 fn next_uses_rank_order_for_decision_rank_notes() -> TestResult<()> {
-    compare_group("decision-rank-order")
+    compare_group("decision-rank-order")?;
+    with_next_fixture("follow-withdrawals", |answers| {
+        answers.add_types_rule("docs/style/types.md")?;
+        let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
+        let inserted = ledger.execute(
+            "INSERT INTO held_findings (finding_id, rule, path, line, text, kind, before, after,
+             rule_blob, ticket, state, proposal, created_at, updated_at, anchor_commit)
+             SELECT 'types-at-old-path', 'local:docs/style/types.md', path, line, text, kind, before,
+                    after, rule_blob, ticket, state, '', created_at, updated_at, anchor_commit
+             FROM held_findings",
+            [],
+        )?;
+        assert_eq!(inserted, 1);
+        // The unit checks both paths at its highest rank. No family ranks above types.
+        answers.check_rank_waits(&["names", "types"], &json!([]))
+    })
 }
 
 #[test]
@@ -2006,6 +2021,55 @@ impl NextFixture<'_> {
 
     fn next_without_store(&self) -> TestResult<Output> {
         run_next(self.root, self.directory, self.unit, StaffSource::Local)
+    }
+
+    /// Commit a types rule at `path` and move each branch and the synced tip to the commit.
+    fn add_types_rule(&self, path: &str) -> TestResult<()> {
+        let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
+        let synced: String = ledger.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+        let tip = self.commit_after(
+            &synced,
+            "Add a types rule",
+            &[(
+                path,
+                "---\ntier: C\nfamily: types\ninput_scope: file\n---\n\nUse the fixture rule types.\n",
+            )],
+        )?;
+        self.sync_to(&tip)
+    }
+
+    /// Give the unit these families in all crates, then compare the rank waits in the reply.
+    #[track_caller]
+    fn check_rank_waits(&self, families: &[&str], expected: &Value) -> TestResult<()> {
+        let path = self.directory.join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        state["families"] = json!(families);
+        for &family in families {
+            state["family_pilot_scopes"][family] = json!({"kind": "all_crates"});
+        }
+        fs::write(&path, serde_json::to_vec(&state)?)?;
+        let output = self.next_without_store()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut reply: Value = serde_json::from_slice(&output.stdout)?;
+        let notes = reply["notes"].as_array_mut().ok_or("missing notes")?;
+        let missing = "crates/alpha/src/lib.rs";
+        let mut waits = notes
+            .iter()
+            .filter(|note| note["kind"] == "finding_wait" && note["path"] == missing);
+        let wait = waits.next().ok_or("missing finding_wait")?;
+        assert_eq!(
+            wait["reason"],
+            format!("{missing} is gone. Its code may have moved and needs a new reading.")
+        );
+        assert_eq!(wait["count"], 1);
+        assert!(waits.next().is_none(), "{notes:?}");
+        notes.retain(|note| note["kind"] == "rank_wait");
+        assert_eq!(reply["notes"], *expected);
+        Ok(())
     }
 
     fn database(&self) -> TestResult<Connection> {
