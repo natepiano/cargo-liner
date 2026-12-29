@@ -5915,18 +5915,20 @@ fn release_local_file(root: &Path, path: &str) -> TestResult<String> {
 
 #[test]
 fn post_tool_use_matches_local_and_foreign_holders_with_the_repository_case_rule() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let repository = &mismatched.worktree.repository;
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(repository, "case-holder")?;
+    let released = release_local_file(root, "src/Old.rs")?;
+    claim_path(root, "src/Lib.rs", WIDENING_SESSION)?;
+    let foreign = claim_path(&holder, "src/Lib.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "src/Lib.rs")?;
+    dirty_source(root, "src/lib.rs")?;
+    dirty_source(root, "src/old.rs")?;
+    commit_nothing(&mismatched.holder);
+    let merge_head = git_revision(&mismatched.holder, "HEAD")?;
     for ignore_case in ["true", "false"] {
-        let mismatched = MismatchedWorktree::new()?;
-        let repository = &mismatched.worktree.repository;
-        let root = repository.path();
         run_git(root, &["config", "core.ignorecase", ignore_case])?;
-        let (_directory, holder) = add_worktree(repository, "case-holder")?;
-        let released = release_local_file(root, "src/Old.rs")?;
-        claim_path(root, "src/Lib.rs", WIDENING_SESSION)?;
-        let foreign = claim_path(&holder, "src/Lib.rs", HOLDER_SESSION)?;
-        dirty_source(&holder, "src/Lib.rs")?;
-        dirty_source(root, "src/lib.rs")?;
-        dirty_source(root, "src/old.rs")?;
         let output = mismatched.worktree.answer()?;
         let report = changed_file_holders(&output)?;
         if ignore_case == "false" {
@@ -5950,12 +5952,8 @@ fn post_tool_use_matches_local_and_foreign_holders_with_the_repository_case_rule
                 }])
             );
         }
-        commit_nothing(&mismatched.holder);
         GIT.run_without_hooks(root, ["merge", "--no-ff", "--no-commit", "mismatch-holder"]);
-        assert_eq!(
-            git_revision(root, "MERGE_HEAD")?,
-            git_revision(&mismatched.holder, "HEAD")?
-        );
+        assert_eq!(git_revision(root, "MERGE_HEAD")?, merge_head);
         let merging = mismatched.worktree.answer()?;
         assert!(
             json_output(&merging)?["hookSpecificOutput"]["berth"]
@@ -5963,6 +5961,9 @@ fn post_tool_use_matches_local_and_foreign_holders_with_the_repository_case_rule
                 .is_none()
         );
         assert_eq!(changed_file_holders(&merging)?, report);
+        if ignore_case == "true" {
+            GIT.run_without_hooks(root, ["merge", "--quit"]);
+        }
     }
     Ok(())
 }

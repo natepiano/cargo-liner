@@ -250,6 +250,24 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
+    pub(crate) fn is_active_orphan_without_cover(&self, id: ReservationId) -> bool {
+        let snapshot = &self.repository_snapshot;
+        self.covers
+            .decision(snapshot.recorded_target(id))
+            .check()
+            .is_err()
+            && snapshot
+                .reservation(id)
+                .is_ok_and(|holder| holder.worktree_liveness == WorktreeLiveness::Orphaned)
+            && self
+                .journal_snapshot
+                .reservations()
+                .reservation(id)
+                .is_ok_and(|reservation| {
+                    matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                })
+    }
+
     /// State each merge that blocks requested files only because the remote did not confirm it.
     pub(crate) fn unconfirmed_merges(&self, conflicts: &[ReservationConflict]) -> Vec<String> {
         conflicts
@@ -5272,7 +5290,7 @@ fn complete_reconciliation_plan(
         paths:     HashMap::new(),
         path_case: policy,
     };
-    append_orphan_retirements(context.repository, reservations, plan, &mut uncovered);
+    append_orphan_retirements(context, reservations, plan, &mut uncovered);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
         append_stale_unchanged_releases(
             context.repository,
@@ -8141,22 +8159,21 @@ fn append_merged_run_endings(
 /// `alert::for_orphaned_outstanding` reports it with a recoverability verdict, so retiring it here
 /// would end the reservation that alert exists to recover.
 fn append_orphan_retirements(
-    repository: &git::RepositorySnapshot,
+    context: &ReconciliationEvidenceContext<'_>,
     reservations: &RetainedReservationSet,
     reconciliation: &mut ReconciliationPlan,
     uncovered: &mut UncoveredTargetChanges<'_>,
 ) {
+    let repository = context.repository;
     let mut retired = Vec::new();
     let mut retained = Vec::new();
     for reservation in reservations.iter() {
         if !matches!(reservation.lifecycle(), ReservationLifecycle::Active) {
             continue;
         }
-        let Ok(holder) = reconciliation
-            .action
-            .repository_snapshot
-            .reservation(reservation.id())
-        else {
+        let action = &mut reconciliation.action;
+        let snapshot = &action.repository_snapshot;
+        let Ok(holder) = snapshot.reservation(reservation.id()) else {
             continue;
         };
         if holder.worktree_liveness != WorktreeLiveness::Orphaned {
@@ -8175,12 +8192,17 @@ fn append_orphan_retirements(
         else {
             continue;
         };
-        let action = &mut reconciliation.action;
-        let JudgedTargetTip::Resolved(target) =
-            action.repository_snapshot.target_for(reservation.id())
-        else {
+        let tip = snapshot.target_for(reservation.id());
+        let JudgedTargetTip::Resolved(target) = tip else {
             continue;
         };
+        let branch = snapshot.recorded_target(reservation.id());
+        if matches!(context.stale_scope_releases, StaleScopeReleases::Defer)
+            && tip != snapshot.repository_trunk()
+            && action.covers.decision(branch).check().is_err()
+        {
+            continue;
+        }
         let work = orphan_branch_work(
             repository,
             reservation,
@@ -8190,13 +8212,15 @@ fn append_orphan_retirements(
         );
         match work {
             OrphanBranchWork::NoCommit | OrphanBranchWork::Landed => {
-                if uncovered.keeps_open(
-                    &mut action.covers,
-                    &action.object_reader,
-                    &action.repository_snapshot,
-                    target,
-                    reservation,
-                ) {
+                if matches!(context.stale_scope_releases, StaleScopeReleases::Observe)
+                    && uncovered.keeps_open(
+                        &mut action.covers,
+                        &action.object_reader,
+                        snapshot,
+                        target,
+                        reservation,
+                    )
+                {
                     continue;
                 }
                 let unchanged = matches!(work, OrphanBranchWork::NoCommit)

@@ -229,7 +229,7 @@ pub(crate) fn execute(
         Some(alerts) => alerts.show_on(answer),
         None => answer,
     }
-    .with_unconfirmed_merges(&reconciliation_report);
+    .with_blocking_holder_notices(&reconciliation_report);
     let output = reconciliation_report.into_output(answer);
     capacity_recovery
         .into_output(output)

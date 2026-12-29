@@ -5583,15 +5583,24 @@ impl OutputEnvelope {
         self.with_target_notices(target_upstreams.notices())
     }
 
-    /// State each merge that blocks this request only because the remote did not confirm it.
-    pub(crate) fn with_unconfirmed_merges(self, report: &ReconciliationReport) -> Self {
+    /// Give the next step for an unconfirmed merge or an orphan without a cover.
+    pub(crate) fn with_blocking_holder_notices(self, report: &ReconciliationReport) -> Self {
         let (OutputFacts::Check(CheckPayload::Blocked { conflicts, .. })
         | OutputFacts::Claim(ClaimPayload::Blocked { conflicts, .. })) = &self.payload.facts
         else {
             return self;
         };
         let notices = report.unconfirmed_merges(conflicts);
+        let orphans = conflicts
+            .iter()
+            .map(|conflict| conflict.reservation_id)
+            .filter(|&id| report.is_active_orphan_without_cover(id))
+            .map(|id| format!(
+                "Reservation {id} has no worktree. Run `cargo-berth board` to check whether it can retire."
+            ))
+            .collect();
         self.with_target_notices(notices)
+            .with_notices("An orphan blocks this request.", orphans)
     }
 
     fn with_target_notices(self, notices: Vec<String>) -> Self {

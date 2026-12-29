@@ -488,6 +488,13 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
+The orphan scan and the stale scan share the comparison of uncovered targets with the trunk.
+Only a direct `board`, a board refresh or a claim that needs space in a full ledger pays this cost.
+Ordinary hooks, `drift`, `claim` and `check` skip it.
+Equal tips need no process. Other tips share one `git merge-tree --stdin` process per preparation.
+A fatal error can start a new batch for the next tip.
+Each distinct tip needs at most one `git diff` if the internal comparison cannot read the merge result.
+
 A pass prepares its answer outside the ledger lock.
 If another process changes the journal before the pass acquires the lock, the pass prepares again.
 After eight failed attempts outside the lock, the pass holds the lock for the ninth preparation.

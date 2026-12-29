@@ -395,7 +395,7 @@ fn reconcile_and_retry(
             )
         };
     output
-        .with_unconfirmed_merges(&reconciliation_report)
+        .with_blocking_holder_notices(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements)

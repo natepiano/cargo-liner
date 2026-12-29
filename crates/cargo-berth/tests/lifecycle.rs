@@ -3107,6 +3107,7 @@ mod merge_extent {
     use crate::fixtures::UNKNOWN_RESERVATION_ID;
     use crate::fixtures::USAGE_ERROR_EXIT_CODE;
     use crate::fixtures::berth_command;
+    use crate::fixtures::capture_git_trace;
 
     /// The built binary is also the only berth executable git hooks may invoke.
     const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -13682,7 +13683,43 @@ mod merge_extent {
         let observed = assert_board_stage(&fixture, &id, "active");
         assert_eq!(snapshot(&observed, &id)["merge_extent"]["status"], "empty");
         remove_holder(&fixture);
-        assert_waiting_for_cover(&assert_board_stage(&fixture, &id, "active"), &id);
+        let traced = |verb: &str, expected_merges: usize| {
+            let trace = fixture.worktrees.path().join(verb);
+            let output = capture_git_trace(
+                berth_command(BERTH)
+                    .args([verb, "--json"])
+                    .current_dir(root),
+                &trace,
+            )
+            .expect("trace Git commands");
+            succeed(&output);
+            let commands = fs::read_to_string(trace).expect("read Git commands");
+            assert_eq!(
+                commands
+                    .lines()
+                    .filter(|line| line.starts_with("merge-tree "))
+                    .count(),
+                expected_merges,
+                "{commands}"
+            );
+            json(&output)
+        };
+        let drift = traced("drift", 0);
+        assert!(
+            drift["payload"]["alerts"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .all(|alert| alert["kind"] != "target_uncovered"),
+            "{drift}"
+        );
+        let waiting = traced("board", 1);
+        assert_eq!(
+            snapshot(&waiting, &id)["lifecycle"]["stage"],
+            "active",
+            "{waiting}"
+        );
+        assert_waiting_for_cover(&waiting, &id);
         GIT.run_without_hooks(&fixture.outsider, ["switch", "--quiet", "integration"]);
         assert_board_stage(&fixture, &id, "released");
     }
@@ -13692,9 +13729,24 @@ mod merge_extent {
         let fixture = Repository::new();
         let root = fixture.trunk();
         GIT.run_without_hooks(root, ["branch", "integration"]);
+        let idle = fixture.worktrees.path().join("idle");
+        GIT.add_worktree_without_hooks(root, &idle, "idle", "integration");
+        let waiting = claim_on_integration(&idle, THIRD_RUN, "tracked.rs");
+        // The next claim observes the clean idle branch at the original target tip.
         let landed = claim_on_integration(&fixture.holder, FIRST_RUN, "branch.rs");
-        save_cover_files(&fixture.holder, &["branch.rs"]);
+        GIT.run_without_hooks(
+            root,
+            ["worktree", "remove", idle.to_str().expect("idle path")],
+        );
+        save_cover_files(&fixture.holder, &["branch.rs", "tracked.rs"]);
         move_integration_to_holder(&fixture);
+        let before = assert_board_stage(&fixture, &waiting, "active");
+        assert_eq!(
+            snapshot(&before, &waiting)["merge_extent"]["retained_evidence"]["status"],
+            "empty",
+            "{before}"
+        );
+        assert_waiting_for_cover(&before, &waiting);
         for checkout in [root, fixture.outsider.as_path()] {
             GIT.run_without_hooks(checkout, ["merge", "--quiet", "--ff-only", "integration"]);
         }
@@ -15213,6 +15265,21 @@ mod merge_extent {
         assert_eq!(
             reservation["lifecycle"]["stage"], "active",
             "a holder whose branch still holds work must not retire: {retained}"
+        );
+
+        GIT.run_without_hooks(fixture.trunk(), ["branch", "integration"]);
+        succeed(&berth(
+            fixture.trunk(),
+            &["retarget", &id, "--target", "integration", "--json"],
+            THIRD_RUN,
+        ));
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "branch.rs",
+            &id,
+            &format!(
+                "Reservation {id} has no worktree. Run `cargo-berth board` to check whether it can retire."
+            ),
         );
     }
 

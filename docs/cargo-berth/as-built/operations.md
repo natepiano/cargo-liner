@@ -542,6 +542,10 @@ head takes its place. If the branch or that head has unmerged paths, the
 reservation keeps protecting them. If no head is recorded, or Git no longer has
 that commit, the reservation stays open.
 Without a cover, the target must add no change to the trunk in the reserved files.
+If the target and trunk tips match, any pass can retire an eligible orphan.
+Otherwise, only a direct `board`, a board refresh or recovery of a full ledger compares the tips.
+Other passes keep the orphan open without a `target_uncovered` alert for this wait.
+If the orphan blocks a claim, check or edit, run `cargo-berth board` to check whether it can retire.
 A failed comparison keeps the orphan open.
 Even an orphan without commits waits if another commit changed its reserved file on the target and the trunk lacks that change.
 For an active orphan without a checkpoint, `release <id>` after a merge requires the trunk as the target.
