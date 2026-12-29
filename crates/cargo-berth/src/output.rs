@@ -2466,7 +2466,7 @@ pub(crate) enum CoordinationRunMarkerRetirement {
     Removed,
     /// No marker existed when release checked it.
     AlreadyAbsent,
-    /// Another active reservation from this run still needs the marker.
+    /// Release skipped marker removal because this run has another active reservation.
     PreservedForActiveReservation,
     /// A newer run owns the marker.
     PreservedDifferentRun,
@@ -4857,7 +4857,8 @@ impl OutputEnvelope {
         let alerts = take(&mut latest.payload.alerts);
         let maintenance = take(&mut latest.maintenance_notice);
         let first = self.release_marker_mut().cloned();
-        // A settlement has no marker result and always reports AlreadyAbsent.
+        // The answer for a settled reservation always has `AlreadyAbsent`, without a check of the
+        // marker. Thus, `AlreadyAbsent` of the second pass does not replace the first result.
         let later = second
             .release_marker_mut()
             .filter(|marker| !matches!(marker, CoordinationRunMarkerRetirement::AlreadyAbsent))

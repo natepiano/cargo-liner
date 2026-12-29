@@ -8080,7 +8080,7 @@
               "type": "object"
             },
             {
-              "description": "Another active reservation from this run still needs the marker.",
+              "description": "Release skipped marker removal because this run has another active reservation.",
               "properties": {
                 "status": {
                   "const": "preserved_for_active_reservation",
@@ -16546,7 +16546,7 @@
               "type": "object"
             },
             {
-              "description": "Another active reservation from this run still needs the marker.",
+              "description": "Release skipped marker removal because this run has another active reservation.",
               "properties": {
                 "status": {
                   "const": "preserved_for_active_reservation",

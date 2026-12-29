@@ -1311,8 +1311,8 @@ Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
 For a reservation that ended, `object_unknown` returns exit 0. For an open
-reservation, it returns exit 9 with `cause`. The `message` names the
-unavailable holder worktree or describes the failed check. Only a confirmed
+reservation, it returns exit 9 with `cause` if the command saved no new
+checkpoint. The `message` names the unavailable holder worktree or describes the failed check. Only a confirmed
 missing object ID warrants “Restore the missing Git objects.”
 The payload and journal keep the same fields.
 

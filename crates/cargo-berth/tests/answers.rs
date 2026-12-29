@@ -341,7 +341,7 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
         fixtures::assert_success(&check(root, &["file:src/lib.rs"], SECOND_RUN));
         let id = reservation_id_from_last_journal_event(root);
         commit_file(root, "src/lib.rs", "first work\n", "first work");
-        fixtures::assert_reservation_open(&run_berth(root, ["release", &id, "--json"]));
+        assert_reservation_open(&run_berth(root, ["release", &id, "--json"]));
 
         fixtures::assert_success(&check(root, &[&format!("file:{path}")], SECOND_RUN));
         let next = last_journal_event(root);
