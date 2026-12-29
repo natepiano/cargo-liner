@@ -11,6 +11,7 @@ mod notice_tests;
 mod timestamp;
 mod urgency;
 
+use constants::STARTED_BY;
 use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
@@ -53,28 +54,51 @@ impl From<NativeId> for Sender {
     }
 }
 
-impl Sender {
-    fn service_name(caller: &str) -> String { format!("{PROGRAM}, started by {caller}") }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SenderKind<'a> {
+    Agent,
+    Program(&'a str),
+}
 
-    pub(crate) fn notice(agent: Self) -> Self {
-        let identity = match agent.identity {
+impl Sender {
+    pub(crate) fn started_by(program: &str, caller: Self) -> Self {
+        let identity = match caller.identity {
             SenderIdentity::Staff { native_id, .. } | SenderIdentity::Session { native_id } => {
                 SenderIdentity::Session { native_id }
             },
-            SenderIdentity::Unavailable { .. } => return Self::delivery_service(),
+            unavailable @ SenderIdentity::Unavailable { .. } => unavailable,
         };
         Self {
-            name: Self::service_name(&agent.name),
+            name: format!("{program}{STARTED_BY}{}", caller.name),
             identity,
         }
     }
 
-    pub(crate) fn delivery_service() -> Self {
+    pub(crate) const fn program(name: String) -> Self {
         Self {
-            name:     Self::service_name("an unknown caller"),
+            name,
             identity: SenderIdentity::Unavailable {
                 reason: UnavailableReason::ServiceNotice,
             },
+        }
+    }
+
+    pub(crate) fn delivery_service() -> Self {
+        Self::started_by(PROGRAM, Self::program("an unknown caller".to_owned()))
+    }
+
+    pub(crate) fn kind(&self) -> SenderKind<'_> {
+        match self.identity {
+            SenderIdentity::Staff { .. } => SenderKind::Agent,
+            SenderIdentity::Session { .. } => self
+                .name
+                .split_once(STARTED_BY)
+                .map_or(SenderKind::Agent, |(name, _)| SenderKind::Program(name)),
+            SenderIdentity::Unavailable { .. } => SenderKind::Program(
+                self.name
+                    .split_once(STARTED_BY)
+                    .map_or(&self.name, |(name, _)| name),
+            ),
         }
     }
 }
@@ -97,7 +121,7 @@ pub(crate) enum SenderIdentity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum UnavailableReason {
-    /// This program wrote the message as a notice.
+    /// A program wrote the message without a known conversation.
     ServiceNotice,
 }
 
@@ -119,6 +143,7 @@ mod tests {
 
     use super::Sender;
     use super::SenderIdentity;
+    use super::SenderKind;
     use super::StoredMessage;
     use super::Timestamp;
     use crate::identity::MessageId;
@@ -153,6 +178,29 @@ mod tests {
             "priority": "routine",
             "body": "First line.\nSecond \"line\".",
         })
+    }
+
+    #[test]
+    fn program_names_preserve_the_caller_and_identify_the_outer_program() {
+        let staff = Sender {
+            name:     "builder".to_owned(),
+            identity: SenderIdentity::Staff {
+                staff_id:  StaffId::try_from("sffffffffff0").unwrap(),
+                native_id: NativeId::try_from("codex:a-1").unwrap(),
+            },
+        };
+        let session = Sender::from(NativeId::try_from("session:b").unwrap());
+        assert_eq!(staff.kind(), SenderKind::Agent);
+        assert_eq!(session.kind(), SenderKind::Agent);
+        let alone = Sender::program("check".to_owned());
+        assert_eq!(alone.kind(), SenderKind::Program("check"));
+        let started = Sender::started_by("check", staff);
+        assert_eq!(started.name, "check, started by builder");
+        assert_eq!(started.kind(), SenderKind::Program("check"));
+        for caller in [alone, started] {
+            let notice = Sender::started_by("service", caller);
+            assert_eq!(notice.kind(), SenderKind::Program("service"));
+        }
     }
 
     #[test]

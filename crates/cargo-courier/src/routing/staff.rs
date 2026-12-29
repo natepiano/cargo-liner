@@ -91,6 +91,10 @@ impl Staff {
         }
     }
 
+    pub(super) fn has_name(&self, name: &str) -> bool {
+        self.rows.iter().any(|row| row.named(name))
+    }
+
     fn by_name(&self, name: &str) -> Result<StaffMatch<'_>, Problem> {
         let member = self.unique(name, |row| !row.is_worker() && row.named(name))?;
         if matches!(member, StaffMatch::NoMatch)

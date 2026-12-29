@@ -352,6 +352,7 @@ fn invalid_send_arguments_and_missing_identity_leave_no_mailbox() -> io::Result<
     refused(&output);
     assert_eq!(machine.snapshot()?, before);
     let error = String::from_utf8_lossy(&output.stdout);
+    assert!(error.contains("--program"), "{error}");
     for variable in variables {
         assert!(error.contains(variable), "{error}");
     }
@@ -561,5 +562,171 @@ fn routine_mail_uses_the_earliest_future_routine_due_time() -> io::Result<()> {
         String::from_utf8_lossy(&output.stdout),
         format!("SAVED: {id} for reader, due {time} UTC, not live\n")
     );
+    Ok(())
+}
+
+#[test]
+fn a_program_without_a_conversation_has_no_reply_address() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    let send = |body: &str| {
+        machine
+            .send("reader", body)
+            .args(["--program", "night-check", "--urgent"])
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+    };
+    let id = saved(&send("report")?)?;
+    let mail = only_message(&machine)?;
+    assert_eq!(
+        mail,
+        json!({
+            "id": id, "to": "reader", "recipient": INBOX, "sent_at": mail["sent_at"],
+            "priority": "urgent", "body": "report",
+            "from": {"name": "night-check", "identity": {"kind": "unavailable", "reason": "service_notice"}}
+        })
+    );
+    for (count, heading) in [
+        (1, "Sender: night-check"),
+        (2, "Grouped messages: 2 from night-check"),
+    ] {
+        if count == 2 {
+            saved(&send("report")?)?;
+            saved(&send("another report")?)?;
+        }
+        let read = machine.command(&["read"]).output()?;
+        assert!(read.status.success(), "{read:?}");
+        let text = String::from_utf8_lossy(&read.stdout);
+        assert!(text.contains(heading), "{text}");
+        for line in [
+            "Reply to: unavailable",
+            "Sender native id: unavailable (a program wrote this message)",
+        ] {
+            assert_eq!(text.matches(line).count(), count, "{text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_program_keeps_the_conversation_of_the_starting_agent() -> io::Result<()> {
+    let other = "00000000-0000-4000-8000-000000000099";
+    for (id, agent) in [
+        (SENDER, "writer".to_owned()),
+        (other, format!("codex:{other}")),
+    ] {
+        let machine = Machine::new(&[])?;
+        saved(
+            &machine
+                .send("reader", "report")
+                .env("CODEX_THREAD_ID", id)
+                .args(["--program=night-check", "--urgent"])
+                .output()?,
+        )?;
+        let name = format!("night-check, started by {agent}");
+        let native = format!("codex:{id}");
+        assert_eq!(
+            only_message(&machine)?["from"],
+            json!({
+                "name": name, "identity": {"kind": "session", "native_id": native}
+            })
+        );
+        let read = machine.command(&["read"]).output()?;
+        assert!(read.status.success(), "{read:?}");
+        let text = String::from_utf8_lossy(&read.stdout);
+        assert!(text.contains(&format!("Sender: {name}")), "{text}");
+        assert!(
+            text.contains(&format!("Sender native id: {native}")),
+            "{text}"
+        );
+        assert!(text.contains("Reply to: unavailable"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_program_calls_save_no_mail() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    fs::create_dir(machine.state())?;
+    fs::write(machine.state().join("settings-notice"), "notice")?;
+    let path = machine.0.path().join("staff.json");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)?.replace("previous", "Previous"),
+    )?;
+    let before = machine.snapshot()?;
+    let send = || machine.send("reader", "report");
+    for name in [
+        "",
+        "Upper",
+        "two words",
+        "a,b",
+        &"a".repeat(49),
+        "cargo-courier",
+    ] {
+        let output = send().args(["--program", name]).output()?;
+        refused(&output);
+        assert_eq!(machine.snapshot()?, before, "{name}");
+    }
+    for output in [
+        send().arg("--program").output()?,
+        send()
+            .args(["--program", "one", "--program", "two"])
+            .output()?,
+        send()
+            .env("CODEX_THREAD_ID", "bad id")
+            .arg("--program=one")
+            .output()?,
+    ] {
+        refused(&output);
+        assert_eq!(machine.snapshot()?, before);
+    }
+    for name in ["writer", "previous", "helper", "retired", "away"] {
+        let output = send().args(["--program", name]).output()?;
+        refused(&output);
+        assert!(!machine.state().join("mailboxes").try_exists()?, "{name}");
+        assert_eq!(
+            fs::metadata(machine.state().join("settings-notice"))?.len(),
+            0
+        );
+    }
+    for name in ["check_1", &"a".repeat(48)] {
+        saved(&send().args(["--program", name]).output()?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn urgent_copies_count_by_program_across_conversations() -> io::Result<()> {
+    let machine = Machine::new(&[("window_seconds=1800", "window_seconds=86400")])?;
+    let urgent = || {
+        let mut command = machine.send("reader", "report");
+        command.arg("--urgent");
+        command
+    };
+    saved(&urgent().arg("--program=one").output()?)?;
+    saved(
+        &urgent()
+            .arg("--program=one")
+            .env_remove("CODEX_THREAD_ID")
+            .output()?,
+    )?;
+    saved(&urgent().arg("--program=two").output()?)?;
+    saved(&urgent().arg("--program=two").output()?)?;
+    saved(&urgent().output()?)?;
+    saved(&urgent().output()?)?;
+    let standalone = |name: &str| {
+        urgent()
+            .args(["--program", name])
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+    };
+    saved(&standalone("three")?)?;
+    let before = machine.snapshot()?;
+    let held = standalone("one")?;
+    assert_eq!(held.status.code(), Some(3), "{held:?}");
+    assert!(held.stdout.starts_with(b"HELD:"), "{held:?}");
+    assert_eq!(machine.snapshot()?, before);
     Ok(())
 }
