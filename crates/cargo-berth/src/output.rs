@@ -4820,7 +4820,7 @@ impl OutputEnvelope {
     }
 
     /// Only some release answers have a marker field.
-    fn release_marker_mut(&mut self) -> Option<&mut CoordinationRunMarkerRetirement> {
+    const fn release_marker_mut(&mut self) -> Option<&mut CoordinationRunMarkerRetirement> {
         match &mut self.payload.facts {
             OutputFacts::Release(
                 ReleasePayload::Checkpointed { marker, .. }
