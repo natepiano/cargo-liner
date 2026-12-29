@@ -136,10 +136,6 @@ impl Machine {
             machine.settings().join("send.conf"),
             format!("courier.timer.machine={alias}\n{skew}"),
         )?;
-        fs::write(
-            machine.settings().join("waits.conf"),
-            "size.short.seconds=30\nsize.fast.seconds=8\n",
-        )?;
         fs::write(machine.staff_file(), RECORD)?;
         fs::create_dir(machine.programs())?;
         symlink(program, machine.programs().join("cargo-courier"))?;

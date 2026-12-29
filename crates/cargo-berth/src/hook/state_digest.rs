@@ -251,13 +251,14 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use sha2::Digest as _;
     use sha2::Sha256;
 
     use super::REFERENCE_TABLE_LIST;
     use super::StateDigest;
     use super::StateHasher;
+    use crate::fixtures;
+    use crate::git::CommandDeadlineExt as _;
     use crate::hook::told_record::HookReader;
     use crate::ledger::Ledger;
     use crate::ledger::WorktreeContext;
@@ -279,7 +280,7 @@ mod tests {
     #[test]
     fn the_state_of_a_worktree_includes_the_program() {
         let repository = tempfile::tempdir().expect("a scratch repository");
-        let git_init = cargo_berth_test_support::fixture_git_command()
+        let git_init = fixtures::fixture_git_command()
             .args(["init", "--quiet"])
             .current_dir(repository.path())
             .bounded_status()

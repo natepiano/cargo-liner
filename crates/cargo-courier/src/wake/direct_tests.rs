@@ -926,32 +926,3 @@ fn assert_names(alert: &str, path: &Path) {
     );
     assert!(alert.starts_with(&start), "{alert}");
 }
-
-#[test]
-fn a_fast_time_fault_keeps_the_direct_record_until_a_check_can_run() {
-    let mut direct = Direct::stored(&running(), &[Answer::Check(ReceiptCheck::Confirmed)]);
-    let before = direct.record();
-    let fast = direct.office.scene.settings.waits.fast.clone();
-    direct.office.scene.settings.waits.fast = Settings::load(fixture::folder().path()).waits.fast;
-    let settings = &direct.office.scene.settings;
-    let ages = &settings.receipts.check_ages;
-    let first = ages[1].as_secs();
-    let late = ages.last().unwrap().as_secs() + 1;
-    let interval = settings.repair_interval.as_secs();
-    for seconds in [first, late, late + interval] {
-        direct.pass(seconds);
-        assert_eq!(direct.record(), before);
-        assert_eq!(direct.answers.borrow().len(), 1);
-        assert_eq!(direct.office.counts(), [0, 0, 1]);
-        let scene = &direct.office.scene;
-        assert_eq!(
-            pass_tests::stored_wake(scene).unwrap().armed_for,
-            delivery_tests::after(seconds).plus(scene.settings.repair_interval)
-        );
-    }
-    direct.office.scene.settings.waits.fast = fast;
-    direct.pass(late + 2 * interval);
-    assert_eq!(direct.records(), Vec::<PathBuf>::new());
-    assert_eq!(direct.answers.borrow().len(), 0);
-    assert_eq!(direct.office.counts(), [0, 0, 1]);
-}

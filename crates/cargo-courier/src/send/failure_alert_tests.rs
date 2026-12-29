@@ -25,9 +25,7 @@ use super::constants::MACHINE_FAILURES_FOLDER;
 use super::constants::OPEN_SUFFIX;
 use super::constants::SENT_SUFFIX;
 use super::constants::SESSION_RECORDS_MARK;
-use super::constants::WAIT_TIMES_MARK;
 use super::direct::DirectError;
-use super::failure_alert;
 use super::failure_alert::AlertError;
 use super::failure_alert::AlertTime;
 use super::failure_alert::ConditionChange;
@@ -416,7 +414,7 @@ fn senders_that_fail_at_the_same_time_give_one_alert() {
     // Without a mark, with an abandoned one, and with one that a process uses.
     for (age, expected) in [(None, 1), (Some(time_limit), 1), (Some(Duration::ZERO), 0)] {
         let mut scene = Scene::new();
-        scene.settings.waits.short = Ok(time_limit);
+        scene.settings.delivery.urgent_total = time_limit;
         if let Some(age) = age {
             write_mark(&scene.open_mark(), SystemTime::now() - age);
         }
@@ -642,22 +640,5 @@ fn the_third_end_opens_one_alert_for_direct_and_stored_mail() {
     }
     scene.confirm(message);
     scene.fail(message, third());
-    assert_eq!(scene.count(), 2);
-}
-
-#[test]
-fn a_wait_fault_has_one_notice_until_repair() {
-    let mut scene = Scene::new();
-    scene.settings.waits.short = Settings::load(fixture::folder().path()).waits.short;
-    for _ in 0..2 {
-        scene.failures().wait_times("send");
-    }
-    assert_eq!(scene.count(), 1);
-    assert_eq!(
-        scene.marks(MACHINE_FAILURES_FOLDER),
-        BTreeSet::from([format!("{WAIT_TIMES_MARK}{SENT_SUFFIX}")])
-    );
-    failure_alert::clear_wait_mark(scene.root.path()).unwrap();
-    scene.failures().wait_times("wake");
     assert_eq!(scene.count(), 2);
 }

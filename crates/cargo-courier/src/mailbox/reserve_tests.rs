@@ -141,7 +141,7 @@ fn state_bytes(scene: &Scene) -> u64 {
 }
 
 /// Reads until `left` bytes stay in `budget`.
-const fn leave(budget: &mut Budget, left: u64) {
+pub(super) const fn leave(budget: &mut Budget, left: u64) {
     let read = budget.reads.remaining().saturating_sub(left);
     budget.reads.debit(read);
 }
@@ -985,24 +985,26 @@ enum Growth {
     Page,
 }
 
+pub(super) fn grow_index(scene: &Scene, count: usize) {
+    let budget = &mut fixture::budget();
+    let lock = scene.mailbox.lock(budget).unwrap();
+    let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
+    let version = schedule.version;
+    for entry in fixture::index_entries(count) {
+        schedule.counts.routine.add(entry.bytes);
+        index.entries.push(entry);
+    }
+    schedule
+        .commit_with_index(index, &lock, version, budget)
+        .unwrap();
+}
+
 /// Makes a record larger than the bytes that a check leaves for the store of its result.
 fn grow(scene: &Scene, growth: Growth, message: MessageId) {
     let settings = &scene.settings;
     let count = usize::try_from(settings.mailbox.routine.messages).unwrap();
     match growth {
-        Growth::Index => {
-            let budget = &mut fixture::budget();
-            let lock = scene.mailbox.lock(budget).unwrap();
-            let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
-            let version = schedule.version;
-            for entry in fixture::index_entries(count) {
-                schedule.counts.routine.add(entry.bytes);
-                index.entries.push(entry);
-            }
-            schedule
-                .commit_with_index(index, &lock, version, budget)
-                .unwrap();
-        },
+        Growth::Index => grow_index(scene, count),
         Growth::Schedule => scene.add_failed_notices(count),
         Growth::Page => {
             let budget = &mut fixture::budget();
@@ -1080,12 +1082,7 @@ fn the_end_of_a_claim_needs_exactly_the_bytes_of_its_records() {
             let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
             let now = scene.later_checks()[0];
             let result = scene.with_context(&transport, now, |context| {
-                context.check_claim(
-                    claim,
-                    scene.generation(),
-                    context.settings.waits.fast.clone().unwrap(),
-                    budget,
-                )
+                context.check_claim(claim, scene.generation(), budget)
             });
             if missing == 0 {
                 assert!(

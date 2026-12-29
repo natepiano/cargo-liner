@@ -33,13 +33,14 @@ use super::claim::SubmittingClaim;
 use super::claim::UncertainClaim;
 use super::cleanup_tests;
 use super::constants::CLAIM_BASE_BYTES;
+use super::constants::DELAY_NOTICE;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::INDEX_FILE;
 use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::constants::SCHEDULE_HEAD_BYTES;
-use super::constants::SETTLEMENT_TIME;
+use super::constants::WRITE_BYTES;
 use super::delivery;
 use super::delivery::Delivered;
 use super::delivery::DeliveryContext;
@@ -51,7 +52,6 @@ use super::delivery::Selection;
 use super::fixture;
 use super::fixture::Fixture;
 use super::fixture::MAILBOX;
-use super::fixture::WAIT;
 use super::index::EntryState;
 use super::index::Index;
 use super::index::IndexEntry;
@@ -64,6 +64,7 @@ use super::receipts::ReceiptResult;
 use super::recovery_tests;
 use super::reserve;
 use super::reserve::Reserve;
+use super::reserve_tests;
 use super::result;
 use super::result::ResultQuery;
 use super::result::StoredResult;
@@ -79,7 +80,6 @@ use super::settlement::Terms;
 use crate::bounded::file_tail;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
-use crate::budget::tests;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -137,8 +137,6 @@ pub(crate) enum Proof {
     NotLive,
     /// The files of the route are too large.
     ReadLimit,
-    #[cfg(target_os = "linux")]
-    ThirdEnd,
     /// A file of the route cannot be read.
     Unreadable,
 }
@@ -216,13 +214,6 @@ impl Transport for ScriptedTransport<'_> {
             Proof::ReadLimit => Err(RouteError::ReadLimit {
                 allowance: 10,
                 read:      9,
-            }),
-            #[cfg(target_os = "linux")]
-            Proof::ThirdEnd => Err(RouteError::ThirdEnd {
-                until:   "12:00".to_owned(),
-                account: "example-account".to_owned(),
-                cause:   "stopped".to_owned(),
-                peak:    "unknown".to_owned(),
             }),
             Proof::Unreadable => Err(RouteError::Read(io::Error::other("a cause"))),
         }
@@ -512,6 +503,16 @@ impl Scene {
         })
     }
 
+    pub(crate) fn send_urgent(
+        &self,
+        transport: &ScriptedTransport<'_>,
+        message: &StoredMessage,
+        now: Timestamp,
+    ) -> Delivered {
+        self.deliver(transport, &select(&[message]), now)
+            .unwrap_or_else(|error| panic!("urgent delivery of {} failed: {error}", message.id))
+    }
+
     pub(super) fn deliver(
         &self,
         transport: &ScriptedTransport<'_>,
@@ -579,13 +580,7 @@ impl Scene {
         delivery: DeliveryId,
         now: Timestamp,
     ) -> Result<Delivered, DeliveryError> {
-        self.with_context(transport, now, |context| {
-            delivery::check(
-                context,
-                delivery,
-                context.settings.waits.fast.clone().unwrap(),
-            )
-        })
+        self.with_context(transport, now, |context| delivery::check(context, delivery))
     }
 
     /// The times of the checks after the first one, for a submission at `due`.
@@ -596,6 +591,10 @@ impl Scene {
 
     /// The time of the last check, for a submission at `due`.
     fn last_check(&self) -> Timestamp { self.later_checks().pop().unwrap() }
+
+    pub(crate) fn make_claim_unreadable(&self) {
+        fixture::make_unreadable(&recovery_tests::claim_file(self));
+    }
 
     pub(super) fn claims(&self) -> Vec<StoredClaim> {
         claim::list(&self.mailbox.folder)
@@ -1029,6 +1028,81 @@ fn urgent_mail_does_not_wait_for_a_pause_or_a_prompt() {
 }
 
 #[test]
+fn a_refusal_after_the_route_proof_stops_the_write() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_urgent("urgent", due());
+    let pause = || scene.change(|schedule| schedule.refused_until = Some(after(30)));
+    let transport = ScriptedTransport {
+        on_prove: &pause,
+        ..ScriptedTransport::new()
+    };
+    let result = scene.send_urgent(&transport, &message, due());
+    assert!(matches!(result, Delivered::Paused(at) if at == after(30)));
+    assert_eq!((transport.count(), scene.unclaimed()), (0, 1));
+    assert_eq!(scene.claims(), []);
+}
+
+#[test]
+fn a_second_refusal_keeps_the_longer_pause() {
+    for grow in [false, true] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let message = scene.add_urgent("urgent", due());
+        let delays = &scene.settings.delivery.retry_delays;
+        let longer = due().plus(delays[1]);
+        let other_refusal = || {
+            scene.change(|schedule| schedule.refused_until = Some(longer));
+            if grow {
+                reserve_tests::grow_index(&scene, MAILBOX_MESSAGES - 1);
+            }
+        };
+        let transport = ScriptedTransport {
+            on_permission: &other_refusal,
+            on_submit: &|budget| reserve_tests::leave(budget, WRITE_BYTES + 32_768),
+            ..ScriptedTransport::with(&[REFUSED], &[])
+        };
+        let result = scene.send_urgent(&transport, &message, due());
+        assert!(matches!(result, Delivered::Rejected(Retry::AfterRefusal(at)) if at == longer));
+        let schedule = scene.state().0;
+        assert_eq!(schedule.refused_until, Some(longer));
+        let retry = due().plus(delays[0]);
+        assert_eq!(schedule.deadlines.retry, (!grow).then_some(retry));
+        scene.assert_first_attempt(retry);
+    }
+}
+
+#[test]
+fn a_long_retry_delay_limits_only_the_pause() {
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    let delay = DELAY_NOTICE + Duration::from_mins(5);
+    scene.settings.delivery.retry_delays = vec![delay];
+    let message = scene.add_urgent("urgent", due());
+    // A pause beyond the notice limit is invalid even when the retry delay is longer.
+    scene.change(|schedule| schedule.refused_until = Some(due().plus(delay)));
+    let transport = ScriptedTransport::with(&[REFUSED], &[]);
+    let result = scene.send_urgent(&transport, &message, due());
+    let until = due().plus(DELAY_NOTICE);
+    assert!(matches!(result, Delivered::Rejected(Retry::AfterRefusal(at)) if at == until));
+    assert_eq!(scene.state().0.refused_until, Some(until));
+    scene.assert_first_attempt(due().plus(delay));
+}
+
+#[test]
+fn a_pause_beyond_the_longest_retry_delay_keeps_no_mail() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_urgent("urgent", due());
+    let longest = *scene.settings.delivery.retry_delays.iter().max().unwrap();
+    scene.change(|schedule| schedule.refused_until = Some(after(1).plus(longest)));
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let result = scene.send_urgent(&transport, &message, due());
+    assert!(matches!(result, Delivered::Confirmed));
+    scene.assert_delivered(&[message.id]);
+}
+
+#[test]
 fn a_new_conversation_of_the_recipient_stops_the_write() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
@@ -1242,12 +1316,7 @@ fn a_transfer_after_the_read_of_a_claim_refuses_its_check() {
     let old = before[0].clone();
     scene.change(|schedule| schedule.writer_generation += 1);
     let result = scene.with_context(&transport, after(30), |context| {
-        context.check_claim(
-            old,
-            generation,
-            context.settings.waits.fast.clone().unwrap(),
-            &mut fixture::budget(),
-        )
+        context.check_claim(old, generation, &mut fixture::budget())
     });
     assert_superseded(&result);
     assert_eq!(scene.claims(), before);
@@ -1287,12 +1356,7 @@ fn a_slow_check_keeps_the_later_checks_and_their_bytes() {
 
     // This check read the claim before the two others and ends after them.
     let result = scene.with_context(&transport, after(30), |context| {
-        context.check_claim(
-            old,
-            generation,
-            context.settings.waits.fast.clone().unwrap(),
-            budget,
-        )
+        context.check_claim(old, generation, budget)
     });
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     assert_eq!(stored(), (checks_done, bytes_left - state_bytes));
@@ -1477,7 +1541,7 @@ fn a_check_finds_an_input_behind_more_records_than_one_check_reads() {
     let mut scene = Scene::open(fixture.root());
     scene.settings.routes.claude = RouteState::On;
     // The bytes end a check here, and not the time.
-    scene.settings.waits.fast = Ok(WAIT);
+    scene.settings.receipts.check_timeout = fixture::WAIT;
     let message = scene.add_new("body", arrival());
 
     let transcript = fixture.root().join("transcript.jsonl");
@@ -1533,11 +1597,7 @@ fn a_check_finds_an_input_behind_more_records_than_one_check_reads() {
                 transport: claude.as_ref(),
                 ..*context
             };
-            delivery::check(
-                &context,
-                delivery,
-                context.settings.waits.fast.clone().unwrap(),
-            )
+            delivery::check(&context, delivery)
         })
     };
     let first = check(checks[0]);
@@ -1582,7 +1642,10 @@ fn a_late_rejection_ends_the_doubt_about_its_attempt() {
         ..ScriptedTransport::with(&[REFUSED], &[])
     };
     let result = scene.deliver(&transport, &select(&[&message]), due());
-    assert!(matches!(result, Ok(Delivered::Rejected(_))), "{result:?}");
+    assert!(
+        matches!(result, Ok(Delivered::Rejected(Retry::AfterRefusal(until))) if until == after(30)),
+        "{result:?}"
+    );
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
     let (schedule, _) = scene.state();
     assert_eq!(schedule.deadlines.retry, Some(after(30)));
@@ -1643,12 +1706,7 @@ fn a_check_of_an_older_claim_changes_nothing() {
     let generation = scene.generation();
     let check_old = || {
         scene.with_context(&ScriptedTransport::new(), scene.last_check(), |context| {
-            context.check_claim(
-                old.clone(),
-                generation,
-                context.settings.waits.fast.clone().unwrap(),
-                &mut fixture::budget(),
-            )
+            context.check_claim(old.clone(), generation, &mut fixture::budget())
         })
     };
 
@@ -1686,7 +1744,7 @@ fn a_rejected_message_goes_again_after_each_delay() {
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
     assert!(
-        matches!(first, Delivered::Rejected(Retry::Automatic)),
+        matches!(first, Delivered::Rejected(Retry::AfterRefusal(until)) if until == after(30)),
         "{first:?}"
     );
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
@@ -1702,7 +1760,7 @@ fn a_rejected_message_goes_again_after_each_delay() {
         );
         let again = scene.retry(&transport, delivery, after(seconds)).unwrap();
         assert!(
-            matches!(again, Delivered::Rejected(Retry::Automatic)),
+            matches!(again, Delivered::Rejected(Retry::AfterRefusal(until)) if until == after(later)),
             "{again:?}"
         );
         assert_eq!(scene.next_attempt(), NextAttempt::At(after(later)));
@@ -1924,7 +1982,10 @@ fn a_refusal_at_the_limit_uses_no_attempt_and_makes_no_notice() {
 
     // The next attempt is the first one that counts.
     let refused = scene.deliver(&transport, &selection, after(3)).unwrap();
-    assert!(matches!(refused, Delivered::Rejected(_)), "{refused:?}");
+    assert!(
+        matches!(refused, Delivered::Rejected(Retry::AfterRefusal(until)) if until == after(33)),
+        "{refused:?}"
+    );
     scene.assert_first_attempt(after(33));
 
     let delivery = scene.delivery();
@@ -2180,12 +2241,7 @@ fn a_check_of_a_claim_that_ended_elsewhere_is_done() {
 
     // This pass read the claim before the other one completed it.
     let result = scene.with_context(&transport, after(30), |context| {
-        context.check_claim(
-            old,
-            generation,
-            context.settings.waits.fast.clone().unwrap(),
-            &mut fixture::budget(),
-        )
+        context.check_claim(old, generation, &mut fixture::budget())
     });
     assert!(
         matches!(&result, Err(error) if error.is_done_elsewhere()),
@@ -2470,24 +2526,49 @@ fn a_transport_gets_one_permission_and_never_a_second_submission() {
 }
 
 #[test]
-fn a_transport_that_never_wrote_uses_one_attempt() {
+fn a_refusal_stores_the_pause_when_only_the_schedule_fits() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
-    let message = scene.add_new("body", arrival());
+    let message = scene.add_urgent("urgent", due());
     let transport = ScriptedTransport {
-        asks: Asks::Never,
-        ..ScriptedTransport::with(
-            &[SubmitResult::Rejected(RejectionReason::NoRequest(
-                String::new(),
-            ))],
-            &[],
-        )
+        on_permission: &|| reserve_tests::grow_index(&scene, MAILBOX_MESSAGES - 1),
+        on_submit: &|budget| reserve_tests::leave(budget, WRITE_BYTES + 32_768),
+        ..ScriptedTransport::with(&[REFUSED], &[])
     };
-    let result = scene
-        .deliver(&transport, &select(&[&message]), due())
-        .unwrap();
-    assert!(matches!(result, Delivered::Rejected(_)), "{result:?}");
-    assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
+    let result = scene.send_urgent(&transport, &message, due());
+    assert!(
+        matches!(result, Delivered::Rejected(Retry::AfterRefusal(_))),
+        "{result:?}"
+    );
+    let schedule = scene.state().0;
+    assert_eq!(schedule.deadlines.retry, None);
+    assert_eq!(schedule.refused_until, Some(after(30)));
+    scene.assert_first_attempt(after(30));
+}
+
+#[test]
+fn a_transport_that_never_wrote_uses_one_attempt() {
+    for reason in [
+        RejectionReason::NoRequest(String::new()),
+        RejectionReason::NothingWritten(String::new()),
+    ] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let message = scene.add_new("body", arrival());
+        let transport = ScriptedTransport {
+            asks: Asks::Never,
+            ..ScriptedTransport::with(&[SubmitResult::Rejected(reason)], &[])
+        };
+        let result = scene
+            .deliver(&transport, &select(&[&message]), due())
+            .unwrap();
+        assert!(matches!(result, Delivered::Rejected(_)), "{result:?}");
+        assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
+        let urgent = scene.add_urgent("urgent", due());
+        let result = scene.send_urgent(&transport, &urgent, due());
+        assert!(matches!(result, Delivered::Submitted));
+        assert_eq!(transport.count(), 2);
+    }
 }
 
 #[test]
@@ -2579,72 +2660,4 @@ fn a_delivery_that_gives_room_back_ends_the_full_notice() {
     let (schedule, _) = scene.state();
     assert_eq!(schedule.notices.len(), 0);
     assert_eq!(schedule.deadlines.notice, None);
-}
-
-#[test]
-fn a_skipped_first_check_reserves_no_bytes_for_the_check() {
-    enum FirstCheck {
-        Skipped,
-        NoBytes,
-    }
-
-    let message = fixture::message("body");
-    let left = |check| {
-        let fixture = Fixture::new();
-        let mut scene = Scene::open(fixture.root());
-        scene.add(&message, arrival());
-        match check {
-            FirstCheck::Skipped => {
-                scene.settings.waits.fast = Settings::load(fixture::folder().path()).waits.fast;
-            },
-            FirstCheck::NoBytes => scene.settings.receipts.check_bytes = 0,
-        }
-        let at_write = Mutex::new(0);
-        let transport = ScriptedTransport {
-            on_permission: &|| {
-                *at_write.lock().unwrap() = scene.sent().read_bytes_left;
-            },
-            ..ScriptedTransport::new()
-        };
-        let result = scene.deliver_in_attempt(&transport, &select(&[&message]), due());
-        assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
-        let sent = scene.sent();
-        match check {
-            FirstCheck::Skipped => {
-                assert_eq!(sent.checks_done, 0);
-                assert_eq!(sent.read_bytes_left, *at_write.lock().unwrap());
-            },
-            FirstCheck::NoBytes => assert_eq!(sent.checks_done, 1),
-        }
-        at_write.into_inner().unwrap()
-    };
-    assert_eq!(left(FirstCheck::Skipped), left(FirstCheck::NoBytes));
-}
-
-#[test]
-fn a_receipt_read_ends_at_the_earlier_limit_before_settlement() {
-    let time = Duration::from_millis(750);
-    for total in [Duration::from_millis(500), Duration::from_secs(2)] {
-        let fixture = Fixture::new();
-        let mut scene = Scene::open(fixture.root());
-        scene.settings.waits.fast = Ok(time);
-        let message = scene.add_new("body", arrival());
-        let mut budget = scene.attempt_budget();
-        budget.deadline = tests::controlled(total);
-        let start = budget.deadline.clock.now();
-        let end = start + time.min(total);
-        let transport = ScriptedTransport {
-            on_check: &|_, check| {
-                assert_eq!(tests::end(check.deadline), end);
-                check.deadline.clock.advance(end.duration_since(start));
-            },
-            ..ScriptedTransport::new()
-        };
-        let result = scene.with_context(&transport, due(), |context| {
-            delivery::deliver(context, select(&[&message]), &mut budget)
-        });
-        assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
-        assert_eq!(budget.deadline.clock.now(), end);
-        assert_eq!(tests::end(budget.deadline), end + SETTLEMENT_TIME);
-    }
 }

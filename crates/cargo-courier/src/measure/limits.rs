@@ -75,11 +75,11 @@ impl GroupSettings {
             Self::ClaudeOn => CLAUDE_ON.to_owned(),
             Self::SmallestChecks => format!(
                 "{CLAUDE_ON}{check_ages}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
-                 size.short.seconds=30\nsize.fast.seconds={LARGE_CHECK_SECONDS}\n"
+                 courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n"
             ),
             Self::OneCheck => format!(
                 "{CLAUDE_ON}{check_ages}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
-                 size.short.seconds=30\nsize.fast.seconds={LARGE_CHECK_SECONDS}\n\
+                 courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n\
                  courier.attempt.read_bytes={DELIVERY_BYTES}\n"
             ),
         }

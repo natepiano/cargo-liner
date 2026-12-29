@@ -23,6 +23,7 @@ use super::claim::RejectedClaim;
 use super::claim::Sent;
 use super::claim::StoredClaim;
 use super::claim::SubmittingClaim;
+use super::constants::DELAY_NOTICE;
 use super::constants::SETTLEMENT_TIME;
 use super::delivery::Selection;
 use super::direct::DirectStage;
@@ -63,6 +64,35 @@ pub(crate) struct Terms<'a> {
 }
 
 impl Terms<'_> {
+    /// A pass can last longer than a retry delay. Tests supply the clock time.
+    pub(super) fn current_time(&self) -> Timestamp {
+        if cfg!(test) {
+            self.now
+        } else {
+            Timestamp::now()
+        }
+    }
+
+    /// Even the longest pause must leave time for the delay notice.
+    pub(super) fn pause_limit(&self, now: Timestamp) -> Timestamp {
+        let longest = self
+            .settings
+            .delivery
+            .retry_delays
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or_default();
+        now.plus(longest.min(DELAY_NOTICE))
+    }
+
+    /// Ignore an expired pause or a time beyond the longest delay after a clock change.
+    pub(crate) fn refusal_pause(&self, schedule: &Schedule) -> Option<Timestamp> {
+        let until = schedule.refused_until?;
+        let now = self.current_time();
+        (until > now && until <= self.pause_limit(now)).then_some(until)
+    }
+
     /// When the attempt after `attempt` comes.
     pub(super) fn next_attempt(&self, attempt: NonZeroU32) -> NextAttempt {
         usize::try_from(attempt.get() - 1)

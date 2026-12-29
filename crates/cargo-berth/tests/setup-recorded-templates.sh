@@ -27,7 +27,7 @@ for line in sys.stdin:
     fi
 fi
 echo "cargo-berth template builder source: $source" >&2
-. "${BASH_SOURCE[0]%/*}/../../cargo-berth-test-support/src/fixture-storage.sh"
+. "${BASH_SOURCE[0]%/*}/support/fixtures/fixture-storage.sh"
 fixture_select_storage setup
 printf 'cargo-berth fixtures use %s\n' "$CARGO_BERTH_FIXTURE_ROOT" >&2
 mkdir -p -- "$CARGO_BERTH_FIXTURE_ROOT/private"

@@ -26,10 +26,15 @@ use crate::census::scan::ScanStage;
 use crate::config::Config;
 
 const SOCKET_DIRECTORY_BASE: &str = "/tmp";
+const SOCKET_DIRECTORY_ENV: &str = "TEST_SOCKET_DIR";
 
-// A long TMPDIR can exceed the Unix socket path limit.
+// Keep the directory short because Unix limits the socket path length.
+// Use /tmp only when TEST_SOCKET_DIR is absent.
 fn socket_directory() -> TempDir {
-    tempfile::tempdir_in(SOCKET_DIRECTORY_BASE).expect("socket directory")
+    let base =
+        std::env::var_os(SOCKET_DIRECTORY_ENV).unwrap_or_else(|| SOCKET_DIRECTORY_BASE.into());
+    assert!(!base.is_empty(), "{SOCKET_DIRECTORY_ENV} is empty");
+    tempfile::tempdir_in(base).expect("socket directory")
 }
 
 fn process(pid: u32, parent: u32, started: u64, name: &str) -> ProcessEntry {

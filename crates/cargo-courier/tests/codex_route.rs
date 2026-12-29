@@ -12,6 +12,8 @@ mod machine;
 mod recorded_machine;
 #[path = "support/recorders.rs"]
 mod recorders;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/staff_record.rs"]
 mod staff_record;
 #[path = "support/temporary_machine.rs"]

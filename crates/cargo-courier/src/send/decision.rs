@@ -25,7 +25,6 @@ use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::cli::recipient_options::RecipientOptions;
 use crate::config::Settings;
-use crate::config::WaitFault;
 use crate::constants::HomeError;
 use crate::constants::MACHINE;
 use crate::identity::Family;
@@ -77,71 +76,23 @@ pub(super) struct Draft {
 /// Where a message goes.
 enum MessageRoute {
     /// To the conversation of the recipient on this machine. No mailbox stores its text.
-    Direct(Duration),
+    Direct,
     /// To the mailbox on this machine.
     MailboxHere,
     /// To the mailbox on the machine of the recipient.
     MailboxThere,
 }
 
-struct SendLimit {
-    deadline: Deadline,
-    duration: Duration,
-}
-
-impl SendLimit {
-    fn new(duration: Duration) -> Self {
-        Self {
-            deadline: Deadline::after(duration).settled_within(DELIVERY_SETTLEMENT_TIME),
-            duration,
+impl MessageRoute {
+    fn new(message: &StoredMessage, recipient: &Recipient, settings: &Settings) -> Self {
+        let is_here = settings.machines.this.as_ref() == Some(recipient.machine());
+        let is_direct =
+            message.priority == Priority::Urgent && message.sender_family == Some(recipient.family);
+        match (is_here, is_direct) {
+            (true, true) => Self::Direct,
+            (true, false) => Self::MailboxHere,
+            (false, _) => Self::MailboxThere,
         }
-    }
-}
-
-/// The limits start before the lookup that determines the priority.
-struct SendTimes {
-    routine: SendLimit,
-    urgent:  Result<SendLimit, WaitFault>,
-}
-
-impl SendTimes {
-    fn new(routine: Duration, settings: &Settings) -> Self {
-        Self {
-            routine: SendLimit::new(routine),
-            urgent:  settings.waits.short.clone().map(SendLimit::new),
-        }
-    }
-
-    fn lookup(&self) -> Duration {
-        let routine = self.routine.duration;
-        self.urgent
-            .as_ref()
-            .map_or(routine, |limit| routine.max(limit.duration))
-    }
-
-    fn route(
-        self,
-        message: &StoredMessage,
-        machine: &MachineName,
-        family: Family,
-        settings: &Settings,
-    ) -> Result<(MessageRoute, SendLimit), WaitFault> {
-        let local = settings.machines.this.as_ref() == Some(machine);
-        Ok(match (local, message.priority) {
-            (false, Priority::Routine) => (MessageRoute::MailboxThere, self.routine),
-            (false, Priority::Urgent) => (MessageRoute::MailboxThere, self.urgent?),
-            (true, Priority::Routine) => (MessageRoute::MailboxHere, self.routine),
-            (true, Priority::Urgent) => {
-                let limit = self.urgent?;
-                let time = settings.waits.fast.clone()?;
-                let route = if message.sender_family == Some(family) {
-                    MessageRoute::Direct(time)
-                } else {
-                    MessageRoute::MailboxHere
-                };
-                (route, limit)
-            },
-        })
     }
 }
 
@@ -154,17 +105,6 @@ pub(super) struct Decision {
 }
 
 impl Decision {
-    fn wait_fault(fault: WaitFault, source: IdSource, id: MessageId, deadline: Deadline) -> Self {
-        Self {
-            report: failed_report(fault.into(), source).with_id(id),
-            deadline,
-            alert_facts: AlertFacts {
-                session_records:  SessionRecords::NotSearched,
-                condition_change: ConditionChange::WaitTimes,
-            },
-        }
-    }
-
     const fn without_delivery(report: Report, deadline: Deadline) -> Self {
         Self {
             report,
@@ -188,11 +128,7 @@ impl Decision {
         {
             return;
         }
-        let alert_time = if condition_change == ConditionChange::WaitTimes {
-            AlertTime::Each
-        } else {
-            AlertTime::Until(alert_end(self.deadline))
-        };
+        let alert_time = AlertTime::Until(alert_end(self.deadline));
         match make_alerts(alert_time) {
             Ok(failure_alerts) => {
                 failure_alerts.tell_owner(SEND_COMMAND, session_records, condition_change);
@@ -251,8 +187,12 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         Timeout::FromSettings => settings.delivery.timeout,
         Timeout::Given(time) => time,
     };
-    let times = SendTimes::new(routine_time, settings);
-    let limits = settings.new_attempt(times.lookup());
+    let urgent_time = settings.delivery.urgent_total;
+    // The role of the recipient decides the priority, so the lookup has the longer time. The time
+    // of each priority starts here.
+    let [routine_end, urgent_end] = [routine_time, urgent_time]
+        .map(|limit| Deadline::after(limit).settled_within(DELIVERY_SETTLEMENT_TIME));
+    let limits = settings.new_attempt(routine_time.max(urgent_time));
     let mut budget = Budget::for_attempt(settings, limits);
 
     let RecipientOptions {
@@ -270,6 +210,11 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         },
     };
     let priority = message::priority(draft.urgent, &draft.body, recipient.role);
+    let (deadline, time_limit) = match priority {
+        Priority::Routine => (routine_end, routine_time),
+        Priority::Urgent => (urgent_end, urgent_time),
+    };
+    budget.deadline = deadline;
     let message = StoredMessage {
         id,
         sender_family: sender.sender.family(),
@@ -283,28 +228,18 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         body: draft.body,
     };
 
-    let routine_end = times.routine.deadline;
-    let stopped = |fault| Decision::wait_fault(fault, id_source, id, routine_end);
-    let (route, limit) =
-        match times.route(&message, recipient.machine(), recipient.family, settings) {
-            Ok(plan) => plan,
-            Err(fault) => return stopped(fault),
-        };
-    let deadline = limit.deadline;
-    budget.deadline = deadline;
-    if !matches!(route, MessageRoute::MailboxThere) && recipient.has_assumed_machine() {
-        match recipient_search::decide(&message, id_source, settings, &budget) {
-            Err(fault) => return stopped(fault),
-            Ok(SearchDecision::Proceed) => {},
-            Ok(SearchDecision::Refuse) => {
-                let detail = format!(
-                    "no session record or transcript on this machine has {}. The message is not stored. \
-                     Use {MACHINE} to name another machine.",
-                    message.to
-                );
-                return Decision::without_delivery(Report::new(Outcome::Refused, detail), deadline);
-            },
-        }
+    let route = MessageRoute::new(&message, &recipient, settings);
+    if matches!(route, MessageRoute::Direct | MessageRoute::MailboxHere)
+        && recipient.has_assumed_machine()
+        && recipient_search::decide(&message, id_source, &settings.recipient_search, &budget)
+            == SearchDecision::Refuse
+    {
+        let detail = format!(
+            "no session record or transcript on this machine has {}. The message is not stored. \
+             Use {MACHINE} to name another machine.",
+            message.to
+        );
+        return Decision::without_delivery(Report::new(Outcome::Refused, detail), deadline);
     }
     let request = AdmitRequest {
         message,
@@ -316,16 +251,25 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         result,
         alert_facts,
     } = match route {
-        MessageRoute::Direct(check_time) => checked_direct(
-            &request, &recipient, id_source, now, budget, check_time, settings,
-        ),
+        MessageRoute::Direct => {
+            let check = match id_source {
+                IdSource::Given(id) => {
+                    mailbox::check_direct_id(&recipient.mailbox, id, &mut budget)
+                },
+                IdSource::New => Ok(()),
+            };
+            match check.and_then(|()| mailbox::check_time(request.message.sent_at, now, settings)) {
+                Ok(()) => counted_delivery(&request, &recipient, now, budget, settings),
+                Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
+            }
+        },
         MessageRoute::MailboxHere => {
             store_here(&request, recipient.family, now, settings, &mut budget)
         },
         MessageRoute::MailboxThere => store_there(
             request,
             recipient.machine(),
-            limit.duration,
+            time_limit,
             settings,
             &mut budget,
         )
@@ -352,31 +296,11 @@ fn id_and_time(id_source: IdSource, now: Timestamp) -> (MessageId, Timestamp) {
     }
 }
 
-fn checked_direct(
-    request: &AdmitRequest,
-    recipient: &Recipient,
-    id_source: IdSource,
-    now: Timestamp,
-    mut budget: Budget,
-    check_time: Duration,
-    settings: &Settings,
-) -> Attempt {
-    let check = match id_source {
-        IdSource::Given(id) => mailbox::check_direct_id(&recipient.mailbox, id, &mut budget),
-        IdSource::New => Ok(()),
-    };
-    match check.and_then(|()| mailbox::check_time(request.message.sent_at, now, settings)) {
-        Ok(()) => counted_delivery(request, recipient, now, budget, check_time, settings),
-        Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
-    }
-}
-
 fn counted_delivery(
     request: &AdmitRequest,
     recipient: &Recipient,
     now: Timestamp,
     budget: Budget,
-    check_time: Duration,
     settings: &Settings,
 ) -> Attempt {
     let deadline = budget.deadline;
@@ -388,7 +312,7 @@ fn counted_delivery(
         let refusal = AdmitRefusal::RepeatHeld { copy };
         return first_report(Answer::from(refusal), &settings.zone).into();
     }
-    let attempt = send_direct(&request.message, recipient, budget, check_time, settings);
+    let attempt = send_direct(&request.message, recipient, budget, settings);
     if attempt.result.is_err()
         && let DirectCount::Added(mailbox) = count
         && let Err(error) =
@@ -404,19 +328,11 @@ fn send_direct(
     message: &StoredMessage,
     recipient: &Recipient,
     budget: Budget,
-    check_time: Duration,
     settings: &Settings,
 ) -> Attempt {
     let (result, session_records) = match transport::for_family(recipient.family, settings) {
         Ok(transport) => (
-            direct::direct(
-                message,
-                recipient,
-                transport.as_ref(),
-                budget,
-                check_time,
-                settings,
-            ),
+            direct::direct(message, recipient, transport.as_ref(), budget, settings),
             transport.take_session_records(),
         ),
         Err(error) => (Err(DirectError::from(error)), SessionRecords::NotSearched),
@@ -600,9 +516,16 @@ fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Re
             ),
             DeliveryState::Saved,
         ),
+        Ok(Delivered::Paused(at)) => kept(
+            format!(
+                "saved; the recipient refused an earlier message, and the mailbox tries again at {}",
+                at.to_second(zone)
+            ),
+            DeliveryState::Saved,
+        ),
         // The delivery printed the cause.
-        Ok(Delivered::Rejected(Retry::Automatic)) => kept_for_retry(),
-        Ok(Delivered::Rejected(Retry::OwnerReview)) => kept(
+        Ok(Delivered::Rejected(Retry::Automatic | Retry::AfterRefusal(_))) => kept_for_retry(),
+        Ok(Delivered::Rejected(Retry::OwnerReview | Retry::ReviewAfterRefusal(_))) => kept(
             "saved; the mailbox will not try again. The owner decides with review".to_owned(),
             DeliveryState::Saved,
         ),
@@ -669,22 +592,17 @@ mod tests {
     use super::Decision;
     use super::Delivered;
     use super::EndsError;
-    use super::Family;
     use super::IdSource;
     use super::MessageId;
     use super::Outcome;
-    use super::Priority;
     use super::Report;
     use super::Retry;
-    use super::SendTimes;
     use super::SessionRecords;
-    use super::Settings;
     use super::SlotError;
     use super::Timestamp;
     use crate::budget;
     use crate::mailbox::MailboxError;
     use crate::mailbox::delivery_tests;
-    use crate::mailbox::fixture;
     use crate::outcome::HandoffWait;
     use crate::outcome::tests;
     use crate::routing::RoutingError;
@@ -693,38 +611,6 @@ mod tests {
     use crate::transport::RouteError;
 
     const ASK: &str = "SEND_STATE: unknown\nSEND_ACTION: ask with status\n";
-
-    #[test]
-    fn the_local_urgent_route_requires_both_wait_times() {
-        let folder = TempDir::new().unwrap();
-        let mut message = fixture::message("body");
-        message.priority = Priority::Urgent;
-        message.sender_family = Some(Family::Claude);
-        let routine = Duration::from_secs(3);
-        for missing_short in [true, false] {
-            let mut settings = shared_fixture::settings(folder.path());
-            let faults = Settings::load(TempDir::new().unwrap().path()).waits;
-            let fault = if missing_short {
-                settings.waits.short = faults.short;
-                settings.waits.short.clone().unwrap_err()
-            } else {
-                settings.waits.fast = faults.fast;
-                settings.waits.fast.clone().unwrap_err()
-            };
-            let times = SendTimes::new(routine, &settings);
-            assert_eq!(
-                times.lookup(),
-                if missing_short {
-                    routine
-                } else {
-                    Duration::from_secs(30)
-                }
-            );
-            let machine = settings.machines.this.as_ref().unwrap();
-            let plan = times.route(&message, machine, Family::Claude, &settings);
-            assert_eq!(plan.err(), Some(fault));
-        }
-    }
 
     /// The number is larger than the sum, because the start and the end of the process take time
     /// too.

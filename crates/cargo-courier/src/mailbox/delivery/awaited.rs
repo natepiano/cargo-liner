@@ -1,7 +1,5 @@
 //! The check for the proof of a submission.
 
-use std::time::Duration;
-
 use super::Delivered;
 use super::DeliveryContext;
 use super::DeliveryError;
@@ -70,7 +68,6 @@ impl DeliveryContext<'_> {
     pub(super) fn check_stored(
         &self,
         delivery: DeliveryId,
-        check_time: Duration,
         subject: &mut LogSubject,
     ) -> Result<Delivered, DeliveryError> {
         // Only the claim says how many bytes are left.
@@ -90,7 +87,7 @@ impl DeliveryContext<'_> {
             claim => {
                 drop(lock);
                 let budget = &mut settlement::end_budget(0);
-                return self.check_claim(claim, head.writer_generation, check_time, budget);
+                return self.check_claim(claim, head.writer_generation, budget);
             },
         };
         let left = sent
@@ -121,9 +118,9 @@ impl DeliveryContext<'_> {
         drop(lock);
         let budget = &mut Budget {
             reads:    ReadAllowance::new(left),
-            deadline: Deadline::after(check_time),
+            deadline: Deadline::after(receipts.check_timeout),
         };
-        self.check_claim(claim, head.writer_generation, check_time, budget)
+        self.check_claim(claim, head.writer_generation, budget)
     }
 
     /// Checks a claim that was read at the writer generation `generation`. `budget` has all bytes
@@ -132,7 +129,6 @@ impl DeliveryContext<'_> {
         &self,
         claim: StoredClaim,
         generation: u64,
-        check_time: Duration,
         budget: &mut Budget,
     ) -> Result<Delivered, DeliveryError> {
         let delivery = claim.facts().delivery;
@@ -167,7 +163,7 @@ impl DeliveryContext<'_> {
             text,
             generation,
         };
-        self.look_for_proof(awaited, check_time, budget)
+        self.look_for_proof(awaited, budget)
     }
 
     /// Does one receipt check and stores what it found, with the position where the next check
@@ -176,7 +172,6 @@ impl DeliveryContext<'_> {
     pub(super) fn look_for_proof(
         &self,
         awaited: Awaited,
-        check_time: Duration,
         budget: &mut Budget,
     ) -> Result<Delivered, DeliveryError> {
         let Awaited {
@@ -200,7 +195,6 @@ impl DeliveryContext<'_> {
                     self.transport,
                     &mut sent.route,
                     &expected,
-                    check_time,
                     self.settings,
                     &mut check_budget,
                 );

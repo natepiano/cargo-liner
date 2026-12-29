@@ -35,7 +35,7 @@ impl From<ReadError> for ConfFileError {
 /// The settings of one file by name. The first line of a name wins.
 #[derive(Debug)]
 pub(super) struct ConfFile {
-    values: BTreeMap<String, (usize, String)>,
+    values: BTreeMap<String, String>,
 }
 
 impl ConfFile {
@@ -50,18 +50,14 @@ impl ConfFile {
         self.values
             .get_key_value(&format!("{key}.{host}"))
             .or_else(|| self.values.get_key_value(key))
-            .map(|(name, (number, value))| SettingLine {
-                number: *number,
-                name,
-                value,
-            })
+            .map(|(name, value)| SettingLine { name, value })
     }
 }
 
 impl From<&str> for ConfFile {
     fn from(text: &str) -> Self {
         let mut values = BTreeMap::new();
-        for (index, line) in text.replace("\r\n", "\n").split(LINE_BREAKS).enumerate() {
+        for line in text.split(LINE_BREAKS) {
             let line = without_comment(line).trim_matches(BLANKS);
             // A section line helps a person to read the file. No name contains its section.
             if line.starts_with('[') {
@@ -70,7 +66,7 @@ impl From<&str> for ConfFile {
             if let Some((name, value)) = line.split_once('=') {
                 values
                     .entry(name.trim_matches(BLANKS).to_owned())
-                    .or_insert_with(|| (index + 1, value.trim_matches(BLANKS).to_owned()));
+                    .or_insert_with(|| value.trim_matches(BLANKS).to_owned());
             }
         }
         Self { values }
@@ -80,9 +76,8 @@ impl From<&str> for ConfFile {
 /// The line that sets a setting. The name includes the host where the line has one.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SettingLine<'a> {
-    pub(super) number: usize,
-    pub(super) name:   &'a str,
-    pub(super) value:  &'a str,
+    pub(super) name:  &'a str,
+    pub(super) value: &'a str,
 }
 
 /// A `#` starts a comment at the start of a line or after a blank.
@@ -141,19 +136,12 @@ mod tests {
     #[test]
     fn the_line_of_a_host_replaces_the_common_line() {
         let file = ConfFile::from("a=1\na.builder=2\nb.builder=3");
-        for (key, host, name, value, number) in [
-            ("a", "builder", "a.builder", "2", 2),
-            ("a", "laptop", "a", "1", 1),
-            ("b", "builder", "b.builder", "3", 3),
+        for (key, host, name, value) in [
+            ("a", "builder", "a.builder", "2"),
+            ("a", "laptop", "a", "1"),
+            ("b", "builder", "b.builder", "3"),
         ] {
-            assert_eq!(
-                file.line(key, host),
-                Some(SettingLine {
-                    number,
-                    name,
-                    value
-                })
-            );
+            assert_eq!(file.line(key, host), Some(SettingLine { name, value }));
         }
         assert_eq!(file.line("b", "laptop"), None);
     }

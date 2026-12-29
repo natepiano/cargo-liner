@@ -6,14 +6,16 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 
-use crate::child_process;
-use crate::child_process::ChildProcess;
-use crate::child_process::DescendantCleanup;
-use crate::constants::GIT_COMMAND_DEADLINE;
-use crate::constants::PIPE_EOF_DEADLINE;
+use super::child as child_process;
+use super::child::ChildProcess;
+use super::child::DescendantCleanup;
+use super::constants::GIT_COMMAND_DEADLINE;
+use super::constants::PIPE_EOF_DEADLINE;
+use super::spawn_observation;
+use crate::fixtures::FixtureCommand;
 
 /// Fixture command execution with the shared child-process deadline.
-pub trait CommandDeadlineExt {
+pub(crate) trait CommandDeadlineExt {
     /// Collect output with a named timeout and process-group cleanup.
     ///
     /// # Errors
@@ -28,16 +30,16 @@ pub trait CommandDeadlineExt {
 }
 
 impl CommandDeadlineExt for Command {
-    fn bounded_output(&mut self) -> io::Result<Output> { crate::command_output(self) }
+    fn bounded_output(&mut self) -> io::Result<Output> { command_output(self) }
 
     fn bounded_status(&mut self) -> io::Result<ExitStatus> {
-        let mut process = crate::with_spawn_lock(|| ChildProcess::spawn(self))??;
+        let mut process = spawn_observation::with_spawn_lock(|| ChildProcess::spawn(self))??;
         process.wait(GIT_COMMAND_DEADLINE)
     }
 }
 
 /// Bounded waits for fixtures that already own a standard-library child.
-pub trait ChildDeadlineExt {
+pub(crate) trait ChildDeadlineExt {
     /// Drain and collect the child with a deadline, without owning its parent's group.
     ///
     /// # Errors
@@ -79,8 +81,16 @@ impl DescendantCleanup for DirectChildOnly {
     fn stop_descendants(&self, _: u32) {}
 }
 
-impl CommandDeadlineExt for crate::FixtureCommand {
+impl CommandDeadlineExt for FixtureCommand {
     fn bounded_output(&mut self) -> io::Result<Output> { self.output() }
 
     fn bounded_status(&mut self) -> io::Result<ExitStatus> { self.command_mut().bounded_status() }
+}
+
+/// Capture a fixture command with bounded exit and pipe waits.
+///
+/// # Errors
+/// Returns a named timeout, spawn error, or pipe error.
+pub(crate) fn command_output(command: &mut Command) -> io::Result<Output> {
+    child_process::command_output(command, GIT_COMMAND_DEADLINE)
 }

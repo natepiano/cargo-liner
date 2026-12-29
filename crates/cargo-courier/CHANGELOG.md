@@ -2,8 +2,7 @@
 
 ## Unreleased
 
-- Read the urgent time limit from `size.short.seconds` in `waits.conf`. Use `size.fast.seconds` for receipt reads and local Claude searches.
-- Report required wait times that have faults. Notify the owner once until repair. Continue stored delivery while receipt checks wait.
+- Pause stored mail for up to 15 minutes when a Codex server refuses a stored message. Direct refusals start no pause.
 - `measure` now keeps its sockets in `TMPDIR` and returns 2 if the path is too long.
 - Refuse new local mail to an unlisted Claude conversation when a complete search finds no session record or transcript.
 - Report the refusal of a Codex server that closes the connection before the upgrade request.
@@ -146,7 +145,7 @@
 - Add `check.py`, which compares the message encoder of the installed Claude Code with the recorded texts.
 - Refuse a direct message whose `--id` has a time that the mailbox refuses for stored mail. Before, the message went to the recipient.
 - Store an alert about a delivery to the owner too. It waits in the mailbox of the owner.
-- End `send` at most 5 seconds after the message limit unless a `waits.conf` fault requires a separate notice. The notice uses `delivery_timeout`. Delivery alerts take at most 4.5 seconds after the result line. If storage fails, the next failure starts another attempt.
+- End `send` at most 5 seconds after `courier.urgent.total_seconds`, or after the time limit of routine mail when that is larger. The alerts take at most 4.5 seconds after the result line. An alert that has no file at this end is not stored, and the next failure tries again.
 - Name the facts of the stored messages that another program can read. They stay the same in each version.
 - Look for the proof of a direct message also after the end of `send`, at the check ages in `courier.receipt.check_age_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
 - Move a damaged delivery record of a direct message to `damaged/` of the mailbox, and send one alert to the owner.

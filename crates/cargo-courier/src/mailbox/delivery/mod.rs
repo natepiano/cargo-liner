@@ -133,6 +133,19 @@ pub(crate) struct DeliveryContext<'a> {
 pub(crate) enum Retry {
     Automatic,
     OwnerReview,
+    /// The server refused the attempt. Other mail waits until this time.
+    AfterRefusal(Timestamp),
+    /// The server refused the last attempt. Other mail waits until this time.
+    ReviewAfterRefusal(Timestamp),
+}
+
+impl Retry {
+    pub(crate) const fn pause_end(self) -> Option<Timestamp> {
+        match self {
+            Self::AfterRefusal(until) | Self::ReviewAfterRefusal(until) => Some(until),
+            Self::Automatic | Self::OwnerReview => None,
+        }
+    }
 }
 
 impl From<NextAttempt> for Retry {
@@ -160,6 +173,8 @@ pub(crate) enum Delivered {
     /// The last attempt did not reach the recipient, and the process of that attempt printed the
     /// cause. `RejectedClaim::next_attempt` says whether another attempt follows.
     Rejected(Retry),
+    /// An earlier refusal kept this mail. It used no attempt.
+    Paused(Timestamp),
     /// No file of the claim gives a message, so nothing went to the recipient. The delivery printed
     /// each cause. The messages ended as failed, and no attempt follows.
     Lost,
@@ -169,9 +184,34 @@ pub(crate) enum Delivered {
     SlotBusy,
 }
 
+/// Why the mailbox kept the mail before a write.
+enum DeliveryHold {
+    Postponed(Timestamp),
+    Paused(Timestamp),
+}
+
+impl DeliveryHold {
+    const fn until(&self) -> Timestamp {
+        match self {
+            Self::Postponed(at) | Self::Paused(at) => *at,
+        }
+    }
+}
+
+impl From<DeliveryHold> for Delivered {
+    fn from(hold: DeliveryHold) -> Self {
+        match hold {
+            DeliveryHold::Postponed(_) => Self::Postponed,
+            DeliveryHold::Paused(at) => Self::Paused(at),
+        }
+    }
+}
+
 /// Why a delivery stopped before its end.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DeliveryError {
+    #[error("the recipient refused the message and the mailbox could not record the refusal")]
+    AfterRefusal(#[source] Box<Self>),
     #[error("the recipient cannot be read")]
     Recipient(#[source] RoutingError),
     #[error(transparent)]
@@ -183,14 +223,15 @@ pub(crate) enum DeliveryError {
 impl DeliveryError {
     /// Whether another process has the same work or ended it.
     pub(crate) const fn is_done_elsewhere(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::AfterRefusal(error) => error.is_done_elsewhere(),
             Self::Mailbox(MailboxError::Claim(
                 ClaimError::NotReady(_)
-                    | ClaimError::NotWaiting(_)
-                    | ClaimError::Record(_, RecordError::Missing)
-            ))
-        )
+                | ClaimError::NotWaiting(_)
+                | ClaimError::Record(_, RecordError::Missing),
+            )) => true,
+            _ => false,
+        }
     }
 }
 
@@ -267,21 +308,24 @@ impl DeliveryContext<'_> {
         }
     }
 
-    /// The due time of mail that cannot go now. Urgent mail does not wait.
+    /// The due time of mail that cannot go now. Only a refusal keeps urgent mail.
     fn held_until(
         &self,
         schedule: &Schedule,
         (priority, attempt_kind): (Priority, AttemptKind),
         hold: Hold,
         quiet: Duration,
-    ) -> Option<Timestamp> {
+    ) -> Option<DeliveryHold> {
+        if let Some(until) = self.terms(quiet).refusal_pause(schedule) {
+            return Some(DeliveryHold::Paused(until));
+        }
         if priority == Priority::Urgent {
             return None;
         }
         let due = schedule
             .routine_due(attempt_kind, quiet)
             .unwrap_or(self.now);
-        (hold != Hold::Active || due > self.now).then_some(due)
+        (hold != Hold::Active || due > self.now).then_some(DeliveryHold::Postponed(due))
     }
 }
 
@@ -303,7 +347,6 @@ pub(crate) fn check_receipt(
     transport: &dyn Transport,
     route: &mut ProvenRoute,
     expected: &ExpectedText,
-    check_time: Duration,
     settings: &Settings,
     budget: &mut Budget,
 ) -> ReceiptCheck {
@@ -317,7 +360,7 @@ pub(crate) fn check_receipt(
     };
     let mut limits = Budget {
         reads:    ReadAllowance::new(bytes),
-        deadline: budget.deadline.within(check_time),
+        deadline: budget.deadline.within(receipts.check_timeout),
     };
     let found = transport.check(route, expected, &mut limits);
     budget.reads.settle(reservation, limits.reads.used());
@@ -367,11 +410,8 @@ fn submit_mail(
         };
         *subject = LogSubject::selection(context.mailbox, selection.messages.clone());
         let work = (selection.priority, AttemptKind::First);
-        if context
-            .held_until(&books.schedule, work, recipient.hold, quiet)
-            .is_some()
-        {
-            return Ok(Some(Delivered::Postponed));
+        if let Some(held) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
+            return Ok(Some(held.into()));
         }
         let CurrentDestination::Known(destination) = recipient.destination else {
             return Ok(Some(Delivered::RouteRefused(RouteError::NotLive)));
@@ -469,8 +509,8 @@ fn submit_again(
         let required = reserve.at_claim();
         let left = budget.reads.remaining();
         let postponed =
-            if let Some(due) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
-                Err((due, Delivered::Postponed))
+            if let Some(held) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
+                Err((held.until(), held.into()))
             } else {
                 let refused = match recipient.destination {
                     CurrentDestination::Known(destination) if required <= left => Ok(destination),
@@ -527,10 +567,9 @@ pub(crate) fn submitted_family(
 pub(crate) fn check(
     context: &DeliveryContext<'_>,
     delivery: DeliveryId,
-    check_time: Duration,
 ) -> Result<Delivered, DeliveryError> {
     let mut subject = LogSubject::Claim { delivery };
-    let delivered = context.check_stored(delivery, check_time, &mut subject);
+    let delivered = context.check_stored(delivery, &mut subject);
     log::append_delivery(context, LogCommand::Check, subject, &delivered);
     delivered
 }

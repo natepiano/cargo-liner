@@ -1,5 +1,7 @@
 //! The command table of the executable.
 
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::fs;
@@ -56,7 +58,6 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
             format!("REFUSED: cargo-courier {command} is not built\n")
         );
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(!stderr.contains("waits.conf"), "{stderr}");
         for file in [
             "send.conf",
             "machines.conf",

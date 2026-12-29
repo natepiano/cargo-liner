@@ -7,8 +7,7 @@ use super::options::IdSource;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
-use crate::config::Settings;
-use crate::config::WaitFault;
+use crate::config::RecipientSearchSettings;
 use crate::identity::NativeId;
 use crate::mailbox;
 use crate::mailbox::IdTrace;
@@ -27,14 +26,14 @@ pub(super) enum SearchDecision {
 pub(super) fn decide(
     message: &StoredMessage,
     source: IdSource,
-    settings: &Settings,
+    settings: &RecipientSearchSettings,
     budget: &Budget,
-) -> Result<SearchDecision, WaitFault> {
+) -> SearchDecision {
     let BoundRecipient::Conversation {
         native_id: NativeId::Claude(session),
     } = &message.recipient
     else {
-        return Ok(SearchDecision::Proceed);
+        return SearchDecision::Proceed;
     };
     let trace = |deadline| {
         if source == IdSource::New {
@@ -47,72 +46,68 @@ pub(super) fn decide(
         let mailbox = Mailbox::at(&mailbox::root()?, &message.mailbox());
         mailbox::id_trace(&mailbox, message.id, &mut lookup)
     };
-    Ok(
-        match search(
-            settings,
-            budget.deadline,
-            |deadline| Conversation::look(session, deadline),
-            trace,
-            thread::sleep,
-        )? {
-            Conversation::Absent => SearchDecision::Refuse,
-            Conversation::Exists | Conversation::Incomplete => SearchDecision::Proceed,
-        },
-    )
+    match search(
+        settings,
+        budget.deadline,
+        |deadline| Conversation::look(session, deadline),
+        trace,
+        thread::sleep,
+    ) {
+        Conversation::Absent => SearchDecision::Refuse,
+        Conversation::Exists | Conversation::Incomplete => SearchDecision::Proceed,
+    }
 }
 
 fn search(
-    settings: &Settings,
+    settings: &RecipientSearchSettings,
     deadline: Deadline,
     mut look: impl FnMut(Deadline) -> Conversation,
     trace: impl FnOnce(Deadline) -> Result<IdTrace, MailboxError>,
     mut wait: impl FnMut(Duration),
-) -> Result<Conversation, WaitFault> {
+) -> Conversation {
     let Ok(deadline) = deadline.first_half() else {
-        return Ok(Conversation::Incomplete);
+        return Conversation::Incomplete;
     };
-    let start = deadline.clock.now();
+    let end = deadline.clock.now() + settings.time;
     if deadline.remaining().is_err() {
-        return Ok(Conversation::Incomplete);
+        return Conversation::Incomplete;
     }
     let first = look(deadline);
     if first != Conversation::Absent {
-        return Ok(first);
+        return first;
     }
-    if !matches!(trace(deadline), Ok(IdTrace::Absent)) {
-        return Ok(Conversation::Incomplete);
-    }
-    let time = settings.waits.fast.clone()?;
-    if !deadline.remaining().is_ok_and(|left| left >= time) {
-        return Ok(Conversation::Incomplete);
+    if !matches!(trace(deadline), Ok(IdTrace::Absent))
+        || !deadline.remaining().is_ok_and(|left| left >= settings.time)
+    {
+        return Conversation::Incomplete;
     }
     // The last wait completes the search time even when the clock stands still.
-    let end = start + time;
-    let interval = settings.recipient_search.interval;
-    let waits = time.as_nanos().div_ceil(interval.as_nanos());
+    let waits = settings
+        .time
+        .as_nanos()
+        .div_ceil(settings.interval.as_nanos());
     for _ in 0..waits {
         let until_end = end.saturating_duration_since(deadline.clock.now());
         if !until_end.is_zero() {
-            wait(interval.min(until_end));
+            wait(settings.interval.min(until_end));
         }
         if deadline.remaining().is_err() {
-            return Ok(Conversation::Incomplete);
+            return Conversation::Incomplete;
         }
         // A look that starts before the end can miss a new record during the read.
         let last = deadline.clock.now() >= end;
         let result = look(deadline);
         if result != Conversation::Absent || last {
-            return Ok(result);
+            return result;
         }
     }
-    Ok(Conversation::Absent)
+    Conversation::Absent
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::io;
-    use std::iter;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -123,47 +118,11 @@ mod tests {
     use super::Conversation;
     use super::Deadline;
     use super::IdTrace;
+    use super::RecipientSearchSettings;
     use super::search;
     use crate::budget::tests;
-    use crate::config::Settings;
     use crate::constants::SHUTDOWN_HEADROOM;
     use crate::shared_fixture::VERSION_4;
-
-    #[test]
-    fn only_two_misses_need_the_search_time() -> io::Result<()> {
-        let settings = Settings::load(TempDir::new()?.path());
-        for (first, trace, expected) in [
-            (
-                Conversation::Exists,
-                IdTrace::Absent,
-                Ok(Conversation::Exists),
-            ),
-            (
-                Conversation::Absent,
-                IdTrace::Present,
-                Ok(Conversation::Incomplete),
-            ),
-            (
-                Conversation::Absent,
-                IdTrace::Absent,
-                settings.waits.fast.clone().map(|_| Conversation::Absent),
-            ),
-        ] {
-            let mut looks = iter::once(first);
-            let mut waits = 0;
-            let result = search(
-                &settings,
-                tests::controlled(Duration::from_secs(1)),
-                |_| looks.next().unwrap_or(Conversation::Incomplete),
-                |_| Ok(trace),
-                |_| waits += 1,
-            );
-            assert_eq!(result, expected);
-            assert_eq!(looks.len(), 0);
-            assert_eq!(waits, 0);
-        }
-        Ok(())
-    }
 
     enum ClockMotion {
         Normal,
@@ -173,11 +132,10 @@ mod tests {
 
     #[test]
     fn only_a_complete_final_look_can_prove_absence() -> io::Result<()> {
-        let mut settings = Settings::load(TempDir::new()?.path());
-        let time_limit = Duration::from_millis(25);
-        let interval = Duration::from_millis(10);
-        settings.waits.fast = Ok(time_limit);
-        settings.recipient_search.interval = interval;
+        let settings = RecipientSearchSettings {
+            time:     Duration::from_millis(25),
+            interval: Duration::from_millis(10),
+        };
         for (available, arrival, motion, expected, starts) in [
             (100, 0, Normal, Conversation::Exists, &[0_u128][..]),
             (100, 15, Normal, Conversation::Exists, &[0, 10, 20]),
@@ -227,17 +185,17 @@ mod tests {
                 }
             };
             let result = search(&settings, deadline, look, |_| Ok(IdTrace::Absent), wait);
-            assert_eq!(result.as_ref(), Ok(&expected));
+            assert_eq!(result, expected);
             assert_eq!(looks, starts);
-            if interval + extra > time / 2 {
-                assert_eq!(waited, interval);
+            if settings.interval + extra > time / 2 {
+                assert_eq!(waited, settings.interval);
                 assert!(clock.now().duration_since(start) > time / 2);
             } else {
                 assert!(deadline.remaining().is_ok_and(|left| left >= time / 2));
-                if time / 2 < time_limit {
+                if time / 2 < settings.time {
                     assert_eq!(waited, Duration::ZERO);
                 } else if expected == Conversation::Absent {
-                    assert!(waited >= time_limit);
+                    assert!(waited >= settings.time);
                 }
             }
         }

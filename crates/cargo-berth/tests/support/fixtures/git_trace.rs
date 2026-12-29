@@ -13,9 +13,9 @@ use std::process::Output;
 
 use serde_json::Value;
 
-use crate::FixtureCommand;
-use crate::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
-use crate::constants::GIT_TRACE2_EVENT_ENVIRONMENT;
+use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
+use super::constants::GIT_TRACE2_EVENT_ENVIRONMENT;
+use super::fixture_command::FixtureCommand;
 
 /// A failure to run a traced command or read, parse, or write its trace.
 #[derive(Debug)]

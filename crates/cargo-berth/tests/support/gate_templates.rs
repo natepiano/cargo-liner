@@ -10,28 +10,24 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CONFIGURATION_PATH;
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::CrossTargetOrdering;
-use cargo_berth_test_support::CrossTargetPair;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::deferring_run_scope;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::reservation_row;
-use cargo_berth_test_support::write_file;
 pub use gate_mode::set_gate_mode;
+
+use crate::fixtures;
+use crate::fixtures::CONFIGURATION_PATH;
+use crate::fixtures::CrossTargetOrdering;
+use crate::fixtures::CrossTargetPair;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
+use crate::git::CommandDeadlineExt as _;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
@@ -173,13 +169,19 @@ fn build_rewritten_landing(root: &Path, land: impl FnOnce(&Path)) {
     let landing = git_stdout(integration, &["rev-parse", "HEAD"]);
     commit_work_without_hooks(integration, "later.txt", "integration\n", "later");
     assert_eq!(
-        reservation_row(&repository.board(), &predecessor_id)["lifecycle"]["disposition"],
+        fixtures::reservation_row(&repository.board(), &predecessor_id)["lifecycle"]["disposition"],
         serde_json::json!({"kind": "rewritten_integration", "evidence": landing})
     );
-    assert_success(&repository.sequence(&predecessor_id, &successor_id, "A lands before X"));
+    fixtures::assert_success(&repository.sequence(
+        &predecessor_id,
+        &successor_id,
+        "A lands before X",
+    ));
     let successor = repository.recorded_lane("cross-x");
     repository.commit_file(&successor, "shared.txt", "X\n", "X work");
-    assert_reservation_open(&repository.run(&successor, &["release", &successor_id, "--json"]));
+    fixtures::assert_reservation_open(
+        &repository.run(&successor, &["release", &successor_id, "--json"]),
+    );
     repository.write_recorded_template(root);
 }
 
@@ -328,9 +330,9 @@ fn commit_work(repository_root: &Path, path: &str, contents: &str, message: &str
 
 fn git(root: &Path, args: &[&str]) { GIT.run(root, args); }
 fn git_stdout(root: &Path, args: &[&str]) -> String { GIT.stdout(root, args) }
-fn json_output(output: &Output) -> serde_json::Value { cargo_berth_test_support::json(output) }
+fn json_output(output: &Output) -> serde_json::Value { fixtures::json(output) }
 fn run_berth(root: &Path, args: &[&str]) -> Output {
-    cargo_berth_test_support::berth_command(BERTH_EXECUTABLE)
+    berth_command(BERTH_EXECUTABLE)
         .args(args)
         .current_dir(root)
         .env_remove("CARGO_BERTH_BYPASS")
@@ -340,7 +342,7 @@ fn run_berth(root: &Path, args: &[&str]) -> Output {
         .expect("enrollment command should run")
 }
 fn run_berth_with_session(root: &Path, args: &[&str], session: &str) -> Output {
-    cargo_berth_test_support::berth_command(BERTH_EXECUTABLE)
+    berth_command(BERTH_EXECUTABLE)
         .args(args)
         .current_dir(root)
         .env_remove("CARGO_BERTH_BYPASS")
@@ -400,10 +402,10 @@ fn build_main_predecessor_gate(root: &Path) {
     let main_before = repository.git_stdout(repository.root(), &["rev-parse", "main"]);
     let integration_before =
         repository.git_stdout(repository.root(), &["rev-parse", "integration"]);
-    write_file(&predecessor, "shared.txt", "A\n");
+    fixtures::write_file(&predecessor, "shared.txt", "A\n");
     let claimed = repository.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let predecessor_id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let predecessor_id = fixtures::claim_id(&claimed);
     let deferred = repository.defer_claim_to(
         &successor,
         "file:shared.txt",
@@ -411,9 +413,9 @@ fn build_main_predecessor_gate(root: &Path) {
         &predecessor_id,
         Some("integration"),
     );
-    assert_success(&deferred);
-    let successor_id = claim_id(&deferred);
-    assert_success(&repository.run(
+    fixtures::assert_success(&deferred);
+    let successor_id = fixtures::claim_id(&deferred);
+    fixtures::assert_success(&repository.run(
         repository.root(),
         &[
             "sequence",
@@ -425,7 +427,9 @@ fn build_main_predecessor_gate(root: &Path) {
         ],
     ));
     repository.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-    assert_reservation_open(&repository.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    fixtures::assert_reservation_open(
+        &repository.run(&predecessor, &["release", &predecessor_id, "--json"]),
+    );
     repository.commit_file(&successor, "shared.txt", "B\n", "B work");
     let predecessor_tip = repository.git_stdout(&predecessor, &["rev-parse", "HEAD"]);
     let successor_tip = repository.git_stdout(&successor, &["rev-parse", "HEAD"]);
@@ -450,10 +454,10 @@ fn build_default_answer_gate(root: &Path) {
     let requester = repository.lane("target-b", "integration");
     let integration_before =
         repository.git_stdout(repository.root(), &["rev-parse", "integration"]);
-    write_file(&holder, "shared.txt", "A\n");
+    fixtures::write_file(&holder, "shared.txt", "A\n");
     let holder_claim = repository.claim(&holder, "file:shared.txt", FIRST_RUN, Some("integration"));
-    assert_success(&holder_claim);
-    let holder_id = claim_id(&holder_claim);
+    fixtures::assert_success(&holder_claim);
+    let holder_id = fixtures::claim_id(&holder_claim);
     let mut configuration = OpenOptions::new()
         .append(true)
         .open(repository.root().join(CONFIGURATION_PATH))
@@ -462,20 +466,20 @@ fn build_default_answer_gate(root: &Path) {
         .expect("default answer should write");
     let requester_claim = repository.claim(
         &requester,
-        &deferring_run_scope(SECOND_RUN),
+        &fixtures::deferring_run_scope(SECOND_RUN),
         SECOND_RUN,
         Some("integration"),
     );
-    assert_success(&requester_claim);
-    let requester_id = claim_id(&requester_claim);
+    fixtures::assert_success(&requester_claim);
+    let requester_id = fixtures::claim_id(&requester_claim);
     let answered = repository.claim(
         &requester,
         "file:shared.txt",
         SECOND_RUN,
         Some("integration"),
     );
-    assert_success(&answered);
-    assert_eq!(json(&answered)["status"], "answered");
+    fixtures::assert_success(&answered);
+    assert_eq!(fixtures::json(&answered)["status"], "answered");
 
     let sequenced = repository.run(
         repository.root(),
@@ -488,8 +492,8 @@ fn build_default_answer_gate(root: &Path) {
             "--json",
         ],
     );
-    assert_success(&sequenced);
-    let edge = &json(&sequenced)["payload"]["data"]["edge"];
+    fixtures::assert_success(&sequenced);
+    let edge = &fixtures::json(&sequenced)["payload"]["data"]["edge"];
     assert_eq!(edge["declaration"], "sequence");
     assert_eq!(edge["scopes"][0]["path"], "shared.txt");
     repository.commit_file(&holder, "shared.txt", "A\n", "A work");

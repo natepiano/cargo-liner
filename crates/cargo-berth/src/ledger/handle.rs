@@ -3021,9 +3021,6 @@ mod tests {
     use std::thread;
     use std::thread::JoinHandle;
 
-    use cargo_berth_test_support::ChildDeadlineExt as _;
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::fixture_git_command;
     use serde_json::Error;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -3055,8 +3052,12 @@ mod tests {
     use crate::drift::WorkingTreeFingerprint;
     use crate::edge::EdgeReplayError;
     use crate::edge::OrderingDeclarationError;
+    use crate::fixtures;
+    use crate::fixtures::FixtureCommand;
     use crate::git;
     use crate::git::AppendedRecords;
+    use crate::git::ChildDeadlineExt as _;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
@@ -3163,7 +3164,7 @@ mod tests {
             let repository = test_support::scratch_repository();
             let root = repository.path();
             let tip = test_support::claim_base(root);
-            let rename = fixture_git_command()
+            let rename = fixtures::fixture_git_command()
                 .args(["branch", "-M", "main"])
                 .current_dir(root)
                 .bounded_output()?;
@@ -3197,7 +3198,7 @@ mod tests {
             ];
             let reference = |id| format!("refs/cargo-berth/heads/{id}/{tip}");
             let retained = reference(ReservationId::new());
-            let old = fixture_git_command()
+            let old = fixtures::fixture_git_command()
                 .args(["update-ref", &retained, &tip.to_string()])
                 .current_dir(root)
                 .bounded_output()?;
@@ -3418,7 +3419,7 @@ mod tests {
         let ledger = Ledger::open(root)?;
         let before = fs::read(&ledger.paths.journal)?;
         let parent = format!("refs/cargo-berth/heads/{id}");
-        let blocker = fixture_git_command()
+        let blocker = fixtures::fixture_git_command()
             .args(["update-ref", &parent, "HEAD"])
             .current_dir(root)
             .bounded_output()?;
@@ -3497,7 +3498,7 @@ mod tests {
         test_support::claim_base(root);
         let id = ReservationId::new();
         let commit = |message: &str| -> Result<GitObjectId, Box<dyn std::error::Error>> {
-            let created = fixture_git_command()
+            let created = fixtures::fixture_git_command()
                 .args([
                     "-c",
                     "user.name=Test",
@@ -3581,7 +3582,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
         let root = repository.path();
-        let commit = fixture_git_command()
+        let commit = fixtures::fixture_git_command()
             .args([
                 "-c",
                 "user.name=Test",
@@ -3596,7 +3597,7 @@ mod tests {
             .current_dir(root)
             .bounded_output()?;
         assert!(commit.status.success(), "{commit:?}");
-        let head = fixture_git_command()
+        let head = fixtures::fixture_git_command()
             .args(["rev-parse", "HEAD"])
             .current_dir(root)
             .bounded_output()?;
@@ -3768,7 +3769,7 @@ mod tests {
             .open(&ledger.paths.lock)?;
         holder.lock()?;
         let ready = repository.path().join("acquiring");
-        let child = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+        let child = FixtureCommand::new(std::env::current_exe()?)
             .args(["--exact", TEST, "--nocapture"])
             .env(CHILD_ROOT, repository.path())
             .env(
@@ -3842,7 +3843,7 @@ mod tests {
                 .open(&ledger.paths.lock)?;
             lock.lock()?;
             let ready = repository.path().join("session-prepared");
-            let mut child = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+            let mut child = FixtureCommand::new(std::env::current_exe()?)
                 .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD_ROOT, repository.path())
                 .env(CHILD_MODE, mode)

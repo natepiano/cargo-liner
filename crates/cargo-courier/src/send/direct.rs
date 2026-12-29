@@ -123,7 +123,6 @@ struct DirectDelivery<'a> {
     settings:         &'a Settings,
     /// The time between two tries to take a slot, and between two receipt checks.
     interval:         Duration,
-    check_time:       Duration,
 }
 
 impl DirectDelivery<'_> {
@@ -263,7 +262,6 @@ impl DirectDelivery<'_> {
                 self.transport,
                 &mut route,
                 &expected,
-                self.check_time,
                 self.settings,
                 budget,
             ) {
@@ -365,7 +363,6 @@ pub(super) fn direct(
     recipient: &Recipient,
     transport: &dyn Transport,
     budget: Budget,
-    check_time: Duration,
     settings: &Settings,
 ) -> Result<Report, DirectError> {
     let slots = Slots::open()?;
@@ -382,7 +379,6 @@ pub(super) fn direct(
         keep_record: &|mail| keep_record(mail, deadline, settings),
         settings,
         interval: DIRECT_INTERVAL,
-        check_time,
     }
     .run(message, recipient.destination(), budget)
 }
@@ -548,7 +544,6 @@ mod tests {
                     (self.store)()
                 },
                 interval: Duration::ZERO,
-                check_time: self.settings.waits.fast.clone().unwrap(),
             };
             let report = delivery.run(&self.message, self.destination.clone(), budget)?;
             Ok(tests::text(&report))

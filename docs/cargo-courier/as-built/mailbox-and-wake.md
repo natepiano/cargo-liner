@@ -97,14 +97,6 @@ The [read budget](bounded-reads-and-processes.md#read-allowances) spans processe
 6. Without proof, the claim keeps the route cursor and counts the check ages that have passed. When no further check fits or remains, it becomes `UncertainClaim`. Its bodies stay. A late proof can still complete it. A late rejection for the same attempt can replace uncertainty. A different writer generation prevents another automatic attempt. Other mail can proceed in separate claims.
 7. A proof saves `ConfirmedClaim`. `Books::complete` writes receipts before it removes bodies and index entries. `Books::commit` removes the ended claim after the index and schedule commit. `Delivered::ConfirmedOpen` reports confirmation and leaves the remaining work to recovery.
 
-Each receipt read uses `size.fast.seconds` from `waits.conf` or the remaining budget, whichever is shorter.
-With 8 seconds per read and 5 seconds for settlement, n later checks that all hang take up to n × 13 seconds.
-New urgent mail goes first in each pass.
-
-A fast time fault leaves stored delivery active. The first check reserves no bytes and the claim stays `submitting` with zero checks.
-Later checks of stored and direct mail leave claims unchanged and wait for the repair interval.
-The next pass after repair resumes due checks, even after the last check age. A completed direct record can still give its notice.
-
 A later check reserves its body and transcript reads in the claim before it releases the lock. Settlement returns unused bytes against the latest stored balance. A crash before the reservation can leave the initial settings, schedule and claim reads uncharged.
 
 ### Recovery and the wake pass
@@ -186,16 +178,11 @@ If the mailbox already takes mail, the start writes no index and no schedule. A 
 
 `FailureAlerts` in `src/send/failure_alert.rs` uses a new ID and an empty mark for each alert. Direct faults, stored read limits and the [third server end](codex-route.md#early-ends-and-the-pause) share one condition per mailbox. A direct `SENT`, including `submitted`, or a confirmation of stored mail by `send` or `wake` clears it. Review and recovery alone leave it. The owner can also be the recipient. Claude session searches have a separate machine mark.
 
-1. Claim `.open` before storage. Another failure can take the mark after the alert time limit.
+1. Claim `.open` before storage. Another failure can take the mark after the urgent timeout.
 2. Rename it to `.sent` on success. Try to remove it on error. A crash or slow final write can leave a stored alert without its mark.
 3. During cleanup, remove recipient marks for unlisted mailboxes. A failed staff lookup leaves the remaining marks.
 
-A wait fault opens one urgent stored notice for the holder of `courier.alert.duty`.
-A failed `send` reports the fault first. Each pass checks for faults at its end, even without a due check.
-The notice and its `machine-failures/wait-times.open` mark use `delivery_timeout`.
-The first command that loads both valid times removes the mark, including its `.sent` form.
-
-Other failure alerts and their open marks use `size.short.seconds`. With a fault in that time, they use `delivery_timeout`. `send` limits settlement to three seconds beyond the message deadline. After the result line, `send` shares one deadline across alerts and their settlement. It ends 4.5 seconds after the earlier of the result and the message deadline. A disk write in progress can finish later.
+`wake` gives each failure alert the urgent timeout. `send` limits settlement to three seconds beyond the message deadline. After the result line, `send` shares one deadline across alerts and their settlement. It ends 4.5 seconds after the earlier of the result and the message deadline. A disk write in progress can finish later.
 
 ### Review and retry
 

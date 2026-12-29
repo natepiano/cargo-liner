@@ -1,5 +1,7 @@
 //! The index file that `staff-index build` writes and `staff-index lookup` reads.
 
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::fs;

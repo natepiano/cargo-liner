@@ -29,6 +29,8 @@ use super::constants::RETENTION_REF_CONFIG;
 use super::error::GitError;
 #[cfg(not(test))]
 use super::spawn_lock;
+#[cfg(test)]
+use super::spawn_observation;
 
 impl ChildProcess {
     pub(super) fn git_error(&self, source: Error) -> GitError {
@@ -51,7 +53,7 @@ pub(super) fn spawn_with_piped_output(command: &mut Command) -> io::Result<Child
 pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T> {
     // Unit-test fixtures and product reads create pipes in the same process.
     #[cfg(test)]
-    return cargo_berth_test_support::with_spawn_lock(operation);
+    return spawn_observation::with_spawn_lock(operation);
     #[cfg(not(test))]
     spawn_lock::with_spawn_lock(operation)
 }
@@ -317,11 +319,10 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-
     use super::GitHookExecutionPolicy;
     use super::command_output_with_input;
     use super::git_command_with_hook_execution_policy;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::constants::BERTH_EXECUTABLE_ENVIRONMENT;
 
     const CHILD_PROCESS_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_COMMAND_ENVIRONMENT_CHILD";

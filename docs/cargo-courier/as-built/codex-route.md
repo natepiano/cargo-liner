@@ -149,7 +149,7 @@ The completed input can arrive after the prompt hook returns. `src/prompt/codex.
 - All seven history folders share 16,384 entries. Each search counts the top level of the archive, including unrelated entries.
 - Server commands, state, process records and replies share the owner search allowance. More local processes reduce the bytes available for replies.
 - The initial search can miss a client that starts later. The final check tests the selected processes. A standalone client needs its first turn to open the history.
-- `delivery::check_receipt` limits each read to `check_bytes` and `size.fast.seconds` from `waits.conf` within the remaining attempt budget. Only a check with at least `smallest_check` bytes can skip an oversized record.
+- `delivery::check_receipt` limits each check to `check_bytes` and `check_timeout` within the attempt. Only a check with at least `smallest_check` bytes can skip an oversized record.
 - Prompt lookups and history reads share 256 KiB and 500 ms. A long answer can move the turn start outside the tail. A claim can also end before settlement.
 
 ## Why it is this way

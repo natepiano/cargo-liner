@@ -4,6 +4,8 @@
 mod command_output;
 #[path = "support/live_process.rs"]
 mod live_process;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::fs;
@@ -29,7 +31,6 @@ use serde_json::Value;
 use serde_json::json;
 use support::courier;
 use support::courier_with;
-use tempfile::Builder;
 use tempfile::TempDir;
 
 /// The end of a failure of the hook check.
@@ -134,7 +135,7 @@ struct Runtime {
 impl Runtime {
     fn new() -> io::Result<Self> {
         Ok(Self {
-            folder: Builder::new().tempdir_in("/tmp")?,
+            folder: short_folder::create()?,
         })
     }
 
@@ -238,7 +239,7 @@ fn the_check_accepts_a_live_listen_and_sends_no_wake() -> io::Result<()> {
 
 #[test]
 fn the_check_prints_its_reason_after_a_settings_fault() -> io::Result<()> {
-    // The home folder has no settings files. This command needs no wait time.
+    // The home folder has no settings file, and each absent file is a fault.
     let runtime = Runtime::new()?;
     let check = runtime.check(&FIRST_SESSION)?;
     command_output::assert_failure(
@@ -247,7 +248,6 @@ fn the_check_prints_its_reason_after_a_settings_fault() -> io::Result<()> {
         "the conversation of the Courier has no endpoint",
     );
     let stderr = String::from_utf8_lossy(&check.stderr);
-    assert!(!stderr.contains("waits.conf"), "{stderr}");
     let lines: Vec<_> = stderr.lines().collect();
     let fault = lines
         .iter()

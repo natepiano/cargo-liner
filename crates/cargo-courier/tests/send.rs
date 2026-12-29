@@ -20,6 +20,8 @@ mod recorded_machine;
 mod recorders;
 #[path = "support/running_command.rs"]
 mod running_command;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/staff_record.rs"]
 mod staff_record;
 #[path = "support/temporary_machine.rs"]
@@ -82,6 +84,8 @@ const ATTEMPT_READ_BYTES: usize = 2_097_152;
 const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const CLAUDE_ON: &str = "courier.route.claude=on\n";
 const CODEX_THREAD: &str = "CODEX_THREAD_ID";
+const SHORT_SEARCH: &str = "courier.recipient.search_seconds=0.005\n\
+                            courier.recipient.search_interval_milliseconds=5\n";
 const UNLISTED: &str = "session:00000000-0000-4000-8000-000000000099";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
 const HAS_MESSAGE: Lines<'static> = (
@@ -129,8 +133,6 @@ const TRIED_AGAIN: Lines<'static> = (
 );
 /// The text of a direct message that no record can have.
 const UNPROVEN_TEXT: &str = "private words";
-const WAITS: &str = "waits.conf";
-const MISSING_FAST: &str = "waits.conf: size.fast.seconds: the setting is missing";
 
 enum CopyRoute {
     Stored,
@@ -586,229 +588,14 @@ fn an_address_with_no_mailbox_is_refused_and_stores_nothing() -> io::Result<()> 
     assert_nothing_stored(&machine)
 }
 
-fn short_search(machine: &Machine) -> io::Result<()> {
-    fs::OpenOptions::new()
-        .append(true)
-        .open(machine.settings().join("send.conf"))?
-        .write_all(b"courier.recipient.search_interval_milliseconds=5\n")?;
-    fs::write(
-        machine.settings().join(WAITS),
-        "size.short.seconds=30\nsize.fast.seconds=0.1\n",
-    )
-}
-
 fn empty_conversations(machine: &Machine) -> io::Result<()> {
     fs::create_dir_all(machine.root().join(".claude/sessions"))?;
     fs::create_dir_all(machine.root().join(".claude/projects"))
 }
 
-fn assert_wait_notice(machine: &Machine, fault: &str) -> io::Result<()> {
-    let notice = only_message(machine, READER)?;
-    assert_eq!(notice["priority"], "urgent");
-    let body = notice["body"].as_str().unwrap_or_default();
-    assert!(body.contains(fault), "{body}");
-    assert_eq!(
-        alert_marks(machine)?,
-        [Vec::new(), vec!["wait-times.sent".to_owned()]]
-    );
-    Ok(())
-}
-
-#[test]
-fn faulty_waits_stop_urgent_mail_and_give_one_notice() -> io::Result<()> {
-    for (contents, fault) in [
-        ("", "waits.conf: "),
-        ("size.short.seconds=30\n", MISSING_FAST),
-        (
-            "size.fast.seconds=8\r\n\r\nsize.short.seconds=121\r\n",
-            "waits.conf line 3: size.short.seconds: ",
-        ),
-        (
-            "size.fast.seconds=bad\nsize.short.seconds=30\n",
-            "waits.conf line 1: size.fast.seconds: ",
-        ),
-    ] {
-        let machine = machine(CLAUDE_ON)?;
-        set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
-        let peers = peers(&machine)?;
-        let file = machine.settings().join(WAITS);
-        if contents.is_empty() {
-            fs::remove_file(file)?;
-        } else {
-            fs::write(file, contents)?;
-        }
-        let id = Uuid::now_v7().to_string();
-        for (text, options, outcome) in [
-            ("first", &[][..], "FAILED"),
-            ("second", &[][..], "FAILED"),
-            ("third", &["--id", id.as_str()][..], "PENDING"),
-        ] {
-            let output = urgent(&machine, text).args(options).output()?;
-            let result = SendResult::read(&output)?;
-            assert_eq!(result.outcome, outcome, "{result:?}");
-            assert!(result.detail.contains(fault), "{result:?}");
-            if outcome == "PENDING" {
-                assert_eq!(result.id.as_deref(), Some(id.as_str()));
-                assert_eq!(result.action.as_deref(), Some("ask with status"));
-            }
-            peers.assert_no_arrival();
-            assert!(!machine.mailbox(BUILDER).try_exists()?);
-            assert!(
-                !machine
-                    .state()
-                    .join(SLOTS)
-                    .join("urgent-1.lock")
-                    .try_exists()?
-            );
-            assert_wait_notice(&machine, fault)?;
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn routine_mail_needs_valid_waits_only_for_a_search() -> io::Result<()> {
-    let machine = machine("")?;
-    set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
-    empty_conversations(&machine)?;
-    let file = machine.root().join(".claude/sessions/recipient.json");
-    let session = UNLISTED.trim_start_matches("session:");
-    let record = json!({ "sessionId": session, "pid": 1, "procStart": "1" });
-    fs::write(&file, record.to_string())?;
-    fs::write(machine.settings().join(WAITS), "size.short.seconds=30\n")?;
-    let mailbox = UNLISTED.replace(':', "-");
-    for (recipient, name) in [("builder", BUILDER), (UNLISTED, mailbox.as_str())] {
-        let output = machine.run(
-            &[
-                "send", "--from", "tester", "--to", recipient, "--text", "text",
-            ],
-            b"",
-        )?;
-        let result = SendResult::read(&output)?;
-        assert_eq!(result.outcome, "KEPT", "{result:?}");
-        assert!(!result.detail.contains(WAITS), "{result:?}");
-        assert!(
-            !String::from_utf8_lossy(&output.stderr).contains(WAITS),
-            "{output:?}"
-        );
-        assert_eq!(
-            only_message(&machine, name)?["id"].as_str(),
-            result.id.as_deref()
-        );
-        assert_eq!(machine.pending(READER)?, Vec::<PathBuf>::new());
-    }
-    fs::remove_file(file)?;
-    let id = Uuid::now_v7().to_string();
-    for (options, outcome) in [(&[][..], "FAILED"), (&["--id", id.as_str()][..], "PENDING")] {
-        let result = send(&machine, UNLISTED, "new", options)?;
-        assert_eq!(result.outcome, outcome, "{result:?}");
-        assert!(result.detail.contains(MISSING_FAST), "{result:?}");
-        assert_eq!(only_message(&machine, &mailbox)?["body"], "text");
-        assert_wait_notice(&machine, MISSING_FAST)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn corrected_waits_clear_the_mark_for_the_next_fault() -> io::Result<()> {
-    let machine = machine("")?;
-    set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
-    let file = machine.settings().join(WAITS);
-    let correct = fs::read(&file)?;
-    fs::remove_file(&file)?;
-    let first = send(&machine, "builder", "first", &["--urgent"])?;
-    assert_eq!(first.outcome, "FAILED", "{first:?}");
-    assert_wait_notice(&machine, WAITS)?;
-    fs::write(&file, correct)?;
-    let status = machine.run(
-        &[
-            "status",
-            "--to",
-            "builder",
-            "--id",
-            &Uuid::now_v7().to_string(),
-        ],
-        b"",
-    )?;
-    assert_eq!(status.status.code(), Some(5), "{status:?}");
-    assert_eq!(alert_marks(&machine)?, [Vec::<String>::new(), Vec::new()]);
-    fs::remove_file(file)?;
-    let second = send(&machine, "builder", "second", &["--urgent"])?;
-    assert_eq!(second.outcome, "FAILED", "{second:?}");
-    assert_eq!(machine.pending(READER)?.len(), 2);
-    Ok(())
-}
-
-#[test]
-fn wake_delivers_stored_mail_but_waits_for_a_valid_read_time() -> io::Result<()> {
-    let machine = machine(ONE_SLOT)?;
-    set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
-    let peers = peers(&machine)?;
-    let slot = take_slot(&machine, "urgent-1.lock")?;
-    SendResult::read(&urgent_from_codex(&machine, "text").output()?)?.assert(TRIED_AGAIN);
-    drop(slot);
-
-    fs::write(machine.settings().join(WAITS), "size.short.seconds=30\n")?;
-    let pass = machine.command(&["wake", "--mailbox", BUILDER]);
-    let (output, text) =
-        running_command::output_during(pass, || peers.deliver_next(Recording::Written, || {}))?;
-    assert!(output.status.success(), "{output:?}");
-    assert!(text.contains("URGENT: text"), "{text}");
-    let index = stored(&machine, BUILDER, "index.json")?;
-    let delivery = index["entries"][0]["delivery"]
-        .as_str()
-        .ok_or(ErrorKind::InvalidData)?;
-    let claim = stored(&machine, BUILDER, &format!("delivery/{delivery}.json"))?;
-    assert_eq!(claim["state"], "submitting");
-    assert_eq!(claim["checks_done"], 0);
-    assert_wait_notice(&machine, MISSING_FAST)
-}
-
-#[test]
-fn commands_that_need_no_waits_ignore_a_fault() -> io::Result<()> {
-    let id = Uuid::now_v7().to_string();
-    for (words, input, code) in [
-        (
-            &["status", "--id", &id, "--to", "builder", "--from", "tester"][..],
-            "",
-            5,
-        ),
-        (
-            &[
-                "prompt",
-                "record",
-                "--native",
-                UNLISTED,
-                "--at",
-                "2026-02-28T10:12:00Z",
-            ],
-            "",
-            0,
-        ),
-        (
-            &["hook-check"],
-            r#"{"tool_name":"Bash","tool_input":{"command":"a"}}"#,
-            0,
-        ),
-    ] {
-        let machine = machine("")?;
-        let expected = machine.run(words, input.as_bytes())?;
-        assert_eq!(expected.status.code(), Some(code), "{expected:?}");
-        assert!(
-            !String::from_utf8_lossy(&expected.stderr).contains(WAITS),
-            "{expected:?}"
-        );
-        fs::write(machine.settings().join(WAITS), "size.fast.seconds=bad\n")?;
-        let actual = machine.run(words, input.as_bytes())?;
-        assert_eq!(actual, expected, "{words:?}");
-    }
-    Ok(())
-}
-
 #[test]
 fn an_absent_conversation_leaves_no_state() -> io::Result<()> {
-    let machine = machine("")?;
-    short_search(&machine)?;
+    let machine = machine(SHORT_SEARCH)?;
     let peers = peers(&machine)?;
     let before = machine.tree()?;
     let id = Uuid::now_v7().to_string();
@@ -867,8 +654,7 @@ fn an_unlisted_conversation_accepts_mail_with_either_record_or_transcript() -> i
             String::new(),
         ),
     ] {
-        let machine = machine("")?;
-        short_search(&machine)?;
+        let machine = machine(SHORT_SEARCH)?;
         empty_conversations(&machine)?;
         fs::create_dir(machine.root().join(".claude/projects/project"))?;
         fs::write(machine.root().join(&file), contents)?;
@@ -885,7 +671,10 @@ fn other_routes_need_no_local_record_or_transcript() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let here = &machines.here;
     empty_conversations(here)?;
-    short_search(here)?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(here.settings().join("send.conf"))?
+        .write_all(SHORT_SEARCH.as_bytes())?;
     for (address, options) in [
         (UNLISTED, &["--machine", THERE][..]),
         ("codex:00000000-0000-4000-8000-000000000099", &[]),
@@ -893,8 +682,7 @@ fn other_routes_need_no_local_record_or_transcript() -> io::Result<()> {
         let result = send(here, address, "text", options)?;
         assert_eq!(result.outcome, "KEPT", "{result:?}");
     }
-    let local = machine("")?;
-    short_search(&local)?;
+    let local = machine(SHORT_SEARCH)?;
     empty_conversations(&local)?;
     let result = send(&local, &format!("session:{BUILDER_SESSION}"), "text", &[])?;
     assert_eq!(result.outcome, "KEPT", "{result:?}");
@@ -1198,11 +986,7 @@ fn a_direct_message_still_arrives_when_the_count_fails() -> io::Result<()> {
         CountFailure::NoTimers,
         CountFailure::Busy,
     ] {
-        let machine = machine(CLAUDE_ON)?;
-        fs::write(
-            machine.settings().join(WAITS),
-            "size.short.seconds=120\nsize.fast.seconds=8\n",
-        )?;
+        let machine = machine(&format!("{CLAUDE_ON}courier.urgent.total_seconds=120\n"))?;
         let peers = peers(&machine)?;
         let folder = machine.mailbox(BUILDER);
         let mut command = urgent(&machine, "text");

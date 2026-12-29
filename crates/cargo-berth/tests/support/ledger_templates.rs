@@ -3,19 +3,16 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::json;
-
+use crate::fixtures;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::MAIN_COORDINATION_RUN_ID;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
 use crate::recorded_history;
 
 const EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -70,8 +67,8 @@ fn build_packed_checkpoint(root: &Path) {
             "--json",
         ],
     );
-    assert_success(&claimed);
-    let id = json(&claimed)["reservations"][0]
+    fixtures::assert_success(&claimed);
+    let id = fixtures::json(&claimed)["reservations"][0]
         .as_str()
         .expect("reservation id")
         .to_owned();
@@ -81,8 +78,8 @@ fn build_packed_checkpoint(root: &Path) {
         repo.root(),
         &["commit", "--quiet", "-m", "outstanding work"],
     );
-    assert_reservation_open(&repo.run(repo.root(), &["release", &id, "--json"]));
-    assert_success(&repo.run(repo.root(), &["board", "--json"]));
+    fixtures::assert_reservation_open(&repo.run(repo.root(), &["release", &id, "--json"]));
+    fixtures::assert_success(&repo.run(repo.root(), &["board", "--json"]));
     repo.git_without_hooks(repo.root(), &["pack-refs", "--all"]);
     recorded_history::save(root, repo.root(), &id);
 }
@@ -97,12 +94,12 @@ fn build_packed_predecessor(root: &Path) {
         MAIN_COORDINATION_RUN_ID,
         None,
     );
-    assert_success(&claimed);
-    let successor = json(&claimed)["reservations"][0]
+    fixtures::assert_success(&claimed);
+    let successor = fixtures::json(&claimed)["reservations"][0]
         .as_str()
         .expect("successor id")
         .to_owned();
-    assert_success(&repo.run(
+    fixtures::assert_success(&repo.run(
         repo.root(),
         &[
             "sequence",
@@ -115,7 +112,7 @@ fn build_packed_predecessor(root: &Path) {
     ));
     let tip = repo.git_stdout(repo.root(), &["rev-parse", "HEAD"]);
     repo.git_without_hooks(repo.root(), &["branch", "--force", "main", &tip]);
-    assert_success(&repo.run(repo.root(), &["board", "--json"]));
+    fixtures::assert_success(&repo.run(repo.root(), &["board", "--json"]));
     let retained = format!("refs/cargo-berth/reservations/{predecessor}");
     assert_eq!(repo.git_stdout(repo.root(), &["rev-parse", &retained]), tip);
     repo.git_without_hooks(repo.root(), &["pack-refs", "--all"]);
@@ -134,7 +131,7 @@ pub(super) const PROJECTION_HISTORY: LedgerTemplate = LedgerTemplate {
 
 fn build_projection_history(root: &Path) {
     build_git_repository(root);
-    assert_success(&run(root, &["init", "--json"]));
+    fixtures::assert_success(&run(root, &["init", "--json"]));
     GIT.run(root, ["add", "--force", ".claude/config/berth.toml"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "configure berth"]);
     let id = claim(
@@ -154,9 +151,7 @@ fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
     run_berth_with_session(root, arguments, "projection-size")
 }
 
-pub(super) fn build_git_repository(root: &Path) {
-    cargo_berth_test_support::build_scratch_repository(root, GIT);
-}
+pub(super) fn build_git_repository(root: &Path) { fixtures::build_scratch_repository(root, GIT); }
 
 /// Three dirty checkouts before init enrolls their shared path.
 pub(super) const SHARED_ENROLLMENT: LedgerTemplate = LedgerTemplate {
@@ -255,7 +250,7 @@ pub(super) fn claim(repository_root: &Path, scope: &str, run: &str, session_id: 
         "claim failed: {}",
         String::from_utf8_lossy(&claimed.stdout)
     );
-    json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("claim should return a reservation id")
         .to_owned()

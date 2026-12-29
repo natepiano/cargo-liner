@@ -78,7 +78,6 @@ use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::ClaimTime;
-use crate::mailbox::settlement::ClaimWork;
 use crate::mailbox::settlement::Terms;
 use crate::message::Hold;
 use crate::message::Timestamp;
@@ -181,6 +180,8 @@ pub(super) enum PassRoute<'a> {
 /// What a part of the pass did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Progress {
+    /// The server refused a delivery. Only checks, cleanup and notices can continue.
+    Refused,
     /// The claim or the mail has a new state.
     Moved,
     /// The work has a new time, or another process has it.
@@ -237,7 +238,10 @@ impl Pass<'_> {
     /// that another pass emptied during this one has no work, so the errors from that are no
     /// failure.
     pub(super) fn run(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
-        let result = self.do_due_work(recipient).or_else(|error| {
+        self.do_due_work(recipient).or_else(|error| {
+            if matches!(error, PassError::Delivery(DeliveryError::AfterRefusal(_))) {
+                return Err(error);
+            }
             match self
                 .mailbox
                 .stored_schedule(&mut attempt_budget(self.settings))
@@ -245,9 +249,7 @@ impl Pass<'_> {
                 Ok(StoredSchedule::Absent) => Ok(()),
                 _ => Err(error),
             }
-        });
-        self.failure_alerts.wait_times(WAKE_COMMAND);
-        result
+        })
     }
 
     /// After an error the other work continues, and the first error is the result.
@@ -268,34 +270,46 @@ impl Pass<'_> {
         }
         let (mut due, claims_before) =
             self.due_work(recipient, &mut attempt_budget(self.settings))?;
+        let after_repair_interval = |work| Undone {
+            work,
+            wait: Wait::RepairInterval,
+        };
         let mut undone = Vec::new();
         let mut evidence = DeliveryEvidence::default();
+        let mut untried_priorities = Vec::new();
         let mut advance = PassAdvance::Stuck;
         let mut end = PassEnd::Complete;
         let mut result = Ok(());
         while let Some(work) = due.pop_front() {
-            match self.perform(work, recipient, &mut evidence) {
+            let step = self.perform(work, recipient, &mut evidence);
+            if matches!(
+                &step,
+                Ok(Progress::Refused) | Err(PassError::Delivery(DeliveryError::AfterRefusal(_)))
+            ) {
+                advance = PassAdvance::Moved;
+                stop_deliveries(work, &mut due, &mut untried_priorities);
+            }
+            match step {
                 Ok(Progress::Moved) => {
                     advance = PassAdvance::Moved;
                     if work == Work::Deliver(Priority::Urgent) {
                         due.push_front(work);
                     }
                 },
-                Ok(Progress::Waits) => {},
+                Ok(Progress::Refused | Progress::Waits) => {},
                 Ok(Progress::WaitsUntil(free)) => undone.push(Undone {
                     work,
                     wait: Wait::Until(free),
                 }),
-                Ok(Progress::Blocked) => undone.push(Undone {
-                    work,
-                    wait: Wait::RepairInterval,
-                }),
-                Ok(Progress::Emptied) => return Ok(()),
+                Ok(Progress::Blocked) => undone.push(after_repair_interval(work)),
+                Ok(Progress::Emptied) => {
+                    return match result {
+                        Err(PassError::Delivery(DeliveryError::AfterRefusal(_))) => result,
+                        _ => Ok(()),
+                    };
+                },
                 Err(error) => {
-                    undone.push(Undone {
-                        work,
-                        wait: Wait::RepairInterval,
-                    });
+                    undone.push(after_repair_interval(work));
                     result = result.and(Err(error));
                 },
             }
@@ -310,13 +324,10 @@ impl Pass<'_> {
                 break;
             }
         }
-        let untried_priorities: Vec<_> = due
-            .iter()
-            .filter_map(|work| match work {
-                Work::Deliver(priority) => Some(*priority),
-                _ => None,
-            })
-            .collect();
+        untried_priorities.extend(due.iter().filter_map(|work| match work {
+            Work::Deliver(priority) => Some(*priority),
+            _ => None,
+        }));
         if end == PassEnd::Stalled {
             // A pass at once would stop at the same work. When this work never moves and always
             // uses the whole time, the work after it never runs. This is the condition
@@ -328,15 +339,9 @@ impl Pass<'_> {
                 evidence.add_untried();
             }
             let delayed = due.into_iter().filter(|work| *work != Work::Notify);
-            undone.extend(delayed.map(|work| Undone {
-                work,
-                wait: Wait::RepairInterval,
-            }));
+            undone.extend(delayed.map(after_repair_interval));
             if let Err(error) = self.report_stall(recipient, &evidence) {
-                undone.push(Undone {
-                    work: Work::Notify,
-                    wait: Wait::RepairInterval,
-                });
+                undone.push(after_repair_interval(Work::Notify));
                 result = result.and_then(|()| Err(error.into()));
             }
         }
@@ -453,9 +458,6 @@ impl Pass<'_> {
 
     /// Looks for the proof of a submission. With no known recipient, the claim names the route.
     fn check(&self, delivery: DeliveryId) -> Result<Progress, PassError> {
-        let Ok(check_time) = self.settings.waits.fast else {
-            return Ok(Progress::Blocked);
-        };
         let claim_route;
         let transport = match self.route {
             PassRoute::Off => return Ok(Progress::Blocked),
@@ -474,7 +476,7 @@ impl Pass<'_> {
             },
         };
         let slot_use = Cell::default();
-        let checked = delivery::check(&self.context(transport, &slot_use), delivery, check_time);
+        let checked = delivery::check(&self.context(transport, &slot_use), delivery);
         self.tell_owner(transport, &checked);
         progress(checked)
     }
@@ -494,7 +496,6 @@ impl Pass<'_> {
             terms:      self.terms(recipient),
         };
         let notice = match context.check(delivery)? {
-            DirectCheck::Blocked => return Ok(Progress::Blocked),
             DirectCheck::Waits => return Ok(Progress::Waits),
             DirectCheck::Moved => return Ok(Progress::Moved),
             DirectCheck::Ended(notice) => notice,
@@ -631,16 +632,6 @@ impl Pass<'_> {
         books.schedule.wake.take_if(|wake| {
             wake.armed_for <= self.now || self.used_unit == Some(wake.unit.as_str())
         });
-        // Without a valid fast time, delay ClaimWork::Check until Books::repair_time.
-        // This changes only the next wake and prevents an immediate restart after submission.
-        let mut claim_times = claim_times;
-        if self.settings.waits.fast.is_err() {
-            for claim in &mut claim_times {
-                if claim.work == ClaimWork::Check {
-                    claim.at = claim.at.max(books.repair_time());
-                }
-            }
-        }
         let next = Agenda {
             books:       &books,
             claim_times: &claim_times,
@@ -832,10 +823,26 @@ pub(super) fn attempt_budget(settings: &Settings) -> Budget {
     Budget::for_attempt(settings, settings.new_attempt(settings.delivery.timeout))
 }
 
+/// Keep checks, cleanup and notices. Remember the priorities of mail that still waits.
+fn stop_deliveries(work: Work, due: &mut VecDeque<Work>, untried_priorities: &mut Vec<Priority>) {
+    if work == Work::Deliver(Priority::Urgent) {
+        untried_priorities.push(Priority::Urgent);
+    }
+    due.retain(|work| match work {
+        Work::Deliver(priority) => {
+            untried_priorities.push(*priority);
+            false
+        },
+        Work::Retry { .. } => false,
+        _ => true,
+    });
+}
+
 /// What the result of a delivery means for the pass. A refused route is no failure of the pass, so
 /// only stderr has its cause.
 fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, PassError> {
     match delivered {
+        Ok(Delivered::Rejected(retry)) if retry.pause_end().is_some() => Ok(Progress::Refused),
         Ok(
             Delivered::Confirmed
             | Delivered::ConfirmedOpen
@@ -845,12 +852,15 @@ fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, Pas
             | Delivered::Uncertain,
         ) => Ok(Progress::Moved),
         Ok(Delivered::Postponed) => Ok(Progress::Waits),
-        Ok(Delivered::Later(at)) => Ok(Progress::WaitsUntil(at)),
+        Ok(Delivered::Paused(at) | Delivered::Later(at)) => Ok(Progress::WaitsUntil(at)),
         Ok(Delivered::RouteRefused(error)) => {
             cli::print_command_error(WAKE_COMMAND, error);
             Ok(Progress::Blocked)
         },
         Ok(Delivered::SlotBusy) => Ok(Progress::Blocked),
+        Err(DeliveryError::AfterRefusal(error)) if error.is_done_elsewhere() => {
+            Ok(Progress::Refused)
+        },
         Err(error) if error.is_done_elsewhere() => Ok(Progress::Waits),
         Err(error) => Err(error.into()),
     }

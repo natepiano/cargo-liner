@@ -4,21 +4,26 @@
 //! One fixture holds a reservation whose holder committed between board runs, so several
 //! holder observations accumulate, then an incursion, its resolution, and a release.
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
+use support::fixtures;
+use support::git;
 use tempfile::TempDir;
+
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::claim_id;
+use crate::fixtures::json;
+use crate::fixtures::spawn_hook_verb;
 
 #[path = "support/compaction_fixture.rs"]
 mod compaction_fixture;

@@ -1,11 +1,10 @@
-//! The settings of the crate.
+//! The settings of the crate, each with a default.
 
 mod conf_file;
 mod constants;
 mod rule;
 mod server_memory;
 mod setting_reader;
-mod waits;
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -36,6 +35,7 @@ use constants::PEER_CONNECT_TIMEOUT;
 use constants::PRODUCER_QUIET;
 use constants::RECEIPT_CHECK_AGES;
 use constants::RECEIPT_CHECK_BYTES;
+use constants::RECEIPT_CHECK_SECONDS;
 use constants::RECEIPT_KEEP_HOURS;
 use constants::RECEIPT_PAGE_BYTES;
 use constants::RECEIPT_PAGE_ENTRIES;
@@ -50,6 +50,7 @@ use constants::REPEAT_WINDOW_SECONDS;
 use constants::RETRY_DELAYS;
 use constants::ROUTINE_SLOTS;
 use constants::SEARCH_INTERVAL;
+use constants::SEARCH_TIME;
 pub(crate) use constants::SEND_FILE;
 use constants::SERVER_MEMORY_MIB;
 use constants::SERVER_MINUTES;
@@ -60,8 +61,7 @@ use constants::SESSION_QUIET;
 pub(crate) use constants::SMALLEST_RECEIPT_CHECK;
 use constants::TEMPORARY_EXPIRE_MINUTES;
 use constants::URGENT_SLOTS;
-pub(crate) use constants::WAIT_KEY_PREFIX;
-pub(crate) use constants::WAITS_FILE;
+use constants::URGENT_TOTAL;
 use constants::WAKE_CLEANUP_ENTRIES;
 use constants::WAKE_CPU_SECONDS;
 use constants::WAKE_RETRY_DELAYS;
@@ -73,8 +73,6 @@ pub(crate) use server_memory::ServerMemory;
 use setting_reader::LoadState;
 pub(crate) use setting_reader::SettingFault;
 use setting_reader::SettingReader;
-pub(crate) use waits::WaitFault;
-use waits::WaitSettings;
 
 use crate::budget::RemainingBudget;
 use crate::constants::zone_folders;
@@ -106,7 +104,6 @@ pub(crate) struct Settings {
     pub(crate) routes:           RouteSettings,
     pub(crate) slots:            SlotSettings,
     pub(crate) temporary_expiry: Duration,
-    pub(crate) waits:            WaitSettings,
     pub(crate) wake:             WakeSettings,
     /// The time zone of the user.
     pub(crate) zone:             Zone,
@@ -141,10 +138,12 @@ pub(crate) struct DeliverySettings {
     /// The wait before each retry. The count is the retry limit.
     pub(crate) retry_delays:   Vec<Duration>,
     pub(crate) timeout:        Duration,
+    pub(crate) urgent_total:   Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RecipientSearchSettings {
+    pub(crate) time:     Duration,
     pub(crate) interval: Duration,
 }
 
@@ -203,12 +202,13 @@ pub(crate) struct QuietSettings {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReceiptSettings {
     /// Each check age measures the time from submission to the check.
-    pub(crate) check_ages:   Vec<Duration>,
-    pub(crate) check_bytes:  u64,
-    pub(crate) keep:         Duration,
-    pub(crate) page_bytes:   u64,
-    pub(crate) page_entries: u64,
-    pub(crate) pages:        u64,
+    pub(crate) check_ages:    Vec<Duration>,
+    pub(crate) check_bytes:   u64,
+    pub(crate) check_timeout: Duration,
+    pub(crate) keep:          Duration,
+    pub(crate) page_bytes:    u64,
+    pub(crate) page_entries:  u64,
+    pub(crate) pages:         u64,
 }
 
 /// The limits of the rule that holds repeated messages.
@@ -260,8 +260,8 @@ impl MachineSettings {
 }
 
 impl Settings {
-    /// Reads the settings files in `directory`. The two wait times have no default and keep their
-    /// own faults. Other invalid settings take their defaults and add faults.
+    /// Reads the settings files in `directory`. Each value that cannot be used takes its default
+    /// and adds one fault.
     pub(crate) fn load(directory: &Path) -> Self {
         let system = rustix::system::uname();
         Self::load_on(
@@ -360,7 +360,6 @@ impl Settings {
                 cpu_time:        Duration::from_secs(reader.read(&WAKE_CPU_SECONDS)),
                 retry_delays:    reader.read(&WAKE_RETRY_DELAYS),
             },
-            waits: WaitSettings::load(directory, host, &mut load.budget),
             zone,
             faults: Vec::new(),
         };
@@ -456,6 +455,7 @@ impl From<&mut SettingReader<'_>> for CodexDaemonSettings {
 impl From<&mut SettingReader<'_>> for RecipientSearchSettings {
     fn from(reader: &mut SettingReader<'_>) -> Self {
         Self {
+            time:     reader.read(&SEARCH_TIME),
             interval: Duration::from_millis(reader.read(&SEARCH_INTERVAL)),
         }
     }
@@ -468,6 +468,7 @@ impl From<&mut SettingReader<'_>> for DeliverySettings {
             remote_timeout: reader.read(&REMOTE_TRANSPORT_TIMEOUT),
             retry_delays:   reader.read(&RETRY_DELAYS),
             timeout:        reader.read(&DELIVERY_TIMEOUT),
+            urgent_total:   reader.read(&URGENT_TOTAL),
         }
     }
 }
@@ -490,12 +491,13 @@ impl From<&mut SettingReader<'_>> for MailboxSettings {
 impl From<&mut SettingReader<'_>> for ReceiptSettings {
     fn from(reader: &mut SettingReader<'_>) -> Self {
         Self {
-            check_ages:   reader.read(&RECEIPT_CHECK_AGES),
-            check_bytes:  reader.read(&RECEIPT_CHECK_BYTES),
-            keep:         hours(reader.read(&RECEIPT_KEEP_HOURS)),
-            page_bytes:   reader.read(&RECEIPT_PAGE_BYTES),
-            page_entries: reader.read(&RECEIPT_PAGE_ENTRIES),
-            pages:        reader.read(&RECEIPT_PAGES),
+            check_ages:    reader.read(&RECEIPT_CHECK_AGES),
+            check_bytes:   reader.read(&RECEIPT_CHECK_BYTES),
+            check_timeout: Duration::from_secs(reader.read(&RECEIPT_CHECK_SECONDS)),
+            keep:          hours(reader.read(&RECEIPT_KEEP_HOURS)),
+            page_bytes:    reader.read(&RECEIPT_PAGE_BYTES),
+            page_entries:  reader.read(&RECEIPT_PAGE_ENTRIES),
+            pages:         reader.read(&RECEIPT_PAGES),
         }
     }
 }
@@ -542,6 +544,7 @@ mod tests {
     use super::REPEAT_KEYS;
     use super::Rule;
     use super::SEARCH_INTERVAL;
+    use super::SEARCH_TIME;
     use super::SEND_FILE;
     use super::SERVER_MEMORY_MIB;
     use super::SERVER_MINUTES;
@@ -573,9 +576,12 @@ courier.route.codex=off
 {}={}
 {}={}
 {}={}
+{}={}
+courier.urgent.total_seconds=30
 courier.attempt.read_bytes=2097152
 courier.receipt.check_age_seconds=0 30 90 300 900
 courier.receipt.check_bytes=1048576
+courier.receipt.check_seconds=2
 courier.receipt.keep_hours=24
 courier.receipt.pages=128
 courier.receipt.page_entries=64
@@ -610,11 +616,12 @@ courier.alert.duty=message-owner-notices
             SERVER_MINUTES.default,
             SERVER_PAUSE_HOURS.key,
             SERVER_PAUSE_HOURS.default,
+            SEARCH_TIME.key,
+            SEARCH_TIME.default.as_secs_f64(),
             SEARCH_INTERVAL.key,
             SEARCH_INTERVAL.default,
         )
     });
-    const WAITS: &str = "size.short.seconds=30\nsize.fast.seconds=8\n";
     const MACHINES: &str = "\
 aliases=natedev laptop
 natedev.platform=linux
@@ -633,7 +640,7 @@ max_keys=256
 
     const UTC_MINUTE: &str = "1970-01-01 00:00 UTC";
 
-    /// Loads the six files with `changes` in front of `SEND`, where the first line wins.
+    /// Loads the five files with `changes` in front of `SEND`, where the first line wins.
     fn load(changes: &str) -> Settings { load_with_zone(changes, "zone=Fixed") }
 
     fn load_with_zone(changes: &str, zone: &str) -> Settings {
@@ -645,7 +652,6 @@ max_keys=256
         let folder = TempDir::new().unwrap();
         for (file, text) in [
             (SEND_FILE, format!("{changes}\n{}", SEND.as_str()).as_str()),
-            ("waits.conf", WAITS),
             (CODEX_DAEMON_FILE, CODEX_DAEMON),
             (REPEAT_FILE, REPEATS),
             (ZONE_FILE, zone),
@@ -684,7 +690,7 @@ max_keys=256
     #[test]
     fn an_empty_folder_gives_each_default_and_one_fault_for_each_file() {
         let folder = TempDir::new().unwrap();
-        let mut empty = Settings::load(folder.path());
+        let empty = Settings::load(folder.path());
         let files: Vec<_> = fault_lines(&empty)
             .iter()
             .map(|line| line.split(':').next().unwrap().to_owned())
@@ -710,15 +716,11 @@ max_keys=256
             SEND.as_str(),
             MACHINES,
             CODEX_DAEMON,
-            WAITS,
             REPEATS,
             "zone=Fixed",
         ];
         let bytes = texts.into_iter().map(str::len).sum::<usize>() + tests::fixed_zone_file().len();
         assert_eq!(full.bytes_read, bytes as u64);
-        assert_eq!(empty.waits.faults().count(), 2);
-        assert_eq!(full.waits.faults().count(), 0);
-        empty.waits = load("").waits;
         assert_eq!(values(empty), values(full));
     }
 
@@ -742,78 +744,10 @@ max_keys=256
     }
 
     #[test]
-    fn each_wait_has_its_own_value_or_fault() {
-        let folder = TempDir::new().unwrap();
-        let read = |text: &str| {
-            fs::write(folder.path().join("waits.conf"), text).unwrap();
-            load_from(&folder).waits
-        };
-        for (short, expected) in [("1", 1000), ("1.5", 1500), ("120", 120_000)] {
-            let waits = read(&format!(
-                "size.short.seconds=0\nsize.short.seconds.builder={short}\nsize.short.seconds.builder=0\nsize.fast.seconds=0.1"
-            ));
-            assert_eq!(waits.short.unwrap(), Duration::from_millis(expected));
-            assert_eq!(waits.fast.unwrap(), Duration::from_millis(100));
-        }
-        for (line, reason) in [
-            (
-                "size.short.seconds=0.9",
-                "the value is not in the range 1..120",
-            ),
-            (
-                "size.short.seconds=121",
-                "the value is not in the range 1..120",
-            ),
-            (
-                "size.short.seconds.builder=121",
-                "the value is not in the range 1..120",
-            ),
-            ("size.short.seconds=nan", "the value is not a number"),
-        ] {
-            let waits = read(&format!(
-                "# waits\r\nsize.fast.seconds=8.5\r\n{line}\r\nsize.short.seconds=30"
-            ));
-            let key = line.split_once('=').unwrap().0;
-            assert_eq!(
-                waits.short.unwrap_err().to_string(),
-                format!("waits.conf line 3: {key}: {reason}")
-            );
-            assert_eq!(waits.fast.unwrap(), Duration::from_millis(8500));
-        }
-        for (line, expected) in [
-            ("", "waits.conf: size.fast.seconds: the setting is missing"),
-            (
-                "size.fast.seconds=0",
-                "waits.conf line 2: size.fast.seconds: the value is not in the range 0.1..",
-            ),
-            (
-                "size.fast.seconds=0.09",
-                "waits.conf line 2: size.fast.seconds: the value is not in the range 0.1..",
-            ),
-            (
-                "size.fast.seconds=1e300",
-                "waits.conf line 2: size.fast.seconds: the value is not in the range 0.1..",
-            ),
-        ] {
-            let waits = read(&format!("size.short.seconds=30\n{line}"));
-            assert_eq!(waits.short.unwrap(), Duration::from_secs(30));
-            assert_eq!(waits.fast.unwrap_err().to_string(), expected);
-        }
-        fs::write(folder.path().join("waits.conf"), [0xff]).unwrap();
-        let waits = load_from(&folder).waits;
-        for time in [waits.short, waits.fast] {
-            assert_eq!(
-                time.unwrap_err().to_string(),
-                "waits.conf: the file is not UTF-8 text"
-            );
-        }
-    }
-
-    #[test]
     fn valid_values_replace_the_defaults() {
         let check_bytes = claude::smallest_check(BATCH_BYTES.default);
         let settings = load(&format!(
-            "courier.route.claude=on\n\
+            "courier.route.claude=on\ncourier.urgent.total_seconds.builder=1.5\n\
              courier.retry.delays_seconds=60 5\ncourier.timer.machine=laptop\n\
              courier.receipt.check_bytes={check_bytes}\n\
              courier.attempt.read_bytes={check_bytes}",
@@ -821,6 +755,7 @@ max_keys=256
         assert_eq!(fault_lines(&settings), [""; 0]);
         assert_eq!(settings.routes.claude, RouteState::On);
         assert_eq!(settings.routes.codex, RouteState::Off);
+        assert_eq!(settings.delivery.urgent_total, Duration::from_millis(1_500));
         assert_eq!(
             settings.delivery.retry_delays,
             [Duration::from_secs(60), Duration::from_secs(5)]
@@ -848,6 +783,11 @@ max_keys=256
         let small_check = format!("courier.receipt.check_bytes={}", check_minimum - 1);
         let check_reason = format!("not in the range {check_minimum}..");
         for (line, reason) in [
+            (
+                "courier.urgent.total_seconds=121",
+                "not in the range 1..120",
+            ),
+            ("courier.urgent.total_seconds=nan", "not a number"),
             ("delivery_timeout=0", "not in the range 0.001.."),
             ("delivery_timeout=1e300", "not in the range 0.001.."),
             (
@@ -857,6 +797,11 @@ max_keys=256
             (
                 "courier.attempt.read_bytes=2097153",
                 "not in the range 1..2097152",
+            ),
+            // The fault names the line of the host.
+            (
+                "courier.urgent.total_seconds.builder=121",
+                "not in the range 1..120",
             ),
             ("producer_batch_minutes=1e300", "not in the range 0.001.."),
             ("session_batch_minutes=1e300", "not in the range 0.001.."),
@@ -1004,7 +949,6 @@ max_keys=256
         for (file, text) in [
             (SEND_FILE, SEND.as_str()),
             (MACHINES_FILE, MACHINES),
-            ("waits.conf", WAITS),
             (CODEX_DAEMON_FILE, CODEX_DAEMON),
             (REPEAT_FILE, "window_seconds=1800\nrepeat_count=2\n"),
             (ZONE_FILE, "other=1\n"),

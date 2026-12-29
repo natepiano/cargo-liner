@@ -635,7 +635,8 @@ fn rejected(scene: &Scene) -> StoredMessage {
             delivery_tests::due(),
         )
         .unwrap();
-    assert!(matches!(result, Delivered::Rejected(Retry::Automatic)));
+    let retry_at = delivery_tests::due().plus(scene.settings.delivery.retry_delays[0]);
+    assert!(matches!(result, Delivered::Rejected(Retry::AfterRefusal(at)) if at == retry_at));
     message
 }
 
