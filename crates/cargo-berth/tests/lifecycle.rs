@@ -13510,6 +13510,66 @@ mod merge_extent {
         assert_board_stage(&fixture, &saved, "outstanding");
     }
 
+    #[test]
+    fn release_waits_for_cover_after_one_squash_of_two_checkpoints() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        GIT.run(root, ["branch", "integration"]);
+        let checkpoint = |lane: &Path, run: &str, file: &str| {
+            let output = berth(
+                lane,
+                &[
+                    "claim",
+                    &format!("file:{file}"),
+                    "--target",
+                    "integration",
+                    "--run",
+                    run,
+                    "--json",
+                ],
+                run,
+            );
+            succeed(&output);
+            let id = json(&output)["payload"]["data"]["reservation_id"]
+                .as_str()
+                .expect("reservation")
+                .to_owned();
+            commit(lane, file, "saved work\n");
+            fixtures::assert_reservation_open(&berth(lane, &["release", &id, "--json"], run));
+            id
+        };
+        let first = checkpoint(&fixture.holder, FIRST_RUN, "a.rs");
+        let second = checkpoint(&fixture.outsider, SECOND_RUN, "b.rs");
+        // Only the release must see the new tip. A hook could use the first comparison.
+        GIT.run_without_hooks(root, ["switch", "--quiet", "integration"]);
+        GIT.run_without_hooks(root, ["checkout", "holder", "--", "a.rs"]);
+        GIT.run_without_hooks(
+            root,
+            ["checkout", &head_of(&fixture.outsider), "--", "b.rs"],
+        );
+        GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "squash both checkpoints"]);
+        GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
+
+        let release = berth(
+            &fixture.outsider,
+            &["release", &second, "--json"],
+            SECOND_RUN,
+        );
+        let answer = assert_release_answer(&release, RESERVATION_UNJUDGED_EXIT_CODE, "open");
+        assert_eq!(answer["payload"]["cause"]["kind"], "target_uncovered");
+        assert_eq!(
+            answer["message"],
+            format!(
+                "Target integration is uncovered; reservation {second} remains outstanding. Register a worktree for the target. Run `cargo-berth release {second}`."
+            )
+        );
+        let observed = assert_board_stage(&fixture, &second, "outstanding");
+        assert_eq!(
+            snapshot(&observed, &first)["lifecycle"]["stage"],
+            "outstanding"
+        );
+    }
+
     fn age_on_uncovered_target(fixture: &Repository, id: &str) {
         let trunk = fixture.trunk();
         GIT.run(trunk, ["branch", "integration", "main"]);
@@ -13553,6 +13613,138 @@ mod merge_extent {
         age_on_uncovered_target(fixture, &id);
         move_integration_to_holder(fixture);
         id
+    }
+
+    fn assert_waiting_for_cover(observed: &Value, id: &str) {
+        assert!(
+            observed["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .any(|entry| {
+                    entry["kind"] == "target_uncovered"
+                        && entry["target"] == "refs/heads/integration"
+                        && entry["waiting_reservations"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|waiting| waiting == id))
+                }),
+            "{observed}"
+        );
+    }
+
+    #[test]
+    fn a_merged_active_orphan_waits_for_the_target_checkout() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        GIT.run(root, ["branch", "integration"]);
+        GIT.run(
+            root,
+            ["config", "branch.holder.cargoBerthTarget", "integration"],
+        );
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        commit(&fixture.holder, "branch.rs", "work\n");
+        move_integration_to_holder(&fixture);
+        let observed = assert_board_stage(&fixture, &id, "active");
+        assert_eq!(snapshot(&observed, &id)["merge_extent"]["status"], "empty");
+        remove_holder(&fixture);
+        assert_waiting_for_cover(&assert_board_stage(&fixture, &id, "active"), &id);
+        GIT.run(&fixture.outsider, ["switch", "--quiet", "integration"]);
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
+    fn a_cover_checkout_behind_the_upstream_needs_an_update() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        let id = save_checkpoint(&fixture);
+        age_on_uncovered_target(&fixture, &id);
+        let _origin = new_origin(root);
+        GIT.run(
+            root,
+            ["push", "--quiet", "--set-upstream", "origin", "integration"],
+        );
+        GIT.run(root, ["push", "--quiet", "origin", "holder:integration"]);
+        GIT.run(&fixture.outsider, ["switch", "--quiet", "integration"]);
+        let observed = assert_board_stage(&fixture, &id, "outstanding");
+        assert_waiting_for_cover(&observed, &id);
+        let tip = head_of(&fixture.holder);
+        let checkout = fixture.outsider.to_str().expect("checkout path");
+        let release = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        let answer = assert_release_answer(&release, RESERVATION_UNJUDGED_EXIT_CODE, "open");
+        for message in [
+            observed["presentation"].to_string(),
+            answer["message"].to_string(),
+        ] {
+            assert!(message.contains(checkout), "{message}");
+            assert!(message.contains(&tip), "{message}");
+            assert!(message.contains("Update"), "{message}");
+            assert!(!message.contains("Register a worktree"), "{message}");
+        }
+        GIT.run(
+            &fixture.outsider,
+            ["merge", "--quiet", "--ff-only", "origin/integration"],
+        );
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
+    fn an_unreadable_trunk_explains_the_wait_for_cover() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        remove_trunk(&fixture);
+        let observed = assert_board_stage(&fixture, &id, "outstanding");
+        assert_waiting_for_cover(&observed, &id);
+        let text = observed["presentation"].to_string();
+        assert!(text.contains("Cannot read the trunk main"), "{text}");
+        assert!(text.contains("cargo-berth board"), "{text}");
+    }
+
+    #[test]
+    fn a_partial_merge_into_main_keeps_the_stale_checkpoint() {
+        let fixture = Repository::new();
+        let id = save_checkpoint_of(&fixture, "tree:src", &["src/a.rs", "src/b.rs"]);
+        assert_partial_merge(&fixture, &id, "src/a.rs", "src/b.rs");
+    }
+
+    #[test]
+    fn a_stale_checkpoint_waits_for_its_accepted_file_on_main() {
+        let fixture = Repository::new();
+        claim(&fixture.outsider, "file:other.rs", SECOND_RUN);
+        let id = save_checkpoint_of(&fixture, "file:branch.rs", &["branch.rs", "other.rs"]);
+        assert_partial_merge(&fixture, &id, "branch.rs", "other.rs");
+    }
+
+    fn assert_partial_merge(fixture: &Repository, id: &str, first: &str, last: &str) {
+        age_on_uncovered_target(fixture, id);
+        move_integration_to_holder(fixture);
+        commit(fixture.trunk(), first, "saved work\n");
+        assert_waiting_for_cover(&assert_board_stage(fixture, id, "outstanding"), id);
+        commit(fixture.trunk(), last, "saved work\n");
+        assert_board_stage(fixture, id, "released");
+    }
+
+    #[test]
+    fn main_judges_a_stale_checkpoint_after_target_deletion() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        GIT.run(fixture.trunk(), ["branch", "-D", "integration"]);
+        assert_board_stage(&fixture, &id, "outstanding");
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
+    fn retarget_to_main_ends_a_stale_checkpoint_when_main_has_the_work() {
+        let fixture = Repository::new();
+        let id = land_stale_checkpoint(&fixture);
+        assert_board_stage(&fixture, &id, "outstanding");
+        succeed(&berth(
+            &fixture.holder,
+            &["retarget", &id, "--target", "main", "--json"],
+            FIRST_RUN,
+        ));
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[test]

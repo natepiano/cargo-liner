@@ -7137,7 +7137,7 @@
               "type": "object"
             },
             {
-              "description": "A present integration branch has waiting reservations but no registered checkout.",
+              "description": "A present integration branch has waiting reservations without a current cover.",
               "properties": {
                 "data": {
                   "properties": {

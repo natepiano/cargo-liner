@@ -96,6 +96,10 @@ Otherwise `release_reconciled_request` checks in this order.
 4. If a reservation with a checkpoint was already released and the evidence changed, it answers `EvidenceRevalidated`. A verified integration without a checkpoint continues to step 5, which answers `AlreadySettled`.
 5. Otherwise it runs `execute_release` under the ledger lock. It tries `ActiveCheckpointOnly` first, and retries with `AnyRetainedLifecycle` on `RequiresReconcileFirst`.
 
+For a present non-trunk target, `require_release_cover` checks the commit in the transaction evidence before the release.
+A deferred comparison or a change of tip cannot bypass this check.
+A missing cover gives the same `TargetUncovered` answer as step 3.
+
 `validate_release_transaction` can reject a release before it appends an operation. If the reservation ended before and the journal needs no record (`ReleasePlan::AlreadyEnded`), it returns `CommittedActionValidation::AlreadySatisfied` and appends nothing. Each other accepted release returns `CommittedActionValidation::AppendWithPrerequisites { prerequisites: Vec<JournalOperation>, operation: Box<JournalOperation>, action }`. The ledger handle appends the prerequisites and the operation in that order in one transaction. It merges their session-mapping publication results before the committed action runs.
 
 `operation_for_state` uses the share from `reservation.merge_extent()` for pending paths. Reconciliation records that share before the release.

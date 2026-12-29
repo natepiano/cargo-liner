@@ -90,7 +90,7 @@ pub(super) fn removed_holder_operation(
     let target = release_repository_context.judging_branch.target();
     let open = |evidence, diagnostic| {
         evidence_operation(
-            target,
+            release_repository_context,
             reservation,
             evidence,
             protected_tip.clone(),

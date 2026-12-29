@@ -140,13 +140,13 @@ impl UnreadTargetUpstream {
     }
 
     /// Give the recovery commands for the reservations that still wait.
-    fn board_step(&self, waiting: impl Iterator<Item = ReservationId>) -> String {
-        let open = "Merged reservations on it stay open for now.";
+    fn board_step(&self, branch: &str, waiting: impl Iterator<Item = ReservationId>) -> String {
+        let open = format!("Merged reservations on {branch} stay open for now.");
         match &self.reason {
             UnreadTargetReason::RemoteFailed { .. } => {
                 format!("{open} When Git can read the remote, run `cargo-berth board`.")
             },
-            UnreadTargetReason::BranchMissing => waiting.fold(open.to_owned(), |mut text, id| {
+            UnreadTargetReason::BranchMissing => waiting.fold(open, |mut text, id| {
                 text.push(' ');
                 text.push_str(&self.release_step(id));
                 text
@@ -356,7 +356,7 @@ impl TargetUpstreams {
     }
 
     fn unread_notice(&self, unread: &UnreadTargetUpstream) -> String {
-        let step = unread.board_step(self.waiting_on(&unread.target));
+        let step = unread.board_step("it", self.waiting_on(&unread.target));
         match &unread.reason {
             UnreadTargetReason::RemoteFailed { detail } => {
                 format!("{unread} {step} Cause: {detail}")
@@ -383,7 +383,7 @@ impl TargetUpstreams {
                     .filter(|id| *id != reservation_id)
                     .peekable();
                 if others.peek().is_some() {
-                    notices.push(unread.board_step(others));
+                    notices.push(unread.board_step(target.short_name(), others));
                 }
             } else {
                 notices.push(self.unread_notice(unread));
@@ -486,6 +486,7 @@ mod tests {
                 .ok_or("missing release message")?;
             let once = |text: &str| assert_eq!(message.matches(text).count(), 1, "{message}");
             once(&unread.statement);
+            once("Merged reservations on main stay open");
             match unread.reason {
                 UnreadTargetReason::BranchMissing => {
                     for id in [requested, other] {

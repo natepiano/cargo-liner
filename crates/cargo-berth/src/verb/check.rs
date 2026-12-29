@@ -536,6 +536,22 @@ impl CheckInputs {
         selection: CheckReservationSelection,
         recovery: &RecoveryCommandLine,
     ) -> Result<AcceptedFiles, OrdinaryCheck> {
+        let result = self.accept_published(context, selection, recovery);
+        // The session check reads the journal again. Another process can add a record before or
+        // during that read, so compare the length after it.
+        if !ReplayPosition::matches_length(ledger.journal_path(), self.replay_position.end_offset())
+        {
+            return Err(OrdinaryCheck::JournalChanged);
+        }
+        result
+    }
+
+    fn accept_published(
+        &self,
+        context: &WorktreeContext,
+        selection: CheckReservationSelection,
+        recovery: &RecoveryCommandLine,
+    ) -> Result<AcceptedFiles, OrdinaryCheck> {
         let held = CheckAcquisitionDecision::accept_declared(
             &self.reservations,
             &self
@@ -552,12 +568,6 @@ impl CheckInputs {
         // The ordinary check reports identity errors in its usual order.
         validate_caller(&self.reservations, self.caller_identity, context, recovery)
             .map_err(|_| OrdinaryCheck::NotEligible)?;
-        // The session check reads the journal again. Another process can add a record before or
-        // during that read, so compare the length after it.
-        if !ReplayPosition::matches_length(ledger.journal_path(), self.replay_position.end_offset())
-        {
-            return Err(OrdinaryCheck::JournalChanged);
-        }
         let (acquisition, scopes) = held.already_published();
         Ok(AcceptedFiles {
             acquisition,
@@ -1206,12 +1216,23 @@ mod cost_tests {
     #[test]
     fn accept_held_reads_a_foreign_holder_added_after_the_first_read() -> Result<(), Box<dyn Error>>
     {
+        check_changed_journal(true)
+    }
+
+    #[test]
+    fn accept_held_reads_again_after_an_ineligible_selection() -> Result<(), Box<dyn Error>> {
+        check_changed_journal(false)
+    }
+
+    fn check_changed_journal(eligible: bool) -> Result<(), Box<dyn Error>> {
         let fixture = EditCheckFixture::new()?;
         let root = fixture.root();
         session::with_test_harness_session(Some("journal-change".parse()?), || {
             let selection = CheckReservationSelection::SessionMappingOrNew;
-            let first = check_with_selection(root, UNRESERVED_PATH, selection)?;
-            assert_eq!(first.exit_code(), BerthExit::Clear, "{first:?}");
+            if eligible {
+                let first = check_with_selection(root, UNRESERVED_PATH, selection)?;
+                assert_eq!(first.exit_code(), BerthExit::Clear, "{first:?}");
+            }
             let repository = RepositorySnapshot::discover(root)?;
             let context = repository.context();
             let ledger = Ledger::for_command_check(context);
@@ -1233,6 +1254,7 @@ mod cost_tests {
             assert!(inputs.as_ref().is_ok_and(|read| {
                 read.accept_declared(&ledger, context, selection, &recovery)
                     .is_ok()
+                    == eligible
             }));
             fs::write(fixture.foreign.join(UNRESERVED_PATH), "foreign edit\n")?;
             let _ = board_settlements(root)?;

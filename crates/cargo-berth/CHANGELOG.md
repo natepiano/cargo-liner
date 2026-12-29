@@ -216,7 +216,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `check --accept-held` reads the inputs again if the journal length changes before the early answer (List 7124).
+- Automatic orphan retirement and plain `release` wait for a cover at the judged target tip (List 7124).
+  The board explains how to restore the cover. The stale scan also checks accepted files.
+  A release keeps the diagnostic when a reservation ends between passes. It removes that reservation from the alerts.
+  A missing protected commit keeps its refs unchanged even when Git reports another missing commit first.
+- `check --accept-held` reads the inputs again if the journal length changes during the early check, including when the selection is ineligible (List 7124).
 - The Bash holder report uses the repository rule for letter case, including during an open merge (List 7124).
 
 - `release` now distinguishes checkpoint differences from the later integration check (List 7124).

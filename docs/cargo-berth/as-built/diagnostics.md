@@ -62,11 +62,15 @@ The last complete reconciliation supplies the alerts, including `target_missing`
 
 The answer includes each distinct notice about kept work and local releases from both passes.
 The last complete reconciliation supplies failed remote reads, alerts and the maintenance result.
-When the target has the work but lacks a cover, the answer explains the missing cover.
+When the target has the work but lacks a cover, the answer gives the cause and the next command.
+Register a checkout only if none exists. Update a checkout that differs from the judged tip.
+Correct any reported claim or comparison error before you repeat the command.
+If the answer reports an end, the alerts omit that reservation even when the second pass fails.
+For a shared upstream failure, the notice for the other reservations names the branch.
 If the second pass fails without a reservation state, `release` reads the journal without the mutation lock.
 A successful end after the checkpoint gives `ended_now` and exit 0.
 Lost integration evidence keeps exit 2 and the recovery instructions.
-The success message starts with “Reservation <id> ended while this release ran.” It then gives the disposition.
+The success message starts with “Reservation <id> ended while this release ran.” It then gives the disposition. For `object_unknown`, it also gives the failed check and the recovery step.
 If the read fails, the answer gives `unknown` and the exit code of the failure.
 A busy ledger gives “The ledger lock is busy.” and the command to repeat.
 
@@ -128,7 +132,9 @@ The first applicable rule selects among the other steps.
    This rule also applies after removal of the holder worktree.
 4. Without such a notice, the message gives `integrate` and the alternatives `resolve --integrated-as` and `release --abandon`.
 
-The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
+For an open reservation, `evidence_revalidated` with `object_unknown` gives exit 9.
+If the saved commit is missing, cargo-berth leaves the refs unchanged and omits the notice about a missing upstream copy.
+Otherwise it gives that notice when the upstream copy is missing.
 
 If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, the exit code is 8. If the command saved no checkpoint, `payload.data.status` is `target_unread`. The cause is:
 

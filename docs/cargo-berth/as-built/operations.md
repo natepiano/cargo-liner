@@ -304,7 +304,14 @@ reservation's target. If the session has no mapped reservation, drift uses
 each reporting reservation's target. Drift reports commits on that target as
 upstream history.
 
-A present non-trunk target needs coverage in its checkout. Any live reservation there aimed at the target's parent serves as the cover. Otherwise reconciliation observes the target's committed changes and dirty paths. If the observation finds work, reconciliation claims those paths. If it finds no work, the empty observation supplies coverage without a reservation. Both forms of coverage require a fresh observation at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target. Explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. Its text gives two steps: register a worktree for the target, then run `cargo-berth release <id>` when the target has the work. That command ends the reservation, or it tells why the reservation stays open. For a deleted target, reconciliation raises `target_missing` and judges the lane at the repository trunk.
+A present target other than the trunk needs a cover at the tip that cargo-berth judges.
+A live reservation in the target checkout can supply the cover if it targets the parent branch.
+Otherwise reconciliation claims the changed paths or confirms that the checkout has no changes.
+Both cases require a fresh observation at the judged tip.
+Plain `release` checks the cover again before it records integration in the transaction.
+If the proof uses a different tip, run `cargo-berth release <id>` again to check the new tip.
+The alert `target_uncovered` lists reservations that still wait for a cover.
+For a deleted target, cargo-berth reports `target_missing` and judges the work against the trunk.
 
 ### Migrate a uniform integration trunk to per-branch targets
 
@@ -636,24 +643,37 @@ Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-be
 
 ### Stale work on an uncovered target
 
-Here the trunk is `main`. The stale scan keeps the reservation open when
-the uncovered target has changes in the reserved files that `main` lacks.
+Here the trunk is `main`. The stale scan checks the reserved files and the files that the checkpoint accepted.
+A partial merge keeps the reservation open if the target still adds a change to any of these files.
 A holder reset does not change this check. A failed comparison keeps the reservation open.
+An outstanding reservation with an empty merge extent lets other worktrees claim the files.
 
-Without a registered target checkout, the board keeps the `target_uncovered` alert.
-An outstanding reservation with an empty merge extent allows other worktrees
-to claim the files. The cover protects the files when it exists.
+The board lists the waiting reservations in `target_uncovered`. Use the step for the cause that the board gives.
 
-- Register a worktree for the target. A live claim there against the parent
-  branch provides cover after a fresh observation at the current target tip.
-  Otherwise, `cargo-berth board --json` claims the differences or confirms that none remain.
-- Merge the work into `main`. When the target adds no change in the reserved
-  files, the stale scan can end the reservation without a cover.
+- Register a worktree if the target has none.
+- Update the named checkout to the judged tip if its HEAD differs.
+- Correct the reported error if cargo-berth cannot claim or observe the cover.
+- Restore the trunk or correct the comparison error if the stale scan cannot compare the branches.
+
+Run `cargo-berth board --json` again. A complete observation can supply the cover.
+An active orphan also waits for this cover before automatic retirement.
+The last observation must prove an empty extent. The branch must have no unmerged work.
+An orphan with a checkpoint needs `release` or an explicit decision.
+
+Other ways to end the wait include these actions.
+
+- Merge the remaining work into `main`. The stale scan can end a live reservation without a cover when no change remains in those files.
 - If you delete or rename the target, cargo-berth uses `main` when the old
   name is absent. The reservation can end when `main` has the work.
 - Use `cargo-berth retarget <id> --target <branch>` to select another branch.
   You cannot select the original claim branch, even when it is `main`.
   Run `cargo-berth release <id>` when the target has the work and any required cover.
+
+These explicit decisions need no cover.
+
+- Use `cargo-berth resolve <id> --integrated-as <commit>` when the commit proves integration.
+- Use `cargo-berth resolve <id> --abandon --why <text>` for work that the owner discarded.
+- Use `cargo-berth resolve <id> --retire-orphan --why <text>` after you confirm that the orphan can retire.
 
 Two explicit forms of `release` end an active or outstanding reservation without a cover.
 
