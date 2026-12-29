@@ -685,10 +685,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Without a scoped patch copy, a merge can count as a copy even after an earlier main edit to the same file.
   The protected tip must reach a parent after the first that the phase start does not reach.
   This includes commits from other units.
-  Before counting an unmatched phase merge, cargo-berth checks whether main lost a file that the holder restored to its original state.
-  The check keeps a fast-forward proof if it succeeds after the check excludes unrelated merges.
+  If only the count of unmatched phase merges proves the position, cargo-berth checks reserved files without a net change for lost restorations.
+  The phase log now counts a difference from any merge parent.
+  This can detect a file that the holder restored while merging main.
+  Other proofs can still accept a loss. Earlier positive verdicts still apply.
+  The restoration check keeps a fast-forward proof if the proof still holds after cargo-berth excludes unrelated merges.
   A direct edit between two phase merges after an earlier main edit can still cause a false refusal.
   After a fast-forward, a direct edit and an unrelated merge of the same file can still cause a false refusal.
+  If main contains the saved commit, that fact still proves the work first.
+  Otherwise, a failed replay stops the comparison before the position or the phase parts can hide the failure.
+  Only `release` names the failed Git command when that failure prevents a verdict.
+  If it fails again after a retry, use `release <id> --keep-work --why <reason>`.
+  This ends the open reservation and keeps the work on its branch.
 - If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
   A later edit on main to a line from main no longer blocks that proof.
   A merge of the holder's own branches or a merge with more than two parents keeps the old check.

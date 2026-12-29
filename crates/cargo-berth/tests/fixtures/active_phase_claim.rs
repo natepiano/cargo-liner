@@ -5,10 +5,11 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use cargo_berth_test_support::read_journal_file;
-use cargo_berth_test_support::reservation_row;
 use serde_json::Value;
 use serde_json::json;
+
+use crate::fixtures::read_journal_file;
+use crate::fixtures::reservation_row;
 
 /// Append an active `JournalOperation::Claim` beside an existing phase in the fixture journal.
 pub(super) fn append_active_phase_claim(

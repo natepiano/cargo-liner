@@ -943,10 +943,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
-    use cargo_berth_test_support::ChildDeadlineExt as _;
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::FixtureCommand as Command;
-
     use super::EXECUTABLE_ENVIRONMENT;
     use super::EXECUTABLE_RESOLUTION;
     use super::EXECUTE_PERMISSION_BITS;
@@ -955,6 +951,9 @@ mod tests {
     use super::REFERENCE_TRANSACTION_HOOK;
     use super::install_managed_hook;
     use super::reference_transaction_script;
+    use crate::fixtures::FixtureCommand as Command;
+    use crate::git::ChildDeadlineExt as _;
+    use crate::git::CommandDeadlineExt as _;
 
     #[test]
     fn reference_warnings_name_the_executable_and_status() -> std::io::Result<()> {

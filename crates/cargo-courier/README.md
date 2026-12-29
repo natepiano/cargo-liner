@@ -90,6 +90,18 @@ After a rejection of stored urgent mail, `send` reports `KEPT` with `SEND_STATE:
 The first line says whether the mailbox tries again.
 After the last attempt or a stop during the attempt, the mailbox does not try again.
 The owner decides with `review`.
+
+By default, the mailbox makes up to four attempts. The retry delays are 30, 60 and 120 seconds.
+When a Codex server refuses a stored message, the mailbox pauses all stored mail for that recipient.
+A refusal of a direct message starts no pause.
+The pause starts at the refusal and lasts for the retry delay. After the last refusal, the mailbox uses the first retry delay.
+A longer delay in `courier.retry.delays_seconds` extends the pause up to 15 minutes. The limit does not change the retry time.
+A second refusal cannot shorten an active pause.
+After the pause, `wake` tries the oldest urgent message with no previous attempt first.
+It tries all new urgent mail before urgent retries, routine retries and new routine mail.
+A `send` command tries its own urgent message first.
+Waiting uses no attempt. Direct sends, receipt checks, cleanup and notices continue.
+
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
 The direct count starts no new step after 100 ms or the urgent deadline, whichever comes first.
@@ -363,6 +375,8 @@ The notice about due mail has the cause in its text. These causes keep mail:
 
 - The recipient is not live: it has no conversation, its conversation does not run or the staff record does not have it.
 - The route to the conversation is not proved.
+- A Codex server refused a stored message. The pause lasts for the retry delay, or the first delay after the last attempt.
+  A longer configured delay extends the pause up to 15 minutes. The pause preserves the start time of the delay.
 - The delivery needs more reads than `courier.attempt.read_bytes` permits.
 - The send limit of the recipient is reached, or each delivery slot is in use.
 - The `wake` used its processor time before the delivery and no work moved.
@@ -791,7 +805,7 @@ Otherwise, the command treats a limit it cannot read as a wrong limit.
 With a wrong limit, the command sends nothing and tries to stop the unit.
 If the stop fails, the command repeats the check before the next use of the unit socket.
 The slice has room for its servers and 32 MiB more. This reserve is for file pages of ended servers.
-By default, four servers can run at the same time.
+By default, two servers can run at the same time.
 
 The command records the start time and the lifetime before it starts a unit.
 A start error or an early end counts once, even if the server reports success.
@@ -902,6 +916,7 @@ Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `statu
 The commands record mailbox results as JSON lines in `log/courier.jsonl` in the state folder.
 When the local Claude search refuses a message, `send` writes no log line.
 For direct urgent mail, only a held copy gets an admission line with the outcome `repeat_held`.
+The outcome `paused` means that an earlier refusal kept the mail. The outcome `later` means that the route takes the mail later.
 A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
 When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
 When a folder or another entry that is no file has the name of a log file, for example `courier.5.jsonl`, the rotation moves and removes nothing. The commands still write their lines to `courier.jsonl` and name the entry on stderr. While the entry stays, `courier.jsonl` can pass its size limit.
@@ -957,7 +972,7 @@ These settings in `send.conf` control the servers that the command starts on Lin
 | --- | ---: | --- |
 | `courier.codex.server_minutes` | 15 | Time until the server stops, even if mail still arrives |
 | `courier.codex.server_memory_mib` | 128 | Memory limit of one server in MiB |
-| `courier.codex.all_servers_memory_mib` | 544 | Memory limit of the slice in MiB |
+| `courier.codex.all_servers_memory_mib` | 288 | Memory limit of the slice in MiB |
 | `courier.codex.server_pause_hours` | 6 | Hours before the next start after three failures |
 
 Use positive whole numbers.
@@ -971,7 +986,32 @@ Otherwise, both memory settings take their defaults.
 `measure <scenario> --out <path> [--runs <number>]` runs other commands of the program and reports what each of them uses.
 The folder `--out` must be absent or empty, and its absolute path must not have a `:`, which ends a folder name in `PATH`. `--runs` repeats the scenario, and its default is 1.
 Each run has its own machine, and `limits` has one for each group of cases. A machine is a folder with its own settings, staff record and state. No command gets a variable or a path of the caller, and no message goes to a real conversation. `measure` does the work of the Claude Courier, the Codex server and the recipient. The report excludes model time.
-At the end, `measure` removes the machines. A signal that stops `measure` can leave folders with the name `courier-<process ID>-<number>` in `--out` and in `/tmp`. Remove them by hand.
+
+Each run keeps its sockets in a folder in `TMPDIR`.
+If you do not set `TMPDIR`, the system selects the temporary folder.
+The absolute path of the temporary folder must leave room for the process ID and the socket names.
+These limits allow for the longest process ID on each system.
+
+| System | Digits in the process ID | Maximum path length in bytes |
+| --- | ---: | ---: |
+| Linux | 7 | 45 |
+| macOS | 5 | 43 |
+
+Each digit less in the process ID permits one more byte in the path.
+The default temporary folder on macOS has a path that is too long.
+Set `TMPDIR` to a folder with a shorter path before you run `measure`.
+If the path is too long, `measure` returns 2 before it creates any file or folder.
+The command refuses paths with invalid UTF-8 or control characters.
+It also returns 2 if the folder is absent, the path names a file, or the program cannot make the path absolute.
+
+At the end, `measure` removes its machines.
+A signal that stops `measure` can leave these folders.
+
+- `--out` can contain `courier-<process ID>-<number>`.
+- The temporary folder can contain `c<process ID>-<digit>`, with a digit from 0 to 9.
+
+Remove the folders of the stopped process by hand.
+
 The command returns 0 for success, 2 for a usage error, and 3 when a run or a case failed. The first failed run is the last one.
 When `--out` has a file or a link with the name of a report file at the end, it stays as it is, and the command returns 3.
 

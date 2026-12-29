@@ -22,6 +22,9 @@ mod send;
     reason = "tests should panic on unexpected values"
 )]
 mod shared_fixture;
+#[cfg(test)]
+#[path = "../tests/support/short_folder.rs"]
+mod short_folder;
 mod status;
 mod stream;
 mod support;

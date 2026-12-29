@@ -395,14 +395,14 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-
     use super::BaselineRead;
     use super::Content;
     use super::Files;
     use super::Observation;
     use super::PriorBaseline;
     use super::Storage;
+    use crate::fixtures;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationScopePath;
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn a_discard_succeeds_while_another_hook_holds_the_baseline() {
         let directory = tempfile::tempdir().expect("a scratch repository");
-        let git_init = cargo_berth_test_support::fixture_git_command()
+        let git_init = fixtures::fixture_git_command()
             .args(["init", "--quiet"])
             .current_dir(directory.path())
             .bounded_status()

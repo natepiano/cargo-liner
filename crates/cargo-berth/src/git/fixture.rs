@@ -17,13 +17,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 
-#[cfg(test)]
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::TestProcessGroup;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::fixture_git_command;
 use tempfile::TempDir;
 
+#[cfg(test)]
+use super::CommandDeadlineExt as _;
+use super::TestProcessGroup;
 use super::error::GitError;
 use super::patch;
 use super::patch::ScopedPatchComparison;
@@ -31,6 +29,7 @@ use super::paths;
 use super::paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 use super::paths::PathLogHistory;
 use super::refs;
+use crate::fixtures;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScope;
@@ -60,10 +59,7 @@ pub(super) struct PatchEquivalenceFixture {
 
 impl PatchEquivalenceFixture {
     pub(super) fn new() -> FixtureResult<Self> {
-        let repository = cargo_berth_test_support::copy_git_repository_seed(
-            "scoped-patch-base",
-            Self::build_seed,
-        );
+        let repository = fixtures::copy_git_repository_seed("scoped-patch-base", Self::build_seed);
         let phase_start_head = refs::head_object_id(repository.path())?;
         Ok(Self {
             repository,
@@ -215,14 +211,14 @@ fn write_commit_header(history: &mut String, mark: usize) -> fmt::Result {
 
 /// Import a `git fast-import` stream that marks its commits from 1. The oldest commit is first.
 fn import(checkout: &Path, history: &str) -> FixtureResult<Vec<GitObjectId>> {
-    assert_success(
-        &fixture_git_command()
+    fixtures::assert_success(
+        &fixtures::fixture_git_command()
             .args(["init", "--quiet", "--initial-branch", "main"])
             .current_dir(checkout)
             .bounded_output()?,
     );
     let import = TestProcessGroup::spawn(
-        fixture_git_command()
+        fixtures::fixture_git_command()
             .args([
                 "fast-import",
                 "--quiet",
@@ -233,7 +229,7 @@ fn import(checkout: &Path, history: &str) -> FixtureResult<Vec<GitObjectId>> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )?;
-    assert_success(&import.output_with_input(history.as_bytes())?);
+    fixtures::assert_success(&import.output_with_input(history.as_bytes())?);
     fs::read_to_string(checkout.join(".git/fixture-marks"))?
         .lines()
         .map(|line| {
@@ -287,7 +283,7 @@ fn write_file(repository_root: &Path, path: &str, contents: &str) -> io::Result<
 }
 
 fn run_git(repository_root: &Path, arguments: &[&str]) -> io::Result<()> {
-    let output = fixture_git_command()
+    let output = fixtures::fixture_git_command()
         .arg("--no-optional-locks")
         .args(arguments)
         .current_dir(repository_root)

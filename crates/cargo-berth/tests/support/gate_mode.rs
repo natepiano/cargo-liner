@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::CONFIGURATION_PATH;
+use crate::fixtures::CONFIGURATION_PATH;
 
 /// Rewrite the fixture’s configured gate mode.
 ///

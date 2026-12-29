@@ -424,7 +424,12 @@ This check runs only when counting phase merges would prove the position.
 It reuses the phase commit list and the paths from the first-parent log of main.
 If no shared main commit changed a reserved file without a net change, the check starts no process.
 Otherwise, one `git log --no-walk` reads the paths of all phase commits outside that line, if any.
-Without a restored file, the check adds zero replays and at most one Git process.
+For a phase merge, Git compares the result with each parent in that process.
+A difference from any parent counts as a change.
+The target log compares each main merge with its first parent.
+The check adds no replay unless both logs list the same reserved file without a net phase change.
+Main alone can change a file and undo the change.
+If the holder merges main after each edit, both merges can list the file and trigger replays.
 
 Each shared first-parent commit that changed a restored file adds one replay.
 Each replay starts `git merge-tree` and at most one `git diff`.
@@ -433,7 +438,11 @@ Equal results mean that main alone accounts for the change.
 The check starts at each phase commit outside the first-parent line of main that changed a restored file.
 It follows first parents in the path log, including commits that changed only other files.
 The second replay does not run if any chain fails to reach the first-parent line of main at the latest shared commit.
-For R qualifying commits and C such comparisons, the check adds at most `1 + 2R + 2C` processes.
+R counts shared main commits that changed a qualifying file. R has no limit.
+C counts second replays and cannot exceed R.
+The check adds at most `1 + 2R + 2C` Git processes per comparison.
+One evaluation can compare a historical candidate and the current target.
+For equal counts, the two comparisons can cost up to `2 × (1 + 2R + 2C)` extra processes.
 A failed read or replay gives `Unavailable`.
 
 ### Commands and hooks that can check shared history
@@ -665,11 +674,11 @@ Measured for List 6407 and List 6510: a release build on natedev, one `board` co
 
 ### Test fixtures
 
-`crates/cargo-berth-test-support`:
+The fixtures live in `crates/cargo-berth/tests/support/fixtures`.
 
 - `RepositoryTemplate` in `repository_template.rs` builds a repository in the fixture cache once per build of a test binary. `instantiate()` restores a private copy and renews its repository and worktree identities. [Fixture cache and scratch roots](test-git-and-discovery.md#fixture-cache-and-scratch-roots)
 - `IntegrationRepository::from_template(template: RepositoryTemplate) -> Self` (`integration_repository.rs`) prepares the integration pair once per template through `PreparedIntegrationPair`: the `integration` checkout and its first hooked commit. Each copy renews both checkout identities.
-- `DirectorySnapshot` (`directory_snapshot.rs`) holds a directory tree in memory. `capture`, `replace_text` and `restore` let a fixture built once start several cases with no processes.
+- `DirectorySnapshot` (`tests/support/fixtures/directory_snapshot.rs`) holds a directory tree in memory. `capture`, `replace_text` and `restore` let a fixture built once start several cases. Restoration starts no process, except to run each new cached hook one time.
 
 `crates/cargo-berth/tests`:
 

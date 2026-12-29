@@ -921,7 +921,6 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -936,7 +935,10 @@ mod tests {
     use super::WorktreeRelocation;
     use super::observation;
     use super::registered_worktree_location;
+    use crate::fixtures;
+    use crate::fixtures::berth_command;
     use crate::git;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::GitObjectId;
     use crate::ids::WorktreeKind;
@@ -1191,12 +1193,10 @@ mod tests {
         register_shared_root(&root);
         run_git(&root, &["branch", "phase"]);
         let trace = root.join("trace");
-        let output = cargo_berth_test_support::capture_git_trace(
-            cargo_berth_test_support::berth_command(
-                env::current_exe().expect("find the test program"),
-            )
-            .args(["--exact", TEST, "--nocapture"])
-            .env(TRACED_REPOSITORY, &root),
+        let output = fixtures::capture_git_trace(
+            berth_command(env::current_exe().expect("find the test program"))
+                .args(["--exact", TEST, "--nocapture"])
+                .env(TRACED_REPOSITORY, &root),
             &trace,
         )
         .expect("trace the HEAD reads");
@@ -1331,7 +1331,7 @@ mod tests {
         run_git(&root, &["worktree", "add", "--detach", "peer"]);
         run_git(&root, &["checkout", "--orphan", "unborn"]);
         fs::write(root.join(".git/worktrees/peer/HEAD"), []).expect("empty the linked HEAD");
-        let list = cargo_berth_test_support::fixture_git_command()
+        let list = fixtures::fixture_git_command()
             .args(["worktree", "list", "--porcelain", "-z"])
             .current_dir(&root)
             .bounded_output()
@@ -1544,7 +1544,7 @@ mod tests {
     }
 
     fn run_git(repository_root: &Path, arguments: &[&str]) {
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .args(arguments)
             .current_dir(repository_root)
             .bounded_output()

@@ -5,6 +5,8 @@
 mod folder;
 #[path = "support/measurement.rs"]
 mod measurement;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/single_run.rs"]
 mod single_run;
 mod support;

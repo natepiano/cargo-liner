@@ -764,13 +764,20 @@ fraying = "leading"
 
     #[test]
     fn a_paused_grid_draws_the_same_cells_across_status_ticks() -> Result<(), &'static str> {
-        for view in [
-            PauseView::Grid,
-            PauseView::Opening,
+        check_paused_views(&[PauseView::Grid, PauseView::Opening])
+    }
+
+    #[test]
+    fn a_paused_expansion_draws_the_same_cells_across_status_ticks() -> Result<(), &'static str> {
+        check_paused_views(&[
             PauseView::Expanding,
             PauseView::Expanded,
             PauseView::Collapsing,
-        ] {
+        ])
+    }
+
+    fn check_paused_views(views: &[PauseView]) -> Result<(), &'static str> {
+        for &view in views {
             let mut fixture = PauseFixture::new();
             let disk = FreeDiskSpace::Available(1 << 30);
             let mut live = fixture.group.clone();

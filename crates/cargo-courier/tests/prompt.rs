@@ -4,6 +4,8 @@
 mod command_output;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::fs;

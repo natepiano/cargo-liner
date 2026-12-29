@@ -4,19 +4,15 @@ use std::error::Error;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::FIRST_RUN as HOLDER_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::write_file;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN as HOLDER_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
 
 pub(super) const EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
@@ -70,43 +66,43 @@ fn build_compaction_history(root: &Path) -> TestResult {
     GIT.add_worktree_without_hooks(root, &holder, "holder", "main");
     let holder = std::fs::canonicalize(holder)?;
 
-    let holder_id = claim_id(&run(
+    let holder_id = fixtures::claim_id(&run(
         &holder,
         &["claim", HELD_PATH, "--run", HOLDER_RUN, "--json"],
     )?);
-    let straying_id = claim_id(&run(
+    let straying_id = fixtures::claim_id(&run(
         root,
         &["claim", "owned.txt", "--run", STRAYING_RUN, "--json"],
     )?);
     // Each commit moves the holder's merge extent, so each board run observes it again and
     // supersedes the observation before.
     for edit in 1..=HOLDER_COMMITS {
-        write_file(&holder, HELD_PATH, &format!("held\nedit {edit}\n"));
+        fixtures::write_file(&holder, HELD_PATH, &format!("held\nedit {edit}\n"));
         GIT.run(&holder, ["add", HELD_PATH]);
         commit(&holder, &format!("holder edit {edit}"));
-        assert_success(&run(root, &["board", "--json"])?);
+        fixtures::assert_success(&run(root, &["board", "--json"])?);
     }
 
-    write_file(root, HELD_PATH, "entered\n");
+    fixtures::write_file(root, HELD_PATH, "entered\n");
     let drift = run(
         root,
         &["drift", "--full", "--reservation", &straying_id, "--json"],
     )?;
-    assert_eq!(json(&drift)["status"], "incursion");
+    assert_eq!(fixtures::json(&drift)["status"], "incursion");
     let resolved = run(
         root,
         &["resolve", &straying_id, "--every-incursion", "--json"],
     )?;
-    assert_success(&resolved);
+    fixtures::assert_success(&resolved);
     let released = berth_command(EXECUTABLE)
         .args(["release", &holder_id, "--json"])
         .current_dir(&holder)
         .env("CARGO_BERTH_RUN", HOLDER_RUN)
         .env_remove("CARGO_BERTH_SESSION_ID")
         .output()?;
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     // An unclaimed file gives the PostToolUse hook a widening to report.
-    write_file(root, "unclaimed.txt", "unclaimed\n");
+    fixtures::write_file(root, "unclaimed.txt", "unclaimed\n");
     Ok(())
 }
 
@@ -115,11 +111,11 @@ fn build_initialized_repository(root: &Path) -> TestResult {
     GIT.run(root, ["config", "user.name", "Berth Test"]);
     GIT.run(root, ["config", "user.email", "berth@example.invalid"]);
     GIT.run(root, ["config", "gc.auto", "0"]);
-    write_file(root, "README.md", "initial\n");
-    write_file(root, HELD_PATH, "held\n");
+    fixtures::write_file(root, "README.md", "initial\n");
+    fixtures::write_file(root, HELD_PATH, "held\n");
     GIT.run(root, ["add", "README.md", HELD_PATH]);
     commit(root, "initial");
-    assert_success(&run(root, &["init", "--json"])?);
+    fixtures::assert_success(&run(root, &["init", "--json"])?);
     GIT.run(root, ["add", "--force", ".claude/config/berth.toml"]);
     GIT.run_without_hooks(
         root,
