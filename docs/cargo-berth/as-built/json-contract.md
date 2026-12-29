@@ -714,7 +714,7 @@ A successful new-reservation `claim` has `payload.data.target`; a first-touch `c
 
 Journal `claim.target` is absent only on records written before claims recorded a target, which replay as `unrecorded`; every claim the engine appends carries it. The `retarget` operation records `reservation_id`, `target`, `source`, and `target_commit`; `unrecorded_targets_pinned` records one `target` for every unrecorded reservation then present.
 
-`cargo-berth check --accept-held` first validates the caller's identity.
+`cargo-berth check --accept-held` validates the caller's identity before it gives an early answer.
 The saved session index must name the selected reservation. The worktree marker must name its run.
 The session must select the same reservation after it applies later journal records without `--reservation`.
 An explicit `--reservation` must match both selections.

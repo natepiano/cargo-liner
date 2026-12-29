@@ -508,10 +508,6 @@ impl CheckInputs {
         selection: CheckReservationSelection,
         recovery: &RecoveryCommandLine,
     ) -> Option<AcceptedFiles> {
-        if !ReplayPosition::matches_length(ledger.journal_path(), self.replay_position.end_offset())
-        {
-            return None;
-        }
         let held = CheckAcquisitionDecision::accept_declared(
             &self.reservations,
             &self.configuration.repository_trunk().ok()?,
@@ -523,6 +519,12 @@ impl CheckInputs {
         )?;
         // The ordinary check reports identity errors in its usual order.
         validate_caller(&self.reservations, self.caller_identity, context, recovery).ok()?;
+        // The session check reads the journal again. Another process can add a record before or
+        // during that read, so compare the length after it.
+        if !ReplayPosition::matches_length(ledger.journal_path(), self.replay_position.end_offset())
+        {
+            return None;
+        }
         let (acquisition, scopes) = held.already_published();
         Some(AcceptedFiles {
             acquisition,
