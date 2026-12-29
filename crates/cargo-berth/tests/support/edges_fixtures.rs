@@ -1216,12 +1216,14 @@ fn commit_middle_work(middle_root: &Path) {
     );
 }
 
+const EARLY_PREDECESSOR: &str = "early-a";
+
 /// The predecessor in the worktree `early-a` committed its work and released it. The successor
 /// worktree `early-x` has no claim. Both worktrees have the target `integration`.
 pub(super) const RELEASED_PREDECESSOR: LedgerTemplate =
     recorded_history::template("edges-released-predecessor", |destination| {
         let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
-        let predecessor = repo.lane("early-a", "integration");
+        let predecessor = repo.lane(EARLY_PREDECESSOR, IntegrationRepository::INTEGRATION_BRANCH);
         let _ = repo.lane("early-x", "integration");
         let claimed = repo.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
         fixtures::assert_success(&claimed);
@@ -1255,6 +1257,22 @@ pub(super) const PARTLY_LANDED_PREDECESSOR: LedgerTemplate =
 
         recorded_history::save(destination, repo.root(), &predecessor);
     });
+
+/// The target has the protected tip and the later commit from the same branch.
+pub(super) const FULLY_LANDED_PREDECESSOR: LedgerTemplate =
+    recorded_history::template("edges-fully-landed-predecessor", |root| {
+        PARTLY_LANDED_PREDECESSOR.restore_into(root);
+        let integration = IntegrationRepository::recorded_checkout(
+            root,
+            IntegrationRepository::INTEGRATION_BRANCH,
+        );
+        IntegrationRepository::merge_by_commit_at(
+            BERTH_EXECUTABLE,
+            &integration,
+            EARLY_PREDECESSOR,
+        );
+    });
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ReleasedPredecessor {
     pub(super) reservation_id: String,
@@ -1263,6 +1281,6 @@ pub(super) struct ReleasedPredecessor {
 
 /// Commit more work in the file of [`RELEASED_PREDECESSOR`] on its branch.
 pub(super) fn commit_later_predecessor_work(repo: &IntegrationRepository) {
-    let predecessor = repo.recorded_lane("early-a");
+    let predecessor = repo.recorded_lane(EARLY_PREDECESSOR);
     repo.commit_file(&predecessor, "shared.txt", "later\n", "later A work");
 }

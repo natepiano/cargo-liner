@@ -5,6 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
+use crate::INITIAL_INTEGRATION_PAIR;
 use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::FixtureCommand;
@@ -17,6 +18,7 @@ use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
+use crate::git_configuration;
 
 const GIT: GitDriver = GitDriver {
     executable:          env!("CARGO_BIN_EXE_cargo-berth"),
@@ -57,6 +59,8 @@ pub(super) const RELEASE_LANE_READY: LedgerTemplate = LedgerTemplate {
     ..ENDED_FIRST_COVER
 };
 
+pub(super) const MERGE_REQUESTER: &str = "merge-requester";
+
 pub(super) const MERGED_TRUNK_ONLY: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "merged-trunk-only",
@@ -81,7 +85,11 @@ enum BranchWork {
     OwnChange,
 }
 
-pub(super) const PENDING_TRUNK_MERGE: LedgerTemplate = LedgerTemplate {
+const PENDING_LANE: &str = "pending-merge-lane";
+pub(super) const PENDING_REQUESTER: &str = "pending-merge-requester";
+const SIDE_BRANCH: &str = "side";
+
+const PENDING_TRUNK_MERGE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "pending-trunk-merge",
         build: build_pending_trunk_merge,
@@ -89,6 +97,47 @@ pub(super) const PENDING_TRUNK_MERGE: LedgerTemplate = LedgerTemplate {
     },
     ..ENDED_FIRST_COVER
 };
+
+pub(super) const PENDING_INTEGRATION_MERGE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "pending-integration-merge",
+        build: |root| start_pending_merge(root, IntegrationRepository::INTEGRATION_BRANCH),
+        ..PENDING_TRUNK_MERGE.repository
+    },
+    ..PENDING_TRUNK_MERGE
+};
+
+pub(super) const PENDING_SIDE_MERGE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "pending-side-merge",
+        build: |root| start_pending_merge(root, SIDE_BRANCH),
+        ..PENDING_TRUNK_MERGE.repository
+    },
+    ..PENDING_TRUNK_MERGE
+};
+
+fn start_pending_merge(root: &Path, parent: &str) {
+    PENDING_TRUNK_MERGE.restore_into(root);
+    let lane = IntegrationRepository::recorded_checkout(root, PENDING_LANE);
+    let merge = fixtures::git_command(env!("CARGO_BIN_EXE_cargo-berth"))
+        .args(["merge", "--no-ff", "--no-commit", parent])
+        .current_dir(&lane)
+        .output()
+        .expect("pending merge should run");
+    assert_eq!(
+        merge.status.code(),
+        Some(1),
+        "the merge should have a conflict"
+    );
+    let integration =
+        IntegrationRepository::recorded_checkout(root, IntegrationRepository::INTEGRATION_BRANCH);
+    commit_tracked_file(&integration, "later.txt", "second\n", "advance target");
+    fs::write(lane.join("staged.txt"), "lane edit\n").expect("staged edit should write");
+    GIT.run(&lane, ["add", "staged.txt"]);
+    fs::write(lane.join("manual.txt"), "manual branch work\n").expect("manual edit should write");
+    // Each check reuses the holder extent that this board writes to the journal.
+    drop(IntegrationRepository::board_at(GIT.executable, root));
+}
 
 pub(super) const NEWER_TRUNK: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
@@ -122,72 +171,84 @@ fn build_newer_trunk(root: &Path) {
     fs::write(root.join(STATE), id).expect("lane reservation id should write");
 }
 
-fn build_pending_trunk_merge(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    repo.commit_file(&repo.integration, "conflict.txt", "base\n", "conflict base");
-    repo.commit_file(
-        &repo.integration,
-        "own.txt",
-        "trunk base\n\n\n\nbranch base\n",
-        "own base",
+fn merge_repository() -> IntegrationRepository {
+    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+    git_configuration::append_git_configuration(repo.root(), "\n[core]\n hooksPath = /dev/null\n")
+        .expect("the merge fixture should disable hooks");
+    repo
+}
+
+fn commit_tracked_file(checkout: &Path, file: &str, contents: &str, message: &str) {
+    fs::write(checkout.join(file), contents).expect("the tracked file should change");
+    GIT.run(
+        checkout,
+        ["commit", "--quiet", "-m", message, "--only", "--", file],
     );
-    let lane = repo.lane("pending-merge-lane", "integration");
-    drop(repo.lane("pending-merge-requester", "integration"));
+}
+
+/// Commit all files for one target revision before the lane merges it.
+fn commit_target_files(target: &Path, files: &[(&str, &str)], message: &str) {
+    let mut add = vec!["add", "--"];
+    for &(file, contents) in files {
+        fs::write(target.join(file), contents).expect("the target file should write");
+        add.push(file);
+    }
+    GIT.run(target, add);
+    GIT.run(target, ["commit", "--quiet", "-m", message]);
+}
+
+fn build_pending_trunk_merge(root: &Path) {
+    let repo = merge_repository();
+    let target = IntegrationRepository::INTEGRATION_BRANCH;
+    commit_target_files(
+        &repo.integration,
+        &[
+            ("conflict.txt", "base\n"),
+            ("own.txt", "trunk base\n\n\n\nbranch base\n"),
+        ],
+        "merge base",
+    );
+    let lane = repo.lane(PENDING_LANE, target);
+    drop(repo.lane(PENDING_REQUESTER, target));
     let claimed = repo.claim(&lane, "file:declared.txt", FIRST_RUN, None);
     fixtures::assert_success(&claimed);
     let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("lane reservation id")
         .to_owned();
-    repo.commit_file(
+    commit_tracked_file(
         &lane,
         "conflict.txt",
         "branch conflict\n",
         "branch conflict",
     );
-    repo.commit_file(
+    commit_tracked_file(
         &lane,
         "own.txt",
         "trunk base\n\n\n\nbranch work\n",
         "own branch work",
     );
-    let side = repo.lane("side", "integration");
+    let side = repo.lane(SIDE_BRANCH, target);
     repo.commit_file(&side, "side.txt", "side work\n", "side work");
-    repo.commit_file(
+    commit_target_files(
         &repo.integration,
-        "conflict.txt",
-        "trunk conflict\n",
-        "trunk conflict",
+        &[
+            ("conflict.txt", "trunk conflict\n"),
+            ("own.txt", "trunk work\n\n\n\nbranch base\n"),
+            ("imported.txt", "trunk work\n"),
+            ("manual.txt", "trunk work\n"),
+            ("later.txt", "first\n"),
+            ("staged.txt", "base\n"),
+        ],
+        "target changes before the merge",
     );
-    repo.commit_file(
-        &repo.integration,
-        "own.txt",
-        "trunk work\n\n\n\nbranch base\n",
-        "trunk work on the same path",
-    );
-    repo.commit_file(
-        &repo.integration,
-        "imported.txt",
-        "trunk work\n",
-        "imported path",
-    );
-    repo.commit_file(
-        &repo.integration,
-        "manual.txt",
-        "trunk work\n",
-        "manual base",
-    );
-    repo.commit_file(&repo.integration, "later.txt", "first\n", "first import");
-    repo.commit_file(&repo.integration, "staged.txt", "base\n", "staged base");
-    repo.git(&side, &["merge", "--no-edit", "integration"]);
+    repo.git(&side, &["merge", "--no-edit", target]);
     repo.write_recorded_template(root);
     fs::write(root.join(STATE), id).expect("lane reservation id should write");
 }
 
 fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = merge_repository();
     repo.commit_file(
         &repo.integration,
         "shared.txt",
@@ -195,7 +256,7 @@ fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
         "shared base",
     );
     let lane = repo.lane("merged-trunk-lane", "integration");
-    drop(repo.lane("merge-requester", "integration"));
+    drop(repo.lane(MERGE_REQUESTER, IntegrationRepository::INTEGRATION_BRANCH));
     let claimed = repo.claim(&lane, "file:shared.txt", FIRST_RUN, None);
     fixtures::assert_success(&claimed);
     let id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
@@ -216,7 +277,7 @@ fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
             "branch work",
         ),
     }
-    repo.commit_file(
+    commit_tracked_file(
         &repo.integration,
         "shared.txt",
         "trunk work\n\n\n\nbranch base\n",
@@ -232,12 +293,15 @@ fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
         &lane,
         &["merge", "--quiet", "--no-ff", "--no-edit", "integration"],
     );
-    repo.commit_file(
+    commit_tracked_file(
         &repo.integration,
         "foreign.txt",
         "later trunk work\n",
         "advance trunk after the lane merge",
     );
+    if matches!(branch_work, BranchWork::TrunkOnly) {
+        drop(repo.board());
+    }
     repo.write_recorded_template(root);
     fs::write(root.join(STATE), id).expect("lane reservation id should write");
 }
