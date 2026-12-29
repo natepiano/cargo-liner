@@ -21,6 +21,7 @@ nix = { workspace = true, features = ["resource"] }
 rustix = { workspace = true, features = [
   "event",
   "fs",
+  "mm",
   "net",
   "process",
   "system",

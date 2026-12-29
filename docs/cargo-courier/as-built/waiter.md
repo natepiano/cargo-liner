@@ -1,0 +1,74 @@
+# cargo-courier waiter
+
+## What it is
+
+One waiter signals due mail for one mailbox. It starts before the settings reader and the other commands.
+
+```text
+cargo-courier wait claude <mailbox ID>
+cargo-courier wait codex <mailbox ID> <thread ID> <process ID> <seconds>
+```
+
+Use a nonempty mailbox ID without a slash. The names `.` and `..` are invalid.
+Give the Codex command a time limit in whole seconds above zero.
+
+## How it works
+
+The waiter creates missing folders with mode `0700` under the state folder. Each mailbox uses `mailboxes/<ID>/`.
+
+| Mailbox path | Use |
+| --- | --- |
+| `waiter.lock` | One exclusive lock without a wait. The file stays in place. |
+| `new/<time>-<priority>-<ID>` | Time in milliseconds since 1970. The ID can contain hyphens. The waiter ignores invalid names. |
+| `quiet-until` | One decimal time in milliseconds. A missing or damaged file gives no delay. |
+| `signaled` | One name per line. Before each signal, the waiter writes `.signaled` and renames it to `signaled`. |
+
+The waiter watches renames into the mailbox and `new/` before it scans. It lists `new/` before it reads `quiet-until`.
+
+- Urgent mail uses the time in its name.
+- Routine mail uses the later of that time and `quiet-until`.
+- Only due routine mail without a signal needs the staff record. A matching row with a non-null `paused` value holds this mail.
+- A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The staff folder watch ends with the hold.
+
+The waiter polls inotify and the Codex process descriptor until the next due time. Without a deadline, it waits for an event.
+After an interruption, it resumes the wait. Before a wait, it releases clean private pages of read-only program and library files.
+
+### Signals
+
+The count includes only new signals for this batch. For example, two messages give this line.
+
+```text
+2 messages wait for you from other agents of your user. Read them now: cargo-courier read
+```
+
+Claude receives the line on standard error. The kernel sends the waiter SIGTERM when its parent ends.
+
+The Codex waiter opens the process descriptor before it reads the process environment.
+It uses `CODEX_HOME` or, for an empty or absent value, `$HOME/.codex` from that process.
+
+1. The waiter takes the exclusive lock on `codex-signal.lock` in the state folder.
+2. It checks the owner and scans again under the lock.
+3. It records only mail still due for a live owner.
+4. It runs `codex queue --thread <thread ID> --message <line>` from `PATH` under the same lock.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Another waiter holds the lock, the Claude parent changed during startup, or the Codex process ended. |
+| 2 | Claude has due mail. |
+| The failure status of the program | An argument or waiter error. Standard error gives one line if the pipe remains open. |
+
+## Invariants
+
+- The waiter never reads, moves or removes message bodies. It keeps earlier signaled names still in `new/`.
+- A pause check error leaves routine mail pending. It cannot block due urgent mail.
+- The Codex child inherits neither lock. It has no input or output. The kernel sends it SIGKILL if the waiter ends.
+
+## Limits and gotchas
+
+The waiter needs Linux and inotify. It stops and collects a command that exceeds its limit.
+A failed command gives one error line. The waiter continues without a retry. The mail stays in `new/`.
+
+## Why it is this way
+
+The hook writes the quiet time before later mail arrives. Reading it after the list protects that mail.
+The second scan accounts for changes during lock contention. If the owner ends during the wait, the next waiter can still signal the mail.

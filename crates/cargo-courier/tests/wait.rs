@@ -1,0 +1,442 @@
+//! Exercise real rename watches, process lifetimes and locks in private mailboxes.
+
+#![cfg(target_os = "linux")]
+
+#[path = "support/folder.rs"]
+mod folder;
+
+use std::fs;
+use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+use std::process::Stdio;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use rustix::event;
+use rustix::event::PollFd;
+use rustix::event::PollFlags;
+use rustix::event::Timespec;
+use rustix::fs::CWD;
+use rustix::process;
+use rustix::process::Pid;
+use rustix::process::PidfdFlags;
+use tempfile::TempDir;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
+const ROUTINE: &str = "1-routine-first";
+const URGENT: &str = "2-urgent-an-id";
+const LIMIT: Duration = Duration::from_secs(5);
+
+struct Mail(TempDir);
+
+impl Mail {
+    fn new() -> io::Result<Self> {
+        let home = folder::temporary()?;
+        let script = home.path().join("codex");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+printf 'start %s|%s|%s|%s|%s|%s\n' "$CODEX_HOME" "$1" "$2" "$3" "$4" "$5" >> "$HOME/log"
+if [ -p "$HOME/gate" ]; then
+    read -r release < "$HOME/gate"
+fi
+printf 'end %s\n' "$3" >> "$HOME/log"
+"#,
+        )?;
+        fs::set_permissions(script, fs::Permissions::from_mode(0o700))?;
+        Ok(Self(home))
+    }
+
+    fn mailbox(&self, id: &str) -> PathBuf {
+        self.0.path().join("cargo-courier/mailboxes").join(id)
+    }
+
+    fn publish(&self, path: &Path, text: &str) -> io::Result<()> {
+        let temporary = self.0.path().join("pending");
+        fs::write(&temporary, text)?;
+        fs::rename(temporary, path)
+    }
+
+    fn deliver(&self, id: &str, name: &str) -> io::Result<()> {
+        let new = self.mailbox(id).join("new");
+        fs::create_dir_all(&new)?;
+        self.publish(&new.join(name), "")
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let home = self.0.path();
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", home)
+            .env("STAFF_FILE", home.join("staff"))
+            .env("PATH", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn claude(&self) -> io::Result<Running> {
+        self.command(PROGRAM)
+            .args(["wait", "claude", "box"])
+            .spawn()
+            .map(Running)
+    }
+
+    fn owner(&self) -> io::Result<Running> {
+        self.command("/bin/sh")
+            .args(["-c", "read -r done"])
+            .env("CODEX_HOME", self.0.path().join("account"))
+            .spawn()
+            .map(Running)
+    }
+
+    fn codex(&self, id: &str, owner: &Running) -> io::Result<Running> {
+        self.command(PROGRAM)
+            .args([
+                "wait",
+                "codex",
+                id,
+                &format!("thread-{id}"),
+                &owner.0.id().to_string(),
+                "5",
+            ])
+            .spawn()
+            .map(Running)
+    }
+
+    fn log(&self, lines: usize) -> io::Result<String> {
+        until(|| {
+            // The recorder creates the log on its first write.
+            let log = fs::read_to_string(self.0.path().join("log")).unwrap_or_default();
+            (log.lines().count() >= lines && log.ends_with('\n')).then_some(log)
+        })
+    }
+}
+
+fn until<T>(mut check: impl FnMut() -> Option<T>) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = check() {
+            return Ok(value);
+        }
+        if start.elapsed() > LIMIT {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::yield_now();
+    }
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // The process can already have ended. Always try to collect it.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn watches(pid: u32, count: usize) -> io::Result<()> {
+    until(|| {
+        // Descriptors can disappear during startup. Check the next snapshot.
+        let files = fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()?;
+        files.flatten().find_map(|file| {
+            let info = fs::read_to_string(file.path()).ok()?;
+            (info.matches("inotify wd:").count() >= count).then_some(())
+        })
+    })
+}
+
+fn blocked_on_lock(pid: u32) -> io::Result<()> {
+    let pid = pid.to_string();
+    until(|| {
+        // The kernel adds the blocked row only when the lock request reaches it.
+        let locks = fs::read_to_string("/proc/locks").ok()?;
+        locks
+            .lines()
+            .any(|line| {
+                line.split_ascii_whitespace().skip(1).take(5).eq([
+                    "->",
+                    "FLOCK",
+                    "ADVISORY",
+                    "WRITE",
+                    pid.as_str(),
+                ])
+            })
+            .then_some(())
+    })
+}
+
+impl Running {
+    fn idle(&self) -> io::Result<()> {
+        let pid = self.0.id();
+        until(|| {
+            // Retry if the process changes state while we read the two files.
+            let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            (stat.rsplit_once(')')?.1.starts_with(" S ") && children.trim().is_empty())
+                .then_some(())
+        })
+    }
+
+    fn exit_and_stderr(mut self) -> io::Result<(i32, String)> {
+        let status = until(|| self.0.try_wait().transpose())??;
+        let mut error = String::new();
+        self.0
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing stderr"))?
+            .read_to_string(&mut error)?;
+        let code = status
+            .code()
+            .ok_or_else(|| io::Error::other(status.to_string()))?;
+        let mut output = String::new();
+        self.0
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?
+            .read_to_string(&mut output)?;
+        assert_eq!(output, "");
+        Ok((code, error))
+    }
+
+    fn finish(self, code: i32) -> io::Result<String> {
+        let (actual, error) = self.exit_and_stderr()?;
+        assert_eq!(actual, code, "{error}");
+        Ok(error)
+    }
+
+    fn signal(self, count: usize) -> io::Result<()> {
+        let line = self.finish(2)?;
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.starts_with(&format!("{count} message")));
+        assert!(line.contains("cargo-courier read"));
+        Ok(())
+    }
+}
+
+#[test]
+fn existing_mail_counts_only_new_names_and_prunes_old_names() -> io::Result<()> {
+    let mail = Mail::new()?;
+    mail.deliver("box", URGENT)?;
+    mail.deliver("box", "1-urgent-other")?;
+    mail.claude()?.signal(2)?;
+    let folder = mail.mailbox("box");
+    fs::remove_file(folder.join("new").join(URGENT))?;
+    mail.deliver("box", ROUTINE)?;
+    mail.claude()?.signal(1)?;
+    let names = fs::read_to_string(folder.join("signaled"))?;
+    assert_eq!(names.lines().count(), 2);
+    assert!(!names.contains(URGENT));
+    Ok(())
+}
+
+#[test]
+fn only_the_first_waiter_receives_the_rename() -> io::Result<()> {
+    let mail = Mail::new()?;
+    let first = mail.claude()?;
+    watches(first.0.id(), 2)?;
+    assert_eq!(mail.claude()?.finish(0)?, "");
+    mail.deliver("box", URGENT)?;
+    first.signal(1)
+}
+
+#[test]
+fn quiet_time_delays_only_routine_mail() -> io::Result<()> {
+    let mail = Mail::new()?;
+    mail.deliver("box", ROUTINE)?;
+    let quiet = mail.mailbox("box").join("quiet-until");
+    mail.publish(&quiet, "9000000000000")?;
+    let first = mail.claude()?;
+    watches(first.0.id(), 2)?;
+    mail.deliver("box", URGENT)?;
+    first.signal(1)?;
+    assert_eq!(
+        fs::read_to_string(mail.mailbox("box").join("signaled"))?.trim(),
+        URGENT
+    );
+    let second = mail.claude()?;
+    watches(second.0.id(), 2)?;
+    mail.publish(&quiet, "1")?;
+    second.signal(1)
+}
+
+#[test]
+fn pause_or_damage_holds_routine_mail_until_a_staff_rename() -> io::Result<()> {
+    for record in [r#"{"rows":[{"id":"box","paused":{}}]}"#, "{"] {
+        let mail = Mail::new()?;
+        let staff = mail.0.path().join("staff");
+        mail.publish(&staff, record)?;
+        mail.deliver("box", ROUTINE)?;
+        let first = mail.claude()?;
+        watches(first.0.id(), 3)?;
+        mail.deliver("box", URGENT)?;
+        first.signal(1)?;
+        let second = mail.claude()?;
+        watches(second.0.id(), 3)?;
+        mail.publish(&staff, r#"{"rows":[{"id":"box","paused":null}]}"#)?;
+        second.signal(1)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
+    let mail = Mail::new()?;
+    let owner = mail.owner()?;
+    let waiter = mail.codex("box", &owner)?;
+    mail.deliver("box", URGENT)?;
+    mail.log(2)?;
+    mail.deliver("box", ROUTINE)?;
+    let log = mail.log(4)?;
+    let account = mail.0.path().join("account");
+    let prefix = format!(
+        "start {}|queue|--thread|thread-box|--message|",
+        account.display()
+    );
+    let check_log = |text: &str, count: usize| {
+        assert_eq!(text.lines().count(), 2 * count);
+        for (index, line) in text.lines().enumerate() {
+            if index.is_multiple_of(2) {
+                assert!(line.starts_with(&format!("{prefix}1 message")));
+                assert!(line.ends_with("cargo-courier read"));
+            } else {
+                assert_eq!(line, "end thread-box");
+            }
+        }
+    };
+    check_log(&log, 2);
+    waiter.idle()?;
+    drop(owner);
+    assert_eq!(waiter.finish(0)?, "");
+
+    let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
+    lock.lock()?;
+    let pending = "3-urgent-pending";
+    mail.deliver("box", pending)?;
+    let owner = mail.owner()?;
+    let blocked = mail.codex("box", &owner)?;
+    blocked_on_lock(blocked.0.id())?;
+    drop(owner);
+    drop(lock);
+    assert_eq!(blocked.finish(0)?, "");
+    let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
+    assert!(!names.lines().any(|name| name == pending));
+    assert_eq!(mail.log(4)?, log);
+
+    let owner = mail.owner()?;
+    let next = mail.codex("box", &owner)?;
+    mail.log(6)?;
+    next.idle()?;
+    drop(owner);
+    assert_eq!(next.finish(0)?, "");
+    check_log(&mail.log(6)?, 3);
+    Ok(())
+}
+
+#[test]
+fn queue_commands_share_one_lock() -> io::Result<()> {
+    let mail = Mail::new()?;
+    let gate = mail.0.path().join("gate");
+    rustix::fs::mkfifoat(CWD, &gate, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
+    let owner = mail.owner()?;
+    let first = mail.codex("one", &owner)?;
+    let second = mail.codex("two", &owner)?;
+    // Opening both ends lets a failing test release a blocked reader on close.
+    let mut release = fs::OpenOptions::new().read(true).write(true).open(&gate)?;
+    watches(first.0.id(), 2)?;
+    watches(second.0.id(), 2)?;
+    mail.deliver("one", URGENT)?;
+    mail.deliver("two", URGENT)?;
+    mail.log(1)?;
+    let blocked = if mail.mailbox("one").join("signaled").exists() {
+        &second
+    } else {
+        &first
+    };
+    blocked_on_lock(blocked.0.id())?;
+    let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
+    assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    release.write_all(b"release\n")?;
+    mail.log(3)?;
+    until(|| {
+        ["one", "two"]
+            .iter()
+            .all(|id| mail.mailbox(id).join("signaled").exists())
+            .then_some(())
+    })?;
+    release.write_all(b"release\n")?;
+    let log = mail.log(4)?;
+    let events: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|pair| pair.0))
+        .collect();
+    assert_eq!(events, ["start", "end", "start", "end"]);
+    drop(owner);
+    assert_eq!(first.finish(0)?, "");
+    assert_eq!(second.finish(0)?, "");
+    Ok(())
+}
+
+#[test]
+fn claude_exits_with_its_parent() -> io::Result<()> {
+    let mail = Mail::new()?;
+    let mut parent = Running(
+        mail.command("/bin/sh")
+            .args([
+                "-c",
+                r#""$0" wait claude box & echo $!; read -r done"#,
+                PROGRAM,
+            ])
+            .spawn()?,
+    );
+    let mut line = String::new();
+    BufReader::new(
+        parent
+            .0
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing pid"))?,
+    )
+    .read_line(&mut line)?;
+    let pid = line.trim().parse::<i32>().map_err(io::Error::other)?;
+    let child = Pid::from_raw(pid).ok_or_else(|| io::Error::other("invalid pid"))?;
+    let end = process::pidfd_open(child, PidfdFlags::empty())?;
+    watches(pid.cast_unsigned(), 2)?;
+    drop(parent);
+    let timeout = Timespec::try_from(LIMIT).map_err(io::Error::other)?;
+    let exits = event::poll(&mut [PollFd::new(&end, PollFlags::IN)], Some(&timeout))?;
+    if exits == 0 {
+        // A broken parent-death signal must not leave a live waiter.
+        process::kill_process(child, process::Signal::KILL)?;
+    }
+    assert_eq!(exits, 1);
+    Ok(())
+}
+
+#[test]
+fn invalid_mailbox_is_a_failure() -> io::Result<()> {
+    let mail = Mail::new()?;
+    let waiter = Running(
+        mail.command(PROGRAM)
+            .args(["wait", "claude", ".."])
+            .spawn()?,
+    );
+    let (code, error) = waiter.exit_and_stderr()?;
+    assert!(!matches!(code, 0 | 2), "{code}: {error}");
+    assert_eq!(error.lines().count(), 1);
+    Ok(())
+}
