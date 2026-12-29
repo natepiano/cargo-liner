@@ -22,6 +22,7 @@ use crate::outside_reads::FolderEntry;
 use crate::outside_reads::Links;
 use crate::outside_reads::ObservedInputs;
 use crate::outside_reads::PathKind;
+use crate::outside_reads::WorkspaceSource;
 use crate::rule_snapshot;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
@@ -485,7 +486,8 @@ impl Rule {
             listing,
             mechanism,
             mode,
-            identity: rule_snapshot::judgment_identity(text).map_err(|error| error.to_string())?,
+            identity: rule_snapshot::judgment_identity(text)
+                .map_err(std::string::ToString::to_string)?,
         })
     }
 
@@ -918,7 +920,7 @@ fn checkout_members(
         }
     }
     inputs
-        .workspace(root, outside_reads::WorkspaceSource::Checkout, &manifests)
+        .workspace(root, WorkspaceSource::Checkout, &manifests)
         .map_err(|source| CatalogFailure::Workspace {
             root: root.to_owned(),
             source,

@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
+use std::fs::File;
 use std::fs::FileType;
+use std::fs::Metadata;
+use std::fs::ReadDir;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Read as _;
@@ -29,7 +32,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::fact_store::FactCache;
-use crate::sites::update_part;
+use crate::sites;
 use crate::tip_reads;
 use crate::tip_view;
 use crate::tip_view::WorkspaceMember;
@@ -101,7 +104,7 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
-pub(crate) fn read_dir(path: &Path) -> io::Result<Vec<FolderEntry>> {
+fn read_dir(path: &Path) -> io::Result<Vec<FolderEntry>> {
     tip_reads::outside();
     Ok(list_folder(fs::read_dir(path)?)?.value)
 }
@@ -111,18 +114,18 @@ struct InputRead<T> {
     certain: bool,
 }
 
-fn list_folder(entries: fs::ReadDir) -> io::Result<InputRead<Vec<FolderEntry>>> {
+fn list_folder(entries: ReadDir) -> io::Result<InputRead<Vec<FolderEntry>>> {
     let mut certain = true;
     let mut value = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let kind = match entry.file_type() {
-            Ok(kind) => file_kind(kind),
-            Err(_) => {
+        let kind = entry.file_type().map_or_else(
+            |_| {
                 certain = false;
                 PathKind::Other
             },
-        };
+            file_kind,
+        );
         value.push(FolderEntry {
             name: entry.file_name(),
             path: entry.path(),
@@ -210,8 +213,8 @@ struct FileStamp {
     changed:  i128,
 }
 
-impl From<&fs::Metadata> for FileStamp {
-    fn from(metadata: &fs::Metadata) -> Self {
+impl From<&Metadata> for FileStamp {
+    fn from(metadata: &Metadata) -> Self {
         Self {
             mode:     metadata.mode(),
             device:   metadata.dev(),
@@ -241,20 +244,20 @@ impl FileStamp {
 
 /// Each input uses the same operation on a retry and on the final uncached read.
 trait InputHandle: Sized {
-    fn open(path: &Path) -> io::Result<Self>;
+    fn open_input(path: &Path) -> io::Result<Self>;
     fn matches(&self, stamp: &FileStamp) -> io::Result<bool>;
 }
 
-impl InputHandle for fs::File {
-    fn open(path: &Path) -> io::Result<Self> { fs::File::open(path) }
+impl InputHandle for File {
+    fn open_input(path: &Path) -> io::Result<Self> { Self::open(path) }
 
     fn matches(&self, stamp: &FileStamp) -> io::Result<bool> {
         Ok(FileStamp::from(&self.metadata()?) == *stamp)
     }
 }
 
-impl InputHandle for fs::ReadDir {
-    fn open(path: &Path) -> io::Result<Self> { fs::read_dir(path) }
+impl InputHandle for ReadDir {
+    fn open_input(path: &Path) -> io::Result<Self> { fs::read_dir(path) }
 
     // ReadDir has no portable metadata operation. The scan checks the path before and after.
     fn matches(&self, _: &FileStamp) -> io::Result<bool> { Ok(true) }
@@ -288,7 +291,7 @@ impl Observation {
             stamp,
             value,
         ] {
-            update_part(&mut digest, part);
+            sites::update_part(&mut digest, part);
         }
         digest.finalize().to_vec()
     }
@@ -317,6 +320,7 @@ fn read_start() -> SystemTime {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum WorkspaceSource<'a> {
     Checkout,
     Committed { commit: &'a str, tree: &'a str },
@@ -349,9 +353,9 @@ impl ObservedInputs {
         }
     }
 
-    pub(crate) fn begin_selection(&mut self) { self.complete_selection = false; }
+    pub(crate) const fn begin_selection(&mut self) { self.complete_selection = false; }
 
-    pub(crate) fn finish_selection(&mut self) { self.complete_selection = true; }
+    pub(crate) const fn finish_selection(&mut self) { self.complete_selection = true; }
 
     pub(crate) fn save(mut self) {
         let Some(database) = self.database else {
@@ -402,7 +406,7 @@ impl ObservedInputs {
         if self.scope.is_empty() {
             return read(path).map(parse);
         }
-        self.observe(kind, path, read_start(), |_, mut file: fs::File| {
+        self.observe(kind, path, read_start(), |_, mut file: File| {
             let mut bytes = Vec::new();
             let _ = file.read_to_end(&mut bytes)?;
             Ok(InputRead {
@@ -428,15 +432,15 @@ impl ObservedInputs {
         let mut digest = Sha256::new();
         let kind = match source {
             WorkspaceSource::Committed { commit, tree } => {
-                update_part(&mut digest, commit.as_bytes());
-                update_part(&mut digest, tree.as_bytes());
+                sites::update_part(&mut digest, commit.as_bytes());
+                sites::update_part(&mut digest, tree.as_bytes());
                 "committed_workspace"
             },
             WorkspaceSource::Checkout => "checkout_workspace",
         };
         for (directory, text) in manifests {
-            update_part(&mut digest, directory.as_bytes());
-            update_part(&mut digest, text.as_bytes());
+            sites::update_part(&mut digest, directory.as_bytes());
+            sites::update_part(&mut digest, text.as_bytes());
         }
         let stamp = digest.finalize().to_vec();
         let key = InputKey {
@@ -503,7 +507,7 @@ impl ObservedInputs {
             LOADS.with_borrow_mut(|loads| loads.push(kind.to_owned()));
             load(path, file)
         };
-        let fallback = || load(path, H::open(path)?).map(|read| read.value);
+        let fallback = || load(path, H::open_input(path)?).map(|read| read.value);
         let Ok(absolute) = std::path::absolute(path) else {
             return fallback();
         };
@@ -530,7 +534,7 @@ impl ObservedInputs {
                 continue;
             };
             let before = FileStamp::from(&metadata);
-            let handle = match H::open(&resolved)
+            let handle = match H::open_input(&resolved)
                 .and_then(|handle| handle.matches(&before).map(|matches| (handle, matches)))
             {
                 Ok((handle, true)) => handle,
@@ -574,9 +578,6 @@ impl ObservedInputs {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/fixed.rs"]
-mod fixed;
-#[cfg(test)]
 #[path = "../tests/support/search.rs"]
 mod search;
 
@@ -584,7 +585,10 @@ mod search;
 mod tests {
     use std::env;
     use std::error::Error;
+    use std::ffi::OsStr;
     use std::fs;
+    use std::fs::File;
+    use std::fs::Metadata;
     use std::io;
     use std::io::ErrorKind;
     use std::io::Read as _;
@@ -594,10 +598,12 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
     use std::process::ExitCode;
+    use std::process::Output;
     use std::time::Duration;
     use std::time::SystemTime;
 
     use rusqlite::Connection;
+    use serde_json::Value;
 
     use super::FileStamp;
     use super::GIT_COMMANDS;
@@ -674,9 +680,9 @@ mod tests {
         assert_eq!(request(later)?, first);
         assert_eq!(LOADS.take(), before);
         assert_eq!(request(later)?, first);
-        assert!(LOADS.take().is_empty());
+        assert_eq!(LOADS.take(), [] as [std::string::String; 0]);
         let ctime =
-            |m: &fs::Metadata| i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+            |m: &Metadata| i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
         let previous = file.metadata()?;
         fs::write(&file, "other")?;
         fs::File::open(&file)?.set_modified(tick)?;
@@ -702,7 +708,7 @@ mod tests {
     struct Redirect(Vec<u8>);
 
     impl super::InputHandle for Redirect {
-        fn open(path: &Path) -> io::Result<Self> {
+        fn open_input(path: &Path) -> io::Result<Self> {
             if let Some(error) = REDIRECT.take() {
                 let root = path
                     .ancestors()
@@ -730,7 +736,7 @@ mod tests {
         symlink(&a, &link)?;
         let path = link.join("proposal");
         let mut scan = open_inputs(root, "links");
-        let value = scan.observe("decision", &path, later, |resolved, mut file: fs::File| {
+        let value = scan.observe("decision", &path, later, |resolved, mut file: File| {
             fs::remove_file(&link)?;
             symlink(&b, &link)?;
             let mut value = Vec::new();
@@ -810,7 +816,7 @@ mod tests {
         let entries = scan.folder(&archive)?;
         scan.save();
         let count = open().unused.len();
-        fs::set_permissions(&archive, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o0))?;
         let mut scan = open();
         assert!(scan.folder(&archive).is_err());
         scan.save();
@@ -877,7 +883,7 @@ mod tests {
         recovered.save();
         let _ = LOADS.take();
         assert_eq!(read(&mut open())?, current);
-        assert!(LOADS.take().is_empty());
+        assert_eq!(LOADS.take(), [] as [std::string::String; 0]);
         Ok(())
     }
 
@@ -932,7 +938,7 @@ mod tests {
             let held = HELD_CHECKS.get();
             assert_eq!(request(), ExitCode::SUCCESS);
             assert!(HELD_CHECKS.get() > held);
-            assert!(LOADS.take().is_empty());
+            assert_eq!(LOADS.take(), [] as [std::string::String; 0]);
             assert_eq!(SAVES.get(), saves);
             assert_eq!(WRITERS.take(), 0);
             let commands = GIT_COMMANDS.take();
@@ -1012,8 +1018,8 @@ mod tests {
     }
 
     fn fixture_child(root: &Path, group: &str, name: &str) -> Result<Command, Box<dyn Error>> {
-        let fixture = successful(&mut super::fixed::command(root, group)?)?;
-        let cases: Vec<serde_json::Value> = serde_json::from_slice(&fixture.stdout)?;
+        let fixture = successful(&mut crate::fixed::command(root, group)?)?;
+        let cases: Vec<Value> = serde_json::from_slice(&fixture.stdout)?;
         let case = cases
             .iter()
             .find(|case| case["name"] == name)
@@ -1045,7 +1051,7 @@ mod tests {
         Ok(child)
     }
 
-    fn successful(child: &mut Command) -> io::Result<std::process::Output> {
+    fn successful(child: &mut Command) -> io::Result<Output> {
         let output = test_process::output(child)?;
         assert!(
             output.status.success(),
@@ -1071,7 +1077,7 @@ mod tests {
             .any(|(key, value)| key == "STAFF_FILE" && value.is_none())
         {
             let starts = |reply: &[u8]| -> Result<bool, Box<dyn Error>> {
-                let reply: serde_json::Value = serde_json::from_slice(reply)?;
+                let reply: Value = serde_json::from_slice(reply)?;
                 Ok(reply["effects"]
                     .as_array()
                     .ok_or("missing effects")?
@@ -1107,8 +1113,8 @@ mod tests {
             else {
                 return Err("missing observation commit replies".into());
             };
-            let resume: serde_json::Value = serde_json::from_slice(resumed)?;
-            let selection: serde_json::Value = serde_json::from_slice(warm)?;
+            let resume: Value = serde_json::from_slice(resumed)?;
+            let selection: Value = serde_json::from_slice(warm)?;
             assert_eq!(selection["status"], "selected");
             assert_eq!(resume["status"], "resume");
             assert_eq!(resume["ticket"], selection["ticket"]["id"]);
@@ -1118,7 +1124,7 @@ mod tests {
             assert_eq!(interrupted, empty);
             assert_eq!(recovered, empty);
             for reply in [first_missing, second_missing] {
-                let selection: serde_json::Value = serde_json::from_slice(reply)?;
+                let selection: Value = serde_json::from_slice(reply)?;
                 assert!(selection["status"].is_string());
             }
             rest
@@ -1138,10 +1144,10 @@ mod tests {
         let row: Vec<u8> = Connection::open(database)?.query_row(
                     "SELECT value FROM observed_input WHERE kind='decision' AND path=?1 AND stamp!=CAST('absent' AS BLOB)",
                     [decision.as_os_str().as_encoded_bytes()], |row| row.get(0))?;
-        let parsed: serde_json::Value = serde_json::from_slice(&row)?;
+        let parsed: Value = serde_json::from_slice(&row)?;
         assert!(parsed["sha256"].is_string());
         let snapshot = Path::new("bin/staff-snapshot.json");
-        let mut staff: serde_json::Value = serde_json::from_slice(&fs::read(snapshot)?)?;
+        let mut staff: Value = serde_json::from_slice(&fs::read(snapshot)?)?;
         let rows = staff["rows"].as_array_mut().ok_or("no staff")?;
         let parent = rows
             .iter()
@@ -1168,6 +1174,10 @@ mod tests {
             Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         };
         let tip = git(&["rev-parse", "HEAD"])?;
+        #[expect(
+            clippy::literal_string_with_formatting_args,
+            reason = "Git uses braces to select the tree of HEAD."
+        )]
         let tree = git(&["rev-parse", "HEAD^{tree}"])?;
         let check = |expected: usize| -> Result<(), Box<dyn Error>> {
             let mut source = FindingSource::open(repo)?;
@@ -1237,7 +1247,7 @@ mod tests {
             )
         };
         let original = row()?;
-        let mut content: serde_json::Value = serde_json::from_slice(&original.0)?;
+        let mut content: Value = serde_json::from_slice(&original.0)?;
         content["sha256"] = "0".repeat(64).into();
         let damaged = serde_json::to_vec(&content)?;
         assert_ne!(damaged, original.0);
@@ -1256,7 +1266,7 @@ mod tests {
 
     fn check_resume(
         database: &Path,
-        unit: &std::ffi::OsStr,
+        unit: &OsStr,
         request: &impl Fn() -> ExitCode,
     ) -> Result<(), Box<dyn Error>> {
         let archive = env::current_dir()?.join("former-proposals/archive");
@@ -1271,12 +1281,12 @@ mod tests {
         let _ = fs::copy(ledger, saved)?;
         let assigned = Connection::open(ledger)?;
         let _ = assigned.execute(
-            r#"INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
+            r"INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
                     state,branch,checkpoint,created_at,updated_at,base,proposal,finding_ids)
                SELECT '1',?1,'proposal','names','','crates/alpha',json_array(path),'[]',
                     json_array(rule),json_object(rule,rule_blob),'assigned','refs/heads/style-unit',
                     '','2026-12-27','2026-12-27',(SELECT tip FROM sync),proposal,json_array(finding_id)
-               FROM held_findings WHERE state='filed'"#,
+               FROM held_findings WHERE state='filed'",
             [unit.to_str().ok_or("invalid fixture unit")?],
         )?;
         assigned.execute_batch(
@@ -1387,7 +1397,7 @@ mod tests {
         request: &impl Fn() -> ExitCode,
     ) -> Result<(), Box<dyn Error>> {
         let original = fs::read("state.json")?;
-        let mut state: serde_json::Value = serde_json::from_slice(&original)?;
+        let mut state: Value = serde_json::from_slice(&original)?;
         let fields = state.as_object_mut().ok_or("expected state object")?;
         let _ = fields.remove("proposals_folder");
         let _ = fields.remove("proposals");
@@ -1434,7 +1444,7 @@ mod tests {
                 [path.as_os_str().as_encoded_bytes()],
                 |row| row.get(0),
             )?;
-            let (resolved, _): (Vec<u8>, serde_json::Value) = serde_json::from_slice(&stamp)?;
+            let (resolved, _): (Vec<u8>, Value) = serde_json::from_slice(&stamp)?;
             assert_eq!(
                 resolved,
                 path.canonicalize()?.as_os_str().as_encoded_bytes()
@@ -1512,7 +1522,7 @@ mod tests {
         // Use the same rule changes with supplied proposals and with files.
         let original = fs::read("state.json")?;
         if env::var_os("GIT_DIR").is_none() {
-            let mut state: serde_json::Value = serde_json::from_slice(&original)?;
+            let mut state: Value = serde_json::from_slice(&original)?;
             state["proposals"] = serde_json::json!({});
             fs::write("state.json", serde_json::to_vec(&state)?)?;
         }
@@ -1629,7 +1639,7 @@ mod tests {
         fs::write(&target, "after!")?;
         compare(&target)?;
         positive(&added)?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
         compare(&folder)?;
         let registry = directory.join("showrunners/review-folders");
         let registration = fs::read_dir(registry)?

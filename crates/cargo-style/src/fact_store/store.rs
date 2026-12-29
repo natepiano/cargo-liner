@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
@@ -247,7 +248,7 @@ impl FactCache {
                 path,
                 snapshot: None,
             }),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            Err(source) if source.kind() == ErrorKind::NotFound => {
                 Self::Unavailable(CacheFailure::MissingStore { path, source })
             },
             Err(error) => Self::Unavailable(error.into()),
@@ -393,7 +394,7 @@ impl FactStore {
         let database = Connection::open(path)?;
         // SQLite can silently open a read-only file. Starting WAL can then leave a read-only index.
         if database.is_readonly(rusqlite::MAIN_DB)? {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+            return Err(io::Error::from(ErrorKind::PermissionDenied).into());
         }
         database.busy_timeout(timeout)?;
         // cargo-style can make these facts again, so most commits do not wait for the disk.

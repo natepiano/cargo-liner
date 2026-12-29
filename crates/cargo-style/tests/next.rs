@@ -1442,7 +1442,10 @@ fn check_stored_workspace(database: &Connection) -> TestResult<()> {
         [],
         |row| row.get(0),
     )?;
-    assert!(!serde_json::from_slice::<Vec<Value>>(&members)?.is_empty());
+    assert_ne!(
+        serde_json::from_slice::<Vec<Value>>(&members)?,
+        [] as [serde_json::Value; 0]
+    );
     Ok(())
 }
 
@@ -3187,7 +3190,7 @@ fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
     check()?;
     fs::write(&target, "after!")?;
     check()?;
-    fs::set_permissions(&target, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
     check()?;
     fs::remove_file(&target)?;
     check()?;

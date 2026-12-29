@@ -114,7 +114,7 @@ pub(super) struct DecisionDocument {
     rule:          String,
     open:          bool,
     open_decision: bool,
-    approved:      bool,
+    answer:        Answer,
     body:          bool,
     parent:        String,
 }
@@ -134,10 +134,9 @@ enum DecisionText {
 impl DecisionContent {
     fn parse(bytes: Vec<u8>) -> Self {
         let sha256 = digest_encoding::hexadecimal(&Sha256::digest(&bytes));
-        let document = match String::from_utf8(bytes) {
-            Ok(text) => DecisionText::Parsed(DecisionDocument::parse(&Proposal::File(text))),
-            Err(_) => DecisionText::InvalidUtf8,
-        };
+        let document = String::from_utf8(bytes).map_or(DecisionText::InvalidUtf8, |text| {
+            DecisionText::Parsed(DecisionDocument::parse(&Proposal::File(text)))
+        });
         Self { document, sha256 }
     }
 }
@@ -561,7 +560,11 @@ impl DecisionDocument {
             rule:          header.value("style_rule").to_owned(),
             open:          header.values("status") == ["open"],
             open_decision: is_open_decision(&header),
-            approved:      is_approved(&header),
+            answer:        if is_approved(&header) {
+                Answer::Approved
+            } else {
+                Answer::Unanswered
+            },
             body:          text
                 .find(GENERATED_START)
                 .zip(text.find(GENERATED_END))
@@ -576,7 +579,7 @@ impl DecisionDocument {
         catalog: &Catalog,
         families: &[Family],
     ) -> Option<ApprovedDecision> {
-        if !self.open_decision || !self.approved {
+        if !self.open_decision || !self.approved() {
             return None;
         }
         let rule = self.rule();
@@ -592,15 +595,9 @@ impl DecisionDocument {
         })
     }
 
-    pub(super) const fn approved(&self) -> bool { self.approved }
+    pub(super) const fn approved(&self) -> bool { matches!(self.answer, Answer::Approved) }
 
-    pub(super) fn observed_answer(&self) -> Answer {
-        if self.approved() {
-            Answer::Approved
-        } else {
-            Answer::Unanswered
-        }
-    }
+    pub(super) const fn observed_answer(&self) -> Answer { self.answer }
 
     pub(super) const fn open(&self) -> bool { self.open }
 

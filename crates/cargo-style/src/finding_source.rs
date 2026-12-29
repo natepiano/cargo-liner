@@ -58,6 +58,8 @@ use crate::ledger_read::HeldSite;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerSnapshot;
 use crate::outside_reads;
+use crate::outside_reads::ObservedInputs;
+use crate::outside_reads::WorkspaceSource;
 use crate::retained_reads::RetainedReads;
 use crate::source_lines::LineContinuity;
 use crate::source_lines::LineMapping;
@@ -72,6 +74,7 @@ use crate::tip_reads;
 use crate::tip_view;
 use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
+use crate::tip_view::WorkspaceMember;
 use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
 use crate::tokenizer::Token;
@@ -112,7 +115,7 @@ pub(crate) struct FindingSource<'a> {
     follow_memos:      FollowMemoWrites,
     cell_reads:        CellReadRecord,
 
-    pub(crate) observations: Rc<RefCell<outside_reads::ObservedInputs>>,
+    pub(crate) observations: Rc<RefCell<ObservedInputs>>,
     observed_tip:            Option<String>,
 }
 
@@ -1065,14 +1068,14 @@ impl<'a> FindingSource<'a> {
         &self,
         commit: &str,
         manifests: &BTreeMap<String, String>,
-    ) -> Result<Vec<tip_view::WorkspaceMember>, WorkspaceReadFailure> {
+    ) -> Result<Vec<WorkspaceMember>, WorkspaceReadFailure> {
         if self.observed_tip.as_deref() == Some(commit)
             && self.blob_reader.has_stable_objects()
             && let Some(tree) = self.trees.get(commit)
         {
             return self.observations.borrow_mut().workspace(
                 self.repo,
-                outside_reads::WorkspaceSource::Committed {
+                WorkspaceSource::Committed {
                     commit,
                     tree: &tree.id,
                 },
