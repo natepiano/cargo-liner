@@ -7,8 +7,6 @@ mod folder;
 
 use std::fs;
 use std::io;
-use std::io::BufRead;
-use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
 use std::os::unix;
@@ -22,16 +20,11 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use rustix::event;
-use rustix::event::PollFd;
-use rustix::event::PollFlags;
-use rustix::event::Timespec;
 use rustix::fs::CWD;
 use rustix::process;
 use rustix::process::Flock;
 use rustix::process::FlockType;
 use rustix::process::Pid;
-use rustix::process::PidfdFlags;
 use tempfile::TempDir;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
@@ -93,23 +86,28 @@ printf 'end %s\n' "$3" >> "$HOME/log"
         command
     }
 
-    fn claude(&self) -> io::Result<Running> {
+    fn claude(&self) -> io::Result<Running> { self.claude_for(std::process::id()) }
+
+    fn claude_for(&self, pid: u32) -> io::Result<Running> {
         self.command(PROGRAM)
-            .args(["wait", "claude", "box"])
+            .args(["wait", "claude", "box", &pid.to_string()])
             .spawn()
             .map(Running)
     }
 
-    fn owner(&self, account: &str) -> io::Result<Running> {
+    fn owner(&self) -> io::Result<Running> {
         self.command("/bin/sh")
             .args(["-c", "read -r done"])
-            .env("CODEX_HOME", self.0.path().join(account))
             .spawn()
             .map(Running)
     }
 
-    fn codex(&self, id: &str, owner: &Running) -> io::Result<Running> {
-        self.command(PROGRAM)
+    fn codex(&self, id: &str, owner: &Running, account: &str) -> io::Result<Running> {
+        let mut waiter = self.command(PROGRAM);
+        if !account.is_empty() {
+            waiter.env("CODEX_HOME", self.0.path().join(account));
+        }
+        waiter
             .args([
                 "wait",
                 "codex",
@@ -316,8 +314,8 @@ fn pause_or_damage_holds_routine_mail_until_a_staff_rename() -> io::Result<()> {
 #[test]
 fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     let mail = Mail::new()?;
-    let owner = mail.owner("account")?;
-    let waiter = mail.codex("box", &owner)?;
+    let owner = mail.owner()?;
+    let waiter = mail.codex("box", &owner, "account")?;
     mail.deliver("box", URGENT)?;
     mail.log(2)?;
     mail.deliver("box", ROUTINE)?;
@@ -345,11 +343,11 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
     lock.lock()?;
     mail.deliver("box", PENDING)?;
-    let owner = mail.owner("account")?;
-    let blocked = mail.codex("box", &owner)?;
+    let owner = mail.owner()?;
+    let blocked = mail.codex("box", &owner, "account")?;
     blocked_on_lock(blocked.0.id())?;
-    let replacement = mail.owner("replacement")?;
-    let next = mail.codex("box", &replacement)?;
+    let replacement = mail.owner()?;
+    let next = mail.codex("box", &replacement, "replacement")?;
     next.idle()?;
     let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
     assert!(!names.lines().any(|name| name == PENDING));
@@ -369,6 +367,17 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     check_log(added, 1, "replacement");
     let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
     assert!(names.lines().any(|name| name == PENDING));
+
+    let owner = mail.owner()?;
+    let fallback = mail.codex("box", &owner, "")?;
+    mail.deliver("box", OTHER)?;
+    let all = mail.log(8)?;
+    let added = all
+        .strip_prefix(&complete)
+        .ok_or_else(|| io::Error::other("earlier signals changed"))?;
+    check_log(added, 1, ".codex");
+    drop(owner);
+    assert_eq!(fallback.finish(0)?, "");
     Ok(())
 }
 
@@ -377,9 +386,9 @@ fn queue_commands_share_one_lock() -> io::Result<()> {
     let mail = Mail::new()?;
     let gate = mail.0.path().join("gate");
     rustix::fs::mkfifoat(CWD, &gate, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
-    let owner = mail.owner("account")?;
-    let first = mail.codex("one", &owner)?;
-    let second = mail.codex("two", &owner)?;
+    let owner = mail.owner()?;
+    let first = mail.codex("one", &owner, "account")?;
+    let second = mail.codex("two", &owner, "account")?;
     // Opening both ends lets a failing test release a blocked reader on close.
     let mut release = fs::OpenOptions::new().read(true).write(true).open(&gate)?;
     watches(first.0.id(), 2)?;
@@ -417,38 +426,29 @@ fn queue_commands_share_one_lock() -> io::Result<()> {
 }
 
 #[test]
-fn claude_exits_with_its_parent() -> io::Result<()> {
+fn claude_exits_when_its_agent_ends_before_or_after_start() -> io::Result<()> {
     let mail = Mail::new()?;
-    let mut parent = Running(
-        mail.command("/bin/sh")
-            .args([
-                "-c",
-                r#"trap '' TERM; "$0" wait claude box & echo $!; read -r done"#,
-                PROGRAM,
-            ])
+    let owner = mail.owner()?;
+    let pid = owner.0.id();
+    let waiter = mail.claude_for(pid)?;
+    watches(waiter.0.id(), 2)?;
+    drop(owner);
+    assert_eq!(waiter.finish(0)?, "");
+    mail.deliver("box", URGENT)?;
+    assert_eq!(mail.claude_for(pid)?.finish(0)?, "");
+    assert!(!mail.mailbox("box").join("signaled").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn claude_requires_a_process_id() -> io::Result<()> {
+    let mail = Mail::new()?;
+    let waiter = Running(
+        mail.command(PROGRAM)
+            .args(["wait", "claude", "box"])
             .spawn()?,
     );
-    let mut line = String::new();
-    BufReader::new(
-        parent
-            .0
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing pid"))?,
-    )
-    .read_line(&mut line)?;
-    let pid = line.trim().parse::<i32>().map_err(io::Error::other)?;
-    let child = Pid::from_raw(pid).ok_or_else(|| io::Error::other("invalid pid"))?;
-    let end = process::pidfd_open(child, PidfdFlags::empty())?;
-    watches(pid.cast_unsigned(), 2)?;
-    drop(parent);
-    let timeout = Timespec::try_from(LIMIT).map_err(io::Error::other)?;
-    let exits = event::poll(&mut [PollFd::new(&end, PollFlags::IN)], Some(&timeout))?;
-    if exits == 0 {
-        // A broken parent-death signal must not leave a live waiter.
-        process::kill_process(child, process::Signal::KILL)?;
-    }
-    assert_eq!(exits, 1);
+    assert_eq!(waiter.finish(1)?.lines().count(), 1);
     Ok(())
 }
 
@@ -457,7 +457,7 @@ fn invalid_mailbox_is_a_failure() -> io::Result<()> {
     let mail = Mail::new()?;
     let waiter = Running(
         mail.command(PROGRAM)
-            .args(["wait", "claude", ".."])
+            .args(["wait", "claude", "..", &std::process::id().to_string()])
             .spawn()?,
     );
     let (code, error) = waiter.exit_and_stderr()?;

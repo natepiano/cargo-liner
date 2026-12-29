@@ -29,15 +29,13 @@ pub(super) fn suffix(
         Ok(RecipientState::Live) => "",
         Ok(RecipientState::LiveUnrecorded(error)) => {
             output::error(outcome::one_line(&format!(
-                "cannot record the signal for {name}: {error:#}"
+                "cannot record the signal for {name}: {error}"
             )));
             ""
         },
         Ok(RecipientState::NotLive) => NOT_LIVE,
         Err(error) => {
-            output::error(outcome::one_line(&format!(
-                "cannot signal {name}: {error:#}"
-            )));
+            output::error(outcome::one_line(&format!("cannot signal {name}: {error}")));
             NOT_LIVE
         },
     }

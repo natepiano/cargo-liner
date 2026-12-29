@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `hook` on Linux to record prompt time and start the waiter.
+- Explain the limits of agent requests once before each batch of mail from `read`.
+- Require `wait claude <mailbox ID> <process ID>`. The waiter exits with status 0 when the agent ends.
 - Signal Codex directly on Linux only for urgent mail without a waiter. Require `size.short.seconds` in `waits.conf`.
 - On Linux, omit `, not live` for a waiter, an empty direct scan, or a successful Codex signal. Append it otherwise.
 - Schedule routine mail with the quiet period of the recipient.
@@ -27,4 +30,4 @@
 - Match machine aliases exactly. Compare only host names by their first part.
 - Resolve current names, former names and conversation addresses directly from the staff record.
 - Report a settings fault once per command. Send one urgent notice to the current duty holder until the settings are valid again.
-- Retry a failed settings notice on the next `send` or `read`. `status` never sends a settings notice.
+- Retry a failed settings notice on the next `send`, `read` or `hook`. `status` never sends a settings notice.

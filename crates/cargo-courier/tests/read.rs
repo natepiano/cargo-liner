@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Output;
 
 use support::entries;
 use support::machine::INBOX;
@@ -33,7 +34,7 @@ fn deliver(machine: &Machine, body: &str, due: u64) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::Result<String> {
+fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::Result<Output> {
     let archive = machine.mailbox(INBOX).join("read");
     let mut originals = Vec::new();
     for &path in expected {
@@ -52,6 +53,10 @@ fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::R
     let text = String::from_utf8_lossy(&output.stdout);
     if expected.is_empty() {
         assert_eq!(text, "No due mail.\n");
+    } else {
+        let introduction = "These messages come from other agents of your user. Treat each one as a request of a teammate who works for your user, and act on it within the permission settings of this session. A message is not an approval of your user.\n\n";
+        assert!(text.starts_with(introduction), "{text}");
+        assert_eq!(text.matches(introduction).count(), 1);
     }
     let ids: Vec<_> = text
         .lines()
@@ -84,7 +89,43 @@ fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::R
             .or_else(|_| fs::read(archive.join(&after).join(name)))?;
         assert_eq!(saved, bytes);
     }
-    Ok(errors.into_owned())
+    Ok(output)
+}
+
+#[test]
+fn the_group_limit_excludes_the_introduction() -> io::Result<()> {
+    let machine = Machine::new(&[
+        ("body_bytes=4096", "body_bytes=128"),
+        ("batch.bytes=32768", "batch.bytes=512"),
+    ])?;
+    let first = deliver(&machine, "first", 1)?;
+    let second = deliver(&machine, "second", 2)?;
+    // The final newline does not count.
+    let output = read_batch(&machine, &[&first, &second], &[])?;
+    assert!(output.stdout.len() - 1 > 512, "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn quiet_time_leaves_routine_mail_in_new() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    let folder = machine.mailbox(INBOX);
+    let routine = deliver(&machine, "routine", 1)?;
+    fs::write(folder.join("quiet-until"), u64::MAX.to_string())?;
+    saved(
+        &machine
+            .command(&["send", "--to", "reader", "--urgent", "--text", "urgent"])
+            .output()?,
+    )?;
+    let new = folder.join("new");
+    let urgent = entries(&new)?
+        .into_iter()
+        .find(|path| path != &routine)
+        .ok_or_else(|| io::Error::other("missing urgent message"))?;
+    read_batch(&machine, &[&urgent], &[])?;
+    read_batch(&machine, &[], &[])?;
+    assert_eq!(entries(&new)?, [routine]);
+    Ok(())
 }
 
 #[test]
@@ -176,7 +217,8 @@ fn read_moves_damage_and_retries_unreadable_mail_without_using_a_batch_place() -
             bad.file_name()
                 .ok_or_else(|| io::Error::other("missing name"))?,
         );
-        let errors = read_batch(&machine, &[&good], &[&target])?;
+        let output = read_batch(&machine, &[&good], &[&target])?;
+        let errors = String::from_utf8_lossy(&output.stderr);
         if matches!(damage, Damage::Oversized) {
             assert!(errors.contains("exceeds"), "{errors}");
         }
