@@ -90,13 +90,15 @@ impl<'a> Agent<'a> {
                 "-c",
                 r#"
 while :; do
+: >pid || exit 1
 ./codex-code-mode -c '/bin/sh -c "$1" "$0"; exit $?' "$0" '
-echo $$ >pid
 echo $$
+echo $$ >pid
 read -r ready || exit 1
 exec "$0" hook <input >out 2>err
 ' 2>/dev/null
 echo $? >status
+[ -s pid ] || exit 1
 read -r next || break
 done
 "#,
@@ -127,7 +129,9 @@ done
             .as_mut()
             .ok_or_else(|| io::Error::other("missing hook PID"))?;
         let mut line = String::new();
-        BufReader::new(output).read_line(&mut line)?;
+        if BufReader::new(output).read_line(&mut line)? == 0 {
+            return Err(io::Error::other("hook wrapper exited without a PID"));
+        }
         let raw = line.trim().parse::<i32>().map_err(io::Error::other)?;
         let pid = Pid::from_raw(raw).ok_or_else(|| io::Error::other("invalid hook PID"))?;
         self.hook = Hook::Running(process::pidfd_open(pid, PidfdFlags::empty())?);

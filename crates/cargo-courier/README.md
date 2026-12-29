@@ -186,7 +186,7 @@ The hook ignores events with a non-null `agent_id`.
 For a worker, a prompt records the agent process ID in `turn`.
 Prompts and tool events return mail in `hookSpecificOutput.additionalContext` or print nothing if no mail waits.
 The JSON output fits in 10,000 bytes. A single large message gives its header and archive path.
-`Stop` removes `turn` and sends one notice per unread message to the director.
+`Stop` empties `turn` if it exists and sends one notice per unread message to the director.
 The worker hook starts no waiter and never holds the turn.
 
 For other members, only a user prompt starts quiet time. The hook then resets mail signals.
@@ -271,7 +271,7 @@ The due time counts milliseconds since the Unix epoch.
 The priority is `routine` or `urgent`. The message ID is a version 7 UUID with the RFC 4122 variant.
 The archive date uses the time zone of the reader at the time of the read.
 Files with other names in `new/` do not count as mail.
-An interrupted write can leave a file in `tmp/`. The program never deletes mail.
+An interrupted write can leave a file in `tmp/`. The program never removes a file.
 
 Each valid mail file contains one JSON object. Unknown fields make a message invalid.
 
@@ -344,7 +344,6 @@ A nonempty mark prevents another notice. A failed store leaves the mark empty an
 The next `send`, `read` or hook for a main prompt, start or stop tries again.
 `status` never sends a settings notice.
 A command that loads valid settings empties the mark under its lock. Helper and tool events skip this step.
-The program removes only the worker file `turn`.
 
 Settings and full mailbox notices use `cargo-courier, started by <sender>`.
 An agent uses the staff name or the conversation address.

@@ -39,7 +39,7 @@ Workers use hook output without a waiter or a direct signal.
 After publication, `send` checks the process ID in `turn`.
 Without a live process, it appends `, not in a turn` to the result.
 It then sends a notice to the director unless the director sent the original message.
-At `Stop`, the hook removes `turn` and checks all unread messages.
+At `Stop`, the hook empties `turn` if it exists and checks all unread messages.
 The notice uses the original priority and identifies the worker, message ID and sender.
 For program mail, the notice names the program even when the director started it.
 The service identity uses the original sender for `send` and the worker for `Stop`.
@@ -83,7 +83,7 @@ The mailbox and `new/` can exist before the first send.
 The priority selects a separate count and byte limit.
 Routine mail cannot consume urgent capacity.
 Future messages count because they already occupy space.
-The program removes only the worker file `turn`.
+The program never removes a file.
 A capacity refusal releases the mailbox lock before the program sends an urgent notice.
 The notice names the mailbox, priority and limit. It uses the configured urgent limits.
 The program never sends this notice for the duty holder or in response to another notice.

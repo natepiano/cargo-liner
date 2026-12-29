@@ -1,7 +1,5 @@
 //! The mailbox lock orders turn changes and checks after publication.
 
-#[cfg(target_os = "linux")]
-use std::fs;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
@@ -48,9 +46,10 @@ impl Mailbox {
     pub(crate) fn end_turn(&self) -> IoResult<()> {
         let _guard = lock::lock(&self.root.join(LOCK), LockMode::Create)?;
         let path = self.root.join(TURN);
-        match fs::remove_file(&path) {
+        match lock::lock(&path, LockMode::Existing) {
+            Ok(file) => outcome::at("empty", &path, file.set_len(0)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            result => outcome::at("remove", &path, result),
+            Err(error) => Err(error),
         }
     }
 

@@ -167,7 +167,7 @@ fn addresses_select_the_worker_and_idle_notices_keep_priority() -> IoResult<()> 
         assert!(output.stdout.ends_with(b", not in a turn\n"));
         assert_eq!(worker.new_mail(INBOX)?.len(), 5);
         assert_eq!(worker.event("Stop")?.stdout, [] as [u8; 0]);
-        assert!(!folder.join("turn").try_exists()?);
+        assert_eq!(fs::metadata(folder.join("turn"))?.len(), 0);
         assert_eq!(worker.new_mail(INBOX)?.len(), 5);
     }
     Ok(())
@@ -209,7 +209,7 @@ fn tools_and_stop_respect_helpers_and_unread_mail() -> IoResult<()> {
             assert!(output.status.success(), "{output:?}");
             assert_eq!(output.stdout, [] as [u8; 0]);
             if request["agent_id"].is_null() {
-                assert!(!turn.try_exists()?);
+                assert_eq!(fs::metadata(&turn)?.len(), 0);
                 assert_eq!(worker.new_mail(INBOX)?.len(), 1);
             } else {
                 assert_eq!(machine.snapshot()?, before);
@@ -217,7 +217,7 @@ fn tools_and_stop_respect_helpers_and_unread_mail() -> IoResult<()> {
         }
         for _ in 0..2 {
             assert_eq!(worker.event("Stop")?.stdout, [] as [u8; 0]);
-            assert!(!turn.try_exists()?);
+            assert_eq!(fs::metadata(&turn)?.len(), 0);
             let paths = worker.new_mail(INBOX)?;
             assert_eq!(paths.len(), 1);
             let notice: Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
@@ -362,6 +362,7 @@ fn notice_errors_preserve_mail_and_allow_stop() -> IoResult<()> {
             assert!(stop.status.success(), "{stop:?}");
             assert_eq!(stop.stdout, [] as [u8; 0]);
             assert_eq!(String::from_utf8_lossy(&stop.stderr).lines().count(), 1);
+            assert!(!machine.mailbox(WORKER).join("turn").try_exists()?);
             assert_eq!(worker.new_mail(WORKER)?.len(), 1);
             let event = "UserPromptSubmit";
             assert!(context(&worker.event(event)?, event)?.contains(&id));

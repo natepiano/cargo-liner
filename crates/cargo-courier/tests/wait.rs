@@ -160,17 +160,15 @@ impl Drop for Running {
     }
 }
 
-fn watches(pid: u32, count: usize) { condition::until(|| has_watches(pid, count).then_some(())); }
-
-fn has_watches(pid: u32, count: usize) -> bool {
-    // Descriptors can disappear during startup. Check the next snapshot.
-    let Ok(files) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
-        return false;
-    };
-    files.flatten().any(|file| {
-        fs::read_to_string(file.path())
-            .is_ok_and(|info| info.matches("inotify wd:").count() >= count)
-    })
+fn watches(pid: u32, count: usize) {
+    condition::until(|| {
+        // Descriptors can disappear during startup. Check the next snapshot.
+        let files = fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()?;
+        files.flatten().find_map(|file| {
+            let info = fs::read_to_string(file.path()).ok()?;
+            (info.matches("inotify wd:").count() >= count).then_some(())
+        })
+    });
 }
 
 fn blocked_on_lock(pid: u32) {
@@ -194,28 +192,15 @@ fn blocked_on_lock(pid: u32) {
 }
 
 impl Running {
-    fn is_idle(&self) -> bool {
+    fn idle(&self) {
         let pid = self.0.id();
-        fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            .is_ok_and(|children| children.trim().is_empty())
-            && fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-                stat.rsplit_once(')')
-                    .is_some_and(|(_, fields)| fields.starts_with(" S "))
-            })
-    }
-
-    fn idle(&self) { condition::until(|| self.is_idle().then_some(())); }
-
-    fn exited_before(&mut self, ready: impl Fn(&Self) -> bool) -> io::Result<bool> {
         condition::until(|| {
-            if ready(self) {
-                return Some(Ok(false));
-            }
-            self.0
-                .try_wait()
-                .transpose()
-                .map(|status| status.map(|_| true))
-        })
+            // Retry if the process changes state while we read the two files.
+            let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            (stat.rsplit_once(')')?.1.starts_with(" S ") && children.trim().is_empty())
+                .then_some(())
+        });
     }
 
     fn exit(mut self) -> io::Result<i32> {
@@ -395,9 +380,8 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     blocked_on_lock(blocked.0.id());
     let replacement = mail.owner()?;
     mail.accounts(&[(BOX, "thread-box", "replacement")])?;
-    let start = Instant::now();
-    let mut next = mail.codex(BOX, &replacement)?;
-    let exited = next.exited_before(Running::is_idle)?;
+    let next = mail.codex(BOX, &replacement)?;
+    next.idle();
     let names = fs::read_to_string(mail.mailbox(BOX).join("signaled"))?;
     assert!(!names.lines().any(|name| name == PENDING));
     assert_eq!(mail.log(4), log);
@@ -405,13 +389,6 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     drop(owner);
     drop(lock);
     assert_eq!(blocked.finish(0)?, "");
-    // The program can end the takeover attempt while the test holds the signal lock.
-    // Check that exit and start another waiter only after the old owner releases the lock.
-    if exited || next.exited_before(|child| has_watches(child.0.id(), 2))? {
-        assert!(start.elapsed() >= Duration::from_secs(60));
-        assert_eq!(next.finish(0)?, "");
-        next = mail.codex(BOX, &replacement)?;
-    }
     mail.log(6);
     next.idle();
     drop(replacement);

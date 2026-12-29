@@ -20,7 +20,7 @@ Tool events for other members also have no effect.
 2. For this prompt, `PostToolUse` or `PostToolUseFailure`, collect mail in the order of `read`.
 3. Write and flush one JSON object with `hookSpecificOutput.hookEventName` and `hookSpecificOutput.additionalContext`.
 4. Move the messages to `read/<date>/` under the same reader lock.
-5. At `Stop`, remove `turn` before the check for unread mail.
+5. At `Stop`, empty `turn` if it exists before the check for unread mail.
 6. Send one notice per unread message to the director. Use `unread-notices` to exclude earlier notices.
 
 The hook prints nothing without mail. An empty tool event takes no lock and creates no files or folders.
