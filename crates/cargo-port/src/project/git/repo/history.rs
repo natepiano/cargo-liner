@@ -4,7 +4,7 @@ use std::time::SystemTime;
 use crate::constants::SECONDS_PER_DAY;
 use crate::constants::SECONDS_PER_HOUR;
 use crate::constants::SECONDS_PER_MINUTE;
-use crate::project::git::checkout::CommitDate;
+use crate::project::git::checkout_info::CommitDate;
 use crate::project::git::constants::GIT_FORMAT_ISO8601_ARG;
 use crate::project::git::constants::GIT_HEAD;
 use crate::project::git::constants::GIT_LOG_COMMAND;

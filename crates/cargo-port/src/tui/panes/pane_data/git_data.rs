@@ -37,6 +37,7 @@ use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestInfo;
 use crate::project::PullRequestInfoAccess;
 use crate::project::PullRequestObservationTime;
+use crate::project::RemoteFetchUrl;
 use crate::project::RemoteList;
 use crate::project::RepositoryProbe;
 use crate::project::ResolvedBranch;
@@ -534,12 +535,9 @@ impl<'a> GithubDescriptionSource<'a> {
             RepositoryProbe::Repository(repo) => match &repo.remotes {
                 RemoteList::Unreadable => Self::AwaitingRemotes,
                 RemoteList::Listed(remotes) => {
-                    if remotes.iter().any(|remote| {
-                        remote
-                            .url
-                            .as_deref()
-                            .and_then(ci::parse_owner_repo)
-                            .is_some()
+                    if remotes.iter().any(|remote| match &remote.url {
+                        RemoteFetchUrl::Normalized(url) => ci::parse_owner_repo(url).is_some(),
+                        RemoteFetchUrl::Unrecognized => false,
                     }) {
                         github.map_or(Self::AwaitingReply, Self::Reply)
                     } else {
@@ -650,13 +648,15 @@ fn project_pull_request_section(app: &App, path: &Path) -> PullRequestSection {
     let can_fetch = match repository.map_or(&RepositoryProbe::Awaiting, |repo| &repo.repo_info) {
         RepositoryProbe::Awaiting => true,
         RepositoryProbe::NoRepository => false,
-        RepositoryProbe::Repository(repo) => repo.remotes.listed().iter().any(|remote| {
-            remote
-                .url
-                .as_deref()
-                .and_then(ci::parse_owner_repo)
-                .is_some()
-        }),
+        RepositoryProbe::Repository(repo) => {
+            repo.remotes
+                .listed()
+                .iter()
+                .any(|remote| match &remote.url {
+                    RemoteFetchUrl::Normalized(url) => ci::parse_owner_repo(url).is_some(),
+                    RemoteFetchUrl::Unrecognized => false,
+                })
+        },
     };
     if !can_fetch
         && repository
@@ -775,10 +775,12 @@ fn build_remote_rows(repo: &RepoInfo, default_host: &str, current_branch: &str) 
                     RemoteKind::Fork => GIT_FORK,
                     RemoteKind::Clone => GIT_CLONE,
                 };
-                let display_url = remote
-                    .url
-                    .as_deref()
-                    .map_or_else(String::new, |raw| shorten_remote_url(raw, default_host));
+                let (display_url, full_url) = match &remote.url {
+                    RemoteFetchUrl::Normalized(url) => {
+                        (shorten_remote_url(url, default_host), Some(url.clone()))
+                    },
+                    RemoteFetchUrl::Unrecognized => (String::new(), None),
+                };
                 let tracked_ref =
                     if failures.remote_tracked_health(index) == GitReadHealth::Unreadable {
                         TrackedRef::Unreadable
@@ -798,7 +800,7 @@ fn build_remote_rows(repo: &RepoInfo, default_host: &str, current_branch: &str) 
                     branch: current_branch.to_string(),
                     tracked_ref,
                     status,
-                    full_url: remote.url.clone(),
+                    full_url,
                     push_annotation,
                 }
             })
@@ -922,6 +924,8 @@ mod git_field_tests {
     use crate::project::Comparison;
     use crate::project::FirstCommit;
     use crate::project::ProjectPrUnavailable;
+    use crate::project::RemoteOwnerName;
+    use crate::project::RemoteRepositoryName;
     use crate::project::ResolvedBranch;
     use crate::tui::panes::DescriptionState;
     use crate::tui::panes::pane_data;
@@ -995,9 +999,11 @@ mod git_field_tests {
             .repo_info = RepositoryProbe::Repository(RepoInfo {
             remotes: RemoteList::Listed(vec![crate::project::RemoteInfo {
                 name:         "origin".to_string(),
-                url:          Some("https://github.com/acme/proof".to_string()),
-                owner:        Some("acme".to_string()),
-                repo:         Some("proof".to_string()),
+                url:          RemoteFetchUrl::Normalized(
+                    "https://github.com/acme/proof".to_string(),
+                ),
+                owner:        RemoteOwnerName::Extracted("acme".to_string()),
+                repo:         RemoteRepositoryName::Extracted("proof".to_string()),
                 tracked_ref:  TrackedRef::Untracked,
                 ahead_behind: Comparison::NotCompared,
                 kind:         RemoteKind::Clone,

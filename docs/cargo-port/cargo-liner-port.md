@@ -288,7 +288,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 
 #### As-built
 
-- `read_git_status` (`project/git/checkout.rs`) takes the `HeadState`. With a commit it runs `git diff-index --name-only -z HEAD`, then `git diff --quiet --no-ext-diff HEAD -- :(literal)<first>`, then `git ls-files --others --exclude-standard -z`. The clean filter runs for one file, not for each modified file. A failed probe or a stat-only first path runs the full `git status`.
+- `read_git_status` (`project/git/checkout_info.rs`) takes the `HeadState`. With a commit it runs `git diff-index --name-only -z HEAD`, then `git diff --quiet --no-ext-diff HEAD -- :(literal)<first>`, then `git ls-files --others --exclude-standard -z`. The clean filter runs for one file, not for each modified file. A failed probe or a stat-only first path runs the full `git status`.
 - `GitRefreshScope` (`RefsOnly`, `Full`; `project/git/refresh_scope.rs`) and `GitRefreshScope::of_event(event_path, git_dir, common_git_dir)` set the refresh for one Git event. A ref that the checkout's `HEAD` does not name (another branch, a remote ref, their reflogs) gives `RefsOnly`. The `HEAD` branch, a folder that holds it, `packed-refs`, a `HEAD` read error and each other Git path give `Full`. A checkout with no known Git dir gets `Full` (`watcher::refresh::git_refresh_scope`).
 - `GitRefreshDemand` (`watcher/runtime.rs`) keeps the widest request with `fetch_max` on its rank consts `ABSENT`, `REFS_ONLY` and `FULL`. `requested_git_checkouts` returns (path, scope) pairs. `spawn_git_refresh` sends `CheckoutInfo` for `Full` and `BackgroundMsg::CheckoutRefs` for `RefsOnly`.
 - `CheckoutRefs` holds each `CheckoutInfo` field except `status`. `handle_checkout_refs` merges it into the stored info with `apply_refs`. The shown Git fields do not change.
@@ -297,7 +297,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 - Tests: `branch_ref_event_runs_git_status_only_for_checkouts_on_that_branch`, `applied_refs_change_the_branch_and_keep_the_status`, `modified_status_filters_only_one_changed_file`, `staged_change_reverted_in_the_worktree_is_modified`, `untracked_file_alone_is_untracked`, `rewritten_file_with_the_same_content_is_clean`, `change_outside_a_member_leaves_the_member_clean`.
 
 **Files:**
-- `crates/cargo-port/src/project/git/checkout.rs` — status probe sequence, `CheckoutRefs`, `apply_refs`
+- `crates/cargo-port/src/project/git/checkout_info.rs` — status probe sequence, `CheckoutRefs`, `apply_refs`
 - `crates/cargo-port/src/project/git/refresh_scope.rs` — `GitRefreshScope`, `of_event`
 - `crates/cargo-port/src/project/git/constants.rs`, `mod.rs`, `src/project/mod.rs` — Git constants, re-exports
 - `crates/cargo-port/src/watcher/refresh.rs`, `runtime.rs`, `events.rs` — scope per checkout, `GitRefreshDemand`
@@ -352,7 +352,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 
 - `tree_prefixes` (`project_list/tree_rows.rs`) builds every row's tree prefix in one reverse pass. `LaterSegments` records, per lineage prefix, whether later rows hold another segment. The work grows with rows times depth, not rows squared.
 - Discovery shimmer matching finds the one root entry that holds the shimmer path through the path index (`ProjectList::entry_containing`), in place of a walk of every root item per row.
-- `CheckoutInfo.ahead_behind_primary` holds the comparison between a linked worktree and the primary `HEAD`. The background Git probe calls `checkout::linked_primary_root` to read `commondir`. Outside a linked worktree, the probe stores `NotCompared`. The Git pane reads the stored value, so rendering runs no Git commands. A primary `HEAD` file event refreshes the linked checkouts.
+- `CheckoutInfo.ahead_behind_primary` holds the comparison between a linked worktree and the primary `HEAD`. The background Git probe calls `checkout_info::linked_primary_root` to read `commondir`. Outside a linked worktree, the probe stores `NotCompared`. The Git pane reads the stored value, so rendering runs no Git commands. A primary `HEAD` file event refreshes the linked checkouts.
 - `CiTablePlan` on `Ci` keeps the CI table columns, the `CiDurations` value (`Shown` or `Hidden`) and the widths until the content or the pane width changes. `Ci::set_content` keeps the plan when the new data is equal (`PartialEq` on `CiData`, `CiRun`, `CiJob`, `CiEmptyState`). `Ci::render_parts` splits the borrows for the render.
 - `FrameDraw::Unchanged(Duration)` carries the render time, so the perf log names the draw also when the screen does not change.
 - Proof, paired natedev starts against the Phase 13b build: at load 55-125, slowest frame 3570 ms → 153 ms and frames over 100 ms 35 → 13; at load 17-27, slowest frame 3735 ms → 199 ms, frames over 100 ms 55 → 3, Disk usage done 32.5 s → 11.0 s.
@@ -361,7 +361,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 **Files:**
 - `crates/cargo-port/src/tui/panes/project_list/tree_rows.rs` — `tree_prefixes`, `LaterSegments`
 - `crates/cargo-port/src/tui/app/discovery_shimmer.rs` — path index lookup
-- `crates/cargo-port/src/project/git/checkout.rs` — `ahead_behind_primary`, `linked_primary_root`
+- `crates/cargo-port/src/project/git/checkout_info.rs` — `ahead_behind_primary`, `linked_primary_root`
 - `crates/cargo-port/src/tui/panes/pane_data/git_data.rs` — reads the stored comparison
 - `crates/cargo-port/src/watcher/refresh.rs` — primary `HEAD` refresh event
 - `crates/cargo-port/src/tui/panes/ci/render.rs`, `src/tui/state/ci.rs` — `CiTablePlan`, `CiDurations`

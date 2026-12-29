@@ -3167,9 +3167,12 @@ mod tests {
     use crate::project::ProjectCiData;
     use crate::project::ProjectCiInfo;
     use crate::project::ProjectFields;
+    use crate::project::RemoteFetchUrl;
     use crate::project::RemoteInfo;
     use crate::project::RemoteKind;
     use crate::project::RemoteList;
+    use crate::project::RemoteOwnerName;
+    use crate::project::RemoteRepositoryName;
     use crate::project::RepoInfo;
     use crate::project::ResolvedBranch;
     use crate::project::RootItem;
@@ -6524,9 +6527,12 @@ mod tests {
         use crate::project::PinnedCommit;
         use crate::project::PublishPolicy;
         use crate::project::PublishStatus;
+        use crate::project::RemoteFetchUrl;
         use crate::project::RemoteInfo;
         use crate::project::RemoteKind;
         use crate::project::RemoteList;
+        use crate::project::RemoteOwnerName;
+        use crate::project::RemoteRepositoryName;
         use crate::project::RepoInfo;
         use crate::project::ResolvedBranch;
         use crate::project::RootItem;
@@ -6666,9 +6672,11 @@ mod tests {
             let repo = RepoInfo {
                 remotes:           RemoteList::Listed(vec![RemoteInfo {
                     name:         "origin".to_string(),
-                    url:          url.map(str::to_string),
-                    owner:        Some("natepiano".to_string()),
-                    repo:         Some("demo".to_string()),
+                    url:          url.map_or(RemoteFetchUrl::Unrecognized, |url| {
+                        RemoteFetchUrl::Normalized(url.to_string())
+                    }),
+                    owner:        RemoteOwnerName::Extracted("natepiano".to_string()),
+                    repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                     tracked_ref:  crate::project::TrackedRef::Named("origin/main".to_string()),
                     ahead_behind: crate::project::Comparison::Counted(
                         crate::project::AheadBehind {
@@ -11091,9 +11099,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/acme/demo".to_string()),
-                            owner:        None,
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/acme/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::NotExtracted,
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Untracked,
                             ahead_behind: crate::project::Comparison::NotCompared,
                             kind:         RemoteKind::Clone,
@@ -13831,9 +13841,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/acme/demo".to_string()),
-                            owner:        Some("acme".to_string()),
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/acme/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::Extracted("acme".to_string()),
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Named(
                                 "origin/main".to_string(),
                             ),
@@ -13895,9 +13907,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/acme/demo".to_string()),
-                            owner:        Some("acme".to_string()),
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/acme/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::Extracted("acme".to_string()),
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Named(
                                 "origin/main".to_string(),
                             ),
@@ -13967,9 +13981,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/acme/demo".to_string()),
-                            owner:        Some("acme".to_string()),
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/acme/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::Extracted("acme".to_string()),
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Named(
                                 "origin/main".to_string(),
                             ),
@@ -14728,9 +14744,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/acme/demo".to_string()),
-                            owner:        None,
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/acme/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::NotExtracted,
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Named(
                                 "origin/main".to_string(),
                             ),
@@ -14775,9 +14793,11 @@ mod tests {
             RepoInfo {
                 remotes:           RemoteList::Listed(vec![RemoteInfo {
                     name:         "origin".to_string(),
-                    url:          Some("https://github.com/acme/demo".to_string()),
-                    owner:        None,
-                    repo:         Some("demo".to_string()),
+                    url:          RemoteFetchUrl::Normalized(
+                        "https://github.com/acme/demo".to_string(),
+                    ),
+                    owner:        RemoteOwnerName::NotExtracted,
+                    repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                     tracked_ref:  crate::project::TrackedRef::Named("origin/main".to_string()),
                     ahead_behind: crate::project::Comparison::Counted(
                         crate::project::AheadBehind {
@@ -14883,9 +14903,9 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          None,
-                            owner:        None,
-                            repo:         None,
+                            url:          RemoteFetchUrl::Unrecognized,
+                            owner:        RemoteOwnerName::NotExtracted,
+                            repo:         RemoteRepositoryName::NotExtracted,
                             tracked_ref:  crate::project::TrackedRef::Untracked,
                             ahead_behind: crate::project::Comparison::NotCompared,
                             kind:         RemoteKind::Clone,
@@ -14929,9 +14949,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/natepiano/demo".to_string()),
-                            owner:        Some("natepiano".to_string()),
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/natepiano/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::Extracted("natepiano".to_string()),
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Untracked,
                             ahead_behind: crate::project::Comparison::NotCompared,
                             kind:         RemoteKind::Clone,
@@ -14974,9 +14996,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/natepiano/demo".to_string()),
-                            owner:        Some("natepiano".to_string()),
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/natepiano/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::Extracted("natepiano".to_string()),
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Untracked,
                             ahead_behind: crate::project::Comparison::NotCompared,
                             kind:         RemoteKind::Clone,
@@ -15125,9 +15149,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/natepiano/demo".to_string()),
-                            owner:        Some("natepiano".to_string()),
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/natepiano/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::Extracted("natepiano".to_string()),
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Untracked,
                             ahead_behind: crate::project::Comparison::NotCompared,
                             kind:         RemoteKind::Clone,
@@ -15187,9 +15213,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/acme/demo".to_string()),
-                            owner:        None,
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/acme/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::NotExtracted,
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Named(
                                 "origin/main".to_string(),
                             ),
@@ -15860,9 +15888,11 @@ mod tests {
                     RepoInfo {
                         remotes:           RemoteList::Listed(vec![RemoteInfo {
                             name:         "origin".to_string(),
-                            url:          Some("https://github.com/acme/demo".to_string()),
-                            owner:        Some("acme".to_string()),
-                            repo:         Some("demo".to_string()),
+                            url:          RemoteFetchUrl::Normalized(
+                                "https://github.com/acme/demo".to_string(),
+                            ),
+                            owner:        RemoteOwnerName::Extracted("acme".to_string()),
+                            repo:         RemoteRepositoryName::Extracted("demo".to_string()),
                             tracked_ref:  crate::project::TrackedRef::Named(
                                 "origin/main".to_string(),
                             ),
@@ -20117,9 +20147,11 @@ mod tests {
         let repo = RepoInfo {
             remotes:           RemoteList::Listed(vec![RemoteInfo {
                 name:         "origin".to_string(),
-                url:          url.map(String::from),
-                owner:        Some("natepiano".to_string()),
-                repo:         None,
+                url:          url.map_or(RemoteFetchUrl::Unrecognized, |url| {
+                    RemoteFetchUrl::Normalized(url.to_string())
+                }),
+                owner:        RemoteOwnerName::Extracted("natepiano".to_string()),
+                repo:         RemoteRepositoryName::NotExtracted,
                 tracked_ref:  crate::project::TrackedRef::Named("origin/main".to_string()),
                 ahead_behind: crate::project::Comparison::NotCompared,
                 kind:         RemoteKind::Clone,

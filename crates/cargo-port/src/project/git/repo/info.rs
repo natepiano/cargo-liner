@@ -1,26 +1,33 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Serialize;
 
 use super::history;
-use super::push;
-use super::remote;
-use super::remote::GitOrigin;
-use super::remote::RemoteInfo;
-use super::remote::RemoteResolveContext;
-use super::remote::UpstreamRemote;
+use super::push_state::PushUrlSetting;
+use super::remote_info;
+use super::remote_info::GitOrigin;
+use super::remote_info::RemoteInfo;
+use super::remote_info::RemoteResolveContext;
+use super::remote_info::UpstreamRemote;
 use super::workflow_presence;
 use super::workflow_presence::WorkflowPresence;
 use crate::config;
 use crate::project::git::branches;
 use crate::project::git::branches::ResolvedBranch;
-use crate::project::git::checkout::CommitDate;
+use crate::project::git::checkout_info::CommitDate;
+use crate::project::git::constants::GIT_CONFIG_COMMAND;
+use crate::project::git::constants::GIT_CONFIG_REMOTE_PREFIX;
+use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_PATTERN;
+use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_SUFFIX;
+use crate::project::git::constants::GIT_GET_REGEXP_ARG;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
 use crate::project::git::head_state;
 use crate::project::git::probes;
 use crate::project::git::repository_root;
 use crate::project::git::repository_root::GitRepositoryRoot;
 use crate::project::git::support;
+use crate::project::git::support::GitAnswer;
 use crate::project::git::support::GitReadError;
 
 /// Remote configuration is one read: a failure invalidates the listing.
@@ -100,7 +107,7 @@ impl RepoInfo {
 
         // `head_state::resolve_head_state`, `support::get_upstream_branch` and the
         // default-branch probe supply `RemoteResolveContext` because
-        // `remote::build_remote_info` uses it to resolve `RemoteInfo::tracked_ref`
+        // `remote_info::build_remote_info` uses it to resolve `RemoteInfo::tracked_ref`
         // and compute `RemoteInfo::ahead_behind`. Linked checkouts reuse this
         // work; the primary checkout's view remains the canonical source.
         let ((head, current_upstream), default_branch, local_main_branch) =
@@ -122,8 +129,8 @@ impl RepoInfo {
 
         let remotes = (|| {
             let (remote_names, pushurls) = run_independent_probes(
-                || remote::list_remote_names(&repo_root),
-                || push::list_remote_pushurls(&repo_root),
+                || remote_info::list_remote_names(&repo_root),
+                || list_remote_pushurls(&repo_root),
             );
             let remote_names = remote_names?;
             let upstream_remote = UpstreamRemote::from(remote_names.as_slice());
@@ -133,16 +140,20 @@ impl RepoInfo {
                 upstream_remote,
                 current_upstream: &current_upstream,
                 default_branch: &default_branch,
-                current_branch: head.branch_name(),
+                current_head: &head,
                 cargo_port_config: &active_config,
             };
             remote_names
                 .iter()
                 .map(|name| {
-                    remote::build_remote_info(
+                    remote_info::build_remote_info(
                         &remote_resolve_context,
                         name,
-                        pushurls.get(name.as_str()).map(String::as_str),
+                        pushurls
+                            .get(name.as_str())
+                            .map_or(PushUrlSetting::InheritFetchUrl, |url| {
+                                PushUrlSetting::Explicit(url.as_str())
+                            }),
                     )
                 })
                 .collect::<Result<Vec<_>, GitReadError>>()
@@ -158,6 +169,39 @@ impl RepoInfo {
             local_main_branch,
         })
     }
+}
+
+/// Batch-read every `remote.<name>.pushurl` value with a single
+/// `git config --get-regexp` shell-out. Returns a map keyed by remote
+/// name (with `remote.` and `.pushurl` stripped).
+fn list_remote_pushurls(repo_root: &Path) -> Result<HashMap<String, String>, GitReadError> {
+    let mut map = HashMap::new();
+    let output = support::git_answer_logged(
+        repo_root,
+        "config_get_regexp_pushurl",
+        &[
+            GIT_CONFIG_COMMAND,
+            GIT_GET_REGEXP_ARG,
+            GIT_CONFIG_REMOTE_PUSHURL_PATTERN,
+        ],
+    )?;
+    let stdout = match output {
+        GitAnswer::No => return Ok(map),
+        GitAnswer::Yes(output) => output,
+    };
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix(GIT_CONFIG_REMOTE_PREFIX) else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(GIT_CONFIG_REMOTE_PUSHURL_SUFFIX) else {
+            continue;
+        };
+        map.insert(name.to_string(), value.to_string());
+    }
+    Ok(map)
 }
 
 /// Run local probes on their own threads so network work in rayon cannot delay them.
