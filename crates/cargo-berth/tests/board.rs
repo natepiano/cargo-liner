@@ -218,6 +218,8 @@ fn target_without_a_registered_checkout_alerts_and_keeps_merged_lane_outstanding
         "{response}"
     );
 
+    assert_shared_alert_after_release(&repo, &id);
+
     // The alert names these two steps, and they end the wait.
     let steps = "Register a worktree for the target. When the target has the work of a listed reservation, run `cargo-berth release <id>`.";
     assert!(board["presentation"].to_string().contains(steps), "{board}");
@@ -235,6 +237,41 @@ fn target_without_a_registered_checkout_alerts_and_keeps_merged_lane_outstanding
     assert_success(&released);
     let response = json(&released);
     assert_eq!(response["status"], "integrated", "{response}");
+}
+
+fn assert_shared_alert_after_release(repo: &IntegrationRepository, waiting: &str) {
+    let other = repo.lane("second-uncovered-lane", "integration");
+    let id = reservation_id(&repo.claim(&other, "file:other.txt", SECOND_RUN, None));
+    let before = repo.board();
+    assert!(
+        before["payload"]["data"]["alerts"]["entries"]
+            .as_array()
+            .expect("board alerts")
+            .iter()
+            .any(|alert| {
+                alert["kind"] == "target_uncovered"
+                    && alert["waiting_reservations"].as_array().is_some_and(|ids| {
+                        ids.iter().any(|value| value == waiting)
+                            && ids.iter().any(|value| value == &id)
+                    })
+            }),
+        "{before}"
+    );
+    let release = run_berth_with_run(
+        &other,
+        &["release", &id, "--abandon", "--why", "no work", "--json"],
+        SECOND_RUN,
+    );
+    assert_success(&release);
+    let answer = json(&release);
+    let remaining = answer["payload"]["alerts"]
+        .as_array()
+        .expect("release alerts")
+        .iter()
+        .filter(|alert| alert["kind"] == "target_uncovered")
+        .map(|alert| &alert["data"]["waiting_reservations"])
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, [&serde_json::json!([waiting])], "{answer}");
 }
 
 #[test]

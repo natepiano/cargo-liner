@@ -52,8 +52,9 @@ Berth cannot read branch <branch>, which orders these reservations. Run `git log
 The first pass saves or replaces the checkpoint. It lists differences without judging integration.
 For example, it can report “Files that differ from main (12345678): a.rs, b.rs.”
 The second pass checks integration. The target can move between these passes.
-If the recorded target is missing, the comparison names the trunk and its commit.
-The `target_missing` alert stays in `alerts`.
+If the recorded target is missing, Berth tries to compare the checkpoint with the trunk.
+A completed comparison names the trunk and its commit.
+The `target_missing` alert stays while the reservation stays open. A successful release removes it.
 
 - A successful release gives the usual proof and exit 0.
 - An open reservation keeps the checkpoint payload and exit 8. “The checkpoint is saved.” precedes the comparison below.
@@ -146,7 +147,9 @@ A `release` does not end a reservation because the trunk has the work. If other 
 This applies to a reservation with a checkpoint. Git must not list the holder worktree, also not as prunable, and nothing must be at its recorded path.
 Any session can run `release` from any worktree. Berth checks the saved commit, later work and `kept` paths.
 A squash or a rebase can give the target the work of the saved commit.
-If the target has the work of the saved commit and Berth finds no later commit, a reservation without `kept` paths ends with exit 0.
+The target must have the work of the saved commit.
+Berth must find no later commit and no `kept` paths.
+If these conditions hold, the reservation ends with exit 0 once Berth has any required cover and remote confirmation.
 If the target lacks the work of the saved commit, the reservation stays open with exit 8, and the message names the commit.
 
 The claim branch can have later commits on reserved files that the target does not have. The reservation then stays open with exit 8:

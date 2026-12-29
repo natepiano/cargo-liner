@@ -222,10 +222,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stale reservation stays open when its uncovered target has changes in the reserved files that the trunk lacks (List 7124).
   Without a registered checkout, the board keeps the `target_uncovered` alert. The cover protects the files when it exists.
 
-- When Git lacks the saved commit, `release` names it and keeps the reservation open (List 7124).
+- When `release` confirms a missing saved commit, it names the commit and keeps the reservation open (List 7124).
   It creates no ref for the missing commit.
-  A live holder with pending files gets exit 8 when Git can read the target.
-  An unreadable target or trunk, or no pending files, gives exit 9 with `object_missing` and `object_unknown`.
+  A live holder with pending files gets exit 8 if Git can read the selected branch tip.
+  An unreadable tip or no pending files gives exit 9 with `object_missing` and `object_unknown`.
+  A corrupt target ref can stop the earlier branch lookup with exit 4.
 
 - When Git loses a saved predecessor commit after a negative integration check, the board now asks the user to repair the object. The merge gate gives the `release` command that checks the cause (List 6851).
 

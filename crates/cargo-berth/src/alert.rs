@@ -98,6 +98,20 @@ impl Alert {
         }
     }
 
+    /// Keep an uncovered target alert only while at least one reservation still waits.
+    pub(crate) fn retain_reservations(&mut self, keep: impl Fn(ReservationId) -> bool) -> bool {
+        if let Self::TargetUncovered {
+            waiting_reservations,
+            ..
+        } = self
+        {
+            waiting_reservations.retain(|id| keep(*id));
+            !waiting_reservations.is_empty()
+        } else {
+            keep(self.reservation_id())
+        }
+    }
+
     /// Return every reservation whose holder this alert concerns.
     ///
     /// An uncovered target concerns every reservation waiting on it, so each of their holders

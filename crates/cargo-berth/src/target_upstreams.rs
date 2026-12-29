@@ -139,25 +139,18 @@ impl UnreadTargetUpstream {
         }
     }
 
-    /// The next step for every reservation that waits for this branch.
-    fn board_step(&self, awaiting: Option<&BTreeSet<ReservationId>>) -> String {
+    /// Give the recovery commands for the reservations that still wait.
+    fn board_step(&self, waiting: impl Iterator<Item = ReservationId>) -> String {
         let open = "Merged reservations on it stay open for now.";
         match &self.reason {
-            UnreadTargetReason::RemoteFailed { detail } => {
-                format!(
-                    "{open} When Git can read the remote, run `cargo-berth board`. Cause: {detail}"
-                )
+            UnreadTargetReason::RemoteFailed { .. } => {
+                format!("{open} When Git can read the remote, run `cargo-berth board`.")
             },
-            UnreadTargetReason::BranchMissing => {
-                awaiting
-                    .into_iter()
-                    .flatten()
-                    .fold(open.to_owned(), |mut text, id| {
-                        text.push(' ');
-                        text.push_str(&self.release_step(*id));
-                        text
-                    })
-            },
+            UnreadTargetReason::BranchMissing => waiting.fold(open.to_owned(), |mut text, id| {
+                text.push(' ');
+                text.push_str(&self.release_step(id));
+                text
+            }),
             UnreadTargetReason::ReadsDisabled => format!(
                 "{open} To confirm the merge, run `cargo-berth board` without that variable."
             ),
@@ -358,11 +351,18 @@ impl TargetUpstreams {
         self.unread_notices().chain(self.local_notices()).collect()
     }
 
+    fn waiting_on(&self, target: &IntegrationTarget) -> impl Iterator<Item = ReservationId> {
+        self.awaiting.get(target).into_iter().flatten().copied()
+    }
+
     fn unread_notice(&self, unread: &UnreadTargetUpstream) -> String {
-        format!(
-            "{unread} {}",
-            unread.board_step(self.awaiting.get(&unread.target))
-        )
+        let step = unread.board_step(self.waiting_on(&unread.target));
+        match &unread.reason {
+            UnreadTargetReason::RemoteFailed { detail } => {
+                format!("{unread} {step} Cause: {detail}")
+            },
+            _ => format!("{unread} {step}"),
+        }
     }
 
     pub(crate) fn unread_notices(&self) -> impl Iterator<Item = String> {
@@ -379,15 +379,14 @@ impl TargetUpstreams {
         for unread in &self.unread {
             if &unread.target != target {
                 notices.push(self.unread_notice(unread));
-            } else if matches!(unread.reason, UnreadTargetReason::BranchMissing)
-                && let Some(waiting) = self.awaiting.get(target)
-            {
-                notices.extend(
-                    waiting
-                        .iter()
-                        .filter(|&&id| id != reservation_id)
-                        .map(|&id| unread.release_step(id)),
-                );
+            } else {
+                let mut others = self
+                    .waiting_on(target)
+                    .filter(|id| *id != reservation_id)
+                    .peekable();
+                if others.peek().is_some() {
+                    notices.push(unread.board_step(others));
+                }
             }
         }
         notices
@@ -434,6 +433,7 @@ mod tests {
 
     use super::TargetUpstreams;
     use super::UnreadTargetReason;
+    use super::UnreadTargetUpstream;
     use super::UpstreamReadOutcome;
     use crate::fixtures;
     use crate::fixtures::GitDriver;
@@ -441,6 +441,8 @@ mod tests {
     use crate::git::RemoteReadDeadline;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
+    use crate::output::OutputEnvelope;
+    use crate::output::ReleasePassNotices;
 
     /// The repository of this test has no hooks, so no hook uses the executable.
     const GIT: GitDriver = GitDriver {
@@ -448,6 +450,60 @@ mod tests {
         optional_locks:      OptionalLocks::Refused,
         cleared_environment: &[],
     };
+
+    #[test]
+    fn a_shared_read_failure_gives_both_recovery_commands_once() -> Result<(), Box<dyn Error>> {
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let requested = ReservationId::new();
+        let other = ReservationId::new();
+        for reason in [
+            UnreadTargetReason::RemoteFailed {
+                detail: "connection lost".to_owned(),
+            },
+            UnreadTargetReason::ReadsDisabled,
+            UnreadTargetReason::BranchMissing,
+        ] {
+            let unread = UnreadTargetUpstream {
+                target: target.clone(),
+                statement: "Cannot read main.".to_owned(),
+                reason,
+            };
+            let mut upstreams = TargetUpstreams::default();
+            upstreams
+                .awaiting
+                .insert(target.clone(), BTreeSet::from([other, requested]));
+            upstreams.unread.push(unread.clone());
+            let answer = OutputEnvelope::release_target_unread(requested, unread.clone());
+            let notices = ReleasePassNotices::Complete {
+                unread_targets: answer.unread_target_notices(&upstreams),
+                local_only:     Vec::new(),
+                kept_work:      Vec::new(),
+            };
+            let answer =
+                serde_json::to_value(notices.publish(ReleasePassNotices::Incomplete, answer))?;
+            let message = answer["message"]
+                .as_str()
+                .ok_or("missing release message")?;
+            let once = |text: &str| assert_eq!(message.matches(text).count(), 1, "{message}");
+            once(&unread.statement);
+            match unread.reason {
+                UnreadTargetReason::BranchMissing => {
+                    for id in [requested, other] {
+                        once(&format!("cargo-berth retarget {id}"));
+                        once(&format!("cargo-berth resolve {id}"));
+                    }
+                },
+                UnreadTargetReason::RemoteFailed { .. } | UnreadTargetReason::ReadsDisabled => {
+                    once(&format!("cargo-berth release {requested}"));
+                    once("cargo-berth board");
+                    if let UnreadTargetReason::RemoteFailed { detail } = &unread.reason {
+                        once(detail);
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_silent_remote_leaves_a_merge_unread_at_the_deadline() -> Result<(), Box<dyn Error>> {

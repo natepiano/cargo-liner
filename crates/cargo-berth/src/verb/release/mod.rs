@@ -29,6 +29,7 @@ use removed_holder::holder_worktree_is_removed;
 use removed_holder::removed_holder_evidence;
 use removed_holder::removed_holder_operation;
 
+use crate::alert::Alert;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
@@ -345,6 +346,10 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
     (output.with_retention_maintenance(&maintenance), notices)
 }
 
+fn remove_released_reservation(alerts: &mut Vec<Alert>, released: ReservationId) {
+    alerts.retain_mut(|alert| alert.retain_reservations(|id| id != released));
+}
+
 /// Complete a release request using the settlements and evidence just revalidated.
 fn release_reconciled_request(
     invocation_directory: &Path,
@@ -352,13 +357,12 @@ fn release_reconciled_request(
     mut reconciliation_report: ReconciliationReport,
     target_upstreams: &mut TargetUpstreams,
 ) -> OutputEnvelope {
+    let id = release_request.reservation_id;
     for settlement in &reconciliation_report.settlements {
-        if settlement.reservation_id == release_request.reservation_id {
-            reconciliation_report
-                .alerts
-                .retain(|alert| alert.reservation_id() != release_request.reservation_id);
+        if settlement.reservation_id == id {
+            remove_released_reservation(&mut reconciliation_report.alerts, id);
             return OutputEnvelope::released(
-                release_request.reservation_id,
+                id,
                 settlement.disposition.clone(),
                 CoordinationRunMarkerRetirement::AlreadyAbsent,
                 reconciliation_report.session_mapping_publication,
@@ -366,10 +370,10 @@ fn release_reconciled_request(
             .with_alerts(reconciliation_report.alerts);
         }
     }
-    if reconciliation_report.commit_ref_is_refused(release_request.reservation_id) {
+    if reconciliation_report.commit_ref_is_refused(id) {
         return OutputEnvelope::ledger_error(
             CommandVerb::Release,
-            &LedgerError::CommitRefRefused(release_request.reservation_id),
+            &LedgerError::CommitRefRefused(id),
         )
         .with_alerts(reconciliation_report.alerts);
     }
@@ -379,16 +383,14 @@ fn release_reconciled_request(
     ) {
         let output = explicit_release_output(release_request, target_upstreams);
         if output.exit_code == BerthExit::Clear {
-            reconciliation_report
-                .alerts
-                .retain(|alert| alert.reservation_id() != release_request.reservation_id);
+            remove_released_reservation(&mut reconciliation_report.alerts, id);
         }
         return output.with_alerts(reconciliation_report.alerts);
     }
     let evidence = match observed_evidence(
         &reconciliation_report.repository_snapshot,
         reconciliation_report.journal_snapshot.reservations(),
-        release_request.reservation_id,
+        id,
     ) {
         Ok(evidence) => evidence,
         Err(error) => return release_error_output(error).with_alerts(reconciliation_report.alerts),
@@ -396,26 +398,19 @@ fn release_reconciled_request(
     let observed_integration = ObservedIntegration::from_evidence(evidence);
     let target = reconciliation_report
         .repository_snapshot
-        .recorded_target(release_request.reservation_id);
+        .recorded_target(id);
     if matches!(
         evidence,
         Some(RepositoryReservationEvidence::Outstanding {
             integration_status: IntegrationEvidenceStatus::Integrated { .. },
             ..
         })
-    ) && reconciliation_report.cover_is_missing(release_request.reservation_id)
+    ) && reconciliation_report.cover_is_missing(id)
     {
-        return OutputEnvelope::release_target_uncovered(
-            release_request.reservation_id,
-            target.clone(),
-        )
-        .with_alerts(reconciliation_report.alerts);
+        return OutputEnvelope::release_target_uncovered(id, target.clone())
+            .with_alerts(reconciliation_report.alerts);
     }
-    if let Some(output) = reconciled_release_output(
-        &reconciliation_report,
-        release_request.reservation_id,
-        target,
-    ) {
+    if let Some(output) = reconciled_release_output(&reconciliation_report, id, target) {
         return output.with_alerts(reconciliation_report.alerts);
     }
     let checkpoint_release = |target_upstreams: &TargetUpstreams| {
@@ -426,28 +421,19 @@ fn release_reconciled_request(
         )
     };
     let release_result = match checkpoint_release(target_upstreams) {
-        // Reconciliation did not prove this merge, so nothing read its target before now. No
-        // journal lock is held here.
+        // Another reservation can share this read. Git runs without the journal lock.
         Err(ReleaseError::UnreadTargetUpstream(target)) => {
             match target_upstreams.read_target(invocation_directory, &target) {
                 Ok(()) => checkpoint_release(target_upstreams),
                 Err(unread) => {
-                    return OutputEnvelope::release_target_unread(
-                        release_request.reservation_id,
-                        unread,
-                    )
-                    .with_alerts(reconciliation_report.alerts);
+                    return OutputEnvelope::release_target_unread(id, unread)
+                        .with_alerts(reconciliation_report.alerts);
                 },
             }
         },
         result => result,
     };
-    checkpoint_release_output(
-        release_result,
-        release_request.reservation_id,
-        reconciliation_report,
-        target_upstreams,
-    )
+    checkpoint_release_output(release_result, id, reconciliation_report, target_upstreams)
 }
 
 /// Answer with the result of the checkpoint release. A recorded release drops the alerts of its
@@ -466,9 +452,7 @@ fn checkpoint_release_output(
                     &reconciliation_report.repository_snapshot,
                     reservation_id,
                 );
-                reconciliation_report
-                    .alerts
-                    .retain(|alert| alert.reservation_id() != reservation_id);
+                remove_released_reservation(&mut reconciliation_report.alerts, reservation_id);
             }
             release_output
         },

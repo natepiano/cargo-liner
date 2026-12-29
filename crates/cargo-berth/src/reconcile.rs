@@ -9084,14 +9084,15 @@ impl ReconciliationAction {
             &self.repository_snapshot,
             &self.confirmed_lost_evidence,
         )?;
-        for (target, mut waiting_reservations) in self.uncovered_targets {
-            waiting_reservations
-                .retain(|id| reservations.reservation(*id).is_ok_and(can_wait_for_cover));
-            if !waiting_reservations.is_empty() {
-                alerts.push(Alert::TargetUncovered {
-                    target,
-                    waiting_reservations,
-                });
+        for (target, waiting_reservations) in self.uncovered_targets {
+            let mut alert = Alert::TargetUncovered {
+                target,
+                waiting_reservations,
+            };
+            if alert.retain_reservations(|id| {
+                reservations.reservation(id).is_ok_and(can_wait_for_cover)
+            }) {
+                alerts.push(alert);
             }
         }
         for alert_subject in self.alert_subjects {
