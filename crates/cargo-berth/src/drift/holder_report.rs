@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::classification::reservation_covers_path;
 use super::observation::HolderPaths;
 use crate::board;
 use crate::board::HolderBranch;
@@ -146,7 +145,12 @@ impl ChangedFileHolders {
             let mut local = LocalCoverage::None;
             for reservation in facts.iter() {
                 if reservation.actor().worktree == worktree {
-                    if reservation_covers_path(reservation, path, path_case) {
+                    if reservation
+                        .declared_race_scopes()
+                        .as_slice()
+                        .iter()
+                        .any(|scope| scope.contains_file_path(bytes, path_case))
+                    {
                         local = match (local, reservation.lifecycle()) {
                             (LocalCoverage::Active, _) | (_, ReservationLifecycle::Active) => {
                                 LocalCoverage::Active

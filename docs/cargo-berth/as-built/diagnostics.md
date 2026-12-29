@@ -53,8 +53,8 @@ The first pass saves or replaces the checkpoint. It lists differences without ju
 For example, it can report “Files that differ from main (12345678): a.rs, b.rs.”
 The second pass checks integration. The target can move between these passes.
 If the recorded target is missing, Berth tries to compare the checkpoint with the trunk.
-A completed comparison names the trunk and its commit.
-The `target_missing` alert stays while the reservation stays open. A successful release removes it.
+If the comparison leaves the reservation open, the comparison message names the trunk and its commit.
+The last complete reconciliation supplies the alerts, including `target_missing` when applicable.
 
 - A successful release gives the usual proof and exit 0.
 - An open reservation keeps the checkpoint payload and exit 8. “The checkpoint is saved.” precedes the comparison below.
@@ -148,7 +148,8 @@ This applies to a reservation with a checkpoint. Git must not list the holder wo
 Any session can run `release` from any worktree. Berth checks the saved commit, later work and `kept` paths.
 A squash or a rebase can give the target the work of the saved commit.
 The target must have the work of the saved commit.
-Berth must find no later commit and no `kept` paths.
+The target must also have all later work within the reservation.
+Berth must find no `kept` paths.
 If these conditions hold, the reservation ends with exit 0 once Berth has any required cover and remote confirmation.
 If the target lacks the work of the saved commit, the reservation stays open with exit 8, and the message names the commit.
 

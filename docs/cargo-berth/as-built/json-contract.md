@@ -1382,7 +1382,8 @@ Statuses ending in `_pending_paths_unavailable` omit `pending_paths`.
 When Git cannot judge the checkpoint, the message gives the cause and omits the second list.
 If the second pass compares the same checkpoint and the reservation stays open, the status and exit code 8 stay the same.
 A new commit between passes can replace the checkpoint.
-The replacement gives `resnapshotted` and exit 8.
+The replacement gives `resnapshotted` or `resnapshotted_pending_paths_unavailable`.
+Both statuses give exit 8.
 
 A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
