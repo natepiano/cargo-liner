@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -42,6 +43,7 @@ const SIGNAL: &str =
 const CODEX_INBOX: &str = "s00000000001";
 const DUTY: &str = "s00000000005";
 const URGENT: &str = "1-urgent-01900000-0000-7000-8000-00000000000b";
+const OTHER: &str = "2-urgent-01900000-0000-7000-8000-00000000000c";
 const LIMIT: Duration = Duration::from_secs(5);
 
 struct Agent<'a> {
@@ -275,6 +277,86 @@ fn hook_events_control_quiet_time_and_signal_resets() -> io::Result<()> {
 }
 
 #[test]
+fn stop_signals_unread_mail_only_once_more() -> io::Result<()> {
+    let input = json!({"hook_event_name":"Stop","session_id":READER});
+    for unread in [true, false] {
+        let machine = Machine::new(&[])?;
+        let folder = mailbox(&machine, INBOX);
+        fs::create_dir_all(folder.join("new"))?;
+        let path = folder.join("signaled");
+        fs::write(&path, format!("{URGENT}\n"))?;
+        let original = fs::metadata(&path)?.ino();
+        if unread {
+            fs::write(folder.join("new").join(URGENT), "")?;
+        }
+        let mut agent = Agent::start(&machine, "claude", &input)?;
+        if unread {
+            assert_eq!(agent.result(2)?, SIGNAL);
+            assert_eq!(fs::read_to_string(&path)?, format!("{URGENT} twice\n"));
+            agent.repeat()?;
+        }
+        agent.waiter(INBOX)?;
+        if unread {
+            assert_eq!(fs::read_to_string(&path)?, format!("{URGENT} twice\n"));
+        } else {
+            assert_eq!(fs::metadata(&path)?.ino(), original);
+            assert_eq!(fs::read_to_string(&path)?, format!("{URGENT}\n"));
+        }
+        assert_eq!(fs::read_to_string(agent.root.join("err"))?, "");
+        let pending = folder.join("pending");
+        fs::write(&pending, "")?;
+        fs::rename(pending, folder.join("new").join(OTHER))?;
+        assert_eq!(agent.result(2)?, SIGNAL);
+        let names = fs::read_to_string(&path)?;
+        assert!(names.lines().any(|line| line == OTHER));
+        assert_eq!(names.contains(URGENT), unread);
+    }
+    Ok(())
+}
+
+#[test]
+fn one_read_per_signal_drains_all_urgent_batches() -> io::Result<()> {
+    let machine = Machine::new(&[
+        ("body_bytes=4096", "body_bytes=16384"),
+        ("batch.bytes=32768", "batch.bytes=40000"),
+        ("urgent_bytes=65536", "urgent_bytes=131072"),
+    ])?;
+    let bodies = ["a", "b", "c", "d", "e"].map(|letter| letter.repeat(16_384));
+    for body in &bodies {
+        let sent = machine
+            .command(&["send", "--to", "reader", "--urgent", "--text", body])
+            .output()?;
+        assert!(sent.status.success(), "{sent:?}");
+    }
+    let folder = mailbox(&machine, INBOX);
+    let new = folder.join("new");
+    let stop = json!({"hook_event_name":"Stop","session_id":READER});
+    let mut agent = Agent::start(&machine, "claude", &stop)?;
+    let mut printed = String::new();
+    // The byte limit fits two messages. Each Stop starts the next waiter.
+    for remaining in [5, 3, 1] {
+        let signal = agent.result(2)?;
+        let prefix = format!("{remaining} message");
+        assert!(signal.starts_with(&prefix), "{signal}");
+        let read = machine.command(&["read"]).output()?;
+        assert!(read.status.success(), "{read:?}");
+        assert!(read.stderr.is_empty(), "{read:?}");
+        printed.push_str(&String::from_utf8_lossy(&read.stdout));
+        agent.repeat()?;
+    }
+    for body in &bodies {
+        assert_eq!(printed.matches(body.as_str()).count(), 1);
+    }
+    assert_eq!(fs::read_dir(&new)?.count(), 0);
+    agent.waiter(INBOX)?;
+    let pending = folder.join("pending");
+    fs::write(&pending, "")?;
+    fs::rename(pending, new.join(URGENT))?;
+    assert_eq!(agent.result(2)?, SIGNAL);
+    Ok(())
+}
+
+#[test]
 fn session_start_signals_unread_urgent_mail_again() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     let folder = mailbox(&machine, INBOX);
@@ -288,13 +370,7 @@ fn session_start_signals_unread_urgent_mail_again() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
-    let machine = Machine::new(&[])?;
-    let root = machine.0.path();
-    let folder = mailbox(&machine, CODEX_INBOX);
-    fs::create_dir_all(folder.join("new"))?;
-    fs::write(folder.join("new").join(URGENT), "")?;
+fn install_recorder(root: &Path) -> io::Result<()> {
     fs::create_dir(root.join("bin"))?;
     let recorder = root.join("bin/codex");
     fs::write(
@@ -303,7 +379,172 @@ fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
 printf '%s|%s|%s|%s|%s|%s\n' "$PPID" "$1" "$2" "$3" "$4" "$5" >> "$HOME/log"
 "#,
     )?;
-    fs::set_permissions(recorder, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(recorder, fs::Permissions::from_mode(0o700))
+}
+
+#[test]
+fn codex_defers_startup_resume_and_clear_to_the_first_prompt() -> io::Result<()> {
+    for (source, text) in [
+        ("startup", "continue"),
+        ("resume", "continue"),
+        ("clear", "continue"),
+        ("startup", SIGNAL),
+    ] {
+        let machine = Machine::new(&[])?;
+        let root = machine.0.path();
+        install_recorder(root)?;
+        let folder = mailbox(&machine, CODEX_INBOX);
+        fs::create_dir_all(folder.join("new"))?;
+        fs::write(folder.join("new").join(URGENT), "")?;
+        let path = folder.join("signaled");
+        let names = format!("{URGENT}\n");
+        fs::write(&path, &names)?;
+        let original = fs::metadata(&path)?.ino();
+        let input = json!({"hook_event_name":"SessionStart","session_id":SENDER,"source":source});
+        let mut agent = Agent::start(&machine, "codex", &input)?;
+        assert_eq!(agent.result(0)?, "");
+        assert_eq!(agent.holder(CODEX_INBOX), None);
+        assert_eq!(fs::metadata(&path)?.ino(), original);
+        assert_eq!(fs::read_to_string(&path)?, names);
+
+        let mut next = prompt(SENDER);
+        next["prompt"] = json!(text);
+        fs::write(root.join("input"), next.to_string())?;
+        agent.repeat()?;
+        assert_eq!(agent.result(0)?, "");
+        let pid = agent.waiter(CODEX_INBOX)?.as_raw_nonzero();
+        if text == SIGNAL {
+            assert_eq!(fs::metadata(&path)?.ino(), original);
+        } else {
+            let log = until(|| {
+                let log = fs::read_to_string(root.join("log")).ok()?;
+                log.ends_with('\n').then_some(log)
+            })?;
+            let expected = format!("{pid}|queue|--thread|{SENDER}|--message|{SIGNAL}");
+            assert_eq!(log, expected);
+        }
+        assert_eq!(fs::read_to_string(&path)?, names);
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_stop_starts_a_missing_waiter_and_preserves_signals() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    let folder = mailbox(&machine, CODEX_INBOX);
+    fs::create_dir_all(folder.join("new"))?;
+    fs::write(folder.join("new").join(URGENT), "")?;
+    let path = folder.join("signaled");
+    let names = format!("{URGENT}\n");
+    fs::write(&path, &names)?;
+    let original = path.metadata()?.ino();
+    let input = json!({"hook_event_name":"Stop","session_id":SENDER});
+    let agent = Agent::start(&machine, "codex", &input)?;
+    assert_eq!(agent.result(0)?, "");
+    agent.waiter(CODEX_INBOX)?;
+    assert_eq!(path.metadata()?.ino(), original);
+    assert_eq!(fs::read_to_string(path)?, names);
+    Ok(())
+}
+
+fn recorded_signals(root: &Path, count: usize) -> io::Result<String> {
+    // The recorder creates the log during the first signal. Wait for a complete line.
+    until(|| {
+        let text = fs::read_to_string(root.join("log")).ok()?;
+        (text.ends_with('\n') && text.lines().count() >= count).then_some(text)
+    })
+}
+
+fn signal_lock_released(root: &Path) -> io::Result<()> {
+    // The waiter releases this lock after it collects the recorder.
+    let lock = File::open(root.join("state/cargo-courier/codex-signal.lock"))?;
+    until(|| match lock.try_lock() {
+        Ok(()) => Some(Ok(())),
+        Err(fs::TryLockError::WouldBlock) => None,
+        Err(fs::TryLockError::Error(error)) => Some(Err(error)),
+    })??;
+    drop(lock);
+    Ok(())
+}
+
+#[test]
+fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Result<()> {
+    let machine = Machine::new(&[("batch.messages=8", "batch.messages=1")])?;
+    let root = machine.0.path();
+    let folder = mailbox(&machine, CODEX_INBOX);
+    let new = folder.join("new");
+    for body in ["first", "second"] {
+        let sent = machine
+            .command(&["send", "--to", "writer", "--text", body])
+            .env_remove("CODEX_THREAD_ID")
+            .output()?;
+        assert!(sent.status.success(), "{sent:?}");
+    }
+    // Make both messages due before the first scan.
+    let entries = fs::read_dir(&new)?.collect::<io::Result<Vec<_>>>()?;
+    for entry in entries {
+        let name = entry.file_name();
+        let (_, suffix) = name
+            .to_str()
+            .and_then(|name| name.split_once('-'))
+            .ok_or_else(|| io::Error::other("invalid mail name"))?;
+        fs::rename(entry.path(), new.join(format!("1-{suffix}")))?;
+    }
+    install_recorder(root)?;
+    let input = json!({"hook_event_name":"SessionStart","session_id":SENDER});
+    let agent = Agent::start(&machine, "codex", &input)?;
+    assert_eq!(agent.result(0)?, "");
+    let pid = agent.waiter(CODEX_INBOX)?.as_raw_nonzero();
+    let prefix = format!("{pid}|queue|--thread|{SENDER}|--message|");
+    let two = SIGNAL.replace("1 message waits", "2 messages wait");
+    let first = format!("{prefix}{two}");
+    assert_eq!(recorded_signals(root, 1)?, first);
+    signal_lock_released(root)?;
+
+    let staff = root.join("staff.json");
+    let original = fs::read(&staff)?;
+    let mut paused: Value = serde_json::from_slice(&original)?;
+    paused["rows"][0]["paused"] = json!({});
+    let pending = root.join("pending");
+    fs::write(&pending, paused.to_string())?;
+    fs::rename(&pending, &staff)?;
+    let read = machine
+        .command(&["read"])
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env("CODEX_THREAD_ID", SENDER)
+        .output()?;
+    assert!(read.status.success(), "{read:?}");
+    assert!(read.stderr.is_empty(), "{read:?}");
+    assert_eq!(fs::read_dir(&new)?.count(), 1);
+    // The third watch proves the waiter saw the pause after the reset.
+    until(|| {
+        let files = fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()?;
+        files.flatten().find_map(|file| {
+            let info = fs::read_to_string(file.path()).ok()?;
+            (info.matches("inotify wd:").count() == 3).then_some(())
+        })
+    })?;
+    let signaled = folder.join("signaled");
+    assert_eq!(fs::read_to_string(&signaled)?, "");
+    assert_eq!(fs::read_to_string(root.join("log"))?, first);
+
+    fs::write(&pending, original)?;
+    fs::rename(pending, staff)?;
+    let both = recorded_signals(root, 2)?;
+    assert_eq!(both, format!("{first}{prefix}{SIGNAL}"));
+    signal_lock_released(root)?;
+    assert!(new.join(fs::read_to_string(signaled)?.trim_end()).is_file());
+    Ok(())
+}
+
+#[test]
+fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    let root = machine.0.path();
+    let folder = mailbox(&machine, CODEX_INBOX);
+    fs::create_dir_all(folder.join("new"))?;
+    fs::write(folder.join("new").join(URGENT), "")?;
+    install_recorder(root)?;
     let input = json!({"hook_event_name":"SessionStart","session_id":SENDER});
     let mut agent = Agent::start(&machine, "codex", &input)?;
     assert_eq!(agent.result(0)?, "");
@@ -315,23 +556,12 @@ printf '%s|%s|%s|%s|%s|%s\n' "$PPID" "$1" "$2" "$3" "$4" "$5" >> "$HOME/log"
             agent.repeat()?;
             assert_eq!(agent.result(0)?, "");
         }
-        // The recorder creates the log during the first signal. Wait for a complete line.
-        until(|| {
-            let text = fs::read_to_string(root.join("log")).ok()?;
-            (text.ends_with('\n') && text.lines().count() >= count).then_some(())
-        })?;
+        recorded_signals(root, count)?;
         assert_eq!(
             fs::read_to_string(folder.join("signaled"))?,
             format!("{URGENT}\n")
         );
-        // The waiter releases this lock after it collects the recorder.
-        let lock = File::open(root.join("state/cargo-courier/codex-signal.lock"))?;
-        until(|| match lock.try_lock() {
-            Ok(()) => Some(Ok(())),
-            Err(fs::TryLockError::WouldBlock) => None,
-            Err(fs::TryLockError::Error(error)) => Some(Err(error)),
-        })??;
-        drop(lock);
+        signal_lock_released(root)?;
         // The waiter must consume its own rename before the next SessionStart.
         let stat = format!("/proc/{pid}/stat");
         until(|| {
@@ -355,7 +585,7 @@ fn codex_waiter_follows_the_agent_after_the_hook_exits() -> io::Result<()> {
     let end = process::pidfd_open(waiter, PidfdFlags::empty())?;
     let args = fs::read_to_string(format!("/proc/{}/cmdline", waiter.as_raw_nonzero()))?;
     assert!(args.ends_with(&format!(
-        "\0wait\0codex\0s00000000001\0{SENDER}\0{}\0{}\0",
+        "\0wait\0codex\0s00000000001\0{}\0{}\0",
         agent.child.id(),
         30
     )));

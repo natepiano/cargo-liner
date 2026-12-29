@@ -6,7 +6,7 @@ One waiter signals due mail for one mailbox. It starts before the settings reade
 
 ```text
 cargo-courier wait claude <mailbox ID> <process ID>
-cargo-courier wait codex <mailbox ID> <thread ID> <process ID> <seconds>
+cargo-courier wait codex <mailbox ID> <process ID> <seconds>
 ```
 
 Use a nonempty mailbox ID without a slash. The names `.` and `..` are invalid.
@@ -21,7 +21,7 @@ The waiter creates missing folders with mode `0700` under the state folder. Each
 | `waiter.lock` | The waiter uses `F_SETLK` for an exclusive POSIX lock on the whole file without waiting. The file stays in place. |
 | `new/<time>-<priority>-<ID>` | Time in milliseconds since 1970. The message ID is a version 7 UUID. The waiter ignores names that `read` rejects. |
 | `quiet-until` | One decimal time in milliseconds. A missing, unreadable or damaged file gives no delay. The waiter ignores symbolic links. |
-| `signaled` | One name per line. Before each signal, the waiter writes `.signaled` and renames it to `signaled`. |
+| `signaled` | One name per line with an optional signal state. Before each signal, the waiter writes `.signaled` and renames it to `signaled`. |
 
 If another waiter holds the lock, a Claude waiter exits immediately.
 A Codex waiter checks the holder's command line. It exits if the holder watches the same Codex process.
@@ -32,8 +32,8 @@ The waiter and `read` use the same rule for the due time of each message.
 
 - Urgent mail uses the time in its name.
 - Routine mail uses the later of that time and `quiet-until`.
-- Only due routine mail without a signal needs the staff record. A matching row with a non-null `paused` value holds this mail.
-- A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The staff folder watch ends with the hold.
+- The waiter checks the staff record for due routine mail that can receive a first or second signal. A matching row with a non-null `paused` value holds this mail.
+- A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The pause and the Codex account check share one watch on the staff folder.
 
 The waiter polls inotify and the process descriptor of the agent until the next due time. Without a deadline, it waits for an event.
 Before it waits for mail, the waiter collects the read-only ranges of the program and its libraries.
@@ -46,7 +46,21 @@ The waiter skips page release during retries for `waiter.lock`.
 
 ### Signals
 
-The count includes only messages in this signal. For example, two messages give this line.
+The waiter reads these lines from `signaled` for mail still in `new/`.
+
+| Line | Meaning |
+| --- | --- |
+| `NAME` | The waiter sent one signal. |
+| `NAME again` | Claude Stop permits a second signal. |
+| `NAME twice` | The waiter sent two signals. |
+
+The waiter ignores malformed lines. It omits stale names on the next write.
+The same due time, quiet time and pause rules apply to both signals.
+If other mail triggers a write, a message that must wait keeps its `again` state.
+A user prompt, a generated prompt or `SessionStart` clears all signal states, except for Codex `SessionStart` with source `startup`, `resume` or `clear`.
+After archiving mail, `read` also resets signals if a batch limit leaves names on the due list.
+
+The count includes first and second signals in this batch. For example, two messages give this line.
 
 ```text
 2 messages wait for you from other agents of your user. Read them now: cargo-courier read
@@ -54,14 +68,19 @@ The count includes only messages in this signal. For example, two messages give 
 
 Claude receives the line on standard error. Both waiters check the agent before they record a signal.
 
-The Codex waiter inherits the account settings from the hook.
-It uses its own `CODEX_HOME`. If that variable is absent or empty, it uses `$HOME/.codex`.
-It sets `CODEX_HOME` to this folder for each `codex queue` command.
+Codex Stop starts a missing waiter and preserves the signal record.
 
 1. The waiter takes the exclusive lock on `codex-signal.lock` in the state folder.
-2. It checks the owner and scans again under the lock.
-3. It records only mail still due for a live owner.
-4. It runs `codex queue --thread <thread ID> --message <line>` from `PATH` under the same lock.
+2. It checks the owner and reads the current staff row through a buffered reader.
+3. It scans again under the lock to check the pause after the account lookup.
+4. It checks the owner again before it records the due mail.
+5. It sets `CODEX_HOME` for the child to the `home` of the row.
+6. It runs `codex queue --thread <current_session> --message <line>` from `PATH` under the same lock.
+
+The waiter needs a unique Codex row with a home folder and a conversation in a valid staff file.
+Without that row, it records no names and sends no signal.
+It checks again after it starts the staff folder watch to cover a concurrent rename.
+It releases the signal lock before it waits for a staff or mailbox rename.
 
 | Status | Meaning |
 | --- | --- |
@@ -79,6 +98,8 @@ It sets `CODEX_HOME` to this folder for each `codex queue` command.
 
 ## Limits and gotchas
 
+A signal after `/clear` can reach the old conversation before the staff row changes.
+The next user prompt permits another signal for unread mail.
 The waiter needs Linux and inotify. It stops and collects a command that exceeds its limit.
 A failed command gives one error line. The waiter continues without a retry. The mail stays in `new/`.
 

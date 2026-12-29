@@ -150,9 +150,9 @@ impl Mailbox {
         }
     }
 
-    pub(crate) fn keep(&self, names: &[MailName], date: &str) -> io::Result<()> {
+    pub(crate) fn keep(&self, names: &[MailName], date: &str) -> io::Result<usize> {
         if names.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let guard = lock(&self.root.join(LOCK), LockMode::Create)?;
         let archive = self.root.join(READ).join(date);
@@ -166,7 +166,8 @@ impl Mailbox {
             }
         }
         drop(guard);
+        let moved = names.len() - errors.len();
         errors.into_iter().for_each(output::error);
-        Ok(())
+        Ok(moved)
     }
 }

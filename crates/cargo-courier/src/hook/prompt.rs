@@ -2,8 +2,10 @@
 
 use std::fs;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 
 use rustix::fs::Mode;
 use rustix::fs::OFlags;
@@ -12,6 +14,7 @@ use rustix::fs::open;
 use super::event;
 use crate::constants;
 use crate::constants::LOCK;
+use crate::constants::NEW;
 use crate::mailbox;
 use crate::mailbox::LockMode;
 use crate::mailbox::MAILBOXES_FOLDER;
@@ -21,6 +24,8 @@ use crate::outcome;
 use crate::outcome::Problem;
 use crate::wait::constants::PRIVATE_FILE_MODE;
 use crate::wait::constants::SIGNALED;
+use crate::wait::signals;
+use crate::wait::signals::SignalState;
 
 const TEMPORARY_QUIET: &str = ".quiet-until";
 // The waiter uses .signaled without the mailbox lock.
@@ -32,11 +37,58 @@ pub(super) enum QuietTime {
     Start(u64),
 }
 
-pub(super) fn reset(id: &str, quiet: QuietTime) -> Result<(), Problem> {
-    let folder = constants::state_root()
+fn mailbox_path(id: &str) -> Result<PathBuf, Problem> {
+    Ok(constants::state_root()
         .map_err(Problem::refuse)?
         .join(MAILBOXES_FOLDER)
-        .join(id);
+        .join(id))
+}
+
+pub(super) fn stop(id: &str) -> Result<(), Problem> {
+    let folder = mailbox_path(id)?;
+    let new = folder.join(NEW);
+    let path = folder.join(SIGNALED);
+    // Most turns end without unread mail. Check only the names with one signal.
+    for (name, state) in signals::records(&signals::read_state(&path)?) {
+        if state == SignalState::Once && waiting(&new.join(name))? {
+            let _guard = mailbox::lock(&folder.join(LOCK), LockMode::Create)?;
+            return permit_second_signal(&folder, &new, &path);
+        }
+    }
+    Ok(())
+}
+
+fn waiting(path: &Path) -> Result<bool, Problem> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        result => Ok(outcome::at("inspect mailbox entry", path, result)?.is_file()),
+    }
+}
+
+fn permit_second_signal(folder: &Path, new: &Path, path: &Path) -> Result<(), Problem> {
+    let mut text = String::new();
+    let mut changed = false;
+    for (name, state) in signals::records(&signals::read_state(path)?) {
+        if !waiting(&new.join(name))? {
+            continue;
+        }
+        if state == SignalState::Once {
+            changed = true;
+            SignalState::Again.append(name, &mut text);
+        } else {
+            state.append(name, &mut text);
+        }
+    }
+    if changed {
+        publish(folder, TEMPORARY_RESET, SIGNALED, &text)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reset_after_batch(id: &str) -> Result<(), Problem> { reset(id, QuietTime::Keep) }
+
+pub(super) fn reset(id: &str, quiet: QuietTime) -> Result<(), Problem> {
+    let folder = mailbox_path(id)?;
     mailbox::folder(&folder)?;
     let guard = mailbox::lock(&folder.join(LOCK), LockMode::Create)?;
     let deadline = match quiet {
