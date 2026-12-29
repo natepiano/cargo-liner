@@ -93,9 +93,13 @@ use reanchoring_templates::INTERACTIVE_ACTIVE_FIRST_SPLIT;
 use reanchoring_templates::INTERACTIVE_CHECKPOINT_FIRST_SPLIT;
 use reanchoring_templates::LOWER_FIRST_SPLIT;
 use reanchoring_templates::ONE_HUNK_CHECKPOINT;
+use reanchoring_templates::PENDING_REWRITE_WITH_OTHER_ACTIVE;
+use reanchoring_templates::PENDING_REWRITE_WITH_OTHER_OUTSTANDING;
 use reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
+use reanchoring_templates::REFUSED_REF_WITH_OTHER_ACTIVE;
+use reanchoring_templates::REFUSED_REF_WITH_OTHER_OUTSTANDING;
 use reanchoring_templates::SOFT_ACTIVE_FIRST_SPLIT;
 use reanchoring_templates::SOFT_CHECKPOINT_FIRST_SPLIT;
 use reanchoring_templates::SPLIT_ACTIVE_PHASE;
@@ -443,7 +447,15 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 84] {
+const fn round_two_histories() -> [LedgerTemplate; 88] {
+    // Setup publishes its directory only after all builds finish. Until then, restore_into uses
+    // the builder's cache. Publish copies from that cache so each amend runs only once.
+    let mut pending_active = PENDING_REWRITE_WITH_OTHER_ACTIVE;
+    pending_active.repository.build = |root| PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root);
+    let mut pending_outstanding = PENDING_REWRITE_WITH_OTHER_OUTSTANDING;
+    pending_outstanding.repository.build =
+        |root| PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root);
+
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -524,6 +536,10 @@ const fn round_two_histories() -> [LedgerTemplate; 84] {
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
+        pending_active,
+        pending_outstanding,
+        REFUSED_REF_WITH_OTHER_ACTIVE,
+        REFUSED_REF_WITH_OTHER_OUTSTANDING,
         UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT,
         TWO_CHECKPOINTS_WITH_PENDING_AMENDS,
         RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT,
