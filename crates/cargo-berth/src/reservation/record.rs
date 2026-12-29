@@ -38,6 +38,7 @@ use super::scoped_patch_evaluation::SuccessorScopedPatchTargetEvaluationSchedule
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
+use crate::coordination_identity::ClaimPhase;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
@@ -62,6 +63,7 @@ use crate::ledger::TargetSource;
 use crate::ledger::TrunkObservationAtClaim;
 use crate::ledger::WorktreeAdministrativeLocator;
 use crate::scope::PathCase;
+use crate::session;
 use crate::session::HarnessSessionId;
 
 /// One reservation retained for overlap, evidence, and audit decisions.
@@ -560,6 +562,17 @@ impl Reservation {
         }
     }
 
+    /// Check the board protection without a containment test.
+    pub(crate) fn protects_path_in_worktree(&self, worktree: WorktreeId, path: &[u8]) -> bool {
+        match self.protection_in_worktree(worktree) {
+            ReservationProtection::Clear => false,
+            ReservationProtection::Protected(scopes) => scopes.covers_path(path),
+        }
+    }
+
+    /// Return the activity time that the board uses for freshness.
+    pub(crate) const fn last_activity_at(&self) -> &RecordedAt { &self.last_activity_at }
+
     /// Read the scope belonging to exactly the ground this checkout asks about.
     pub(super) fn protection_in_worktree(
         &self,
@@ -600,12 +613,11 @@ impl Reservation {
 
     /// Publish whether the run still holds declared editing scope.
     pub(crate) fn race_extent(&self) -> RaceExtent {
-        if self.is_active() {
-            RaceExtent::Editing {
+        match self.run_status() {
+            ReservationRunStatus::Editing => RaceExtent::Editing {
                 scopes: self.race_scopes.clone(),
-            }
-        } else {
-            RaceExtent::Ended
+            },
+            ReservationRunStatus::Ended => RaceExtent::Ended,
         }
     }
 
@@ -623,6 +635,19 @@ impl Reservation {
 
     /// Borrow the external provenance recorded when this reservation was claimed.
     pub(crate) const fn source(&self) -> &ClaimSource { &self.source }
+
+    /// Use the phase or work name from the claim, even when another session selects it.
+    pub(crate) fn claim_phase(&self) -> ClaimPhase {
+        if let ClaimSource::WorkPlan { phase, .. } = self.source() {
+            return ClaimPhase::Named(phase.clone());
+        }
+        match &self.caller {
+            ClaimCaller::Session(name) if !session::is_plain_session_id(name.as_str()) => {
+                ClaimPhase::Work(name.clone())
+            },
+            ClaimCaller::Session(_) | ClaimCaller::Unproved => ClaimPhase::Unnamed,
+        }
+    }
 
     /// Return whether this reservation holds only a plan shrink.
     pub(crate) const fn is_plan_shrink(&self) -> bool {

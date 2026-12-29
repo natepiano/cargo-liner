@@ -1,11 +1,10 @@
 mod bisect_progress;
 mod branches;
-mod checkout;
 mod checkout_event_visibility;
+mod checkout_info;
 mod constants;
 mod directories;
 mod head_state;
-mod measured_output;
 mod probes;
 mod refresh_scope;
 mod repo;
@@ -17,16 +16,16 @@ mod worktree_status;
 pub(crate) use bisect_progress::BisectProgress;
 pub(crate) use bisect_progress::CheckoutBisect;
 pub(crate) use branches::ResolvedBranch;
-pub(crate) use checkout::CheckoutInfo;
-pub(crate) use checkout::CheckoutRefs;
-pub(crate) use checkout::CommitDate;
-pub(crate) use checkout::Comparison;
-pub(crate) use checkout::GitStatus;
-pub(crate) use checkout::LocalGitState;
-pub(crate) use checkout::PrimaryRemoteUrl;
 pub(crate) use checkout_event_visibility::CheckoutEventVisibility;
 pub(crate) use checkout_event_visibility::CheckoutRetention;
 pub(crate) use checkout_event_visibility::GitEventRefresh;
+pub(crate) use checkout_info::CheckoutInfo;
+pub(crate) use checkout_info::CheckoutRefs;
+pub(crate) use checkout_info::CommitDate;
+pub(crate) use checkout_info::Comparison;
+pub(crate) use checkout_info::GitStatus;
+pub(crate) use checkout_info::LocalGitState;
+pub(crate) use checkout_info::PrimaryRemoteUrl;
 pub(super) use constants::GIT_HEAD;
 pub(super) use constants::GIT_LS_TREE_COMMAND;
 pub(super) use constants::GIT_QUIET_SHORT_ARG;
@@ -46,10 +45,15 @@ pub(crate) use repo::FirstCommit;
 pub(crate) use repo::GitOrigin;
 pub(crate) use repo::PushDisabledReason;
 pub(crate) use repo::PushState;
+pub(crate) use repo::RemoteFetchUrl;
 #[cfg(test)]
 pub(crate) use repo::RemoteInfo;
 pub(crate) use repo::RemoteKind;
 pub(crate) use repo::RemoteList;
+#[cfg(test)]
+pub(crate) use repo::RemoteOwnerName;
+#[cfg(test)]
+pub(crate) use repo::RemoteRepositoryName;
 pub(crate) use repo::RepoInfo;
 #[cfg(test)]
 pub(crate) use repo::WorkflowPresence;

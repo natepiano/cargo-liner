@@ -5,7 +5,12 @@
 
 //! nextest setup entry point and the cold single-target setup regression.
 
-#[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
+mod support;
+
+use support::fixtures;
+use support::git;
+
+#[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
 #[path = "support/board_templates.rs"]
@@ -32,14 +37,6 @@ use absent_holder_templates::CLEAN_MERGED_HOLDER;
 use absent_holder_templates::LATER_UNMERGED_HOLDER;
 use absent_holder_templates::MERGED_ACTIVE_HOLDER;
 use absent_holder_templates::SWITCHED_BRANCH_HOLDER;
-use cargo_berth_test_support::FIXTURE_CACHE_ROOT_ENV;
-use cargo_berth_test_support::FixtureCommand as Command;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::fixture_cache_root;
-use cargo_berth_test_support::fixture_output_with_deadline;
-use cargo_berth_test_support::fixture_tempdir;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
 use integration_templates::ACTIVE_BEFORE_LATER_PHASE;
@@ -96,9 +93,13 @@ use reanchoring_templates::INTERACTIVE_ACTIVE_FIRST_SPLIT;
 use reanchoring_templates::INTERACTIVE_CHECKPOINT_FIRST_SPLIT;
 use reanchoring_templates::LOWER_FIRST_SPLIT;
 use reanchoring_templates::ONE_HUNK_CHECKPOINT;
+use reanchoring_templates::PENDING_REWRITE_WITH_OTHER_ACTIVE;
+use reanchoring_templates::PENDING_REWRITE_WITH_OTHER_OUTSTANDING;
 use reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
+use reanchoring_templates::REFUSED_REF_WITH_OTHER_ACTIVE;
+use reanchoring_templates::REFUSED_REF_WITH_OTHER_OUTSTANDING;
 use reanchoring_templates::SOFT_ACTIVE_FIRST_SPLIT;
 use reanchoring_templates::SOFT_CHECKPOINT_FIRST_SPLIT;
 use reanchoring_templates::SPLIT_ACTIVE_PHASE;
@@ -114,6 +115,17 @@ use reanchoring_templates::UNRESERVED_REBASE_PREFIX;
 use reanchoring_templates::UPPER_FIRST_SPLIT;
 use target_rebase_templates::ADVANCED_TARGET_CHECKPOINT;
 use target_rebase_templates::MISSING_TARGET_CHECKPOINT;
+
+use crate::fixtures::FIXTURE_CACHE_ROOT_ENV;
+use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::fixture_cache_root;
+use crate::fixtures::fixture_tempdir;
+use crate::git::fixture_output_with_deadline;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
@@ -208,6 +220,9 @@ pub use reanchoring_templates::SplitWorkflow;
 #[path = "support/split_rebase.rs"]
 mod split_rebase;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/gate_fixtures.rs"]
 mod gate_fixtures;
 
@@ -238,12 +253,12 @@ const TEMPLATE_SETUP_PROBE_DEADLINE: Duration = Duration::from_secs(120);
 const SINGLE_TARGET_SETUP_PROBE: &str = "CARGO_BERTH_SINGLE_TARGET_SETUP_PROBE";
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
-const GIT: cargo_berth_test_support::GitDriver = cargo_berth_test_support::GitDriver {
+const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
-    optional_locks:      cargo_berth_test_support::OptionalLocks::Taken,
+    optional_locks:      OptionalLocks::Taken,
     cleared_environment: &[],
 };
-use cargo_berth_test_support::git_command;
+use crate::fixtures::git_command;
 
 fn main() {
     if env::args().any(|argument| argument == "--probe-stalled-template") {
@@ -432,7 +447,15 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 84] {
+const fn round_two_histories() -> [LedgerTemplate; 88] {
+    // Setup publishes its directory only after all builds finish. Until then, restore_into uses
+    // the builder's cache. Publish copies from that cache so each amend runs only once.
+    let mut pending_active = PENDING_REWRITE_WITH_OTHER_ACTIVE;
+    pending_active.repository.build = |root| PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root);
+    let mut pending_outstanding = PENDING_REWRITE_WITH_OTHER_OUTSTANDING;
+    pending_outstanding.repository.build =
+        |root| PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root);
+
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -513,6 +536,10 @@ const fn round_two_histories() -> [LedgerTemplate; 84] {
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
+        pending_active,
+        pending_outstanding,
+        REFUSED_REF_WITH_OTHER_ACTIVE,
+        REFUSED_REF_WITH_OTHER_OUTSTANDING,
         UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT,
         TWO_CHECKPOINTS_WITH_PENDING_AMENDS,
         RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT,

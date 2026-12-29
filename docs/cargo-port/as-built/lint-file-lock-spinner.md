@@ -18,7 +18,7 @@ A worktree-group rollup uses running checkouts when any are running.
 `lint/runtime/command.rs` reads both output pipes through `scan_stream`.
 A line containing `FILE_LOCK_WAIT_MARKER`, which is `waiting for file lock`, marks that pipe Blocked.
 Any other line marks that pipe Executing.
-`SharedPhase(Arc<AtomicU8>)` stores a separate bit for each pipe.
+`LintPipeWaitState(Arc<AtomicU8>)` stores a separate bit for each pipe.
 One pipe cannot clear the other's wait.
 
 `PhaseReporter` sends a `BackgroundMsg::LintStatus` only when the combined phase changes.
@@ -48,7 +48,7 @@ The framework knows nothing about Cargo locks.
 
 ## Lint Runs layout
 
-`tui/panes/lints/render.rs` builds rows and their drawn geometry.
+`tui/state/lint.rs` builds rows and their drawn geometry.
 Headers, dates, and values keep whole text where their columns fit.
 Narrow layouts stack each complete run instead of clipping records.
 The height, page count, and hit areas use those drawn lines.

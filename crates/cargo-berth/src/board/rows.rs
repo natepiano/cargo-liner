@@ -307,7 +307,7 @@ struct ReservationHolder {
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum HolderBranch {
+pub(crate) enum HolderBranch {
     Attached { reference: FullRefName },
     Detached { head: GitObjectId },
 }
@@ -1274,7 +1274,7 @@ const fn reservation_visibility(reservation: &Reservation) -> BoardReservationVi
     }
 }
 
-fn holder_branch(snapshot: &ClaimHeadSnapshot) -> HolderBranch {
+pub(crate) fn holder_branch(snapshot: &ClaimHeadSnapshot) -> HolderBranch {
     match snapshot {
         ClaimHeadSnapshot::Branch { full_ref, .. } => HolderBranch::Attached {
             reference: full_ref.clone(),

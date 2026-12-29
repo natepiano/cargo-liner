@@ -14,6 +14,8 @@ pub(crate) const WAL_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 // command arguments
 pub(crate) const CHECKOUT_FLAG: &str = "--checkout";
 pub(crate) const COVERAGE_SUBCOMMAND: &str = "coverage";
+pub(crate) const DIFF_DESTINATION_PREFIX: &str = "b/";
+pub(crate) const DIFF_SOURCE_PREFIX: &str = "a/";
 /// The flag that names the user's answers on decision files for the declaration reading.
 pub(crate) const FINDING_APPROVALS_FLAG: &str = "--approvals";
 /// The flag that selects a base commit for finding footprint searches.
@@ -100,6 +102,8 @@ pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
 
 // retained proof reads
+/// Maximum source bytes for the declaration word index of one commit.
+pub(crate) const DECLARATION_INDEX_BYTE_LIMIT: u64 = 256 * 1024;
 /// Source text bytes for declaration files that share body data across proof searches.
 pub(crate) const DECLARATION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 /// Source text bytes for the decoded source cache.
@@ -182,6 +186,8 @@ pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histori
 pub(crate) const SELECT_MEMO: &str = "SELECT memo_key, tip, reads, result FROM follow_memos \
      WHERE unit = ?1 AND program_version = ?2 AND finding_id = ?3";
 pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
+pub(crate) const UPDATE_MEMO_TIP: &str = "UPDATE follow_memos SET tip = ?6 \
+     WHERE unit = ?1 AND finding_id = ?2 AND program_version = ?3 AND memo_key = ?4 AND tip = ?5";
 pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \
      (unit, finding_id, program_version, memo_key, tip, reads, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
      ON CONFLICT (unit, finding_id) DO UPDATE SET program_version = excluded.program_version, \

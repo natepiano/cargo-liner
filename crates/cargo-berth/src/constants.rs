@@ -1,5 +1,7 @@
 //! Named values owned by flat top-level modules.
 
+use std::time::Duration;
+
 // concurrent holder reads
 /// The largest number of holder worktrees that one pass reads at the same time.
 ///
@@ -73,10 +75,27 @@ pub(crate) const REVIEW_JOURNAL: &str = "Review the journal. If the retained ord
 pub(crate) const REVIEW_ORDER: &str =
     "Run `cargo-berth board --json` to inspect the reservations and their order.";
 
+// release passes
+/// Test-only signal for each completed release pass.
+#[cfg(debug_assertions)]
+pub(crate) const RELEASE_PASSES_ENVIRONMENT: &str = "CARGO_BERTH_TEST_RELEASE_PASSES";
+
 // remote reads
 /// With the value `1`, a command judges merges only by the local copy of the remote branch.
 pub(crate) const NO_REMOTE_READ_ENVIRONMENT: &str = "CARGO_BERTH_NO_REMOTE_READ";
 
 // session and worktree mismatch
-/// The most files that one mismatch line names. The line gives the number of the other files.
+/// The number of characters in a commit ID in a mismatch warning.
+pub(crate) const COMMIT_ID_CHARACTERS: usize = 12;
+/// The most commits that one warning names.
+pub(crate) const MAXIMUM_NAMED_COMMITS: usize = 3;
+/// One warning shares this limit across all local claims.
+pub(crate) const MAXIMUM_NAMED_COVERED_FILES: usize = 5;
+/// The most changed files that one warning names without a claim.
 pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;
+
+// slow calls
+pub(crate) const MAXIMUM_SLOW_CALL_BYTES: u64 = 1_048_576;
+pub(crate) const SLOW_CALL_FILE_NAME: &str = "slow-calls.jsonl";
+pub(crate) const SLOW_CALL_LIMIT: Duration = Duration::from_secs(2);
+pub(crate) const SLOW_CALL_LIMIT_ENVIRONMENT: &str = "CARGO_BERTH_SLOW_CALL_MS";

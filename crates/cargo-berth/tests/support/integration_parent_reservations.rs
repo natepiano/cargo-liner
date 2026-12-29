@@ -3,12 +3,11 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::json;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::RepositoryTemplate;
 
 pub(crate) const RESERVATION_IDS_PATH: &str = ".git/integration-parent-reservations.json";
 
@@ -59,7 +58,7 @@ fn build(root: &Path, target: ReservationTarget) {
         Some(initial_target),
     );
     repo.assert_success(&held);
-    let held_id = json(&held)["payload"]["data"]["reservation_id"]
+    let held_id = fixtures::json(&held)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("integration reservation ID")
         .to_owned();
@@ -67,7 +66,7 @@ fn build(root: &Path, target: ReservationTarget) {
         &repo.integration,
         &["retarget", &held_id, "--target", selected_target, "--json"],
     );
-    assert_success(&retargeted);
+    fixtures::assert_success(&retargeted);
     let lane = repo.lane("covered-by-ordinary-lane", "integration");
     let claimed = repo.claim(
         &lane,
@@ -75,8 +74,8 @@ fn build(root: &Path, target: ReservationTarget) {
         &uuid::Uuid::now_v7().to_string(),
         None,
     );
-    assert_success(&claimed);
-    let lane_id = json(&claimed)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&claimed);
+    let lane_id = fixtures::json(&claimed)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("lane ID")
         .to_owned();

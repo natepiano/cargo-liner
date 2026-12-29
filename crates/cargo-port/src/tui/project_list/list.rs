@@ -64,7 +64,10 @@ use crate::project::ProjectInfo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestInfoAccess;
+use crate::project::RemoteFetchUrl;
 use crate::project::RepoInfo;
+use crate::project::RootCiDisplayStatus;
+use crate::project::RootCiPathStatus;
 use crate::project::RootItem;
 use crate::project::RustInfo;
 use crate::project::RustProject;
@@ -73,6 +76,7 @@ use crate::project::VendoredPackage;
 use crate::project::Visibility;
 use crate::project::Workspace;
 use crate::project::WorkspaceMetadata;
+use crate::project::WorktreeBadgeSuffix;
 use crate::project::WorktreeGroup;
 use crate::project::WorktreeStatus;
 use crate::scan::ProjectStorage;
@@ -548,7 +552,7 @@ impl ProjectList {
         }
 
         for (label, entry) in labels.iter_mut().zip(self.roots.values()) {
-            if let Some(suffix) = entry.root_item.worktree_badge_suffix() {
+            if let WorktreeBadgeSuffix::Shown(suffix) = entry.root_item.worktree_badge_suffix() {
                 label.push_str(&suffix);
             }
         }
@@ -1171,15 +1175,20 @@ impl ProjectList {
                 .listed()
                 .iter()
                 .find(|r| r.name == name)
-                .and_then(|r| r.url.as_deref())
+                .and_then(|r| match &r.url {
+                    RemoteFetchUrl::Normalized(url) => Some(url.as_str()),
+                    RemoteFetchUrl::Unrecognized => None,
+                })
                 .filter(|url| ci::parse_owner_repo(url).is_some())
         };
         parseable("upstream")
             .or_else(|| parseable("origin"))
             .or_else(|| {
                 repo.remotes.listed().iter().find_map(|r| {
-                    let url = r.url.as_deref()?;
-                    ci::parse_owner_repo(url).map(|_| url)
+                    let RemoteFetchUrl::Normalized(url) = &r.url else {
+                        return None;
+                    };
+                    ci::parse_owner_repo(url).map(|_| url.as_str())
                 })
             })
             .map(String::from)
@@ -1284,7 +1293,14 @@ impl ProjectList {
         item: &RootItem,
         lookup: &CiStatusLookup,
     ) -> Option<CiStatus> {
-        item.ci_status(|p| self.ci_status_using_lookup(p, lookup))
+        let root_ci_display_status = item.ci_status(|path| {
+            self.ci_status_using_lookup(path, lookup)
+                .map_or(RootCiPathStatus::NoDisplayStatus, RootCiPathStatus::Status)
+        });
+        match root_ci_display_status {
+            RootCiDisplayStatus::Status(status) => Some(status),
+            RootCiDisplayStatus::NoDisplayStatus => None,
+        }
     }
 
     pub(in crate::tui) fn is_deleted(&self, path: &Path) -> bool {

@@ -36,6 +36,11 @@ mod tests {
     use super::native_fixture;
     use super::parallel_cases;
 
+    /// The test run supplies a short directory for Unix sockets.
+    const TEST_SOCKET_DIR: &str = "TEST_SOCKET_DIR";
+    /// Both PTY failures must preserve options, spaces and the empty argument.
+    const PTY_FALLBACK_ARGUMENTS: &[&str] =
+        &["build", "--quiet", "--message-format=json", "--", "a b", ""];
     /// `CAPTURE_FALLBACK_ENV` names the cause observed by the stand-in cargo.
     const CAPTURE_FALLBACK_ENV: &str = "CARGOTILE_CAPTURE_FALLBACK";
     /// `CAPTURE_FALLBACK_PUBLICATION_PREFIX` identifies a publication failure.
@@ -74,7 +79,8 @@ fi
 if [ -f "$SHIM_TEST_OBSERVATIONS/retain-log" ]; then
     for log in "$SHIM_TEST_DEFAULT_ROOT"/run-*.log; do
         [ -f "$log" ] || continue
-        ln "$log" "$SHIM_TEST_OBSERVATIONS/written-log"
+        # Keep the link beside the capture parent on the same file system as the log.
+        ln "$log" "${SHIM_TEST_DEFAULT_ROOT%/*/*}/written-log"
     done
 fi
 if [ -n "${SHIM_TEST_WRITE_DESCRIPTOR-}" ]; then
@@ -195,20 +201,29 @@ exit "$SHIM_TEST_EXIT_STATUS"
         CompiledEntry,
     }
 
+    /// Keep the capture tree independent of the toolchain's potentially long path.
+    fn capture_tempdir() -> TempDir {
+        let base = env::var_os(TEST_SOCKET_DIR).unwrap_or_else(|| "/tmp".into());
+        assert!(!base.is_empty(), "{TEST_SOCKET_DIR} is empty");
+        tempfile::tempdir_in(base).expect("create capture directory")
+    }
+
     /// Own the installed shim, cargo stand-in, and observations until assertions end.
     struct InstalledToolchain {
-        /// All subprocess writes, including the default capture root, stay here.
-        directory:    TempDir,
+        /// The toolchain, home and observations stay here.
+        directory:         TempDir,
+        /// A short path keeps the PTY socket within the Unix limit.
+        capture_directory: TempDir,
         /// Executables in this fixture toolchain.
-        bin:          PathBuf,
+        bin:               PathBuf,
         /// The selected capture directory is independent of the real `/tmp` root.
-        root:         PathBuf,
+        root:              PathBuf,
         /// Every numeric account directory lives under this sticky parent.
-        parent:       PathBuf,
+        parent:            PathBuf,
         /// Cargo saves artifact permissions before the shim's exit trap removes them.
-        observations: PathBuf,
+        observations:      PathBuf,
         /// The launcher sets the caller's umask without modifying the test process.
-        launcher:     PathBuf,
+        launcher:          PathBuf,
     }
 
     impl InstalledToolchain {
@@ -221,8 +236,13 @@ exit "$SHIM_TEST_EXIT_STATUS"
         }
 
         fn with_installation(installation: CaptureFixtureInstallation) -> Self {
+            Self::with_capture_parent(installation, "capture")
+        }
+
+        fn with_capture_parent(installation: CaptureFixtureInstallation, name: &str) -> Self {
             let directory = tempfile::tempdir().expect("create isolated toolchain");
-            let parent = directory.path().join("capture");
+            let capture_directory = capture_tempdir();
+            let parent = capture_directory.path().join(name);
             let uid = fs::metadata(directory.path()).expect("fixture owner").uid();
             let root = parent.join(uid.to_string());
             let observations = directory.path().join("observations");
@@ -310,6 +330,7 @@ exec sh "$SHIM_TEST_SHIM" "$@"
             symlink(&bin, directory.path().join("toolchain/bin")).expect("alias fixture utilities");
             Self {
                 directory,
+                capture_directory,
                 bin,
                 root,
                 parent,
@@ -477,6 +498,8 @@ exec sh "$SHIM_TEST_SHIM" "$@"
                 .expect("request the live log link");
         }
 
+        fn retained_log_path(&self) -> PathBuf { self.capture_directory.path().join("written-log") }
+
         /// Read one observation from cargo or the launcher.
         /// A missing file is reported at the caller's line.
         #[track_caller]
@@ -627,10 +650,13 @@ exec sh "$SHIM_TEST_SHIM" "$@"
     }
 
     impl Drop for InstalledToolchain {
-        /// Scenarios leave read-only directories such as the `observations/root`
-        /// copy; restore owner access so the `TempDir` removal reaches every entry,
-        /// including after a failed assertion.
-        fn drop(&mut self) { grant_owner_access(self.directory.path()); }
+        /// Some scenarios leave read-only directories such as the `observations/root` copy.
+        /// Restore owner access to both trees so each `TempDir` can remove every entry,
+        /// even after an assertion fails.
+        fn drop(&mut self) {
+            grant_owner_access(self.directory.path());
+            grant_owner_access(self.capture_directory.path());
+        }
     }
 
     /// Give the owner full access to `path` and every directory below it, without
@@ -719,7 +745,7 @@ exec sh "$SHIM_TEST_SHIM" "$@"
         let output = toolchain.run(capture_path, HomeSelection::Present, 0o066, &["build"]);
         toolchain.assert_cargo(&output, 0o066, &["build"]);
         if matches!(capture_path, CapturePath::NoTerminal) {
-            let log = toolchain.observations.join("written-log");
+            let log = toolchain.retained_log_path();
             assert_eq!(
                 fs::read(&log).expect("the pump captures cargo stderr"),
                 b"cargo-stderr\n"
@@ -1050,7 +1076,10 @@ exec sh "$SHIM_TEST_SHIM" "$@"
         toolchain.assert_cargo(&output, 0o066, &["build"]);
         assert_eq!(output.stdout, b"a\0b\n\n\n");
         assert_eq!(output.stderr, b"first line\nlast line, unterminated");
-        assert_eq!(toolchain.observed("written-log"), output.stderr);
+        assert_eq!(
+            fs::read(toolchain.retained_log_path()).expect("read retained log"),
+            output.stderr
+        );
         let caller = toolchain.observed("caller-descriptors");
         assert_eq!(
             toolchain.observed("descriptors"),
@@ -1579,6 +1608,26 @@ sys.exit(child.returncode)
         terminal
     }
 
+    /// The log and registration fit, but the socket path exceeds both Unix limits.
+    #[test]
+    fn a_long_pty_socket_path_runs_plain_cargo_and_removes_the_publication() {
+        let fixture = InstalledToolchain::with_capture_parent(
+            CaptureFixtureInstallation::CompiledEntry,
+            &"x".repeat(108),
+        );
+        let arguments = PTY_FALLBACK_ARGUMENTS;
+        let output = fixture.run(CapturePath::Pty, HomeSelection::Present, 0o066, arguments);
+        fixture.assert_cargo(&output, 0o066, arguments);
+        assert_eq!(fixture.observed("environment"), UNCAPTURED_ENVIRONMENT);
+        assert!(
+            fixture
+                .observed("capture-fallback")
+                .starts_with(CAPTURE_FALLBACK_STARTUP_PREFIX.as_bytes()),
+            "{output:?}"
+        );
+        fixture.assert_cleaned_up();
+    }
+
     #[test]
     fn a_pty_helper_that_exits_before_cargo_runs_falls_back_without_artifacts() {
         for startup_directory in [
@@ -1605,14 +1654,14 @@ printf 'original stderr\n' >&2
 exit 43
 "#,
             );
-            let arguments = ["build", "--quiet", "--message-format=json", "--", "a b", ""];
+            let arguments = PTY_FALLBACK_ARGUMENTS;
             let temporary = fixture.directory.path().join(startup_directory);
             fs::create_dir(&temporary).expect("create private socket directory");
             let prepared = fixture.prepare(
                 CapturePath::NoTerminal,
                 HomeSelection::Present,
                 0o066,
-                &arguments,
+                arguments,
             );
             let output = pty_stream_relay(&prepared)
                 .env("TMPDIR", &temporary)

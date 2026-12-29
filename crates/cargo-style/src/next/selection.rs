@@ -265,6 +265,8 @@ impl<'a> Refill<'a> {
                     });
                 },
                 NextOutcome::NoWork { .. } | NextOutcome::StructureWait { .. } => {
+                    // The next board can be unavailable.
+                    source.observations.borrow_mut().begin_selection();
                     self.wait_for_sync();
                 },
                 _ => return Ok(outcome),
@@ -378,7 +380,9 @@ impl<'a> Refill<'a> {
             unclassified,
             turn: Turn::Coverage,
         };
-        selection.take()
+        let outcome = selection.take()?;
+        source.observations.borrow_mut().finish_selection();
+        Ok(outcome)
     }
 
     fn read_decisions(
@@ -469,6 +473,8 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
         Catalog::observed(&request.repo, &mut source.observations.borrow_mut())
     })?;
     let (reply, code) = source.read_ledger(&request.ledger, |source, connection| {
+        // A new ledger snapshot can change a selection to a resume.
+        source.observations.borrow_mut().begin_selection();
         stage_times::during!(Stage::Selection, || {
             let mut refill = Refill::read(connection, &state, &catalog, source)?;
             let outcome = refill.refill(source, request)?;

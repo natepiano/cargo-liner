@@ -2,24 +2,26 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
-#[path = "support/search.rs"]
-mod search;
+#[path = "support/next_command.rs"]
+mod next_command;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
-#[path = "support/next_parity.rs"]
+#[path = "support/parity.rs"]
 mod support;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
+use std::sync::OnceLock;
 
-use cargo_berth_test_support::FixtureCommand;
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -31,11 +33,19 @@ use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
 use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::output_with_input;
-use support::process::start;
-use tempfile::TempDir;
+use support::test_process;
+use support::test_process::TestProcess;
 
+const ALPHA: &str = "crates/alpha";
+const ALPHA_LIB: &str = "crates/alpha/src/lib.rs";
+const ALPHA_OTHER: &str = "crates/alpha/src/other.rs";
+const EARLIER_TIME: &str = "2026-01-01T00:00:00.000001+00:00";
+const LISTED_RULE: &str = "local:docs/style/listed.md";
+const NAMES_RULE: &str = "local:docs/style/names.md";
+const NEWER_JUDGMENT: &str = "2026-01-01T00:00:00.000003+00:00";
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
+const STRUCTURE_RULE: &str = "local:docs/style/structure.md";
+const TICKET_CREATED: &str = "2026-01-01T00:00:00.000002+00:00";
 
 #[derive(Deserialize)]
 struct StageReport {
@@ -283,37 +293,12 @@ enum Entry {
     Symlink(PathBuf),
 }
 
-// SQLite synchronizes each new cache and ledger. Keep those writes on tmpfs when
-// the fixture can also execute its Git and SSH scripts there.
-fn next_directory(prefix: &str) -> TempDir {
-    #[cfg(target_os = "linux")]
-    if env::var_os("CARGO_BERTH_TEST_SCRATCH_ROOT").is_none()
-        && fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
-            mounts.lines().any(|line| {
-                let mut fields = line.split_whitespace().skip(1);
-                fields.next() == Some("/dev/shm")
-                    && fields.next() == Some("tmpfs")
-                    && fields
-                        .next()
-                        .is_some_and(|flags| !flags.split(',').any(|flag| flag == "noexec"))
-            })
-        })
-        && let Ok(directory) = tempfile::Builder::new()
-            .prefix(prefix)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/dev/shm")
-    {
-        return directory;
-    }
-    cargo_berth_test_support::fixture_tempdir(prefix)
-}
-
 #[test]
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
 
 #[test]
 fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-timing-");
+    let fixture = test_process::private_directory("cargo-style-next-timing-");
     let root = fixture.path();
     let reports = root.join("reports");
     fs::create_dir(&reports)?;
@@ -321,7 +306,7 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
     let empty = root.join("empty-state");
     let timed = root.join("timed-state");
     let fresh_stores = [unset.as_path(), empty.as_path(), timed.as_path()];
-    let mut refusal = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut refusal = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     refusal.current_dir(&reports).arg("next");
     check_stage_report(
         &mut refusal,
@@ -377,33 +362,31 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
 }
 
 fn check_stage_report(
-    command: &mut FixtureCommand,
+    command: &mut Command,
     reports: &Path,
     [unset, empty, timed_store]: [&Path; 3],
     exit_code: i32,
     active: &[&str],
 ) -> TestResult<(Vec<u8>, StageReport)> {
-    let baseline = start(
+    let baseline = test_process::output(
         command
             .env_remove(STAGE_TIMES_ENV)
             .env(STATE_DIRECTORY, unset),
-    )?
-    .wait_with_output()?;
+    )?;
     assert_eq!(fs::read_dir(reports)?.count(), 0);
-    let empty =
-        start(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?.wait_with_output()?;
+    let empty = test_process::output(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?;
     assert_eq!(fs::read_dir(reports)?.count(), 0);
     assert_eq!(baseline.status, empty.status);
     assert_eq!(baseline.stdout, empty.stdout);
     assert_eq!(baseline.stderr, empty.stderr);
 
-    let mut child = start(
+    let child = TestProcess::start(
         command
             .env(STAGE_TIMES_ENV, reports)
             .env(STATE_DIRECTORY, timed_store),
     )?;
-    let pid = child.child_mut().id();
-    let timed = child.wait_with_output()?;
+    let pid = child.id();
+    let timed = child.output_with_input(&[])?;
     assert_eq!(
         timed.status.code(),
         Some(exit_code),
@@ -468,6 +451,328 @@ fn next_reads_proposal_cells_scope_needs_and_widened_paths() -> TestResult<()> {
 #[test]
 fn next_drops_or_keeps_queued_tickets() -> TestResult<()> { compare_group("queued") }
 
+fn waiting_reads(root: &Path) -> TestResult<NextCase> {
+    oracle_cases(root, "queued")?
+        .into_iter()
+        .find(|case| case.name == "extra-drop")
+        .ok_or_else(|| "missing the two queued reads".into())
+}
+
+fn queued_reply(root: &Path, case: &NextCase) -> TestResult<Value> {
+    let output = run_next(root, &root.join(&case.name), &case.unit, StaffSource::Local)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn record_queued_cells(
+    directory: &Path,
+    ticket: &str,
+    created: &str,
+    cells: &[(&str, &str, &str)],
+) -> TestResult<()> {
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute(
+        "UPDATE tickets SET created_at=?1 WHERE id=?2",
+        [created, ticket],
+    )?;
+    let tip: String = ledger.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+    for &(rule, path, recorded) in cells {
+        let fingerprint = git(
+            &directory.join("repo"),
+            &["rev-parse", &format!("{tip}:{path}")],
+        )?;
+        let inserted = ledger.execute(
+            r#"INSERT INTO judgments (rule, rule_blob, input_scope, input_fingerprint, path,
+                   "commit", verdict, verdict_detail, ticket, worker, recorded_at)
+               SELECT pin.key, pin.value, CASE WHEN t.crate=?2 THEN 'crate' ELSE 'file' END,
+                      ?1, ?2, ?3, 'clean', '', '0', 'fixture', ?4
+               FROM tickets t, json_each(t.rule_blobs) pin WHERE t.id=?5 AND pin.key=?6"#,
+            [fingerprint.as_str(), path, &tip, recorded, ticket, rule],
+        )?;
+        assert_eq!(inserted, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn next_drops_a_read_after_each_cell_has_a_newer_judgment() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-read-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "1",
+        TICKET_CREATED,
+        &[(NAMES_RULE, ALPHA_LIB, NEWER_JUDGMENT)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"1","reason":"each cell has a newer judgment"})
+    );
+    assert_eq!(reply["ticket"]["id"], "2");
+    Ok(())
+}
+
+#[test]
+fn next_takes_the_second_queued_read_after_the_first_merges() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-merge-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    let first = queued_reply(root, &case)?;
+    assert_eq!(first["ticket"]["id"], "1");
+    assert!(
+        first["effects"]
+            .as_array()
+            .ok_or("no effects")?
+            .iter()
+            .all(|effect| effect["kind"] != "ticket_drop")
+    );
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    assert_eq!(
+        ledger.execute("UPDATE tickets SET state='merged' WHERE id='1'", [])?,
+        1
+    );
+    let second = queued_reply(root, &case)?;
+    assert_eq!(second["ticket"]["id"], "2");
+    assert_eq!(second["ticket"]["origin"], "retained");
+    Ok(())
+}
+
+#[test]
+fn next_takes_a_read_added_after_the_judgment() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-manual-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "1",
+        TICKET_CREATED,
+        &[(NAMES_RULE, ALPHA_LIB, EARLIER_TIME)],
+    )?;
+    assert_eq!(queued_reply(root, &case)?["ticket"]["id"], "1");
+    Ok(())
+}
+
+#[test]
+fn next_takes_a_read_when_only_one_judgment_is_newer() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-mixed-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    ledger.execute_batch(
+        "UPDATE tickets SET files=json_insert(files,'$[#]',(SELECT files->>0 FROM tickets WHERE id='2')) WHERE id='1';
+         UPDATE tickets SET state='merged' WHERE id='2';",
+    )?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "1",
+        TICKET_CREATED,
+        &[
+            (NAMES_RULE, ALPHA_LIB, NEWER_JUDGMENT),
+            (NAMES_RULE, ALPHA_OTHER, EARLIER_TIME),
+        ],
+    )?;
+    assert_eq!(queued_reply(root, &case)?["ticket"]["id"], "1");
+    Ok(())
+}
+
+#[test]
+fn next_drops_structure_after_each_explicit_cell_has_a_newer_judgment() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-structure-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "reserved-structure-refill-once")?
+        .into_iter()
+        .find(|case| case.name == "reserved-structure-replacement")
+        .ok_or("missing the queued structure ticket")?;
+    let directory = root.join(&case.name);
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute(
+        "UPDATE tickets SET files=json_insert(files,'$[#]',?1) WHERE id='1'",
+        [ALPHA_OTHER],
+    )?;
+    record_queued_cells(
+        &directory,
+        "1",
+        TICKET_CREATED,
+        &[(STRUCTURE_RULE, ALPHA_LIB, NEWER_JUDGMENT)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"1","reason":"each cell has a newer judgment"})
+    );
+    assert_eq!(reply["ticket"]["id"], "2");
+    Ok(())
+}
+
+#[test]
+fn next_keeps_equal_times_with_and_without_fractional_seconds() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-equal-");
+    let root = fixture.path();
+    let case = waiting_reads(root)?;
+    let directory = root.join(&case.name);
+    let whole = "2026-01-01T00:00:00+00:00";
+    let fractional = "2026-01-01T00:00:00.000000+00:00";
+    record_queued_cells(
+        &directory,
+        "1",
+        whole,
+        &[(NAMES_RULE, ALPHA_LIB, fractional)],
+    )?;
+    record_queued_cells(
+        &directory,
+        "2",
+        fractional,
+        &[(NAMES_RULE, ALPHA_OTHER, whole)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(reply["ticket"]["id"], "1");
+    assert!(
+        reply["effects"]
+            .as_array()
+            .ok_or("no effects")?
+            .iter()
+            .all(|effect| effect["kind"] != "ticket_drop")
+    );
+    Ok(())
+}
+
+#[test]
+fn next_checks_only_the_canonical_rule_of_a_listed_ticket() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-listed-");
+    let root = fixture.path();
+    let [case] = oracle_cases(root, "retained-listed")?
+        .try_into()
+        .map_err(|_: Vec<NextCase>| "expected one listed ticket")?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "7",
+        TICKET_CREATED,
+        &[(LISTED_RULE, ALPHA_LIB, NEWER_JUDGMENT)],
+    )?;
+    assert_eq!(
+        queued_reply(root, &case)?["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"7","reason":"each cell has a newer judgment"})
+    );
+    Ok(())
+}
+
+#[test]
+fn next_checks_the_crate_when_a_structure_ticket_has_no_explicit_cells() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-crate-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "reserved-structure-refill-once")?
+        .into_iter()
+        .find(|case| case.name == "reserved-structure-replacement")
+        .ok_or("missing the queued structure ticket")?;
+    let directory = root.join(&case.name);
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute("UPDATE tickets SET cells='[]' WHERE id='1'", [])?;
+    record_queued_cells(
+        &directory,
+        "1",
+        TICKET_CREATED,
+        &[(STRUCTURE_RULE, ALPHA, NEWER_JUDGMENT)],
+    )?;
+    assert_eq!(
+        queued_reply(root, &case)?["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"1","reason":"each cell has a newer judgment"})
+    );
+    Ok(())
+}
+
+#[test]
+fn next_checks_the_second_ticket_before_assigning_the_first_with_two_places() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-queued-two-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "queued")?
+        .into_iter()
+        .find(|case| case.name == "extra-kept")
+        .ok_or("missing the two-place case")?;
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    ledger.execute(
+        "UPDATE tickets SET created_at=?1 WHERE id='1'",
+        [EARLIER_TIME],
+    )?;
+    record_queued_cells(
+        &root.join(&case.name),
+        "2",
+        TICKET_CREATED,
+        &[(NAMES_RULE, ALPHA_OTHER, NEWER_JUDGMENT)],
+    )?;
+    let reply = queued_reply(root, &case)?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"2","reason":"each cell has a newer judgment"})
+    );
+    assert_eq!(reply["ticket"]["id"], "1");
+    Ok(())
+}
+
+fn queued_proposal_reply(status: Option<&str>) -> TestResult<Value> {
+    let fixture = test_process::private_directory("cargo-style-queued-decision-");
+    let root = fixture.path();
+    let [case] = oracle_cases(root, "queued-proposal-drops-extras")?
+        .try_into()
+        .map_err(|_: Vec<NextCase>| "expected one queued proposal")?;
+    let directory = root.join(&case.name);
+    let path = directory.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let issue = directory.join("proposals/decision.md");
+    state["proposals"] = json!({});
+    if let Some(status) = status {
+        let saved = fs::read_to_string(&issue)?;
+        let (_, body) = saved.split_once("\n---\n").ok_or("missing proposal body")?;
+        let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+        let (rule, blob): (String, String) = ledger.query_row(
+            "SELECT rule,rule_blob FROM held_findings WHERE build_ticket='7'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        state["proposals"][issue.to_str().ok_or("invalid proposal path")?] = json!({
+            "fields": {
+                "status": [status], "tags": ["proposal", "style"], "plan": ["approved"],
+                "unit": [case.unit], "production_id": [state["production_id"]],
+                "style_rule": [rule], "style_crate": [ALPHA], "style_rule_blob": [blob]
+            },
+            "body": body
+        });
+        if status == "open" {
+            fs::write(&issue, saved.replace("status: open", "status: closed"))?;
+        }
+    }
+    fs::write(path, serde_json::to_vec(&state)?)?;
+    queued_reply(root, &case)
+}
+
+#[test]
+fn next_drops_a_proposal_when_the_supplied_decision_is_closed() -> TestResult<()> {
+    let reply = queued_proposal_reply(Some("closed"))?;
+    assert_eq!(
+        reply["effects"][0],
+        json!({"kind":"ticket_drop","ticket":"7","reason":"a decision is closed"})
+    );
+    assert_eq!(reply["ticket"]["id"], "8");
+    Ok(())
+}
+
+#[test]
+fn next_takes_an_open_supplied_decision_when_the_saved_file_says_closed() -> TestResult<()> {
+    assert_eq!(queued_proposal_reply(Some("open"))?["ticket"]["id"], "7");
+    Ok(())
+}
+
+#[test]
+fn next_keeps_a_queued_proposal_without_a_supplied_record() -> TestResult<()> {
+    assert_eq!(queued_proposal_reply(None)?["ticket"]["id"], "7");
+    Ok(())
+}
+
 #[test]
 fn next_resumes_assigned_tickets_at_capacity() -> TestResult<()> {
     compare_groups(["resume-capacity", "resume-pending-sync"])
@@ -488,7 +793,7 @@ fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
 
 #[test]
 fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-board-");
+    let fixture = test_process::private_directory("cargo-style-board-");
     let root = fixture.path();
     let case = oracle_cases(root, "sync-second-board")?
         .pop()
@@ -615,7 +920,7 @@ fn next_fills_decision_batches_to_their_limits() -> TestResult<()> {
 }
 
 #[test]
-fn next_drops_extra_tickets_for_a_queued_proposal() -> TestResult<()> {
+fn next_keeps_a_queued_read_after_assigning_a_proposal() -> TestResult<()> {
     compare_group("queued-proposal-drops-extras")
 }
 
@@ -670,7 +975,7 @@ fn next_waives_only_settled_decision_findings() -> TestResult<()> {
 
 #[test]
 fn next_never_waives_at_a_later_held_judgment() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "decision-waive-later-judgment")?
         .into_iter()
@@ -810,7 +1115,7 @@ fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult
 
 #[test]
 fn next_keeps_a_queued_rename_when_another_unit_holds_its_destination() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-queued-rename-");
+    let fixture = test_process::private_directory("cargo-style-queued-rename-");
     let root = fixture.path();
     let [case] = oracle_cases(root, "queued-proposal-blocked-need")?
         .try_into()
@@ -921,7 +1226,7 @@ fn next_reports_each_owned_family_that_waits() -> TestResult<()> {
             ]),
         )
     })?;
-    // The follow withdraws the names member. Types work stays open at the old path of the member.
+    // The missing file keeps its names finding. Both paths wait for types.
     with_next_fixture("follow-withdrawals", |answers| {
         answers.add_types_rule("docs/style/types.md")?;
         let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
@@ -937,6 +1242,8 @@ fn next_reports_each_owned_family_that_waits() -> TestResult<()> {
         answers.check_rank_waits(
             &["names", "types"],
             &json!([
+                {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/lib.rs",
+                    "higher_family": "types"},
                 {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/other.rs",
                     "higher_family": "types"},
             ]),
@@ -969,7 +1276,7 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-decision-stores-");
+    let fixture = test_process::private_directory("cargo-style-decision-stores-");
     let root = fixture.path();
     for case in oracle_cases(root, "decision-stores")? {
         if case.name == "decision-in-former-store" {
@@ -1008,12 +1315,11 @@ fn check_document_history_without_temp(
     )?;
     fs::remove_dir_all(directory.join("showrunners/review-folders"))?;
 
-    let fallback = start(
+    let fallback = test_process::output(
         next_command(root, directory, unit, StaffSource::Local)?
             .env("TMPDIR", root.join("missing-temp"))
             .env(STATE_DIRECTORY, root.join("fallback-state")),
-    )?
-    .output_with_input(&[])?;
+    )?;
     assert_eq!(fallback.stderr, registered.stderr);
     assert_eq!(fallback.status, registered.status);
     assert_eq!(fallback.stdout, registered.stdout);
@@ -1052,7 +1358,7 @@ fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> 
 
 #[test]
 fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-decision-work-tree-");
+    let fixture = test_process::private_directory("cargo-style-decision-work-tree-");
     let root = fixture.path();
     for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
@@ -1076,7 +1382,7 @@ fn open_wal(directory: &Path) -> TestResult<Connection> {
 
 #[test]
 fn next_reads_wal_with_remote_staff() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-remote-wal-");
+    let fixture = test_process::private_directory("cargo-style-remote-wal-");
     let root = fixture.path();
     let case = oracle_cases(root, "remote-staff")?
         .into_iter()
@@ -1105,7 +1411,7 @@ fn next_reads_wal_with_an_alternate_home() -> TestResult<()> {
 #[test]
 fn next_reads_staff_from_the_remote_authority() -> TestResult<()> {
     compare_group("remote-staff")?;
-    let fixture = cargo_berth_test_support::fixture_tempdir("style-remote-change-");
+    let fixture = test_process::private_directory("style-remote-change-");
     let root = fixture.path();
     let case = oracle_cases(root, "remote-staff")?
         .into_iter()
@@ -1115,7 +1421,7 @@ fn next_reads_staff_from_the_remote_authority() -> TestResult<()> {
     let store = root.join("store");
     let request = || -> TestResult<Output> {
         let mut command = next_command(root, &directory, &case.unit, StaffSource::Remote)?;
-        Ok(start(command.env(STATE_DIRECTORY, &store))?.output_with_input(&[])?)
+        Ok(test_process::output(command.env(STATE_DIRECTORY, &store))?)
     };
     assert!(request()?.status.success());
     let database = Connection::open(store.join("repo/selection.sqlite"))?;
@@ -1172,7 +1478,7 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "selected")?
         .into_iter()
@@ -1186,6 +1492,7 @@ fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
         directory: &root.join(&case.name),
         unit: &case.unit,
         store: &root.join("store"),
+        sync_refs: OnceLock::new(),
     };
 
     let (first, second) = std::thread::scope(|scope| {
@@ -1222,6 +1529,36 @@ enum FollowMemoResult {
     Replaced,
     Bypassed,
     Deleted,
+}
+
+#[test]
+fn a_damaged_follow_memo_result_is_calculated_again() -> TestResult<()> {
+    check_damaged_follow_memo("UPDATE follow_memos SET result = CAST('invalid' AS BLOB)")
+}
+
+#[test]
+fn damaged_follow_memo_reads_are_calculated_again() -> TestResult<()> {
+    check_damaged_follow_memo("UPDATE follow_memos SET reads = 'invalid'")
+}
+
+fn check_damaged_follow_memo(damage: &str) -> TestResult<()> {
+    with_next_fixture("followed-rename-new-build-time", |answers| {
+        let fresh = answers.next(answers.unit)?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let original = answers.memo_contents()?;
+        let changed = answers.database()?.execute(damage, [])?;
+        assert_eq!(changed, 1);
+        let reply = answers.next(answers.unit)?;
+        assert_eq!(reply.status, fresh.status);
+        assert_eq!(reply.stdout, fresh.stdout);
+        assert_eq!(reply.stderr, fresh.stderr);
+        assert_eq!(answers.memo_contents()?, original);
+        Ok(())
+    })
 }
 
 #[test]
@@ -1385,55 +1722,76 @@ fn check_replayed_rename_reads(answers: &NextFixture<'_>) -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_rejects_unproved_tip_history() -> TestResult<()> {
+fn follow_memo_rejects_reverted_path_change() -> TestResult<()> {
     with_follow_memo(|answers| {
         let baseline = answers.memo_tip()?;
-        let repo = answers.directory.join("repo");
-        let tree = git(&repo, &["rev-parse", &format!("{baseline}^{{tree}}")])?;
         let path = answers.memo_path()?;
         let changed = answers.commit_after(
             &baseline,
             "Change a recorded path",
-            &[(
-                &path,
-                "// A transient change.
-",
-            )],
+            &[(&path, "// A transient change.\n")],
         )?;
-        let reverted = git(
-            &repo,
-            &["commit-tree", &tree, "-p", &changed, "-m", "Revert"],
-        )?;
-        let rewritten = git(
-            &repo,
-            &["commit-tree", &tree, "-m", "Rewrite without a parent"],
-        )?;
-        let pruned = git(
-            &repo,
-            &["commit-tree", &tree, "-p", &baseline, "-m", "Prune"],
-        )?;
-        let (prefix, suffix) = pruned.split_at(2);
-        fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
-
-        for (stored, tip) in [
-            (baseline.as_str(), reverted.as_str()),
-            (rewritten.as_str(), baseline.as_str()),
-            ("invalid commit", baseline.as_str()),
-            (pruned.as_str(), baseline.as_str()),
-        ] {
-            answers.sync_to(&baseline)?;
-            let _ = answers.next(answers.unit)?;
-            answers.mark_follow_memo()?;
-            answers.add_memo_read(json!({"read": "path", "path": path}))?;
-            let changed = answers
-                .database()?
-                .execute("UPDATE follow_memos SET tip = ?1", [stored])?;
-            assert_eq!(changed, 1);
-            answers.sync_to(tip)?;
-            answers.check_follow_memo(FollowMemoResult::Replaced)?;
-        }
-        Ok(())
+        let reverted =
+            answers.commit_baseline_tree(&baseline, &["-p", &changed, "-m", "Revert"])?;
+        answers.check_unproved_history(&baseline, &baseline, &reverted)
     })
+}
+
+#[test]
+fn follow_memo_rejects_rewritten_history() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let baseline = answers.memo_tip()?;
+        let rewritten =
+            answers.commit_baseline_tree(&baseline, &["-m", "Rewrite without a parent"])?;
+        answers.check_unproved_history(&baseline, &rewritten, &baseline)
+    })
+}
+
+#[test]
+fn follow_memo_rejects_invalid_commit() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let baseline = answers.memo_tip()?;
+        answers.check_unproved_history(&baseline, "invalid commit", &baseline)
+    })
+}
+
+#[test]
+fn follow_memo_rejects_pruned_commit() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let baseline = answers.memo_tip()?;
+        let pruned = answers.commit_baseline_tree(&baseline, &["-p", &baseline, "-m", "Prune"])?;
+        let (prefix, suffix) = pruned.split_at(2);
+        fs::remove_file(
+            answers
+                .directory
+                .join("repo/.git/objects")
+                .join(prefix)
+                .join(suffix),
+        )?;
+        answers.check_unproved_history(&baseline, &pruned, &baseline)
+    })
+}
+
+impl NextFixture<'_> {
+    fn commit_baseline_tree(&self, baseline: &str, arguments: &[&str]) -> TestResult<String> {
+        let tree = format!("{baseline}^{{tree}}");
+        let mut args = vec!["commit-tree", &tree];
+        args.extend_from_slice(arguments);
+        git(&self.directory.join("repo"), &args)
+    }
+
+    fn check_unproved_history(&self, baseline: &str, stored: &str, tip: &str) -> TestResult<()> {
+        self.sync_to(baseline)?;
+        let _ = self.next(self.unit)?;
+        self.mark_follow_memo()?;
+        self.add_memo_read(json!({"read": "path", "path": self.memo_path()?}))?;
+        let changed = self
+            .database()?
+            .execute("UPDATE follow_memos SET tip = ?1", [stored])?;
+        assert_eq!(changed, 1);
+        self.sync_to(tip)?;
+        self.check_follow_memo(FollowMemoResult::Replaced)
+    }
 }
 
 #[test]
@@ -1560,6 +1918,33 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
         assert_eq!(warm.status, fresh.status);
         assert_eq!(warm.stdout, fresh.stdout);
         assert_eq!(warm.stderr, fresh.stderr);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_damaged_document_history_is_calculated_again() -> TestResult<()> {
+    with_document_history(|answers| {
+        answers.record_former_store()?;
+        let fresh = answers.next_without_store()?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let changed = answers.database()?.execute(
+            "UPDATE document_histories SET folders = 'invalid' WHERE document = ?1",
+            [answers.root.join("production.md").to_string_lossy()],
+        )?;
+        assert_eq!(changed, 1);
+        let reply = answers.next(answers.unit)?;
+        assert_eq!(reply.status, fresh.status);
+        assert_eq!(reply.stdout, fresh.stdout);
+        assert_eq!(reply.stderr, fresh.stderr);
+        assert_eq!(
+            answers.document_history_paths()?,
+            BTreeSet::from(["~/historic".to_owned()])
+        );
         Ok(())
     })
 }
@@ -1711,7 +2096,7 @@ exec git "$@"
         let path = env::var_os("PATH").ok_or("PATH is unset")?;
         let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
-        Ok(start(
+        Ok(test_process::output(
             command
                 .env(STATE_DIRECTORY, self.store)
                 .env("PATH", search_path)
@@ -1719,8 +2104,7 @@ exec git "$@"
                 .env("FIXTURE_DOC_REPO", self.root)
                 .env("FIXTURE_LOG_REF", next_tip)
                 .env("FIXTURE_LOG_RESTORE", restore),
-        )?
-        .output_with_input(&[])?)
+        )?)
     }
 }
 
@@ -1909,7 +2293,7 @@ fn with_next_fixture(
     group: &str,
     check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, group)?
         .into_iter()
@@ -1920,6 +2304,7 @@ fn with_next_fixture(
         directory: &root.join(&case.name),
         unit: &case.unit,
         store: &root.join("store"),
+        sync_refs: OnceLock::new(),
     };
     Connection::open(answers.directory.join("ledger.sqlite"))?.execute_batch(
         "CREATE TABLE IF NOT EXISTS ledger_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
@@ -1971,7 +2356,9 @@ impl NextFixture<'_> {
 
     fn next_under(&self, home: &Path, state: &Path) -> TestResult<Output> {
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
-        Ok(start(command.env("HOME", home).env(STATE_DIRECTORY, state))?.output_with_input(&[])?)
+        Ok(test_process::output(
+            command.env("HOME", home).env(STATE_DIRECTORY, state),
+        )?)
     }
 
     fn memo_tip(&self) -> TestResult<String> {
@@ -1983,6 +2370,14 @@ impl NextFixture<'_> {
     fn memo_path(&self) -> TestResult<String> {
         let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
         Ok(ledger.query_row("SELECT path FROM held_findings", [], |row| row.get(0))?)
+    }
+
+    fn memo_contents(&self) -> TestResult<(Vec<u8>, String)> {
+        Ok(self
+            .database()?
+            .query_row("SELECT result, reads FROM follow_memos", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)
     }
 
     fn memo_reads(&self) -> TestResult<Value> {
@@ -2044,13 +2439,47 @@ impl NextFixture<'_> {
 
     fn sync_to(&self, tip: &str) -> TestResult<()> {
         let repo = self.directory.join("repo");
-        for name in ["HEAD", "refs/heads/main", "refs/heads/style/main"] {
-            let _ = git(&repo, &["update-ref", name, tip])?;
-        }
-        for name in ["refs/remotes/origin/main", "refs/remotes/origin/style/main"] {
-            if git(&repo, &["rev-parse", "--verify", name]).is_ok() {
-                let _ = git(&repo, &["update-ref", name, tip])?;
+
+        if self.sync_refs.get().is_none() {
+            let branches = ["refs/heads/main", "refs/heads/style/main"];
+            let remotes = ["refs/remotes/origin/main", "refs/remotes/origin/style/main"];
+            let listed = git(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(HEAD)%(refname)",
+                    "refs/heads",
+                    "refs/remotes/origin",
+                ],
+            )?;
+            let mut names = branches.map(String::from).to_vec();
+            // Git rejects two updates to the same branch through HEAD and its full name.
+            if !listed.lines().any(|line| {
+                line.strip_prefix('*')
+                    .is_some_and(|name| branches.contains(&name))
+            }) {
+                names.push("HEAD".to_owned());
             }
+            for name in remotes {
+                if listed.lines().any(|line| line.trim() == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            let _ = self.sync_refs.set(names);
+        }
+        let mut input = String::new();
+        for name in self.sync_refs.get().ok_or("missing sync refs")? {
+            writeln!(input, "update {name} {tip}")?;
+        }
+        let output = TestProcess::start(
+            test_process::git_command()
+                .arg("-C")
+                .arg(&repo)
+                .args(["update-ref", "--stdin"]),
+        )?
+        .output_with_input(input.as_bytes())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
         let _ = git(&repo, &["reset", "--hard", "-q", tip])?;
         let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
@@ -2085,12 +2514,15 @@ struct NextFixture<'a> {
     directory: &'a Path,
     unit:      &'a str,
     store:     &'a Path,
+    sync_refs: OnceLock<Vec<String>>,
 }
 
 impl NextFixture<'_> {
     fn next(&self, unit: &str) -> TestResult<Output> {
         let mut command = next_command(self.root, self.directory, unit, StaffSource::Local)?;
-        Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
+        Ok(test_process::output(
+            command.env(STATE_DIRECTORY, self.store),
+        )?)
     }
 
     fn next_without_store(&self) -> TestResult<Output> {
@@ -2141,18 +2573,15 @@ impl NextFixture<'_> {
 }
 
 fn git(repository: &Path, arguments: &[&str]) -> TestResult<String> {
-    let output = output_with_input(
-        FixtureCommand::new("git")
+    let output = test_process::output(
+        test_process::git_command()
             .arg("-C")
             .arg(repository)
             .args(arguments)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Next Test")
             .env("GIT_AUTHOR_EMAIL", "next@example.invalid")
             .env("GIT_COMMITTER_NAME", "Next Test")
             .env("GIT_COMMITTER_EMAIL", "next@example.invalid"),
-        &[],
     )?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
@@ -2165,7 +2594,7 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     for case in oracle_cases(root, group)? {
         compare_case(root, case)?;
@@ -2403,9 +2832,11 @@ fn run_next(
     )
 }
 
-fn next_with_fresh_state(root: &Path, command: &mut FixtureCommand) -> TestResult<Output> {
+fn next_with_fresh_state(root: &Path, command: &mut Command) -> TestResult<Output> {
     let state = tempfile::tempdir_in(root)?;
-    Ok(start(command.env(STATE_DIRECTORY, state.path()))?.output_with_input(&[])?)
+    Ok(test_process::output(
+        command.env(STATE_DIRECTORY, state.path()),
+    )?)
 }
 
 fn next_command(
@@ -2413,56 +2844,16 @@ fn next_command(
     directory: &Path,
     unit: &str,
     staff_source: StaffSource,
-) -> TestResult<FixtureCommand> {
-    next_command_with_state(
-        root,
-        directory,
-        unit,
-        staff_source,
-        &directory.join("state.json"),
-    )
-}
-
-fn next_command_with_state(
-    root: &Path,
-    directory: &Path,
-    unit: &str,
-    staff_source: StaffSource,
-    state: &Path,
-) -> TestResult<FixtureCommand> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-    command
-        .current_dir(directory)
-        .env("PATH", search::path()?)
-        .env("HOME", root.join("home"))
-        .env("CONF_DIR", root.join("home/.claude/config"))
-        .env("TMPDIR", root.join("temp"))
-        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-        .env("SHOWRUNNER_STATE_DIR", directory.join("showrunners"))
-        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["next", "--repo"])
-        .arg(directory.join("repo"))
-        .arg("--ledger")
-        .arg(directory.join("ledger.sqlite"))
-        .args(["--unit", unit, "--state"])
-        .arg(state);
-    configure_staff(&mut command, root, directory, staff_source)?;
+) -> TestResult<Command> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
+    next_command::prepare(&mut command, root, directory, unit)?;
+    configure_staff(&mut command, directory, staff_source)?;
     Ok(command)
 }
 
-fn configure_staff(
-    command: &mut FixtureCommand,
-    root: &Path,
-    directory: &Path,
-    source: StaffSource,
-) -> TestResult<()> {
+fn configure_staff(command: &mut Command, directory: &Path, source: StaffSource) -> TestResult<()> {
     let (home, config_directory) = match source {
-        StaffSource::Local => {
-            command.env("STAFF_FILE", root.join("staff.json"));
-            return Ok(());
-        },
+        StaffSource::Local => return Ok(()),
         StaffSource::CaseFile => {
             command.env("STAFF_FILE", directory.join("staff.json"));
             return Ok(());
@@ -2734,7 +3125,7 @@ fn read_entries(directory: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Tes
 
 #[test]
 fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
-    let fixture = cargo_berth_test_support::fixture_tempdir("style-decision-observations-");
+    let fixture = test_process::private_directory("style-decision-observations-");
     let root = fixture.path();
     let case = oracle_cases(root, "decision-stores")?
         .into_iter()
@@ -2746,6 +3137,7 @@ fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
         directory: &directory,
         unit: &case.unit,
         store: &root.join("store"),
+        sync_refs: OnceLock::new(),
     };
     let folder = directory.join("former-proposals");
     let decision = folder.join("decision.md");
@@ -2820,16 +3212,23 @@ fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
         assert!(database.execute(sql, [])? > 0);
         check()?;
     }
-    let repo = directory.join("repo");
+    check_missing_and_damaged_manifest(&answers, &database)
+}
+
+fn check_missing_and_damaged_manifest(
+    answers: &NextFixture<'_>,
+    database: &Connection,
+) -> TestResult<()> {
+    let repo = answers.directory.join("repo");
     let manifest = git(&repo, &["rev-parse", "HEAD:Cargo.toml"])?;
     let (prefix, suffix) = manifest.split_at(2);
     let object = repo.join(".git/objects").join(prefix).join(suffix);
-    check_stored_workspace(&database)?;
+    check_stored_workspace(database)?;
     fs::remove_file(&object)?;
     let missing = answers.next(answers.unit)?;
     assert!(!missing.status.success());
     assert_eq!(missing, answers.next_without_store()?);
-    check_stored_workspace(&database)?;
+    check_stored_workspace(database)?;
     fs::write(object, b"damaged")?;
     let damaged = answers.next(answers.unit)?;
     assert!(!damaged.status.success());
@@ -2859,8 +3258,8 @@ impl NextFixture<'_> {
         let removed = database.execute("DELETE FROM observed_input", [])?;
         database.execute_batch("DELETE FROM observation_writes;")?;
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
-        let first = start(command.env(STATE_DIRECTORY, self.store))?;
-        let second = start(&mut command)?;
+        let first = TestProcess::start(command.env(STATE_DIRECTORY, self.store))?;
+        let second = TestProcess::start(&mut command)?;
         let fresh = self.next_without_store()?;
         assert_eq!(first.output_with_input(&[])?, fresh);
         assert_eq!(second.output_with_input(&[])?, fresh);

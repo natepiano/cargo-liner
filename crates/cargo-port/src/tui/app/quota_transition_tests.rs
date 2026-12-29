@@ -7,9 +7,12 @@ use super::App;
 use crate::http::ServiceKind;
 use crate::project::AbsolutePath;
 use crate::project::FirstCommit;
+use crate::project::RemoteFetchUrl;
 use crate::project::RemoteInfo;
 use crate::project::RemoteKind;
 use crate::project::RemoteList;
+use crate::project::RemoteOwnerName;
+use crate::project::RemoteRepositoryName;
 use crate::project::RepoInfo;
 use crate::project::RepositoryDescription;
 use crate::project::ResolvedBranch;
@@ -48,9 +51,9 @@ fn repository(app: &mut App, path: &AbsolutePath, url: &str) -> anyhow::Result<(
             info: RepoInfo {
                 remotes:           RemoteList::Listed(vec![RemoteInfo {
                     name:         "origin".to_string(),
-                    url:          Some(url.to_string()),
-                    owner:        None,
-                    repo:         None,
+                    url:          RemoteFetchUrl::Normalized(url.to_string()),
+                    owner:        RemoteOwnerName::NotExtracted,
+                    repo:         RemoteRepositoryName::NotExtracted,
                     tracked_ref:  TrackedRef::Untracked,
                     ahead_behind: crate::project::Comparison::NotCompared,
                     kind:         RemoteKind::Clone,

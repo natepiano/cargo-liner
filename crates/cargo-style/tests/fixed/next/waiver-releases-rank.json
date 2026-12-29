@@ -13,9 +13,7 @@
         ]
       ],
       "decision_files": {
-        "@FIXTURE@/waiver-releases-rank/proposals/decision.md": {
-          "shared": "decision-6"
-        }
+        "@FIXTURE@/waiver-releases-rank/proposals/decision.md": "---\nstatus: open\ntags: [proposal, style]\nunit: 519c25c8-ef68-5f96-9d3b-e397387e64cd\nplan: approved\nproduction_id: 82ce8cdb-1170-56f9-9ac6-e4b02f07f61d\nstyle_rule: local:docs/style/types.md\nstyle_crate: crates/alpha\nstyle_rule_blob: a1de5dae78be332226671b9e2c5f90543561f119\nproject: \"[[sample]]\"\n---\n<!-- style-decision:start -->\nParent: fixture parent\n<!-- style-decision:end -->\n"
       },
       "findings": {
         "a0af9c340a2a7b9f": {
@@ -39,7 +37,7 @@
       "judgments": {
         "1": {
           "path": "crates/alpha/src/lib.rs",
-          "recorded_at": "2026-12-23T04:44:56.970310+00:00",
+          "recorded_at": "2026-12-23T04:44:56.938000+00:00",
           "rule": "local:docs/style/types.md",
           "verdict": "clean",
           "verdict_detail": ""
@@ -57,6 +55,13 @@
           "rule": "local:docs/style/names.md",
           "verdict": "clean",
           "verdict_detail": ""
+        },
+        "4": {
+          "path": "crates/alpha/src/lib.rs",
+          "recorded_at": "2026-12-23T04:44:56.980310+00:00",
+          "rule": "local:docs/style/types.md",
+          "verdict": "clean",
+          "verdict_detail": ""
         }
       },
       "pending_sync": null,
@@ -68,7 +73,7 @@
           "cells": [],
           "checkpoint": "",
           "crate": "crates/alpha",
-          "family": "types",
+          "family": "values",
           "files": [
             "crates/alpha/src/lib.rs"
           ],
@@ -78,7 +83,7 @@
           "proposal": "",
           "rule": "",
           "rule_blobs": {
-            "local:docs/style/types.md": "d4ed8b95cdb3c263edc7c6c6d3116be9c97de1d4"
+            "local:docs/style/types.md": "a1de5dae78be332226671b9e2c5f90543561f119"
           },
           "rules": [
             "local:docs/style/types.md"
@@ -116,9 +121,7 @@
     "before": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/waiver-releases-rank/proposals/decision.md": {
-          "shared": "decision-6"
-        }
+        "@FIXTURE@/waiver-releases-rank/proposals/decision.md": "---\nstatus: open\ntags: [proposal, style]\nunit: 519c25c8-ef68-5f96-9d3b-e397387e64cd\nplan: approved\nproduction_id: 82ce8cdb-1170-56f9-9ac6-e4b02f07f61d\nstyle_rule: local:docs/style/types.md\nstyle_crate: crates/alpha\nstyle_rule_blob: a1de5dae78be332226671b9e2c5f90543561f119\nproject: \"[[sample]]\"\n---\n<!-- style-decision:start -->\nParent: fixture parent\n<!-- style-decision:end -->\n"
       },
       "findings": {
         "a0af9c340a2a7b9f": {
@@ -142,7 +145,7 @@
       "judgments": {
         "1": {
           "path": "crates/alpha/src/lib.rs",
-          "recorded_at": "2026-12-23T04:44:56.970310+00:00",
+          "recorded_at": "2026-12-23T04:44:56.938000+00:00",
           "rule": "local:docs/style/types.md",
           "verdict": "clean",
           "verdict_detail": ""
@@ -160,6 +163,13 @@
           "rule": "local:docs/style/names.md",
           "verdict": "clean",
           "verdict_detail": ""
+        },
+        "4": {
+          "path": "crates/alpha/src/lib.rs",
+          "recorded_at": "2026-12-23T04:44:56.980310+00:00",
+          "rule": "local:docs/style/types.md",
+          "verdict": "clean",
+          "verdict_detail": ""
         }
       },
       "pending_sync": null,
@@ -171,7 +181,7 @@
           "cells": [],
           "checkpoint": "",
           "crate": "crates/alpha",
-          "family": "types",
+          "family": "values",
           "files": [
             "crates/alpha/src/lib.rs"
           ],
@@ -181,7 +191,7 @@
           "proposal": "",
           "rule": "",
           "rule_blobs": {
-            "local:docs/style/types.md": "d4ed8b95cdb3c263edc7c6c6d3116be9c97de1d4"
+            "local:docs/style/types.md": "a1de5dae78be332226671b9e2c5f90543561f119"
           },
           "rules": [
             "local:docs/style/types.md"
@@ -199,7 +209,7 @@
           "a0af9c340a2a7b9f"
         ],
         "kind": "waive",
-        "reason": "crates/alpha/src/lib.rs site moved to crates/alpha/src/other.rs in synced commit b6ebfff53587a04b834b9d0d8662f4bde186ae57"
+        "reason": "crates/alpha/src/lib.rs judged again in judgment 4 without it"
       },
       {
         "issue": "@FIXTURE@/waiver-releases-rank/proposals/decision.md",
@@ -252,7 +262,7 @@
         "count": 1,
         "issue": "@FIXTURE@/waiver-releases-rank/proposals/decision.md",
         "kind": "decision_waive",
-        "reason": "crates/alpha/src/lib.rs site moved to crates/alpha/src/other.rs in synced commit b6ebfff53587a04b834b9d0d8662f4bde186ae57"
+        "reason": "crates/alpha/src/lib.rs judged again in judgment 4 without it"
       },
       {
         "issue": "@FIXTURE@/waiver-releases-rank/proposals/decision.md",
@@ -270,7 +280,7 @@
         "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
         "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
         "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
-        "local:docs/style/types.md": "d4ed8b95cdb3c263edc7c6c6d3116be9c97de1d4"
+        "local:docs/style/types.md": "a1de5dae78be332226671b9e2c5f90543561f119"
       },
       "synced_tip": "b6ebfff53587a04b834b9d0d8662f4bde186ae57",
       "unit_tip": "b6ebfff53587a04b834b9d0d8662f4bde186ae57"

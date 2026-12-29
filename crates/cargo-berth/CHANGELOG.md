@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
+- `check --accept-held` can skip conflict checks for files that the selected active reservation declares. A local plan hold on a requested file requires the ordinary check.
+- Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
+  The file `cargo-berth/slow-calls.jsonl` in the common Git directory gives step times, Git process times and status reads.
+  The interactive board, argument errors and calls that end before ledger discovery produce no line.
+  A missing directory, a failed write, the 1 MiB limit or an interrupted call can prevent a record.
+  Debug builds require `CARGO_BERTH_SLOW_CALL_MS` to enable the recorder.
 - An open `release` with the status `evidence_revalidated` and the evidence
   `not_integrated` has `pending_paths`: the reserved or accepted files that the
   integration target does not have or can lack. The list is absent if Git cannot compare the files (List 6322).
@@ -54,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- One `cargo-berth release` ends the reservation when the integration target has the work and the reserved files are clean (List 6851).
+
+- The Bash hook states each folder mismatch and each list of unclaimed files once in 24 hours for each session id and agent id, even across session starts.
+  A changed line appears if the agent did not receive that exact line in the last 24 hours. The previous version reads the new record and ignores the extra field (List 7251).
+
+- The Bash hook names commits, changed files and their local claims in the folder warning (List 6158).
+
 - A journal record that holds only facts read from Git and from the journal has no `identity_inputs` now, so the journal grows more slowly. These are the merge extent observations, the evidence checks and the scoped patch checks. Older records stay as they are, and an older program reads the new records (List 3020).
 
 - Work that was released as integrated more than 24 hours ago gives no lost-evidence alert after a trunk rewrite. A board, a reconciliation and the gate do not judge its proof again, so they do less Git work, and compaction can remove it. The alert stays for active and younger work, for work that an unfinished reservation needs, for a loss that the ledger already recorded, and for a commit that `resolve --integrated-as` named (List 6087).
@@ -72,7 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `cargo-berth release <id>` ends a reservation with a checkpoint after its worktree is removed, when the target has the saved commit, also through a squash or a rebase. Before, it returned exit code 9. It returns exit code 8 when the target does not have the saved commit or later work of the holder on a reserved file, and it names that work. It returns exit code 9 when Git still lists the worktree or its recorded folder exists. Files without a commit at the last read are named and do not keep the reservation open (List 6218).
 
-- When `cargo-berth release` leaves a reservation open, its message names the branch and the commit that judge it. When a second `release` finds files that differ, the message also gives the reason and the next step. When the trunk has the work, the message explains when to merge the work into the recorded target instead of changing the target. It warns that a change of the target to the trunk followed by release ends file protection for units on the recorded target. If a branch setting selects that target, the message names the setting. The message lists only the files that the reservation holds or accepted, and it gives the number of other files. `pending_paths` in the JSON answer stays complete. A `release` also reads the remote when only the local target has the saved commit and the holder is at that commit. It also does so when the worktree of the holder is removed. It can then end the reservation without an earlier `git fetch`. An uncommitted change to a file of the reservation prevents this read. If the holder worktree still exists, the message asks for a commit first. If that read fails, the status is `target_unread`, and the exit code stays 8. The message still names the push even if a read of another target succeeds. With `CARGO_BERTH_NO_REMOTE_READ=1` it reads no remote, and the status stays `outstanding`. Before, the message listed all files without the branch and the reason (List 6298).
+- When `cargo-berth release` leaves a reservation open, its message names the branch and the commit that judge it. When a second `release` finds files that differ, the message also gives the reason and the next step. When the trunk has the work, the message explains when to merge the work into the recorded target instead of changing the target. It warns that a change of the target to the trunk followed by release ends file protection for units on the recorded target. If a branch setting selects that target, the message names the setting. The message lists only the files that the reservation holds or accepted, and it gives the number of other files. `pending_paths` in the JSON answer stays complete. A `release` also reads the remote when only the local target has the saved commit and the holder is at that commit. It also does so when the worktree of the holder is removed. It can then end the reservation without an earlier `git fetch`. An uncommitted change to a file of the reservation prevents this read. If the holder worktree still exists, the message asks for a commit first. If that read fails, `release` returns exit code 8. If the command saved no checkpoint, the status is `target_unread`. Otherwise, the answer keeps the status of the saved checkpoint. The message still names the push even if a read of another target succeeds. With `CARGO_BERTH_NO_REMOTE_READ=1` it reads no remote, and the status stays `outstanding`. Before, the message listed all files without the branch and the reason (List 6298).
+- When the next `release` can move a reservation to its rewritten commits, an answer with the status `outstanding` or the evidence `not_integrated` no longer adds the usual `integrate`, `resolve --integrated-as` and `release --abandon` commands. With `not_integrated`, the message also omits them when a notice asks for a commit or names the branch that has the work. The notice gives the next step, and the message still names the pending files (List 6298).
 
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check that tells the reader nothing new, or a repeated `session_worktree_mismatch`, starts this state. An open incursion that the reader was told does not prevent it. The early answer gives the `foreign_held_files` list of the last check. The hook can report a write in another worktree up to five minutes late (List 6127).
 
@@ -128,7 +143,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A session finds its reservation when its claim command was ended after the journal record and before the session index was written, for example at a time limit. cargo-berth reads the journal records that the session index does not hold yet. When these records reach 64 KiB, the reader saves the index, so the next commands and hooks do not read them again (List 6180).
 
-- Before `board`, `claim` or `release` ends a reservation as merged, it fetches the upstream of the target branch. All reads of one command share a limit of 5 seconds and never wait for a password. A failed fetch keeps the reservation open, and its `release` gives exit 8 with the reason in `target_unread`. A branch with no upstream keeps the local answer with a line that says so. A refused `check` or `claim` says when a merge is only in the local target branch. `CARGO_BERTH_NO_REMOTE_READ=1` stops all remote reads. A remote branch without a fetch refspec counts as an upstream. A reservation whose holder went to a different branch stays open until the target has the work of the claim branch, and other worktrees cannot edit those files before that. `release` then makes the checkpoint at the tip of the claim branch. If the new branch also has unmerged commits, the work of both branches stays protected, and the checkpoint is at the current commit or, when the claim branch has all the unmerged paths, at its tip. If the worktree is removed, `release` and `resolve --integrated-as` need the commits of both branches on the target. The `key` of the merge extent names the claim branch work in the new optional field `left_branch`. The first command after an upgrade replays the complete journal once (List 5687).
+- Before `board`, `claim` or `release` ends a reservation as merged, it fetches the upstream of the target branch. All remote reads in a pass share a limit of 5 seconds. A `release` can make two passes. Reads never wait for a password. A failed fetch keeps the reservation open. The `release` command gives the reason and returns exit code 8. If the command saved no checkpoint, the status is `target_unread`. Otherwise, the answer keeps the status of the saved checkpoint. A branch with no upstream keeps the local answer with a line that says so. A refused `check` or `claim` says when a merge is only in the local target branch. `CARGO_BERTH_NO_REMOTE_READ=1` stops all remote reads. A remote branch without a fetch refspec counts as an upstream. A reservation whose holder went to a different branch stays open until the target has the work of the claim branch, and other worktrees cannot edit those files before that. `release` then makes the checkpoint at the tip of the claim branch. If the new branch also has unmerged commits, the work of both branches stays protected, and the checkpoint is at the current commit or, when the claim branch has all the unmerged paths, at its tip. If the worktree is removed, `release` and `resolve --integrated-as` need the commits of both branches on the target. The `key` of the merge extent names the claim branch work in the new optional field `left_branch`. The first command after an upgrade replays the complete journal once (List 5687).
 
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 
@@ -204,7 +219,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When Git loses a saved predecessor commit after a negative integration check, the board now asks the user to repair the object. The merge gate gives the `release` command that checks the cause (List 6851).
+
+- The journal opens again after one pass releases an old reservation as `unchanged_scopes` and saves
+  a comparison of its successor (List 3093). Such a release cancels the orders that wait for the reservation,
+  so `cargo-berth` now writes no comparison for them and ignores a saved one.
+
+- The Bash hook now reports a new write to a held file when no drift fingerprint exists, for example after a collision removes it (List 6826).
+
+- The Bash hook claims a file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
+  The hook widens the only active claim of the acting run in this worktree.
+  With two or more eligible claims, it reports `attribution_required` once and widens none.
+  It never widens a claim of another run.
+  A direct `drift` keeps known contents for the Bash comparison.
+  A failure before comparison keeps the baseline so the next check finds the write.
+  If another worktree holds the file, the hook reports the collision.
+
+- Drift skips free untracked files that vanish before the final check (List 6738).
+  The Bash hook now reports incursions when a file disappears between Git status reads.
+  It detects a repeated edit when the file became clean between those reads.
+  If a baseline update fails, drift discards the baseline so an identical write stays visible.
 - `drift --full` no longer adds a file to the reservation of a unit when the unit takes a commit of another unit by fast-forward and that unit still reserves the file. Before, two open reservations then held the same file (List 6690).
+
+- After a two-parent merge, the first `drift --full` can accept an undeclared file that matches the version from an ordinary new holder.
+  Before, drift reported a collision for such a file.
+  One live or protected tip must account for the commits and the file version, even through a nested merge.
+  A merge that combines changes from the holder and the target or another unit can still cause a false collision.
+  A holder can also cause a false stop if it rewrites its branch, or merges the target or the unit's work before drift.
+  A fast-forward, rebase, cherry-pick or squash of unrecorded work still causes a collision for an ordinary new holder.
+  In the target checkout, drift checks covers separately (List 6690).
+
+- When Git cannot read the target commit, comparisons can only add protection (List 6722). Usually the upstream ref is absent.
+  Without a recorded trunk commit or local target tip, cargo-berth can miss later changes.
+  A comparison with only the local tip misses holder commits already on that tip.
+  Even a stacked checkout can lose access to an inherited file.
+  Older programs ignore `kept` and can permit an edit of a kept file.
+  When the target returns, they can mark a removed holder's reservation as integrated.
+  The current program replays that record.
+  Older programs can also record the extent again without `kept`.
+  The current program then loses the check that protects this earlier work.
+  The next pass that can read both target and holder removes excess protection.
+  To keep surviving work, run `resolve <id> --recovered` from a replacement worktree that contains this work.
+  To end protection earlier, use `release <id> --keep-work --why <reason>` or `release <id> --abandon --why <reason>`.
+  For a confirmed orphan, use `resolve <id> --retire-orphan --why <reason>`.
+  Alternatively, `retarget <id> --target <branch>` selects a readable target for the next pass.
 
 - A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
 
@@ -630,10 +688,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic release and `resolve --integrated-as` now allow shared commits and
   merges of shared work between copies (List 6543). Replay must find no change
   or conflict. Main can take the first part by merge or fast-forward.
+- Automatic release and `resolve --integrated-as` can ignore unrelated merges that Git
+  omits from the patch list (List 6543). Replay must find no change or conflict.
+  Without a scoped patch copy, a merge can count as a copy even after an earlier main edit to the same file.
+  The protected tip must reach a parent after the first that the phase start does not reach.
+  This includes commits from other units.
+  If only the count of unmatched phase merges proves the position, cargo-berth checks reserved files without a net change for lost restorations.
+  The phase log now counts a difference from any merge parent.
+  This can detect a file that the holder restored while merging main.
+  Other proofs can still accept a loss. Earlier positive verdicts still apply.
+  The restoration check keeps a fast-forward proof if the proof still holds after cargo-berth excludes unrelated merges.
+  A direct edit between two phase merges after an earlier main edit can still cause a false refusal.
+  After a fast-forward, a direct edit and an unrelated merge of the same file can still cause a false refusal.
+  If main contains the saved commit, that fact still proves the work first.
+  Otherwise, a failed replay stops the comparison before the position or the phase parts can hide the failure.
+  Only `release` names the failed Git command when that failure prevents a verdict.
+  If it fails again after a retry, use `release <id> --keep-work --why <reason>`.
+  This ends the reservation and keeps the work.
+- If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
+  A later edit on main to a line from main no longer blocks that proof.
+  A merge of the holder's own branches or a merge with more than two parents keeps the old check.
+  `release` names the first part or merge without proof.
+  If an older program stored a refusal under the current rules, cargo-berth reuses it until main moves or you run `release`.
 - A rename within the reservation keeps the old check. If main copied a change
   that the holder later removed, the old check applies when the replay list
   includes the original holder commit.
-- The coverage check runs when cargo-berth would otherwise ignore shared history (List 6543).
+- The coverage check runs when cargo-berth would otherwise ignore shared history,
+  when the copies stay separate and it can exclude an omitted merge, or before it
+  counts an unmatched phase merge (List 6543).
   It can run even if the first replay reports missing work.
   A replay from the real merge base costs up to two Git processes.
   If that replay finds no change or conflict, one process lists commits on
@@ -671,7 +753,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Main can copy a commit before the holder amends it to remove part of the work
   (List 6543). If main copies the next commit immediately, cargo-berth can accept
   the extra text. The history looks the same as if another author wrote that text on main.
-- Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff` (List 6543).
+- Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff`,
+  directly or through another branch (List 6543).
   Main then copies the commit again.
   Automatic release and `resolve --integrated-as` accept the text, because main made the
   last decision.
@@ -681,6 +764,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This can happen without shared history or when one merge on main brought only part of the work.
   A merge of the holder branch gives the same content because the branches changed the text in different orders.
   If the holder removed a complete file change, a saved ref keeps the commit.
+- Main can change, restore or drop lines when or after it merges an earlier part (List 6543).
+  With `git merge -s ours`, main took the part by a merge that kept none of its lines.
+  cargo-berth accepts the release if the other parts pass.
+  Main still reaches all commits of the earlier part.
 - For an outstanding reservation, the `resolve --integrated-as` refusal for missing
   work offers `--retire-orphan` only when cargo-berth confirms that the holder's
   worktree is gone (List 6543).

@@ -91,10 +91,15 @@ pub(crate) use git::PrimaryRemoteUrl;
 pub(crate) use git::PrimaryWorktreeIdentity;
 pub(crate) use git::PushDisabledReason;
 pub(crate) use git::PushState;
+pub(crate) use git::RemoteFetchUrl;
 #[cfg(test)]
 pub(crate) use git::RemoteInfo;
 pub(crate) use git::RemoteKind;
 pub(crate) use git::RemoteList;
+#[cfg(test)]
+pub(crate) use git::RemoteOwnerName;
+#[cfg(test)]
+pub(crate) use git::RemoteRepositoryName;
 pub(crate) use git::RepoInfo;
 pub(crate) use git::ResolvedBranch;
 // `TrackedRef` and the following `git` exports describe checkout state and discovery.
@@ -139,7 +144,11 @@ pub(crate) use pull_requests::PullRequestInfoAccess;
 pub(crate) use pull_requests::PullRequestObservationTime;
 pub(crate) use pull_requests::PullRequestState;
 pub(crate) use pull_requests::PullRequestUnavailableReason;
+pub(crate) use root_item::RootCiDisplayStatus;
+pub(crate) use root_item::RootCiPathStatus;
 pub(crate) use root_item::RootItem;
+pub(crate) use root_item::RootProjectName;
+pub(crate) use root_item::WorktreeBadgeSuffix;
 pub(crate) use root_item::strip_worktree_badge_suffix;
 pub(crate) use status::DiskMeasurement;
 pub(crate) use status::LangEntry;

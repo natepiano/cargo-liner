@@ -4,17 +4,16 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
-
 use super::edges_templates;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 /// The saved Git and reservation identities.
@@ -68,7 +67,7 @@ pub(crate) struct RewrittenTargetState {
 fn build_rewritten_target(root: &Path, source: &str) {
     INITIALIZED_REPOSITORY.restore_into(root);
     let phase_start_head = GIT.stdout(root, ["rev-parse", "HEAD"]);
-    let reservation_id = claim_id(&run_berth(
+    let reservation_id = fixtures::claim_id(&run_berth(
         root,
         &[
             "claim",

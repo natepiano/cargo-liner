@@ -10,17 +10,17 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::read_journal;
 use serde_json::Value;
+
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
 
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 pub(super) const REQUESTER_PATH: &str = ".git/fixture-worktrees/requester";
@@ -55,7 +55,7 @@ pub(super) const AMBIGUOUS_FIRST_TOUCH: LedgerTemplate =
 pub(super) const REPLAY_SEED: LedgerTemplate =
     template("engine-instructions-replay-seed", |root| {
         INITIALIZED_REPOSITORY.restore_into(root);
-        assert_success(
+        fixtures::assert_success(
             &run_berth(
                 root,
                 &["claim", "file:seed.rs", "--run", FIRST_RUN, "--json"],
@@ -71,7 +71,7 @@ pub(super) const POST_TOOL_USE: LedgerTemplate =
 pub(super) const STALE_HOLDER: LedgerTemplate =
     template("engine-instructions-stale-holder", |root| {
         INITIALIZED_REPOSITORY.restore_into(root);
-        assert_success(
+        fixtures::assert_success(
             &run_berth(
                 root,
                 &["claim", "file:stale.rs", "--run", FIRST_RUN, "--json"],
@@ -111,7 +111,7 @@ fn build_initialized_repository(root: &Path) {
         root,
         ["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
     );
-    assert_success(
+    fixtures::assert_success(
         &run_berth(root, &["init", "--json"], "engine-instructions-init")
             .expect("cargo-berth init should run"),
     );
@@ -124,7 +124,7 @@ fn build_overlapping_holder(root: &Path) -> TestResult {
         root.join("crates/cargo-berth/src/main.rs"),
         "uncommitted holder work\n",
     )?;
-    assert_success(&run_berth(
+    fixtures::assert_success(&run_berth(
         root,
         &[
             "claim",
@@ -155,7 +155,7 @@ fn build_overlapping_holder(root: &Path) -> TestResult {
 }
 
 fn age_only_journal_event(root: &Path) -> TestResult {
-    let mut events = read_journal(root);
+    let mut events = fixtures::read_journal(root);
     let [event] = events.as_mut_slice() else {
         return Err(std::io::Error::other(format!(
             "expected one holder claim event, found {}",
@@ -173,7 +173,7 @@ fn age_only_journal_event(root: &Path) -> TestResult {
 fn build_ambiguous_first_touch(root: &Path) -> TestResult {
     INITIALIZED_REPOSITORY.restore_into(root);
     for scope in ["tree:shared", "file:shared/child.rs"] {
-        assert_success(&run_berth(
+        fixtures::assert_success(&run_berth(
             root,
             &["claim", scope, "--run", FIRST_RUN, "--json"],
             "engine-instructions-selection",
@@ -189,7 +189,7 @@ fn build_post_tool_use(root: &Path) -> TestResult {
     fs::write(root.join("shared/child.rs"), "// shared work\n")?;
     fs::write(root.join("other.rs"), "// other phase work\n")?;
     for scope in ["tree:shared", "file:other.rs"] {
-        assert_success(&run_berth(
+        fixtures::assert_success(&run_berth(
             root,
             &["claim", scope, "--json"],
             POST_TOOL_USE_SESSION,

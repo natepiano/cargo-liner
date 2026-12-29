@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::constants::NO_REMOTE_READ_ENVIRONMENT;
 use crate::edge::EdgeJudgingTarget;
 use crate::edge::RepositorySnapshot;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
@@ -46,17 +47,17 @@ pub(crate) enum UpstreamReadOutcome {
     Unchanged,
 }
 
-/// How far this command can trust the ref that judges a merge into one branch.
+/// How far this pass can trust the ref that judges a merge into one branch.
 enum TargetConfirmation {
     /// The branch has no upstream, so its local ref is the only answer.
     LocalOnly,
-    /// The branch follows a local ref, or this command read its upstream.
+    /// The branch follows a local ref, or this pass read its upstream.
     Confirmed,
     /// Only the remote can confirm a merge.
     AwaitsRead,
 }
 
-/// Why this command did not read a target branch from its remote.
+/// Why this pass did not read a target branch from its remote.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "unread_target_reason")]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -72,7 +73,7 @@ pub(crate) enum UnreadTargetReason {
     ReadsDisabled,
 }
 
-/// One target branch that this command did not read from its remote.
+/// One target branch that this pass did not read from its remote.
 #[derive(Clone, Debug)]
 pub(crate) struct UnreadTargetUpstream {
     pub(crate) target: IntegrationTarget,
@@ -170,18 +171,21 @@ impl Display for UnreadTargetUpstream {
     }
 }
 
-/// What one command knows about the upstreams that its merged reservations depend on.
+/// What one pass knows about the upstreams that its merged reservations depend on.
+///
+/// Here, a pass is one call of `reconcile_with_open_ledger` and the `read_target` call that can
+/// follow it. `for_next_pass` keeps the reads and the deadline when that call reconciles again.
 #[derive(Clone, Default)]
 pub(crate) struct TargetUpstreams {
-    /// Branches that this command read from their remotes.
+    /// Branches that this pass read from their remotes.
     read:       BTreeSet<IntegrationTarget>,
     /// Merged reservations that stay open, because nothing confirmed their branch.
     awaiting:   BTreeMap<IntegrationTarget, BTreeSet<ReservationId>>,
     /// Branches with no upstream whose local ref ended a reservation.
     local_only: BTreeSet<IntegrationTarget>,
-    /// Failed reads of this command.
+    /// Failed reads of this pass.
     unread:     Vec<UnreadTargetUpstream>,
-    /// The end of the time for all remote reads, set at the first read.
+    /// The first remote read sets the deadline for all remote reads in this pass.
     deadline:   Option<RemoteReadDeadline>,
 }
 
@@ -206,7 +210,7 @@ impl TargetUpstreams {
         }
     }
 
-    /// Let a merged reservation end when its branch is local or this command read its upstream.
+    /// Let a merged reservation end when its branch is local or this pass read its upstream.
     /// Record every other branch, so that the caller can read it outside the journal lock.
     pub(crate) fn confirm_merge(
         &mut self,
@@ -284,11 +288,12 @@ impl TargetUpstreams {
     }
 
     /// Read every awaited branch once.
-    /// The reads run together and share the deadline of this command.
+    /// The reads run together and share the deadline of this pass.
     pub(crate) fn read_awaited(&mut self, repository_root: &Path) -> UpstreamReadOutcome {
         if self.awaiting.is_empty() {
             return UpstreamReadOutcome::Unchanged;
         }
+        let _step = GateStep::RemoteRead.enter();
         let deadline = self.deadline();
         let answers = thread::scope(|scope| {
             let mut reads = Vec::with_capacity(self.awaiting.len());
@@ -316,7 +321,7 @@ impl TargetUpstreams {
         outcome
     }
 
-    /// Read one branch, unless this command already failed to read it.
+    /// Read one branch, unless this pass already failed to read it.
     pub(crate) fn read_target(
         &mut self,
         repository_root: &Path,
@@ -325,6 +330,7 @@ impl TargetUpstreams {
         if let Some(unread) = self.unread.iter().find(|unread| unread.target == *target) {
             return Err(unread.clone());
         }
+        let _step = GateStep::RemoteRead.enter();
         let deadline = self.deadline();
         self.read
             .insert(read_upstream(repository_root, target, deadline)?);
@@ -393,14 +399,14 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use cargo_berth_test_support::GitDriver;
-    use cargo_berth_test_support::OptionalLocks;
-    use cargo_berth_test_support::build_scratch_repository;
     use tempfile::tempdir;
 
     use super::TargetUpstreams;
     use super::UnreadTargetReason;
     use super::UpstreamReadOutcome;
+    use crate::fixtures;
+    use crate::fixtures::GitDriver;
+    use crate::fixtures::OptionalLocks;
     use crate::git::RemoteReadDeadline;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
@@ -418,7 +424,7 @@ mod tests {
         let port = silent.local_addr()?.port();
         let url = format!("git://127.0.0.1:{port}/repository");
         let root = tempdir()?;
-        build_scratch_repository(root.path(), GIT);
+        fixtures::build_scratch_repository(root.path(), GIT);
         for arguments in [
             ["config", "remote.origin.url", url.as_str()],
             ["config", "branch.main.remote", "origin"],

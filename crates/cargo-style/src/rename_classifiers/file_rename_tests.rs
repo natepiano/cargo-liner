@@ -7,6 +7,16 @@ use crate::ledger_read::FindingKind;
 use crate::rename_classifiers::RenameIntent;
 use crate::rename_classifiers::single_file;
 
+const PATTERNS: [(&str, &super::InstructionPattern); 7] = [
+    ("first", &super::FIRST),
+    ("companion", &super::COMPANION),
+    ("description", &super::DESCRIPTION),
+    ("reference", &super::REFERENCE),
+    ("end", &super::END),
+    ("file_verb", &super::FILE_VERB),
+    ("file_side", &super::FILE_SIDE),
+];
+
 const PATH: &str = "crates/cargo-port/src/http/client/github_jobs_and_meta/repo_metadata.rs";
 const RENAMED: &str =
     "crates/cargo-port/src/http/client/github_jobs_and_meta/repo_metadata_availability.rs";
@@ -314,5 +324,12 @@ fn the_classifier_refuses_negated_clauses_after_a_file_move() {
             matches!(FileRenamePlan::read(LOCK, &edit), FileMoveParse::Invalid),
             "{clause}"
         );
+    }
+}
+
+#[test]
+fn instruction_patterns_compile() {
+    for (name, pattern) in PATTERNS {
+        assert!(pattern.regex().is_ok(), "{name}");
     }
 }

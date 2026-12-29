@@ -739,15 +739,14 @@ fn checked_read_accepts_a_ticket_object() -> Result<(), Box<dyn Error>> {
 mod finding_decisions {
     use std::env;
     use std::error::Error;
+    #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
     use std::fs;
+    #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
+    use std::process::Command;
 
-    use cargo_berth_test_support::FixtureCommand;
-    use cargo_berth_test_support::fixture_git_command;
-    use cargo_berth_test_support::fixture_tempdir;
-    use cargo_berth_test_support::remove_loose_object;
     use serde_json::Value;
     use serde_json::json;
 
@@ -755,18 +754,20 @@ mod finding_decisions {
     use super::decide;
     use super::finding_renames;
     use crate::finding_anchor;
+    use crate::test_process;
 
     fn git(repo: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
-        let output = fixture_git_command()
-            .current_dir(repo)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-            ])
-            .args(args)
-            .output()?;
+        let output = test_process::output(
+            test_process::git_command()
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args),
+        )?;
         assert!(
             output.status.success(),
             "git {args:?}: {}",
@@ -781,9 +782,25 @@ mod finding_decisions {
         git(repo, &["rev-parse", "HEAD"])
     }
 
+    #[cfg(target_os = "linux")]
+    fn assert_undecodable_name_fails(repo: &Path, base: &str) -> Result<(), Box<dyn Error>> {
+        fs::write(repo.join(OsStr::from_bytes(b"invalid-\xff")), "unrelated")?;
+        let invalid = commit(repo)?;
+        let bad_tree = json!({"repo":repo,"sites":[{"candidates":[invalid,base],
+            "path":"changed","line":1,"expected":"site"}]});
+        let failure = finding_anchor::ticket_anchor(&bad_tree.to_string())?;
+        assert!(
+            failure["git_error"]
+                .as_str()
+                .is_some_and(|message| message.contains(&invalid)),
+            "{failure}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn anchor_coordinates() -> Result<(), Box<dyn Error>> {
-        let folder = fixture_tempdir("ticket-anchor-");
+        let folder = test_process::private_directory("ticket-anchor-");
         let repo = folder.path();
         git(repo, &["init", "-q", "--object-format=sha1"])?;
         let cases: [(&str, &[u8], &[u8]); 7] = [
@@ -859,19 +876,14 @@ mod finding_decisions {
             "{input}"
         );
 
-        fs::write(repo.join(OsStr::from_bytes(b"invalid-\xff")), "unrelated")?;
-        let invalid = commit(repo)?;
-        let bad_tree = json!({"repo":repo,"sites":[{"candidates":[invalid,base],
-            "path":"changed","line":1,"expected":"site"}]});
-        let failure = finding_anchor::ticket_anchor(&bad_tree.to_string())?;
-        assert!(
-            failure["git_error"]
-                .as_str()
-                .is_some_and(|message| message.contains(&invalid)),
-            "{failure}"
-        );
+        #[cfg(target_os = "linux")]
+        assert_undecodable_name_fails(repo, &base)?;
         let missing = git(repo, &["rev-parse", "HEAD:changed"])?;
-        remove_loose_object(repo, &missing);
+        fs::remove_file(
+            repo.join(".git/objects")
+                .join(&missing[..2])
+                .join(&missing[2..]),
+        )?;
         let failure = finding_anchor::ticket_anchor(&input.to_string())?;
         assert!(
             failure["git_error"]
@@ -899,7 +911,7 @@ mod finding_decisions {
             }
             return Ok(());
         }
-        let folder = fixture_tempdir("ticket-anchor-batch-");
+        let folder = test_process::private_directory("ticket-anchor-batch-");
         let repo = folder.path();
         git(repo, &["init", "-q", "--object-format=sha1"])?;
         let lines = "site\n".repeat(100);
@@ -920,14 +932,15 @@ mod finding_decisions {
             serde_json::to_vec(&json!({"repo":repo,"sites":sites}))?,
         )?;
         let trace = repo.join("events");
-        let output = FixtureCommand::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "ticket::reads::finding_decisions::one_diff_for_a_hundred_sites",
-            ])
-            .env(BATCH, request)
-            .env("GIT_TRACE2_EVENT", &trace)
-            .output()?;
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "ticket::reads::finding_decisions::one_diff_for_a_hundred_sites",
+                ])
+                .env(BATCH, request)
+                .env("GIT_TRACE2_EVENT", &trace),
+        )?;
         assert!(output.status.success(), "{output:?}");
         let events = fs::read_to_string(trace)?;
         let mut starts = Vec::new();
@@ -993,7 +1006,7 @@ mod finding_decisions {
 
     #[test]
     fn fold_family_sources() -> Result<(), Box<dyn Error>> {
-        let folder = fixture_tempdir("ticket-fold-");
+        let folder = test_process::private_directory("ticket-fold-");
         let repo = folder.path();
         git(repo, &["init", "-q", "--object-format=sha1"])?;
         fs::create_dir_all(repo.join("docs/style"))?;

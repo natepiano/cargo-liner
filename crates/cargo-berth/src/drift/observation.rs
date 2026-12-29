@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::thread::ScopedJoinHandle;
 
+use super::execution::BashReservations;
 use super::fingerprint;
 use super::fingerprint::StoredWorkingTreeFingerprint;
 use super::fingerprint::WorkingTreeFingerprint;
@@ -21,6 +23,7 @@ use super::selection::DriftComparisonChoice;
 use super::writes;
 use super::writes::PhaseCommitOrigin;
 use crate::config::BerthConfig;
+use crate::edge::JudgedTargetTip;
 use crate::git;
 use crate::git::CheckoutStatus;
 use crate::git::CommitCandidateReachability;
@@ -31,12 +34,14 @@ use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::TrunkMergeIndex;
 use crate::hook;
+use crate::hook::BashWriteComparison;
 use crate::hook::PriorBaseline;
-use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ledger::ReservationScopeSet;
 use crate::reservation::RetainedReservationSet;
+use crate::verb::claim::PostWriteProtection;
 
 macro_rules! changed_path_set {
     ($name:ident) => {
@@ -115,15 +120,50 @@ pub(super) enum ReservationPhaseHistory<'history> {
 pub(super) struct CheapDeltaChanges {
     tracked:   CheapTrackedChanges,
     untracked: CheapUntrackedChanges,
-    /// The paths still modified when the comparison was taken.
-    ///
-    /// The symmetric difference above answers "which paths moved since the last
-    /// observation", so it names a path restored to its committed content alongside
-    /// one that was edited. Only this set separates the two.
+    /// All paths that the first status read lists as modified.
+    /// The change lists can include restored paths and Bash rewrites.
     modified:  HashSet<ReservationScopePath>,
 }
 
+impl CheapDeltaChanges {
+    fn remove_known_changes(&self, paths: &mut HashSet<ReservationScopePath>) {
+        if !paths.is_empty() {
+            for path in self.tracked.0.iter().chain(&self.untracked.0) {
+                paths.remove(path);
+            }
+        }
+    }
+
+    fn add_bash_rewrites(
+        &mut self,
+        mut rewritten: HashSet<ReservationScopePath>,
+        current: &WorkingTreeFingerprint,
+        cache_path: &Path,
+    ) {
+        self.remove_known_changes(&mut rewritten);
+        if rewritten.is_empty() {
+            return;
+        }
+        // Remove these paths so the next cheap comparison includes them if the restore fails
+        // and the hook discards the Bash baseline.
+        fingerprint::remove_rewrites(cache_path, &rewritten);
+        for (changes, paths) in [
+            (&mut self.tracked.0, &current.tracked_paths),
+            (&mut self.untracked.0, &current.untracked_paths),
+        ] {
+            changes.extend(
+                paths
+                    .iter()
+                    .filter(|path| rewritten.contains(*path))
+                    .cloned(),
+            );
+            ordering::normalize_paths(changes);
+        }
+    }
+}
+
 pub(super) struct FullPhaseStartChanges {
+    bash_writes: HashSet<ReservationScopePath>,
     committed:   HashMap<ReservationId, FullReservationPhaseHistory>,
     authorship:  CommittedHistoryAuthorship,
     head_commit: HeadCommitOwnAttribution,
@@ -297,8 +337,8 @@ impl ObservedDriftChanges {
     /// to the acting run therefore stops at `HEAD`'s own commit plus the working tree that
     /// commit left behind.
     ///
-    /// A cheap comparison names what moved since the last observation and reads no committed
-    /// history at all, so its observed paths are already this narrow.
+    /// A cheap comparison reads no committed history. It includes changes in path lists
+    /// and any rewrites that the Bash baseline identifies outside local reservations.
     pub(super) fn acting_run_attributable_paths(&self) -> Vec<ReservationScopePath> {
         let mut paths = self.observed_paths();
         if let Self::Full(changes) = self {
@@ -440,12 +480,42 @@ impl ObservedDriftChanges {
 }
 
 pub(super) struct FingerprintObservation {
+    pub(super) protection:  Arc<PostWriteProtection>,
     pub(super) comparison:  DriftComparisonMode,
     pub(super) changes:     ObservedDriftChanges,
     pub(super) cache_value: WorkingTreeFingerprint,
 }
 
 impl FingerprintObservation {
+    fn new(
+        repository: &RepositorySnapshot,
+        comparison: DriftComparisonMode,
+        changes: ObservedDriftChanges,
+        cache_value: WorkingTreeFingerprint,
+    ) -> Self {
+        let mut protection = PostWriteProtection::new(repository.repository_root(), &cache_value);
+        let tracked = cache_value.tracked_paths.iter();
+        match &changes {
+            ObservedDriftChanges::Cheap(_) => {
+                protection.exclude_git_work(repository.common_directory(), tracked);
+            },
+            ObservedDriftChanges::Full(full) => {
+                let committed = full.committed.values().flat_map(|history| match history {
+                    FullReservationPhaseHistory::Compared(paths) => paths.as_slice(),
+                    FullReservationPhaseHistory::PhaseStartObjectUnknown(_) => &[],
+                });
+                protection
+                    .exclude_git_work(repository.common_directory(), tracked.chain(committed));
+            },
+        }
+        Self {
+            protection: Arc::new(protection),
+            comparison,
+            changes,
+            cache_value,
+        }
+    }
+
     /// Return the `files` that have no change in the folder and, in a full comparison, no
     /// committed change since the start of the reservation.
     ///
@@ -478,34 +548,79 @@ impl FingerprintObservation {
         unchanged
     }
 
-    /// Filter the dirty paths without changing the drift cache or the commit comparison.
+    /// Include Bash rewrites outside local reservations and exclude earlier writes.
+    /// Remove clean paths from `cache_value` and the saved Bash baseline.
     pub(super) fn filter_bash_writes(
         &mut self,
         repository: &RepositorySnapshot,
-        first_touch: bool,
+        cache_path: &Path,
+        reservations: &BashReservations<'_>,
         prior_baseline: &mut PriorBaseline,
-        checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
     ) -> Result<(), DriftFingerprintError> {
         let current = &self.cache_value;
-        let Some(mut excluded) =
-            hook::unchanged_files(repository, current, prior_baseline, checked_and_held)
+        let Some(BashWriteComparison {
+            mut excluded,
+            mut rewritten,
+            mut newly_dirty,
+        }) = hook::compare_bash_writes(repository, current, prior_baseline, |path, run| {
+            reservations.checked_and_held(path, run)
+        })
         else {
             return Ok(());
         };
-        let modified = current.modified_paths();
-        if first_touch && modified.len() > excluded.len() {
-            // A checkout can finish while we read the files. Only claim paths still dirty.
+        match &mut self.changes {
+            ObservedDriftChanges::Cheap(delta) => {
+                // Only a stale fingerprint can hide a new write. Ordinary new files need no extra
+                // status read.
+                delta.remove_known_changes(&mut newly_dirty);
+                rewritten.extend(newly_dirty);
+            },
+            ObservedDriftChanges::Full(full) => {
+                // A local reservation does not change the evidence of authorship.
+                full.bash_writes = newly_dirty;
+                full.bash_writes.extend(rewritten.iter().cloned());
+            },
+        }
+        rewritten.retain(|path| !reservations.worktree_holds(path));
+        // Keep restored held files in the changes so drift can remove them from the claim.
+        let paths_to_check = if reservations.first_touch() {
+            let paths = current.modified_paths();
+            if paths.len() > excluded.len() {
+                paths
+            } else {
+                HashSet::new()
+            }
+        } else {
+            current
+                .uncommitted_paths()
+                .filter(|path| rewritten.contains(*path))
+                .collect()
+        };
+        if let ObservedDriftChanges::Cheap(delta) = &mut self.changes {
+            delta.add_bash_rewrites(rewritten, current, cache_path);
+        }
+        if !paths_to_check.is_empty() {
+            // A checkout can finish while we read the files. Exclude files that became clean.
+            // Keep vanished files for the overlap check and the next Bash baseline.
             let fresh = RepositorySnapshot::new(repository.context().clone());
             let status = observe_working_tree_status(&fresh)?;
             let mut dirty = status.tracked();
             dirty.extend(status.untracked);
             let dirty: HashSet<_> = dirty.into_iter().collect();
-            excluded.extend(
-                modified
-                    .into_iter()
-                    .filter(|path| !dirty.contains(*path))
-                    .cloned(),
-            );
+            let mut clean = paths_to_check
+                .into_iter()
+                .filter(|path| {
+                    !dirty.contains(*path) && !self.protection.vanished_after_status(path)
+                })
+                .peekable();
+            if clean.peek().is_some() {
+                // An old path in `cache_value` or old contents in `Observation::files` can hide an
+                // identical edit.
+                let clean = clean.cloned().collect::<HashSet<_>>();
+                self.cache_value.remove_paths(&clean);
+                hook::remove_baseline_paths(repository, |path| clean.contains(path));
+                excluded.extend(clean);
+            }
         }
         let keep = |path: &ReservationScopePath| !excluded.contains(path);
         match &mut self.changes {
@@ -524,11 +639,8 @@ impl FingerprintObservation {
 
     /// The observed paths a post-write first-touch claim may acquire.
     ///
-    /// A cheap comparison answers "which paths moved since the last observation",
-    /// so it reports a path restored to its committed content alongside one that
-    /// was edited. A restored path carries no work for a new reservation to
-    /// protect, and the fingerprint about to be cached lists only the paths
-    /// modified at the moment of the call, so it decides what may be claimed.
+    /// A cheap comparison can include restored paths. The current fingerprint
+    /// limits the claim to paths that still carry work.
     pub(super) fn post_write_claim_subject(&self) -> PostWriteClaimSubject {
         let modified = self.cache_value.modified_paths();
         PostWriteClaimSubject::from_modified(
@@ -540,30 +652,41 @@ impl FingerprintObservation {
         )
     }
 
-    /// Whether drift can identify this call as the writer.
-    ///
-    /// A cheap request uses [`DriftComparisonMode::FullPhaseStartFallback`] when no usable
-    /// fingerprint exists or a reporting reservation needs a check of marked history.
-    /// This comparison includes earlier writes. A first claim can protect a free file,
-    /// but it cannot attribute an incursion to this call without a baseline.
-    /// Without a reporting reservation, a marked fingerprint still supplies that baseline.
-    ///
-    /// The post-commit hook requests [`DriftComparisonMode::FullPhaseStart`] for its own commits.
-    pub(super) const fn post_write_authorship(&self) -> PostWriteAuthorship {
-        match self.comparison {
-            DriftComparisonMode::FullPhaseStartFallback => PostWriteAuthorship::Indeterminate,
-            DriftComparisonMode::CheapDelta | DriftComparisonMode::FullPhaseStart => {
-                PostWriteAuthorship::ThisCall
-            },
+    /// [`DriftComparisonMode::CheapDelta`] and the post-commit
+    /// [`DriftComparisonMode::FullPhaseStart`] identify this call as the writer of all changes.
+    /// [`DriftComparisonMode::FullPhaseStartFallback`] can also include earlier writes and commits.
+    pub(super) const fn attributes_all_changes(&self) -> bool {
+        !matches!(self.comparison, DriftComparisonMode::FullPhaseStartFallback)
+    }
+
+    /// Select the conflicting working tree files that this call wrote.
+    /// On fallback, only a saved Bash baseline can prove a new write or a rewrite.
+    /// The claim already protects free files regardless of this evidence.
+    pub(super) fn post_write_authorship(&self, scopes: ReservationScopeSet) -> PostWriteAuthorship {
+        if self.attributes_all_changes() {
+            return PostWriteAuthorship::ThisCall(scopes);
         }
+        let ObservedDriftChanges::Full(full) = &self.changes else {
+            return PostWriteAuthorship::Indeterminate;
+        };
+        let proved = scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| full.bash_writes.contains(&scope.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        ReservationScopeSet::try_from(proved).map_or(
+            PostWriteAuthorship::Indeterminate,
+            PostWriteAuthorship::ThisCall,
+        )
     }
 }
 
-/// Whether a comparison's observed paths can be attributed to the call it ran for.
+/// Which conflicting files the report can attribute to this call.
 pub(super) enum PostWriteAuthorship {
-    /// The comparison carries a baseline taken for this call, so its paths are this call's writes.
-    ThisCall,
-    /// With a missing or marked baseline, the full comparison can include earlier writes.
+    /// The comparison proves a write to each of these files.
+    ThisCall(ReservationScopeSet),
+    /// The comparison proves no write to a conflicting file.
     Indeterminate,
 }
 
@@ -664,11 +787,12 @@ fn observe_cheap(
         )),
         modified:  current.modified_paths().into_iter().cloned().collect(),
     };
-    Ok(FingerprintObservation {
-        comparison:  DriftComparisonMode::CheapDelta,
-        changes:     ObservedDriftChanges::Cheap(changes),
-        cache_value: current,
-    })
+    Ok(FingerprintObservation::new(
+        repository,
+        DriftComparisonMode::CheapDelta,
+        ObservedDriftChanges::Cheap(changes),
+        current,
+    ))
 }
 
 fn observe_full(
@@ -748,32 +872,26 @@ fn observe_full(
             },
         )
         .collect::<Result<HashMap<_, _>, _>>()?;
-    let WorkingTreeChangePartition {
-        staged: staged_paths,
-        unstaged: unstaged_paths,
-        untracked: untracked_paths,
-    } = working_tree_status;
-    let mut tracked_cache_paths = staged_paths.clone();
-    tracked_cache_paths.extend(unstaged_paths.iter().cloned());
-    ordering::normalize_paths(&mut tracked_cache_paths);
     let cache_value = WorkingTreeFingerprint {
-        tracked_paths:   tracked_cache_paths,
-        untracked_paths: untracked_paths.clone(),
+        tracked_paths:   working_tree_status.tracked(),
+        untracked_paths: working_tree_status.untracked.clone(),
     }
     .normalized();
-    Ok(FingerprintObservation {
+    Ok(FingerprintObservation::new(
+        repository,
         comparison,
-        changes: ObservedDriftChanges::Full(FullPhaseStartChanges {
+        ObservedDriftChanges::Full(FullPhaseStartChanges {
+            bash_writes: HashSet::new(),
             committed,
             authorship: CommittedHistoryAuthorship::Unclassified,
             head_commit,
             history,
-            staged: StagedWorkingTreeChanges(staged_paths),
-            unstaged: UnstagedWorkingTreeChanges(unstaged_paths),
-            untracked: UntrackedWorkingTreeChanges(untracked_paths),
+            staged: StagedWorkingTreeChanges(working_tree_status.staged),
+            unstaged: UnstagedWorkingTreeChanges(working_tree_status.unstaged),
+            untracked: UntrackedWorkingTreeChanges(working_tree_status.untracked),
         }),
         cache_value,
-    })
+    ))
 }
 
 /// Reuse the same staged, unstaged, and untracked status partition for branch protection.
@@ -814,13 +932,9 @@ fn merge_fingerprint(
 ) -> Result<WorkingTreeFingerprint, FailedGitRead> {
     let mut status = git_output::parse_working_tree_status(&output.porcelain)
         .map_err(|error| FailedGitRead::Diagnostic(error.output_at(&output.source).to_string()))?;
-    if !status.staged.is_empty()
-        && let TrunkMergeIndex::Pending { own_paths } =
-            git::TrunkMergeIndex::observe(repository_root, trunk)
-                .map_err(|error| FailedGitRead::from(&error))?
-    {
-        status.staged.retain(|path| own_paths.contains(path));
-    }
+    let index = TrunkMergeIndex::observe(repository_root, trunk, &status.staged)
+        .map_err(|error| FailedGitRead::from(&error))?;
+    status.staged.retain(|path| !index.imports(path));
     let configuration_path = BerthConfig::relative_path();
     for paths in [
         &mut status.staged,
@@ -834,6 +948,51 @@ fn merge_fingerprint(
         untracked_paths: status.untracked,
     }
     .normalized())
+}
+
+/// Keep one path classification for each replay of the holder report.
+pub(crate) struct HolderPaths {
+    pub(super) dirty:       Vec<ReservationScopePath>,
+    pub(super) from_target: HashSet<ReservationScopePath>,
+}
+
+impl From<Vec<ReservationScopePath>> for HolderPaths {
+    fn from(mut dirty: Vec<ReservationScopePath>) -> Self {
+        ordering::normalize_paths(&mut dirty);
+        Self {
+            dirty,
+            from_target: HashSet::new(),
+        }
+    }
+}
+
+impl HolderPaths {
+    pub(super) fn during_merge(
+        repository: &RepositorySnapshot,
+        trunk: &JudgedTargetTip,
+    ) -> Result<Self, DriftFingerprintError> {
+        let status = observe_working_tree_status(repository)?;
+        let index = match trunk {
+            JudgedTargetTip::Resolved(commit) => {
+                TrunkMergeIndex::observe(repository.repository_root(), commit, &status.staged)
+                    .unwrap_or(TrunkMergeIndex::Absent)
+            },
+            JudgedTargetTip::ObjectUnknown => TrunkMergeIndex::Absent,
+        };
+        let mut from_target = status
+            .staged
+            .iter()
+            .filter(|path| index.imports(path))
+            .cloned()
+            .collect::<HashSet<_>>();
+        let mut dirty = status.staged;
+        for path in status.unstaged.into_iter().chain(status.untracked) {
+            from_target.remove(&path);
+            dirty.push(path);
+        }
+        ordering::normalize_paths(&mut dirty);
+        Ok(Self { dirty, from_target })
+    }
 }
 
 fn observe_working_tree_status(
@@ -997,6 +1156,7 @@ mod tests {
     use super::FullPhaseStartChanges;
     use super::FullReservationPhaseHistory;
     use super::HashMap;
+    use super::HashSet;
     use super::HeadCommitOwnAttribution;
     use super::HeadCommitOwnChanges;
     use super::ObservedDriftChanges;
@@ -1008,6 +1168,7 @@ mod tests {
     use super::UnstagedWorkingTreeChanges;
     use super::UntrackedWorkingTreeChanges;
     use crate::git;
+    use crate::verb::claim::FreePathDecision;
 
     #[test]
     fn drift_names_the_journal_and_unborn_head() -> Result<(), Box<dyn std::error::Error>> {
@@ -1046,6 +1207,53 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn full_drift_keeps_phase_commits_and_respects_the_repository_case_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        git::query(&root, ["init", "--quiet"])?.success()?;
+        let committed: ReservationScopePath = "removed.rs".parse()?;
+        let alias: ReservationScopePath = "DIR/edit.rs".parse()?;
+        for (policy, expected) in [
+            ("false", FreePathDecision::Vanished),
+            ("true", FreePathDecision::Protect),
+        ] {
+            git::query(&root, ["config", "core.ignoreCase", policy])?.success()?;
+            let repository = RepositorySnapshot::discover(&root)?;
+            let status = super::WorkingTreeFingerprint {
+                tracked_paths:   vec!["dir/edit.rs".parse()?],
+                untracked_paths: vec![alias.clone(), committed.clone()],
+            };
+            let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+                bash_writes: HashSet::new(),
+                committed:   HashMap::from([(
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(vec![
+                        committed.clone(),
+                    ])),
+                )]),
+                authorship:  CommittedHistoryAuthorship::Unclassified,
+                head_commit: HeadCommitOwnAttribution::Read(HeadCommitOwnChanges(vec![
+                    committed.clone(),
+                ])),
+                history:     FullPhaseHistoryObservation::NoReservationAnchor,
+                staged:      StagedWorkingTreeChanges(status.tracked_paths.clone()),
+                unstaged:    UnstagedWorkingTreeChanges(Vec::new()),
+                untracked:   UntrackedWorkingTreeChanges(status.untracked_paths.clone()),
+            });
+            let observation = super::FingerprintObservation::new(
+                &repository,
+                DriftComparisonMode::FullPhaseStart,
+                changes,
+                status,
+            );
+            assert!(observation.protection.decide(&committed) == FreePathDecision::Protect);
+            assert!(observation.protection.decide(&alias) == expected);
+        }
+        Ok(())
+    }
+
     /// Drift reads only the holders of these files, so a missing file could hide an incursion.
     #[test]
     fn changed_paths_hold_the_committed_files_of_each_phase()
@@ -1055,6 +1263,7 @@ mod tests {
         };
         let missing = "1111111111111111111111111111111111111111".parse()?;
         let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+            bash_writes: HashSet::new(),
             committed:   HashMap::from([
                 (
                     ReservationId::new(),

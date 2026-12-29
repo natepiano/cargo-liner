@@ -846,15 +846,58 @@ pub(crate) fn head_commit_reachability(
 }
 
 /// Whether other branches and checkpoints hold the work in each commit of `HEAD`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum HeadCommitRecord {
     /// A given branch, its upstream or a given checkpoint contains each commit, except merge
     /// commits that are equal to Git's own merge of their parents.
     Complete,
-    /// At least one commit with work is only in this checkout.
-    Incomplete,
-    /// Git did not repeat a merge that is only in this checkout, so its work is not known.
+    /// These commits require a warning.
+    Incomplete(UnrecordedCommits),
+    /// Berth could not check the commit records or repeat a merge.
     Unknown,
+}
+
+/// One extra commit tells Berth when the list exceeds the merge comparison limit.
+pub(crate) const HEAD_COMMIT_LIMIT: usize = MAXIMUM_JUDGED_MERGES + 1;
+
+/// A changed file already requires a warning. Only a clean checkout needs a merge comparison.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CheckoutChanges {
+    Clean,
+    Dirty,
+}
+
+/// Whether Git returned every candidate commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommitListExtent {
+    Complete,
+    AtLimit,
+}
+
+/// The newest commit and the other commits of the same kind in Git order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WarningCommits {
+    pub(crate) newest: GitObjectId,
+    pub(crate) older:  Vec<GitObjectId>,
+    pub(crate) extent: CommitListExtent,
+}
+
+/// Why Berth left the merge results unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SkippedMergeReason {
+    TooManyMerges,
+    ChangedFiles,
+}
+
+/// Commits outside the integration branches, their upstreams and open checkpoints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum UnrecordedCommits {
+    /// These commits do not have exactly two parents.
+    Ordinary(WarningCommits),
+    /// Berth did not compare these merges with Git's results.
+    UncheckedMerges(WarningCommits, SkippedMergeReason),
+    /// The merge differs from Git's result or needed a conflict resolution.
+    ChangedMerge(GitObjectId),
 }
 
 /// Look for a commit of `HEAD` with work that no branch in `branches` and no checkpoint contains.
@@ -868,6 +911,7 @@ pub(crate) fn head_commit_record<'commits>(
     repository_snapshot: &RepositorySnapshot,
     branches: &BTreeSet<&str>,
     checkpoints: impl IntoIterator<Item = &'commits GitObjectId>,
+    changes: CheckoutChanges,
 ) -> Result<HeadCommitRecord, GitError> {
     let objects = repository_snapshot.object_reader();
     let head_attachment = repository_snapshot.head_attachment()?;
@@ -875,7 +919,7 @@ pub(crate) fn head_commit_record<'commits>(
         GIT_REV_LIST_COMMAND.to_owned(),
         GIT_IGNORE_MISSING_ARG.to_owned(),
         GIT_PARENTS_ARG.to_owned(),
-        format!("{GIT_MAX_COUNT_ARG_PREFIX}{}", MAXIMUM_JUDGED_MERGES + 1),
+        format!("{GIT_MAX_COUNT_ARG_PREFIX}{HEAD_COMMIT_LIMIT}"),
         repository_snapshot.head_object_id()?.to_string(),
     ];
     let mut names = Vec::new();
@@ -915,21 +959,64 @@ pub(crate) fn head_commit_record<'commits>(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // An ordinary commit is work, so Git merges nothing when there is one.
-    let Ok(merges) = commits
-        .into_iter()
-        .map(<[GitObjectId; 3]>::try_from)
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return Ok(HeadCommitRecord::Incomplete);
-    };
-    if merges.len() > MAXIMUM_JUDGED_MERGES {
-        return Ok(HeadCommitRecord::Incomplete);
+    classify_head_commits(repository_snapshot, &commits, changes)
+}
+
+fn classify_head_commits(
+    repository: &RepositorySnapshot,
+    commits: &[Vec<GitObjectId>],
+    changes: CheckoutChanges,
+) -> Result<HeadCommitRecord, GitError> {
+    let mut ordinary = Vec::new();
+    let mut merges = Vec::new();
+    for row in commits {
+        match row.as_slice() {
+            [commit, ours, theirs] => merges.push((commit, [ours, theirs])),
+            [commit, ..] => ordinary.push(commit.clone()),
+            [] => return Ok(HeadCommitRecord::Unknown),
+        }
     }
-    for [commit, ours, theirs] in &merges {
-        match repository_snapshot.merge_commit_origin(commit, [ours, theirs])? {
+    let extent = if commits.len() >= HEAD_COMMIT_LIMIT {
+        CommitListExtent::AtLimit
+    } else {
+        CommitListExtent::Complete
+    };
+    let mut ordinary = ordinary.into_iter();
+    if let Some(newest) = ordinary.next() {
+        return Ok(HeadCommitRecord::Incomplete(UnrecordedCommits::Ordinary(
+            WarningCommits {
+                newest,
+                older: ordinary.collect(),
+                extent,
+            },
+        )));
+    }
+    let Some(((newest, _), older)) = merges.split_first() else {
+        return Ok(HeadCommitRecord::Complete);
+    };
+    if changes == CheckoutChanges::Dirty || merges.len() > MAXIMUM_JUDGED_MERGES {
+        let reason = if changes == CheckoutChanges::Dirty {
+            SkippedMergeReason::ChangedFiles
+        } else {
+            SkippedMergeReason::TooManyMerges
+        };
+        let unchecked = WarningCommits {
+            newest: (*newest).clone(),
+            older: older.iter().map(|(commit, _)| (*commit).clone()).collect(),
+            extent,
+        };
+        return Ok(HeadCommitRecord::Incomplete(
+            UnrecordedCommits::UncheckedMerges(unchecked, reason),
+        ));
+    }
+    for (commit, parents) in merges {
+        match repository.merge_commit_origin(commit, parents)? {
             MergeCommitOrigin::Git => {},
-            MergeCommitOrigin::Hand => return Ok(HeadCommitRecord::Incomplete),
+            MergeCommitOrigin::Hand => {
+                return Ok(HeadCommitRecord::Incomplete(
+                    UnrecordedCommits::ChangedMerge(commit.clone()),
+                ));
+            },
             MergeCommitOrigin::Unknown => return Ok(HeadCommitRecord::Unknown),
         }
     }
@@ -2352,10 +2439,14 @@ mod tests {
     use std::process::ExitStatus;
     use std::process::Stdio;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
+    use tempfile::tempdir;
 
     use super::AheadBehind;
     use super::CandidateHeadReachability;
+    use super::CheckoutChanges;
+    use super::CommitListExtent;
+    use super::HEAD_COMMIT_LIMIT;
+    use super::HeadCommitRecord;
     use super::MAXIMUM_BOUNDARY_COMMITS;
     use super::MergeTreeMessages;
     use super::MergeTreeProcess;
@@ -2364,12 +2455,17 @@ mod tests {
     use super::ProtectedTipSuccessorHeads;
     use super::Reachability;
     use super::RewritePhaseRange;
+    use super::UnrecordedCommits;
+    use super::WarningCommits;
     use super::ahead_behind_for_heads;
     use super::command;
     use super::descendant_commits;
     use super::head_commit_reachability;
+    use super::head_commit_record;
     use super::incursion_range_commits;
     use super::reachability;
+    use crate::fixtures;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::GitError;
     use crate::git::RepositorySnapshot;
     use crate::git::fixture;
@@ -2629,15 +2725,72 @@ mod tests {
     }
 
     #[test]
+    fn the_read_limit_counts_merges_and_a_three_parent_merge_counts_as_work() -> FixtureResult {
+        let checkout = tempdir()?;
+        // Commits 5 and 8 merge two branches. The last commit merges three branches.
+        let history: [HistoryCommit<'_>; HEAD_COMMIT_LIMIT] = [
+            (&[], &[]),
+            (&[1], &[]),
+            (&[1], &[]),
+            (&[1], &[]),
+            (&[2, 3], &[]),
+            (&[5], &[]),
+            (&[4], &[]),
+            (&[6, 7], &[]),
+            (&[8, 7, 4], &[]),
+        ];
+        let commits = fixture::import_commits(checkout.path(), &history)?;
+        let repository = RepositorySnapshot::discover(checkout.path())?;
+        let newest = commits[HEAD_COMMIT_LIMIT - 1].clone();
+        let branches = ["main"].into();
+        for changes in [CheckoutChanges::Clean, CheckoutChanges::Dirty] {
+            assert_eq!(
+                head_commit_record(&repository, &branches, [], changes)?,
+                HeadCommitRecord::Incomplete(UnrecordedCommits::Ordinary(WarningCommits {
+                    newest: newest.clone(),
+                    older:  [7_usize, 6, 4, 3, 2, 1]
+                        .into_iter()
+                        .map(|mark| commits[mark - 1].clone())
+                        .collect(),
+                    extent: CommitListExtent::AtLimit,
+                }))
+            );
+        }
+        assert_eq!(
+            head_commit_record(
+                &repository,
+                &branches,
+                [&commits[7]],
+                CheckoutChanges::Clean
+            )?,
+            HeadCommitRecord::Incomplete(UnrecordedCommits::Ordinary(WarningCommits {
+                newest,
+                older: Vec::new(),
+                extent: CommitListExtent::Complete,
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn an_absent_branch_cannot_hide_work_only_in_this_checkout() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         fixture.write(PRIMARY_PATH, "local work\n")?;
-        fixture.commit("local work")?;
+        let local = fixture.commit("local work")?;
         fixture.git(&["update-ref", "refs/heads/refs/heads/topic", "HEAD"])?;
         let repository = RepositorySnapshot::discover(fixture.root())?;
         assert_eq!(
-            super::head_commit_record(&repository, &["topic"].into(), [&fixture.phase_start_head])?,
-            super::HeadCommitRecord::Incomplete
+            head_commit_record(
+                &repository,
+                &["topic"].into(),
+                [&fixture.phase_start_head],
+                CheckoutChanges::Clean
+            )?,
+            HeadCommitRecord::Incomplete(UnrecordedCommits::Ordinary(WarningCommits {
+                newest: local,
+                older:  Vec::new(),
+                extent: CommitListExtent::Complete,
+            }))
         );
         Ok(())
     }
@@ -3599,7 +3752,7 @@ mod tests {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> FixtureResult<usize> {
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .args(["merge-base", "--all", &trunk.to_string(), &head.to_string()])
             .current_dir(fixture.root())
             .bounded_output()?;

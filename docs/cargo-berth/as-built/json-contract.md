@@ -340,25 +340,21 @@ offset. Reservation rows occur at
 - `freshness.status`: `fresh` or `stale`, both with `last_activity_at`.
 - `ahead_behind_main.status`: `counts` with `ahead` and `behind`; `unrelated`;
   or `unavailable`.
-- `merge_extent.status`: an active or outstanding row carries its live merge
-  extent: `not_derived` with `protection` (no observation yet);
-  `empty` with `key`; `protected` with
-  `key` and `scopes`; or `unavailable` with `retained_evidence` (the
-  `not_derived`, `empty`, or `protected` form) and `failure`. A released row
-  carries `released` with `at_release`, which holds the extent last observed
-  before release. That extent refuses nothing: released rows are always
-  `edit_blocking_status = clear`. The extent is the reservation's share of
-  its holder checkout's observation: the observed paths its own scopes
-  contain, plus every observed path no other unreleased reservation of the
-  same worktree and target contains. A `key` carries `trunk`, `head`,
-  `working_tree`, and, when the reservation shares its holder with other
-  unreleased reservations, `reservation_group`:
-  `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`,
-  ids sorted. A lone reservation's key omits `reservation_group`
-  (`full_holder`) and its extent covers the whole checkout. If the holder left
-  the claim branch of the reservation with unmerged work, the `key` also carries
-  `left_branch` with `tip` and `scopes`: the tip of that branch and the paths of
-  the reservation on it. `head` is still the commit of the holder.
+- `merge_extent.status` identifies the extent of an active or outstanding reservation.
+  - `not_derived` carries `protection` before the first complete observation.
+  - `empty` carries `key`. `protected` carries `key` and `scopes`.
+  - `unavailable` carries `failure` and `retained_evidence` in one of the three forms above.
+    In retained `protected` evidence, `scopes` includes all protected scopes.
+    The optional `kept` array lists earlier scopes that the current key cannot explain.
+    Each entry is a `ReservationScope`. Writers omit empty arrays. Readers treat an absent `kept` as empty.
+  - A released row carries `released` with the last extent in `at_release`. Its `edit_blocking_status` is `clear`.
+
+  Each reservation covers observed paths in its scopes and paths that no other open reservation for that worktree and target covers.
+  A `key` carries `trunk`, `head` and `working_tree`.
+  Shared holders also carry `reservation_group` with sorted IDs in `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`.
+  A lone reservation omits `reservation_group` and defaults to `full_holder`.
+  If the holder left unmerged work on the claim branch, `left_branch` carries its `tip` and `scopes`.
+  The holder's commit remains in `head`.
 
 The remaining row enums are scalar strings:
 `edit_blocking_status = blocking | clear`, `visibility = active_constraint |
@@ -717,6 +713,53 @@ Adding this payload kind does not change the serialized bytes of plain
 A successful new-reservation `claim` has `payload.data.target`; a first-touch `check` has `payload.data.acquisition.target`. The view contains `ref` (a full local branch ref), `short_name`, `source`, and `commit` (the selected target tip or `"unresolved"`). An automatic fallback adds `fallback: { "requested", "reason" }`, with `reason` equal to `own_branch` or `unresolved`. `source` is `claim_argument`, `branch_configuration`, `repository_trunk`, or `unrecorded` for an older replayed claim. `retarget` returns status `retargeted` and `payload.data: { "reservation_id", "target" }` with the same view.
 
 Journal `claim.target` is absent only on records written before claims recorded a target, which replay as `unrecorded`; every claim the engine appends carries it. The `retarget` operation records `reservation_id`, `target`, `source`, and `target_commit`; `unrecorded_targets_pinned` records one `target` for every unrecorded reservation then present.
+
+`cargo-berth check --accept-held` validates the caller's identity before it gives an early answer.
+The saved session index must name the selected reservation. The worktree marker must name its run.
+The session must select the same reservation after it applies later journal records without `--reservation`.
+An explicit `--reservation` must match both selections.
+The reservation must be active with `race_extent.status` equal to `editing`.
+Each requested path must have a file scope in that reservation. A file that drift added qualifies.
+Neither a tree request nor a tree scope qualifies.
+If a local plan hold covers a requested path, the ordinary check runs to transfer the hold.
+
+When these conditions hold, the command returns `clear` and exits with code 0 before reconciliation or conflict checks.
+This applies even if another worktree protects a file or the repository has a default answer.
+`payload.data.acquisition` gives `kind: "already_held"`, `reservation_id`, `coordination_run_id` and `phase_start_head`.
+Both `marker_publication.status` and `session_mapping_publication.status` are `published`.
+The early answer gives this message.
+
+> The selected reservation already declares these files. cargo-berth skipped the conflict check.
+
+The early answer takes no lock and writes nothing.
+At startup, both `check` and `board` can save a replay checkpoint or the session index.
+The ordinary check runs if the read fails or a record has an unknown format or an incomplete last line.
+An inactive explicit reservation still causes a refusal.
+
+The reservation can end immediately after the read.
+The edit hook makes the ordinary check for each write by `Edit`, `Write` or `NotebookEdit`.
+A Bash write gets only the drift check after the call.
+When the caller's reservation declares the file, that drift check records no incursion and sends no message to the other holder.
+An early answer followed by a Bash write leaves the ledger without a new answer for the overlap.
+
+Use `--accept-held` in scripts only before these three tools write or after an ordinary check of the same files.
+
+The early answer keeps the identity check and skips these actions.
+
+- Check for conflicts.
+- Refuse the check if cargo-berth cannot read a holder.
+- Record a refusal.
+- Record the default answer.
+- Widen the selected reservation explicitly.
+- Widen a sibling reservation for a file that drift added.
+- Update the session index.
+- Write the run marker.
+- Mark the paths in the Bash baseline.
+- Write reconciliation results.
+- Recover reservation capacity.
+- Report automatic releases and alerts.
+- Report deferred retention maintenance.
+- Report unconfirmed merges.
 
 A clear first-touch `check` that the repository's `default_answer = "first_ready"` permitted carries `payload.data.answered`: the reservation ids of every holder the recorded answer authorized the edit against, with no integration order recorded. The field is absent when no foreign holder overlapped. A `claim` that the default answered reports status `answered` with the same payload shape as an explicit answer claim.
 
@@ -1124,6 +1167,77 @@ For dirty files, the hook omits the field if it cannot read a foreign holder’s
 This applies even when the last known protection covers none of the dirty files.
 If the folder no longer exists, the hook uses the last known protection because the folder cannot contain uncommitted files.
 
+The hook usually includes `hookSpecificOutput.berth.changed_file_holders` with `foreign_held_files`.
+First-touch acquisition discards the replay. A later incursion check in the same call can supply a new snapshot.
+Without that snapshot, the hook keeps `foreign_held_files` and omits `changed_file_holders`.
+The hook also omits the report if the snapshot lacks local history or the journal length check fails.
+The hook omits the report if it cannot read a holder in another worktree, even when the caller owns the claim.
+This rule also applies during a merge and after an incursion.
+Outside a merge, if Git status shows no dirty paths, the hook returns an empty report even when it cannot read a holder.
+During an open merge, the hook omits the report also with no dirty path, so the script reads the board.
+Use the board when `changed_file_holders` is absent.
+
+After any Git status recheck, the hook saves one set of paths.
+The holder report uses that set and the final reservation state.
+`files`, `held_here` and `released_here` compare the letters of each path exactly, even when the repository ignores letter case.
+During an open merge, drift defers the foreign file check.
+The hook can still give `changed_file_holders` without `foreign_held_files`.
+
+- `files` lists dirty paths that another worktree protects, in path order. It excludes paths in `from_target`.
+  `reservation_ids` gives all those holders in ID order. `held_here` means an active local reservation covers the path.
+  For these paths, a foreign holder still counts when this HEAD contains its work or the caller owns the reservation.
+- `holders` gives one entry per foreign ID in `files`. The board supplies the same worktree root and branch.
+  A detached branch has `kind: "detached"` and `head`.
+- `released_here` lists dirty paths in path order when only ended local reservations cover them.
+  It excludes paths in `from_target`.
+  `last_activity_at` gives the latest board activity time among those reservations.
+  `released_here` names reservations of this worktree ID, so a new worktree in a removed worktree’s folder starts with none.
+- During an open merge, `from_target` lists target paths that would otherwise appear in `files` or `released_here`, in path order.
+  The hook omits `from_target` when it has no entries.
+  The script must not record these paths as checked. A later local edit needs a new check.
+
+For a single merge parent, the hook compares staged files with that parent if the target contains it.
+If Git confirms that the target lacks that parent, the hook compares them with the current target.
+Only matching files without local edits move to `from_target`.
+Conflicts, unstaged edits and staged differences keep their usual classification.
+If the target commit is unknown or Git cannot compare the files, no path moves.
+The hook keeps this classification when it reads the holders again.
+
+The lists have no length limit. When no path qualifies, `files`, `holders` and `released_here` are empty.
+The hook reuses a quiet note only if it contains both `foreign_held_files` and `changed_file_holders`.
+
+Example of a Bash answer with two dirty files
+
+```json
+{
+  "continue": true,
+  "hookSpecificOutput": {
+    "hookEventName": "PostToolUse",
+    "berth": {
+      "stop": false,
+      "foreign_held_files": ["src/lib.rs"],
+      "changed_file_holders": {
+        "files": [
+          {"path": "src/lib.rs", "reservation_ids": ["01a2bb2a-fb03-7bc1-a425-8d3a28b98018"], "held_here": false}
+        ],
+        "holders": [
+          {
+            "reservation_id": "01a2bb2a-fb03-7bc1-a425-8d3a28b98018",
+            "holder": {
+              "worktree_root": "/work/repo/unit-b",
+              "branch": {"kind": "attached", "reference": "refs/heads/unit-b"}
+            }
+          }
+        ],
+        "released_here": [
+          {"path": "docs/notes.md", "last_activity_at": "2026-12-28T09:41:07.120Z"}
+        ]
+      }
+    }
+  }
+}
+```
+
 ## Drift outcomes
 
 When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
@@ -1258,6 +1372,8 @@ values:
 - `object_missing`: Git confirmed that a required object is absent. It carries
   `object_id`.
 - `git_inconclusive`: Git gave no conclusive answer. It carries `detail`.
+  If the holder is gone and the target contains the checkpoint, `kept` scopes can still prevent release.
+  In this case, `detail` names the paths that the recorded commits cannot explain.
 
 A checkpoint that cannot list its pending paths has exit code 8. Its status
 ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent
@@ -1313,8 +1429,8 @@ Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
 For a reservation that ended, `object_unknown` returns exit 0. For an open
-reservation, it returns exit 9 with `cause`. The `message` names the
-unavailable holder worktree or describes the failed check. Only a confirmed
+reservation, it returns exit 9 with `cause` if the command saved no new
+checkpoint. The `message` names the unavailable holder worktree or describes the failed check. Only a confirmed
 missing object ID warrants “Restore the missing Git objects.”
 The payload and journal keep the same fields.
 
@@ -1336,8 +1452,9 @@ call after the merge answers `released`. Messages and the judgment behind
 each outcome are in [parallel-phases.md](parallel-phases.md).
 
 If `release <id>` cannot fetch the upstream that must confirm the merge of that
-reservation, it returns `outstanding` with exit code `8` and the status
-`target_unread`. The reservation stays open, and `payload.reservation_state` is
+reservation, it returns `outstanding` with exit code `8`. The status is
+`target_unread` if the command saved no checkpoint. Otherwise, the answer keeps
+the status of the saved checkpoint. The reservation stays open, and `payload.reservation_state` is
 `open`. For `remote_failed`, the `message` is:
 
 ```text
@@ -1668,8 +1785,15 @@ These operation fields use the following tagged values:
   The current rules can ignore shared commits between copies of the work.
   Both caches keep the rules through compaction. Older readers ignore the extra field.
   Reconciliation reuses positive verdicts. It rechecks a refusal from older rules
-  once for the same subject and target. A definitive replacement takes precedence
-  in either journal order. Candidate discovery, certification and current-tip
+  once for the same subject and target.
+  Proof in parts has no separate rules value.
+  For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.
+  The refusal stays until the target moves or you run `release` explicitly.
+  A saved `different` comparison gives `object_unknown` while Git does not have the protected tip. The saved comparison stays valid.
+  For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
+  It reuses the refusal until that `HEAD` moves, even if main moves.
+  A definitive replacement takes precedence in either journal order.
+  Candidate discovery, certification and current-tip
   replay share one budget slot per target tip. If historical proof fails to run
   and current replay finds a difference, reconciliation records an attempt for a later retry.
 - `scoped_patch_equivalence_checked` records the durable content cache. Its

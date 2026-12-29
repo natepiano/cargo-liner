@@ -112,6 +112,7 @@ use crate::session::PreparedSessionMappingPublication;
 use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionMappingVersion;
+use crate::slow_call;
 
 /// Journal truth and file identity used for one preparation pass.
 struct JournalPreparation {
@@ -1488,7 +1489,7 @@ impl Ledger {
         &self,
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
-        mut validate: impl FnMut(
+        validate: impl FnMut(
             ReplayedLedgerState<'_>,
         ) -> CommittedActionValidation<Rejection, CommittedAction>,
         commit_action: impl FnOnce(
@@ -1498,15 +1499,54 @@ impl Ledger {
             LedgerCommittedActionOutcome<Rejection, CommittedActionOutput>,
         ) -> LockedOutcome,
     ) -> Result<LockedOutcome, LedgerCommittedActionError<CommittedActionError>> {
+        self.transact_with_rechecked_action(
+            worktree_id,
+            coordination_run_id,
+            validate,
+            || true,
+            commit_action,
+            consume_locked_outcome,
+        )
+    }
+
+    /// Check the inputs outside the journal again under the lock before committing the action.
+    pub(crate) fn transact_with_rechecked_action<
+        Rejection,
+        CommittedAction,
+        CommittedActionOutput,
+        CommittedActionError,
+        LockedOutcome,
+    >(
+        &self,
+        worktree_id: WorktreeId,
+        coordination_run_id: CoordinationRunId,
+        mut validate: impl FnMut(
+            ReplayedLedgerState<'_>,
+        ) -> CommittedActionValidation<Rejection, CommittedAction>,
+        decision_still_current: impl Fn() -> bool,
+        commit_action: impl FnOnce(
+            CommittedAction,
+        ) -> Result<CommittedActionOutput, CommittedActionError>,
+        consume_locked_outcome: impl FnOnce(
+            LedgerCommittedActionOutcome<Rejection, CommittedActionOutput>,
+        ) -> LockedOutcome,
+    ) -> Result<LockedOutcome, LedgerCommittedActionError<CommittedActionError>> {
         let (transaction, validation) = self
-            .prepare_mutation(MUTATING_VERB_CONTENTION_TOLERANCE, |state| {
-                PreparedCommittedActionValidation::prepare(
-                    validate(state),
-                    &state,
-                    &self.paths.directory,
-                    coordination_run_id,
-                )
-            })
+            .prepare_mutation_with_recheck(
+                MUTATING_VERB_CONTENTION_TOLERANCE,
+                CheckpointPolicy::BestEffort,
+                decision_still_current,
+                |replay, _| {
+                    let graph = OnceCell::new();
+                    let state = ReplayedLedgerState::new(replay, &graph);
+                    PreparedCommittedActionValidation::prepare(
+                        validate(state),
+                        &state,
+                        &self.paths.directory,
+                        coordination_run_id,
+                    )
+                },
+            )
             .map_err(LedgerTransactionError::from)
             .map_err(LedgerCommittedActionError::Transaction)?;
         self.conclude(transaction, |transaction| {
@@ -1623,7 +1663,7 @@ impl Ledger {
         &self,
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
-        mut validate: impl FnMut(
+        validate: impl FnMut(
             ReplayedLedgerState<'_>,
         ) -> ReconciliationValidation<Rejection, CommittedAction>,
         commit_action: impl FnOnce(
@@ -1640,10 +1680,50 @@ impl Ledger {
         LedgerReconciliationOutcome<Rejection, Output>,
         LedgerCommittedActionError<CommittedActionError>,
     > {
+        self.transact_with_rechecked_reconciliation(
+            worktree_id,
+            coordination_run_id,
+            validate,
+            || true,
+            commit_action,
+            finish,
+        )
+    }
+
+    /// Check the inputs outside the journal again under the lock before applying repairs.
+    pub(crate) fn transact_with_rechecked_reconciliation<
+        Rejection,
+        CommittedAction,
+        CommittedActionOutput,
+        CommittedActionError,
+        Output,
+    >(
+        &self,
+        worktree_id: WorktreeId,
+        coordination_run_id: CoordinationRunId,
+        mut validate: impl FnMut(
+            ReplayedLedgerState<'_>,
+        ) -> ReconciliationValidation<Rejection, CommittedAction>,
+        decision_still_current: impl Fn() -> bool,
+        commit_action: impl FnOnce(
+            CommittedAction,
+            &ReplayedLedgerState<'_>,
+            &RecoverableReconciliationAppendFailures,
+        ) -> Result<CommittedActionOutput, CommittedActionError>,
+        finish: impl FnOnce(
+            CommittedActionOutput,
+            &ReplayedLedgerState<'_>,
+            &RecoverableReconciliationAppendFailures,
+        ) -> Result<Output, CommittedActionError>,
+    ) -> Result<
+        LedgerReconciliationOutcome<Rejection, Output>,
+        LedgerCommittedActionError<CommittedActionError>,
+    > {
         let (transaction, validation) = self
-            .prepare_mutation_from_replay(
+            .prepare_mutation_with_recheck(
                 MUTATING_VERB_CONTENTION_TOLERANCE,
                 CheckpointPolicy::BestEffort,
+                decision_still_current,
                 |replay, repository| {
                     PreparedReconciliationValidation::prepare(
                         validate(ReplayedLedgerState::new(replay, &OnceCell::new())),
@@ -1917,6 +1997,7 @@ impl Ledger {
 
     fn at_common_git_directory(common_git_directory: &Path, repository_root: &Path) -> Self {
         let directory = common_git_directory.join(LEDGER_DIRECTORY_NAME);
+        slow_call::remember_directory(&directory);
         let compaction_threshold_bytes = JOURNAL_COMPACTION_THRESHOLD_BYTES;
         #[cfg(test)]
         let compaction_threshold_bytes = TEST_COMPACTION_THRESHOLD_BYTES
@@ -2072,6 +2153,16 @@ impl Ledger {
         &self,
         contention_tolerance: Duration,
         policy: CheckpointPolicy,
+        validate: impl FnMut(&JournalReplay, RepoInstanceId) -> Decision,
+    ) -> Result<(LedgerTransaction, Decision), LedgerError> {
+        self.prepare_mutation_with_recheck(contention_tolerance, policy, || true, validate)
+    }
+
+    fn prepare_mutation_with_recheck<Decision>(
+        &self,
+        contention_tolerance: Duration,
+        policy: CheckpointPolicy,
+        decision_still_current: impl Fn() -> bool,
         mut validate: impl FnMut(&JournalReplay, RepoInstanceId) -> Decision,
     ) -> Result<(LedgerTransaction, Decision), LedgerError> {
         self.require_existing()?;
@@ -2095,8 +2186,9 @@ impl Ledger {
                         self.load_requested_history(repo_instance_id, preparation, policy)
                     })?;
                     let mappings = SessionMappingVersion::read(&self.paths.directory)?;
-                    // `validate` can run Git, so no retry repeats it. It runs again only when it
-                    // asked for history that the replay did not hold.
+                    // `validate` can run Git, so a projection retry must not repeat it.
+                    // Call `validate` again if `history_request()` requests missing history
+                    // or if `decision_still_current` returns false.
                     let decision = validate(&preparation.replay, repo_instance_id);
                     if preparation.replay.history_request() == HistoryRequest::Satisfied {
                         return Ok::<_, LedgerError>((mappings, decision));
@@ -2118,7 +2210,8 @@ impl Ledger {
                 let generation = preparation.replay.generation;
                 journal.advance_repairing_tail(&mut preparation.replay)?;
                 Ok(preparation.replay.generation == generation
-                    && *mappings == SessionMappingVersion::read(&self.paths.directory)?)
+                    && *mappings == SessionMappingVersion::read(&self.paths.directory)?
+                    && decision_still_current())
             },
         )?;
         let mut replay = journal_preparation.replay;
@@ -2928,9 +3021,6 @@ mod tests {
     use std::thread;
     use std::thread::JoinHandle;
 
-    use cargo_berth_test_support::ChildDeadlineExt as _;
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::fixture_git_command;
     use serde_json::Error;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -2962,8 +3052,12 @@ mod tests {
     use crate::drift::WorkingTreeFingerprint;
     use crate::edge::EdgeReplayError;
     use crate::edge::OrderingDeclarationError;
+    use crate::fixtures;
+    use crate::fixtures::FixtureCommand;
     use crate::git;
     use crate::git::AppendedRecords;
+    use crate::git::ChildDeadlineExt as _;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
@@ -3001,6 +3095,8 @@ mod tests {
     use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
     use crate::session::PreparedSessionMappingPublication;
+    use crate::verb::claim::FreePathDecision;
+    use crate::verb::claim::PostWriteProtection;
 
     /// The journal replacements that one lock-free read meets before the journal stays in place.
     const SUCCESSIVE_JOURNAL_REPLACEMENTS: u32 = 5;
@@ -3068,7 +3164,7 @@ mod tests {
             let repository = test_support::scratch_repository();
             let root = repository.path();
             let tip = test_support::claim_base(root);
-            let rename = fixture_git_command()
+            let rename = fixtures::fixture_git_command()
                 .args(["branch", "-M", "main"])
                 .current_dir(root)
                 .bounded_output()?;
@@ -3102,7 +3198,7 @@ mod tests {
             ];
             let reference = |id| format!("refs/cargo-berth/heads/{id}/{tip}");
             let retained = reference(ReservationId::new());
-            let old = fixture_git_command()
+            let old = fixtures::fixture_git_command()
                 .args(["update-ref", &retained, &tip.to_string()])
                 .current_dir(root)
                 .bounded_output()?;
@@ -3323,7 +3419,7 @@ mod tests {
         let ledger = Ledger::open(root)?;
         let before = fs::read(&ledger.paths.journal)?;
         let parent = format!("refs/cargo-berth/heads/{id}");
-        let blocker = fixture_git_command()
+        let blocker = fixtures::fixture_git_command()
             .args(["update-ref", &parent, "HEAD"])
             .current_dir(root)
             .bounded_output()?;
@@ -3402,7 +3498,7 @@ mod tests {
         test_support::claim_base(root);
         let id = ReservationId::new();
         let commit = |message: &str| -> Result<GitObjectId, Box<dyn std::error::Error>> {
-            let created = fixture_git_command()
+            let created = fixtures::fixture_git_command()
                 .args([
                     "-c",
                     "user.name=Test",
@@ -3486,7 +3582,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
         let root = repository.path();
-        let commit = fixture_git_command()
+        let commit = fixtures::fixture_git_command()
             .args([
                 "-c",
                 "user.name=Test",
@@ -3501,7 +3597,7 @@ mod tests {
             .current_dir(root)
             .bounded_output()?;
         assert!(commit.status.success(), "{commit:?}");
-        let head = fixture_git_command()
+        let head = fixtures::fixture_git_command()
             .args(["rev-parse", "HEAD"])
             .current_dir(root)
             .bounded_output()?;
@@ -3673,7 +3769,7 @@ mod tests {
             .open(&ledger.paths.lock)?;
         holder.lock()?;
         let ready = repository.path().join("acquiring");
-        let child = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+        let child = FixtureCommand::new(std::env::current_exe()?)
             .args(["--exact", TEST, "--nocapture"])
             .env(CHILD_ROOT, repository.path())
             .env(
@@ -3747,7 +3843,7 @@ mod tests {
                 .open(&ledger.paths.lock)?;
             lock.lock()?;
             let ready = repository.path().join("session-prepared");
-            let mut child = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+            let mut child = FixtureCommand::new(std::env::current_exe()?)
                 .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD_ROOT, repository.path())
                 .env(CHILD_MODE, mode)
@@ -3899,6 +3995,68 @@ mod tests {
             &ledger.paths.directory,
         )?;
         assert!(matches!(batch.replay, ReplayAfterAppend::Unchanged));
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_file_decision_repeats_preparation_under_the_ledger_protocol()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = TempDir::new()?;
+        let root = repository.path();
+        fs::create_dir_all(root.join(".git/objects"))?;
+        fs::create_dir(root.join(".git/refs"))?;
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let competing = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&ledger.paths.lock)?;
+        let file = root.join("short.tmp");
+        let path = ReservationScopePath::from_str("short.tmp")?;
+        let status = WorkingTreeFingerprint {
+            tracked_paths:   Vec::new(),
+            untracked_paths: vec![path.clone()],
+        };
+        fs::write(&file, "temporary")?;
+        for expected in [FreePathDecision::Vanished, FreePathDecision::Protect] {
+            let protection = PostWriteProtection::new(root, &status);
+            let mut attempts = 0;
+            let (transaction, decision) = ledger.prepare_mutation_with_recheck(
+                MUTATING_VERB_CONTENTION_TOLERANCE,
+                CheckpointPolicy::BestEffort,
+                || {
+                    assert!(matches!(
+                        competing.try_lock(),
+                        Err(TryLockError::WouldBlock)
+                    ));
+                    protection.decisions_still_current()
+                },
+                |_, _| {
+                    attempts += 1;
+                    protection.begin_preparation();
+                    let prepared = protection.decide(&path);
+                    if attempts == 1 {
+                        competing
+                            .try_lock()
+                            .expect("preparation must leave the lock free");
+                        match expected {
+                            FreePathDecision::Vanished => {
+                                fs::remove_file(&file).expect("remove the file");
+                            },
+                            FreePathDecision::Protect => {
+                                fs::write(&file, "again").expect("restore the file");
+                            },
+                        }
+                        competing.unlock().expect("release the competing lock");
+                    }
+                    prepared
+                },
+            )?;
+            drop(transaction);
+            assert_eq!(attempts, 2);
+            assert!(decision == expected);
+        }
         Ok(())
     }
 

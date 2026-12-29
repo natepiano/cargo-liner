@@ -140,6 +140,8 @@ impl Snapshot {
             // SQLite checks the private file mode when it opens the WAL.
             fs::File::create(&view)?;
             files.copy_wal(path, &view)?;
+            #[cfg(test)]
+            crate::outside_reads::WAL_COPIES.set(crate::outside_reads::WAL_COPIES.get() + 1);
             let database = sqlite_read::open_read_only(&view, DatabaseReadMode::PrivateWal(path))?;
             // Keep the WAL index in memory. SQLite can share an index by inode even across paths.
             database.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
@@ -632,10 +634,7 @@ mod tests {
 
     #[test]
     fn retry_a_checkpoint_during_lookup() -> Result<(), Box<dyn Error>> {
-        #[cfg(target_os = "linux")]
-        let directory = tempfile::tempdir_in("/dev/shm")?;
-        #[cfg(not(target_os = "linux"))]
-        let directory = tempfile::tempdir()?;
+        let directory = test_process::private_directory("checkpoint-lookup-");
         let path = directory.path().join("test + facts.sqlite");
         let writer = Connection::open(&path)?;
         super::enable_wal(&writer, super::BUSY_TIMEOUT)?;

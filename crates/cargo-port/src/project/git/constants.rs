@@ -67,7 +67,7 @@ pub(super) const GIT_SYMBOLIC_REF_PREFIX: &str = "ref: ";
 pub(in crate::project) const GIT_TREE_SUBMODULE_MODE: &str = "160000";
 
 // `GIT_CHECK_IGNORE_COMMAND`, the change-probe commands and the status-code
-// constants let `checkout::read_git_status` classify a project path.
+// constants let `checkout_info::read_git_status` classify a project path.
 pub(super) const GIT_CHECK_IGNORE_COMMAND: &str = "check-ignore";
 pub(super) const GIT_DIFF_COMMAND: &str = "diff";
 pub(super) const GIT_DIFF_INDEX_COMMAND: &str = "diff-index";

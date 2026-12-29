@@ -12,7 +12,12 @@ Reconciliation reads each recorded local integration branch once, batches the re
 
 For a present non-trunk target checked out in a registered worktree, reconciliation keeps a cover reservation in that checkout. The cover targets the integration branch's own parent and protects the branch's whole committed diff plus dirty paths. An existing non-released reservation in that checkout with the same recorded parent target also covers it, regardless of its claim source. A new engine cover takes the checkout's coordination-run marker or creates and publishes one; it publishes no session mapping, so an unmapped session joins through the marker. The cover extent refreshes each pass as lanes land. Lanes targeting the branch settle only when an existing cover was observed at that branch's current tip in the pass. A cover created in the pass qualifies on the next pass. When the branch lands on its parent, the cover's empty extent ends its run. Missing targets need no cover; a present target checked out nowhere raises `target_uncovered`.
 
-Overlap containment compares a foreign holder's committed remainder with the acting checkout's HEAD. When the holder's recorded target differs from the acting target, it also limits that remainder to paths the holder would bring to the acting target's tip. Dirty paths always remain protected. A lane targeting its integration branch therefore sees no committed overlap from that branch's cover; a checkout acting from `main` meets the cover's full diff as an ordinary overlap. The edit check reads target refs from loose or packed files and keeps its lock-free path.
+Overlap containment compares a foreign holder's committed work with the acting checkout's HEAD.
+For different targets, it also checks which paths the holder would add to the acting target's tip.
+Dirty paths and earlier scopes that the current comparison cannot explain stay protected.
+A lane that targets its integration branch sees no committed overlap from that branch's cover.
+A checkout on `main` sees the full difference from the cover.
+The edit check reads loose or packed target refs without a lock.
 
 ### Storage
 
@@ -139,7 +144,13 @@ Records after the checkpoint can name finished history that a Bash hook does not
 
 Engine preparation takes the lock on the ledger directory. It does not load the state if the checkpoint already describes the journal for this program. The two tool hooks do this preparation themselves, inside their wait limits. If the directory lock is busy and the checkpoint describes the journal for this program, a tool hook skips the preparation and gives its usual answer.
 
-A Bash hook does not wait for the journal lock or the directory lock before it appends its first journal record. If it needs one of them and it is busy, it exits with success, prints nothing and records nothing as checked. If the last store of the replay checkpoint failed, it states that failure. After its first record, it waits for these locks as an edit hook does (`PreparationWait::note_record`), because the next call does not find each recorded fact again. If the lock then stops it, it states what drift recorded, and that the check did not finish. If this occurs after the first check, it also discards its Bash baseline. The next Bash call then checks the same files again.
+Before its first journal record, a Bash hook does not wait for the journal lock or the directory lock.
+If a required lock is busy, the hook exits with success and records no check.
+It prints nothing unless the last attempt to save the replay checkpoint failed.
+After its first record, it waits for these locks like an edit hook (`PreparationWait::note_record`).
+The next call can miss facts that drift already recorded.
+If a lock then stops the hook, it reports the recorded results and the unfinished check.
+If this call replaced the Bash baseline, it tries to restore the prior one so the next call can check the files again.
 
 After a failed store, the empty file `replay-checkpoint-store-failed` is in the ledger directory. The next successful store removes it. If the file system also refuses this file, the Bash hook stays silent.
 
@@ -268,7 +279,7 @@ A reservation scope is a set of repo-relative paths. `scope/` validates them pur
 | `drift` | Compares recorded scope against what the worktree actually touched. |
 | `sequence` | Records an ordering edge between two overlapping reservations. |
 | `integrate` | Moves the reservation's judging branch to this worktree's head, gated on predecessor evidence. |
-| `release` | Retires a reservation with a disposition. `--keep-work --why` keeps unintegrated work on its branch; `--abandon --why` discards it. |
+| `release` | Ends a reservation with a disposition. With `--keep-work --why`, the work stays saved. With `--abandon --why`, the user discards it. |
 | `resolve` | Acts on an alert — an orphaned reservation, an incursion. |
 | `renew` | Refreshes a reservation's activity timestamp. |
 | `retarget` | Replaces an unreleased reservation's recorded target and resets its integration evidence. |
@@ -363,12 +374,32 @@ The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the l
 For each incursion line, the file also keeps its facts (`ToldIncursions`): the reservation, the incident id, the paths and the holders. The hook compares these facts and not the text, because a file name can contain any text of the line.
 A notice has the original summary with new lines only.
 A stop with a new line states each of its lines again, so the reader finds in that answer what stops the run (List 6143).
-A `session_worktree_mismatch` message puts the changed files on their own line. The reader gets that line again only when the files change.
-The hook states no `session_worktree_mismatch` while the worktree has no work to protect (List 6158, `head_commit_record`): no file is dirty, and each commit of `HEAD` is on the trunk, on the target of an open reservation, on an upstream of these, or in the checkpoint of an open reservation.
-When the worktree has such a branch checked out, only the upstream of that branch counts, because the branch moves with each new commit. When Git cannot answer, the hook states the mismatch and names the check that failed: the changed files or the commits (List 6282).
-A merge commit on none of these is no work when its files are equal to Git's own merge of its two parents, for example a clean merge of the target. A resolved conflict, a merge with another strategy and an added change are work.
-More than eight merge commits (`MAXIMUM_JUDGED_MERGES`) also give the statement.
-The first dirty file or commit brings the statement back to a reader that did not receive it. The edit hook, the gate and the `drift` command refuse as before.
+The Bash hook omits `session_worktree_mismatch` when the folder has no changed files and no commits that need protection (List 6158).
+The hook checks the trunk, the targets of open reservations, their upstreams and the checkpoints of open reservations.
+When the worktree has one of these branches checked out, only its upstream counts for that branch.
+The local branch moves with each new commit.
+The first changed file or commit that needs protection brings the warning back to a reader who did not receive it.
+The hook names the check that failed when it cannot check the files or commits (List 6282).
+
+The hook states each mismatch warning and each list of files without a local claim once in 24 hours for each session id and agent id (List 7251).
+The told record marks these lines in `mismatch_warnings`.
+Each line keeps its original time across session starts, including compaction and resume.
+The list names up to 20 files. A changed line is stated if the reader did not receive that exact line in the last 24 hours.
+The hook adds reasons when it states the mismatch, the file list or a new failure to check the files.
+A reason alone never causes a warning. A maintenance notice alone gets no reason.
+
+- The hook groups up to five changed files by local reservation ID. It includes the phase or work name from the claim when available.
+  The first ID in sorted order takes a file that two claims cover. The hook counts all other covered files.
+- The hook names up to three ordinary commits outside the records above, newest first. It shows the first 12 characters of each ID.
+  It counts other ordinary commits in the list. At the limit of nine commits, it says that it read only the newest commits.
+- When the list contains only two-parent merges, a changed file or more than eight merges (`MAXIMUM_JUDGED_MERGES`) already requires a warning.
+  The hook names up to three merges, counts the others in the list and explains why it did not check them.
+- With no changed files and only one to eight two-parent merges, the hook compares them with Git's own results.
+  A clean merge of the target needs no protection.
+  A resolved conflict counts as work. Another merge strategy or an added change counts as work when the result differs from Git's merge.
+  The hook names the first merge that differs or needed a conflict resolution.
+
+A warning can include both changed files and commits. The edit hook, the gate and the `drift` command still refuse the mismatch.
 When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
 This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
 
@@ -394,11 +425,25 @@ A configured repository without a ledger directory has an empty list.
 The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
-If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. A stated result can also get the line about the unfinished check. The next Bash call states the incursions. If drift recorded only incursions, the hook states only that the check did not finish. If drift recorded nothing, the hook prints nothing, or it states that the last store of the saved state failed. If another failure stops this check, for example an invalid policy, a failed Git read or a timeout of the mutation lock, the hook states each other result of drift. It adds a stop that says that it could not verify the incursions. It discards the baseline of the Bash call, so the next call checks the files again. The stop does not enter the told record, so each such call states it.
+A busy lock on the saved state can stop the incursion check after drift.
+The hook reports other results of drift, including claims, widenings, releases, refusals, collisions and alerts.
+It can also report the unfinished check.
+If drift recorded only incursions, the hook reports only the unfinished check.
+If drift recorded nothing, the hook prints nothing unless the last attempt to save the state failed.
+Other failures include an invalid policy, a failed Git read and a timeout of the mutation lock.
+In these cases the hook reports the other results and adds a stop because it could not verify incursions.
+The hook omits this stop from the told record, so it reports the stop on each failure.
+After a stop by a lock or one of these failures, the hook tries to restore any baseline it replaced.
+It writes no quiet note. If the restore succeeds, the next call checks the files again.
+A busy baseline lock can prevent the next Bash call from reporting the incursions.
 An incident that such a call recorded has no statement yet. A later call that states an incursion thus adds each open incident of the worktree that is not in the told incursions of the reader. A record from an older program has no such facts, so the hook can state an incident one more time after an update. The added line says that an earlier check recorded the incident. After five added lines (`MAXIMUM_EARLIER_INCIDENTS`), one more line gives the number of the others and names `cargo-berth board`.
 A later report of a stated incident can add its commits, and the hook does not state those commits. A new path or a new holder is a new fact, so the hook states the incident again.
 
-SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
+`SessionStart` keeps only the main agent's unexpired mismatch warnings and file lists for that session.
+It forgets all incursion facts and other lines, including notices about checks that failed.
+It removes the record if no marked line remains.
+The hook writes the record before it sends its answer. A hook that stops between these two steps can hide the marked lines of that answer for up to 24 hours: the mismatch, the file list, or both.
+It also removes told records and quiet notes older than 24 hours for all readers.
 
 **The quiet note**
 
@@ -424,7 +469,10 @@ A note needs five facts:
 - the answer shows nothing, after the told record removes the lines that the reader already received
 - the list of the foreign-held files is known (`ForeignHeldFiles::checked_files`)
 - no lock deferred the maintenance of a retention ref
-- the check left a baseline for the next Bash call. If a Git operation starts during the check, the check compares nothing and discards the baseline, so the next call must do the check
+- this call replaced the Bash baseline, the file still exists with nonzero length and no retry is pending
+
+If a Git operation interrupts the check, the hook tries to restore any baseline it replaced. The next call must repeat the check.
+A pending retry prevents a quiet note even when the restore succeeds.
 
 Thus the first statement of a stop, a drift report or an alert writes no note. A repeat that shows nothing writes one, also while an incursion is open.
 A new claim, a resolved incursion, a release and a new incident each add a journal record. The digest contains the length of the journal, so each of them ends the note.
@@ -438,7 +486,7 @@ One failed check is an exception: a `session_worktree_mismatch` that shows nothi
 The complete check fails in the same way while the state stays the same, so the note loses no protection.
 The code selects this refusal by its type (`DriftCheckEnd::WorktreeMismatch`). Each other failure writes no note.
 The digest holds each cause of the refusal: the claims, the selection of the session, the folders of the worktrees and the identity of the caller.
-This note needs no baseline. The five-minute limit applies to it too.
+This note needs no baseline. A pending retry still prevents it. The five-minute limit applies to it too.
 
 Each doubt leads to the complete check:
 
@@ -494,14 +542,29 @@ With a valid comparison, the hook removes paths with unchanged content.
 A successful `check` records the run for each path.
 Only that run can use the exclusion while its active local reservation covers the path.
 Unknown content alone cannot exclude a path.
-The hook never adds a path because its contents changed.
+The cheap comparison includes rewrites outside open reservations of this worktree, even when another claim is active.
+It also includes a new write to a file that the old fingerprint still lists but the baseline does not.
+The hook skips this addition if a check marked the file or either version has unknown content.
 The cheap comparison keeps restored paths for incursion checks.
 A restored path cannot widen a reservation, and it leaves an active reservation that drift widened onto it (see [Drift](#drift)).
-For a first claim with a valid comparison, the hook checks that the files remain dirty.
+Before a first claim with a valid comparison, the hook checks that the files remain dirty.
+Beside an active claim, it checks only rewrites outside local reservations for restoration.
 
-Direct drift and post-commit drift refresh an existing Bash baseline only when they publish the drift fingerprint.
-The hook discards the Bash baseline after a failed reconciliation, classification or first claim. It removes `cargo-berth-bash.json` without its lock, so another hook that holds the lock cannot keep the baseline.
-The next Bash call can then retry the write.
+Direct drift and post-commit drift update an existing Bash baseline only when they publish the drift fingerprint.
+They keep existing entries and Edit marks. They remove files absent from the fingerprint.
+They read only new files. A cheap comparison can claim a file with unknown contents only if its entry in the fingerprint path lists changed.
+A full comparison can also claim it.
+A failure before comparison leaves the old baseline intact.
+After comparison, a failure, refusal or request for a recheck makes the hook restore the baseline for a retry.
+The hook tries the baseline lock once. It compares each stored entry with the last contents that this call saved.
+It keeps entries that another hook added or changed. Two unknown entries match for this restore.
+For each match, the hook restores the entry from the first read or removes it if the prior baseline omitted the file.
+Without a prior baseline, the hook marks each match as `Unknown`. This entry neither proves nor excludes a write.
+The hook restores earlier Edit marks. Later marks take precedence.
+It never restores files that left the saved list because they became clean or vanished.
+It can bring back the Edit mark of such a file. Without the fingerprint, a later shell write to that file then gives no collision stop.
+If the lock, read or write fails during the restore, the hook removes `cargo-berth-bash.json` without waiting.
+If removal fails, the hook tries to empty the file.
 A hook widening selects a reservation only if the session owns it or maps to its run.
 
 **Review tests**
@@ -523,7 +586,7 @@ A hook widening selects a reservation only if the session owns it or maps to its
 
 **Missing or unusable baselines**
 
-The next Bash write claims the new file or widens the reservation in all 11 cases.
+The next Bash write claims the new file or widens the reservation in all 10 cases below.
 These results match `f828a9c82`.
 
 | Case | Test suffix after `baseline_` |
@@ -537,8 +600,10 @@ These results match `f828a9c82`.
 | Invalid JSON | `truncated_json` |
 | Invalid path at initialization | `unrepresentable_path_at_init` |
 | Storage failure | `creation_fails`, `lock_is_busy` |
-| Ledger failure | `reconciliation_fails_before_write` |
 | Permission failure | `file_inaccessible` |
+
+A ledger failure before comparison leaves a usable baseline (`baseline_reconciliation_fails_before_write`).
+The next Bash write still claims the new file.
 
 **Original comparison**
 
@@ -594,10 +659,10 @@ All 12 review cases and all 11 baseline cases give the correct result in both ve
 A read can inherit an edit from another process between observations.
 Without either fingerprint, the first read can widen a reservation for existing dirty files, as in `f828a9c82`.
 The reader receives no session mapping.
-This risk also applies after a failed reconciliation, classification or first claim.
+This risk also applies when the hook cannot restore the Bash baseline after a failure.
 A separate test with a valid Bash baseline confirms that the same read leaves the reservation unchanged.
 The totals count only the original case without either fingerprint.
-The cheap comparison can miss a second edit to an already dirty file.
+Without a Bash baseline, the cheap comparison can miss a second edit to a file that the fingerprint already lists.
 
 The following rows retain the results from `f828a9c82`.
 
@@ -755,10 +820,49 @@ The caller must prove that a reservation is dead before it treats the reservatio
 
 **A failed Git read of a holder (List 6704).** Reconciliation keeps the failed command and its error with the target or worktree.
 If Git confirms that a local target branch is absent, the trunk still determines protection.
-If the configured upstream tracking ref is absent, the target stays unresolved. Reconciliation keeps the last extent without a new refusal.
-That extent can omit a later change by the holder.
+When Git cannot read the target commit, the target stays unresolved for integration and on the board (List 6722).
+Usually the configured upstream ref is absent. A checkpointed reservation stays open on `release` (exit code 9).
+Reservations for one worktree and target use the first available recorded trunk commit in ascending reservation ID order.
+If none is available and the upstream ref is absent, reconciliation tries the local target tip.
+With only the local tip, the comparison cannot find holder commits that the local tip already contains.
+Without either commit, reconciliation keeps the last extent and can miss a later change by the holder.
+A comparison during the outage can only add protection. It cannot prove an empty extent or a merge.
+An undo cannot remove protection. The optional `kept` field lists earlier scopes that the current comparison cannot explain.
+Containment preserves these scopes. Even a stacked checkout can temporarily lose access to an inherited file.
+A file that the holder only received or a local target that advances during the outage can cause an unnecessary stop.
+The next pass that can read both the target commit and the holder computes the extent again and removes excess protection.
+If the holder is gone, `kept` prevents `release` from treating the last HEAD as proof of all work.
+
+These limits apply during an outage or after it.
+
+- Older programs ignore `kept`. They can permit an edit of a kept file.
+  After the target returns, they can mark a removed holder's reservation as integrated.
+  Replay requires a clean last observation with the same HEAD as the record.
+  Older programs can also record the extent again without `kept`.
+  The current program then loses the check that protects this earlier work.
+- Berth compares path names for `kept`. Suppose the holder returns to an earlier commit that changes the same file.
+  If that file was the only protected path, `kept` is empty and the key names the earlier commit.
+  A normal pass gives the same result.
+- A second claim in the same worktree can take files from the first reservation's share.
+  The first reservation then lists those files in `kept` even when the comparison explains them.
+  If the holder disappears, `release` refuses to end that reservation.
+- `retarget` leaves the extent intact. Its recorded trunk commit can belong to the old target.
+  If Git cannot read the new target, the comparison can miss a later change that the old target already contains.
+- Drift checks only `protected` extents when it looks for new holder extents.
+  It can report a collision for a file that the unit received from the holder.
+
+These commands can end protection earlier.
+
+- `release <id> --keep-work --why <reason>` ends the reservation and keeps the work.
+- `release <id> --abandon --why <reason>` records a decision to discard the work.
+- `resolve <id> --retire-orphan --why <reason>` retires a confirmed orphan.
+- Run `resolve <id> --recovered` from a replacement worktree that contains this work.
+  Berth moves the reservation to that worktree.
+  The next pass that can read the target and that worktree removes excess protection.
+- `retarget <id> --target <branch>` selects another target. The next pass removes excess protection if it can read that target and the holder.
+
 Git can report a damaged object or ref as missing. For a damaged ref, `git show-ref --verify --quiet` can return exit code 1.
-If Git cannot read the target or its fallback trunk, cargo-berth cannot compare the requested files.
+If Git fails to read a comparison commit, cargo-berth cannot compare the requested files.
 One invalid `branch.<name>.merge` value can prevent gix from reading upstreams for all holders, even on an unrelated branch.
 Until you correct the value, cargo-berth can refuse each file that these holders declared.
 The error does not identify the branch.
@@ -772,9 +876,9 @@ Existing protection still applies.
 - For files that `drift` can reserve, a refusal prevents the first claim and widening for the call. Drift reports other collisions and incursions.
   If the refusal is the only finding, `drift --json` returns `holder_unread` and exit code 6.
 - The Bash hook names the file and the failed command. The notice adds no stop cause.
-  On refusal, the hook discards the Bash baseline and saves no quiet answer.
+  On refusal, the hook tries to restore any baseline it replaced and saves no quiet answer.
   With a reporting reservation, a full comparison marks the saved fingerprint on a refusal or a recheck notice.
-  Without a reservation, a refusal keeps the fingerprint and any existing mark.
+  Without a reservation, a refusal keeps the fingerprint and any existing mark. The cheap comparison already removed any rewrites it added.
   A failed full comparison marks the saved fingerprint if drift can identify the worktree.
   This includes a failed first `git worktree list` and a failed manual `drift --full` during reconciliation.
   This also applies if drift fails before it reads the reservations.
@@ -823,9 +927,13 @@ Two cases can hide a collision after the notice.
   It can be a sibling reservation or the only active reservation of the unit.
   Drift does not compare that commit again and gives no warning.
   The holder gets a stop at its next use of the edit tool, `check` or `claim` on the file.
-  After release, a new Bash write by the acting unit still gives a stop if the saved baseline shows the file as clean.
-  This stop can also name an earlier write of the unit that is still in the working tree.
-  If no saved baseline exists, or it already records the file as dirty, that write gives no stop.
+  After release, the Bash hook can stop the acting unit for a new write or a rewrite.
+  The cheap comparison adds a rewrite only if no open reservation of the acting worktree covers the file.
+  The saved baseline must show a change between two known contents. The file must have no Edit mark.
+  A collision can remove the drift fingerprint. The next Bash call checks writes that the baseline proves.
+  The told record hides lines that this reader already received.
+  Without the fingerprint, a first claim gives no collision stop for a file with unknown contents or an Edit mark.
+  It also gives no collision stop without a saved Bash baseline.
   A Bash write of the holder to a declared file gives no stop.
   If neither unit gets one of these stops before the acting unit merges, the collision stays hidden.
 - Drift refuses a first claim and the unit then commits the file.
@@ -859,28 +967,56 @@ Named permissive overlap answers widen only the selected reservation with paths 
 
 `reservation/lifecycle.rs` keeps four orthogonal types rather than one fused stage enum: `ReservationLifecycle`, `IntegrationEvidenceStatus`, `EditBlockingStatus`, and `ReleaseDisposition`. Neither `lifecycle.rs` nor `evidence.rs` uses `Option` in these types — every state that could be "not known yet" is a named variant instead.
 
-`ReservationLifecycle` has exactly three variants: `Active`, `Outstanding { protected_tip }`, and `Released { disposition }`. The `release` verb on an active reservation produces `Outstanding`, not `Released`.
+`ReservationLifecycle` has exactly three variants: `Active`, `Outstanding { protected_tip }`, and `Released { disposition }`. A checkpoint changes `Active` to `Outstanding`. The same `release` command can then change `Outstanding` to `Released`.
 
 `Released` is terminal. `resnapshot` accepts only `Outstanding` and `apply_widen` rejects a released reservation; a journal that resnapshots a released reservation fails replay.
 
-Four dispositions rest on a decision or an observation rather than on a checkpoint's protected tip, so `release_without_checkpoint` admits `KeptOnBranch`, `Abandoned`, `RetiredOrphan`, and `UnchangedScopes` from `Active` as well as from `Outstanding`. `KeptOnBranch` (`release --keep-work --why`) records that unintegrated work stays on its branch for later work; `UnchangedScopes` records the target commit at which reconciliation found no change in the reservation's scopes. All four cancel the reservation's ordering edges rather than fulfil them, and none claims integration. `RetiredOrphan` has a second source besides the `resolve --retire-orphan` verb: `reconcile::append_orphan_retirements` writes it for an `Active` holder that `WorktreeRegistry::classify` answers `Orphaned` for, and whose merge extent carries a completed observation of emptiness — `MergeExtent::proved_empty_key` — taken under a key whose head was trunk with no tracked and no untracked path. Without it such a reservation has no ending available at all: `Reservation::is_terminal` requires `!is_active()`, `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, and a deleted worktree can never observe again, so the row stays an `active_constraint` with `edit_blocking_status: blocking` until a user runs `resolve`. The guard is a strict conjunction and every other liveness retains the reservation, including the prunable `OrphanCandidate` and the locked `Unavailable`: a retained dead row costs a reader one puzzled look, while retiring a live holder stops protecting its work in every session at once. An `Outstanding` orphan is retained too — it checkpointed a commit, and `alert::for_orphaned_outstanding` reports it with a `RecoverabilityVerdict` so the work can be recovered.
+`release_without_checkpoint` accepts four dispositions from both `Active` and `Outstanding`.
+Each disposition cancels the ordering edges of the reservation. None claims integration or requires a protected tip.
+
+- `KeptOnBranch` (`release --keep-work --why`) records that the work stays saved. A retention ref can keep a commit after the holder deletes the branch.
+- `Abandoned` records the decision to discard the work.
+- `RetiredOrphan` records retirement by `resolve --retire-orphan` or `reconcile::append_orphan_retirements`.
+- `UnchangedScopes` records the target commit where reconciliation found no change in the reserved scopes.
+
+`append_orphan_retirements` retires an `Active` reservation only when `WorktreeRegistry::classify` returns `Orphaned` and `MergeExtent::proved_empty_key` proves an empty extent.
+The recorded HEAD must match the trunk. The observation must show no tracked changes or untracked files. The claim branch must also have no unmerged work.
+A deleted worktree cannot supply another observation.
+Without that proof, the reservation stays an `active_constraint` with `edit_blocking_status: blocking` until the user runs `resolve`.
+`Reservation::is_terminal` requires `!is_active()`. Only a checkpoint or a disposition can change `ReservationLifecycle` from `Active`.
+`append_orphan_retirements` retains all other holders, including a prunable `OrphanCandidate` and a locked `Unavailable`.
+A row of a deleted worktree can confuse a reader, but it does not remove protection.
+Retiring a live holder immediately stops protection for its work in every session.
+`append_orphan_retirements` also retains an `Outstanding` orphan. `alert::for_orphaned_outstanding` reports a `RecoverabilityVerdict` for its saved commit.
 
 For a checkpoint, automatic release and `resolve --integrated-as` use the same
 test for a rewritten change. `scoped_patch_equivalence` in `git/patch.rs`
-requires both checks.
+first checks the whole phase.
 
 1. Git replays the complete change from `phase_start_head` to `protected_tip`
    on the candidate commit. No protected file can have a conflict or change.
 2. The target commits that brought the work must follow each other in the
-   first-parent history of the affected files. This rule also applies when
-   different commits brought different files.
+   first-parent history of the affected files.
+   Git can omit a merge from its patch list when the affected files match one parent.
+   Git still lists the merge if the only matching parent is an excluded commit outside the merge bases and named boundaries.
+   A phase merge has a parent after the first that the protected tip reaches and the phase start does not.
+   If copies remain separate, the check can exclude omitted merges that brought no known copy.
+   This step requires a known patch copy or a phase merge. The check then computes the position again.
+   If the initial or new position is `Unproven`, the check can count unmatched phase merges as copies.
+   This step requires no unmatched protected commit. It preserves an existing proof by fast-forward.
+   Both steps require coverage without a change or conflict. The replay from the phase start must still pass.
+
+See [the false refusal for two phase merges](rebase-settlement.md#historical-trunk-candidate).
+
+When different commits brought different files of one change, `separate_paths_position` excludes only shared history.
+An omitted merge outside that shared history still separates the two parts of the change.
 
 The position check normally ignores a target commit that the protected tip contains.
 It also ignores a target merge if the protected tip contains all parents after the first.
 These commits neither count as copies nor separate copies.
 The check normally excludes holder merges from unmatched work.
 
-The check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
+The first position check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
 
 - No scoped target commit would remain.
 - No protected patch needs a copy outside the shared history.
@@ -889,11 +1025,15 @@ The check keeps all target commits and counts the scoped holder merges as unmatc
 
 Main can copy a change that the holder later removes.
 The check then keeps all target commits if the replay list includes the original commit in the holder's history.
-Even with all target commits, the check can accept the extra text that the last limit below describes.
+Even with all target commits, the check can accept the extra text that the sixth limit below describes.
 
 If at least two target commits changed affected files and one was a merge, Git also runs `git rev-list --parents`.
 This read identifies which merge brought each commit, even when no copy exists.
-The following coverage check runs only when the position check would otherwise ignore shared history.
+One evaluation can start up to two extra `git rev-list` processes to identify phase merges ([hook-cost.md](hook-cost.md#the-cost-of-finding-phase-merges)).
+
+The following coverage check runs if the first position check would ignore shared history or exclude a holder merge.
+It also runs before the check excludes an omitted merge or counts an unmatched phase merge.
+One comparison runs it at most once.
 It skips protected renames.
 It can run even when the replay from the phase start already reports missing work.
 
@@ -917,7 +1057,60 @@ If a Git process fails, exceeds its time limit or gives unreadable output, cargo
 The reservation stays open and the next pass repeats the check.
 A conflict that the holder resolved earlier does not by itself make the check keep all commits.
 
-Six limits remain.
+If the whole phase fails these checks, cargo-berth looks for merges that brought main into the holder branch.
+It skips this step for a rewrite with mapped destinations and for a phase with no change to reserved files.
+
+1. Git lists the phase commits that the target does not contain.
+   Ancestry proves the commits that the target already contains.
+2. cargo-berth walks from the protected tip toward the phase start.
+   A commit with no parent prevents division into parts.
+   If a merge joins the phase start and a commit on the list, cargo-berth keeps the refusal for the whole phase.
+   The branch of that commit can start earlier and lack a change from the phase start.
+   Replay from that branch can miss a later reversal of the change.
+   If both parents appear on the list, cargo-berth keeps the refusal for the whole phase.
+   The starting tree of a part can already contain a copy of work from the other branch.
+   Replay from that tree can miss the loss of that work on main.
+   A merge with more than two parents also prevents division.
+   Each remaining merge separates parts.
+   Without a separating merge, the refusal stands.
+3. cargo-berth checks the last part first.
+   Each part that changes reserved files needs the same replay, position and coverage checks as the whole phase.
+   Each replay uses the start of its part.
+4. At each separating merge, Git merges the two parents again with its usual rename detection.
+   A conflict in the reservation or a difference from the recorded merge in a reserved file stops the proof.
+
+Only a `release` that leaves an `Outstanding` reservation open can name the first part without proof.
+If the committed work has proof and only pending files keep the reservation open, `release` gives no part notice.
+When Git identifies a part without proof, `release` gives one of these messages.
+
+- cargo-berth cannot prove that the integration target has the work of commits `{start}..{last}` of reservation `{id}`.
+- Git cannot repeat merge commit `{commit}` of reservation `{id}` with the same result in the reserved files, and cargo-berth cannot prove that the integration target has its work.
+
+The check can still refuse a phase that main has.
+Two parts change the same line, and main squashes the phase.
+Main then changes a line that the holder took from main.
+That later change prevents replay of the whole phase.
+The squash contains the final text of the line that both parts changed, so the first part also fails replay.
+The reservation stays open although main has the work.
+
+Main can also cause a false refusal when the holder never edits the restored file.
+
+1. File `f` starts at `a`. The holder commits outside the reservation.
+2. Main changes `f` to `b`. The holder merges main.
+3. Main restores `a`. The holder merges main again.
+4. The holder edits reserved file `g` in commit H and then commits outside the reservation.
+5. Main edits another line of `g` and merges H in commit K.
+6. Main repeats `b`. Replay from the first main edit would restore `a`.
+
+The first holder merge and the target have `b` in `f`.
+Replay from that merge gives `a`, the value at the phase tip.
+The coverage check therefore refuses to count K as a phase merge.
+The restoration check does not run.
+Verify that K contains the work.
+Use `resolve <id> --integrated-as <commit>` with the full commit ID of K.
+Run `release <id> --keep-work --why <reason>` to end the reservation. The work stays saved.
+
+Seven limits remain.
 
 - Main can delete a line that the holder keeps in a merge or restores in a later commit.
   If main copies the other work immediately, both checks can accept the work without that line.
@@ -930,7 +1123,19 @@ Six limits remain.
   The same applies at main if the holder started the claim with a detached `HEAD`.
   The reservation then ends, and the commit with the line stays in a saved ref ([Kept commits](#kept-commits)).
 - Main can merge the holder's work and remove a line that the holder kept.
-  A later merge misses this loss only if main's history includes the holder commit that kept the line.
+  For example, main changes a line and the holder takes that commit by fast-forward.
+  The holder restores the original line and edits another line.
+  Main can keep its own text by hand in the merge and accept the other edit.
+  A later merge misses the lost line only if main's history includes the holder commit that kept the line.
+  The restoration check runs only when counting unmatched phase merges changes `Unproven` to `Contiguous`.
+  A shared main commit and a phase commit outside the first-parent line of main must change the same reserved file.
+  A phase merge changes the file if its result differs from any parent.
+  A restoration that main took by fast-forward alone does not qualify.
+  The file must match at the phase start and the protected tip.
+  Replay from a shared main commit can then detect a restoration that the merge discarded.
+  This check misses a lost line if the same file has a net change.
+  If main does not reach a holder merge of main, the parts can still prove the work after `Separated`.
+  The parts accept the holder commit because main reaches it, even if main lost the restored line.
 - A holder rename can make replay follow another file that main moved outside the reservation.
   Without an intervening main change, both checks can miss the holder's edit to that file.
   `resolve --integrated-as` then accepts the state.
@@ -942,9 +1147,18 @@ Six limits remain.
   The original commit no longer appears in the holder's history.
   The history looks the same as if another author wrote that text on main.
   Do not amend a commit after main copies it.
-- Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`.
+- Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`, directly or through another branch.
   Main then copies the commit again.
   Both checks accept the text, because main made the last decision.
+  For example, main takes an edit by fast-forward and merges a holder commit that restores the original line and edits another line.
+  Main then repeats the first edit in a direct commit.
+  The check in limit 2 can detect this loss until another proof succeeds.
+  For example, a later unrelated merge can edit the other file and supply an apparent copy.
+  The extra replays keep the complete text conflict from main.
+  A third text or an adjacent edit can hide every lost line in that conflict.
+  A remove/change conflict also blocks release.
+  For example, the holder removes a file that main added.
+  Main later adds a new file at the same path.
 - Main can copy work before the holder removes part of it in a later commit.
   If the copies on main follow each other, `resolve --integrated-as` and automatic release can both accept.
   One intervening commit can give the same result.
@@ -952,6 +1166,10 @@ Six limits remain.
   This can also happen without shared history or when one merge on main brought only part of the work.
   A merge of the holder branch gives the same content because main and the holder changed the text in different orders.
   If the holder removed a complete file change, a saved ref keeps the commit.
+- Main can change or restore lines of an earlier part after it takes that part by a merge.
+  With `git merge -s ours`, main took the part by a merge that kept none of its lines.
+  When the other parts pass, cargo-berth accepts the release.
+  Main still reaches the earlier commits, so no commit is lost.
 
 To remove part of the work after main copies it, follow these steps.
 
@@ -1007,7 +1225,18 @@ the absent holder's work head against its recorded observation.
 
 `RetainedReservationSet::apply` (`reservation/retention.rs`) folds one record into live reservation state, and the journal replay is its only production caller. Every consumer — board, gate, drift, integration — reads the set that replay folded rather than maintaining a parallel view. `RetainedReservationSet::replay`, the fold over a whole event list, is `#[cfg(test)]`: it is the reference the replay fold is tested against, and production code cannot call it.
 
-`IntegrationProofRef` (`git/refs/mod.rs`) selects the commit that proves integration. If the target branch has an upstream, only the upstream commit proves integration (`Upstream`). A local merge can therefore show `not_integrated` before a push. An unreadable upstream leaves the evidence unavailable. A branch without an upstream uses the local branch (`LocalOnly`). `IntegrationProofRef` does not fetch. Before a reservation ends as merged, a hand-run `board`, a `claim` or a `release` fetches the target's remote upstream ([rebase-settlement.md](rebase-settlement.md#upstream-confirmation)). `--integrated-as` recovery does not fetch. Checkpoints, `current_trunk`, reconciliation, scoped patch checks, merge extents, unchanged-scope releases, release and `--integrated-as` recovery use this commit. Drift records both the local target and its upstream.
+`IntegrationProofRef` (`git/refs/mod.rs`) selects the commit that proves integration.
+For a target with an upstream, only the upstream commit proves integration (`Upstream`).
+A local merge can show `not_integrated` before a push. An unreadable upstream leaves the evidence unavailable.
+A branch without an upstream uses the local branch (`LocalOnly`).
+`IntegrationProofRef` does not fetch.
+Before a reservation ends as merged, a manual `board`, `claim` or `release` fetches the remote upstream (see [rebase-settlement.md](rebase-settlement.md#upstream-confirmation)).
+`--integrated-as` recovery does not fetch.
+Checkpoints, `current_trunk`, reconciliation, scoped patch checks, unchanged-scope releases, `release` and `--integrated-as` recovery use the proof commit.
+Merge extents normally use this commit.
+When Git cannot read the target commit, comparisons with a recorded trunk commit or the local target tip can only add protection (List 6722).
+They do not count as complete observations.
+Drift records both the local target and its upstream.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
@@ -1087,6 +1316,8 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
   - If replay finds the full change, `prove_saved_work` checks the current target first.
     If that proof fails, it searches for a historical candidate and checks that commit if it finds one.
     Each comparison can add a parent read and up to `2 + 1 + 2N` processes for shared history.
+    Each whole phase comparison can also run one `git rev-list <protected_tip> ^<phase_start>` to identify merges of phase commits.
+    A phase part skips this read because the target reaches none of its commits.
     The number N of listed commits has no limit, so one proof has no fixed process limit.
 
   All proofs of one pass use one `git merge-tree --stdin` process, so a later proof starts one process less. If Git must read the history, each proof can start a few more. A commit in the target history needs none, because the full pass reads that history in process one time for each target commit. If that read needs Git, the usual proof runs. If the last commit of a range has a proof, one `git rev-list` reads the range. Then each other commit of the range gets a proof, until one fails or the pass has no proof left.
@@ -1126,7 +1357,9 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
 Ancestry is the fast answer, not the only one. When a reservation's protected tip stops being an ancestor of trunk, the change the reservation made *inside its own scopes* — measured from `phase_start_head` — is compared against trunk history: first against the earliest historical trunk commit that could contain it, then against current trunk. An amended, rebased, or squashed commit whose scoped content survives still certifies; the same paths carrying different content do not. `IntegrationEvidenceStatus::Integrated { trunk_oid, proof, witness }` carries the trunk the evidence was evaluated against, the proof as `IntegrationProof::{ProtectedTipAncestor, ScopedPatchEquivalent, RewrittenWitnessAncestor}`, and the commit containing the work as `IntegrationWitness::{EvaluatedTrunk, Historical(..)}`. Records written before `proof` decode as `ProtectedTipAncestor`, and records without `witness` as `EvaluatedTrunk`. A released `RewrittenIntegration` revalidates by one ancestry query against its witness and never reaches scoped replay. `docs/cargo-berth/as-built/rebase-settlement.md` covers candidate discovery, the witness, settlement, and rewrite capture.
 
 Successful ancestry checks need no extra Git process.
-Otherwise, reconciliation compares all scopes together.
+Otherwise, reconciliation first compares the whole phase across all scopes.
+After a refusal, it can compare the parts between merges of main.
+Git must reproduce each separating merge in the reserved files.
 It can compare a historical candidate and then the current target in one evaluation.
 Each comparison can read merge parents and check shared history, even if the first replay reports missing work.
 The number of Git processes depends on the history and has no fixed limit.
@@ -1143,6 +1376,7 @@ Ordinary revalidation keeps it.
 Each entry records its witness, evaluator version and position rules.
 Lookup reuses an `Integrated` verdict.
 It reuses `NotIntegrated` or `TrunkRewritten` only if both the evaluator version and the position rules are current.
+A saved negative verdict gives `ObjectUnknown` when Git cannot resolve the protected commit. This check starts no new comparison.
 The journal records a verdict as `ScopedPatchEquivalenceChecked`.
 For `ObjectUnknown` or `HistoricalEvidenceUnavailable`, it records only `ScopedPatchComparisonAttempted`.
 These results can come from a temporary fault, and a stored verdict would keep that fault after a restart.
@@ -1159,9 +1393,40 @@ It reports `Degraded` for an equivalence proof against an earlier target or an a
 In both cases, reconciliation records `NotIntegrated` in `EvidenceRevalidated` before it updates the schedule.
 A replay of the journal then gives the correct state.
 
-Successor edges use the same proof on a different axis. `SuccessorIncorporationEvidence` — `ProtectedTipAncestor`, `IntegratedTrunkAncestor`, `ScopedPatchEquivalent`, `NotIncorporated`, `PredecessorUnknown`, `SuccessorUnknown`, `SuccessorWorktreeMissing`, `SuccessorWorktreeUnverified`, `ComparisonFailed` — is reported per predecessor as `PredecessorSuccessorIncorporation`. The subject is the predecessor's checkpoint tip, or the witness commit for a `RewrittenIntegration` release; only a checkpoint tip enters scoped comparison, so a successor holding equivalent content without the witness commit keeps holding. `Edge::readiness` reads only the snapshot; the git work assembles every predecessor's subject into one `descendant_commits` call. Successor verdicts have their own cache, keyed by the predecessor's proof-subject revision and the successor head, with its own retention limit (512, against 2 for trunk targets) because twenty heads are twenty targets. A deferred head keeps reporting `AwaitingSuccessorIncorporation`: a deferral never reads as incorporation.
+Successor edges use the same proof on a different axis. `SuccessorIncorporationEvidence` — `ProtectedTipAncestor`, `IntegratedTrunkAncestor`, `ScopedPatchEquivalent`, `NotIncorporated`, `PredecessorUnknown`, `SuccessorUnknown`, `SuccessorWorktreeMissing`, `SuccessorWorktreeUnverified`, `ComparisonFailed` — is reported per predecessor as `PredecessorSuccessorIncorporation`. The subject is the predecessor's checkpoint tip, or the witness commit for a `RewrittenIntegration` release; only a checkpoint tip enters scoped comparison, so a successor holding equivalent content without the witness commit keeps holding. `OrderingEdge::readiness` reads only the snapshot; the git work assembles every predecessor's subject into one `descendant_commits` call. Successor verdicts have their own cache, keyed by the predecessor's proof-subject revision and the successor head, with its own retention limit (512, against 2 for trunk targets) because twenty heads are twenty targets. A deferred head keeps reporting `AwaitingSuccessorIncorporation`: a deferral never reads as incorporation.
 
-Git cost is bounded by batching, and the standard is exact argv equality at one subject and at twenty rather than a sublinear trend. Predecessor ancestry and worktree ahead/behind read parent links in process through `history::read_tips`, one walk regardless of count; a repository that needs Git for history (shallow, grafts, replace refs) uses one `rev-list --parents` instead. Retention-ref availability and retention-ref repair are each one invocation regardless of count. Incursion attribution runs the path log over every committed path a present foreign holder covers concurrently with the parent graph giving every anchor's range membership, read in process with the same `rev-list --parents` fallback. The path log reads only the commits that one of the anchors, or the first parent of `HEAD`, does not contain. Its arguments name with `^` each parent that such a commit has outside this range (`PhaseStartTargetFirstParentHistories::path_log_boundary`). Git ignores an excluded parent when it simplifies a merge, but not a parent that `^` names, so the limited log selects the same commits of the range as the complete walk. Without the retained parent graph, with a start that the graph does not name, or with more than 500 such parents (`MAXIMUM_BOUNDARY_COMMITS`), the log reads the complete history. The edge commit of a shallow history shows as a root with no parents, so the limit stays. `CommittedWriteSelection::observe` uses the same limit for its path log. The two logs have different path lists, and Git leaves out merge sides by the complete list, so one log cannot replace the other. One more walk of the same kind reads the checkpoint ranges of all released reservations of the acting worktree whose protected tip is in such a range; no walk runs when there is none. It then looks up the locally available upstream and reads origin membership once per distinct reservation target, using the acting session's reservation or each reporting reservation for run or unidentified identities, and only when some anchor is `UsableAncestor`. They run before the ledger lock, in `provenance::read_committed_foreign_paths`, over the paths `PreLockForeignPathClassification` found, and not at all when it found none; classification under the lock and the report naming after it both read that one batch, so the lock holds no git. `IncursionAttributionAnchorState` (`UsableAncestor` / `NotAncestorOfHead` / `ObjectUnknown`) records each anchor's relation to the target, so an unreadable anchor reports nothing rather than defaulting into a false `Unchanged`.
+The cost standard requires identical Git arguments for one subject and twenty subjects.
+Predecessor ancestry and worktree comparisons use `history::read_tips`.
+Each comparison uses one parent walk for all its subjects.
+Shallow history, grafts or replace refs can require one `rev-list --parents` instead.
+The availability check and the repair of retention refs each use one Git call.
+
+Before the ledger lock, `provenance::read_committed_foreign_paths` reads the candidates from `PreLockForeignPathClassification`.
+It skips attribution when no candidate needs it.
+It reads the path logs in parallel with one parent walk for all anchor ranges.
+This walk has the same `rev-list --parents` fallback.
+Each log includes commits that at least one of its anchors or the first parent of `HEAD` lacks.
+`PhaseStartTargetFirstParentHistories::path_log_boundary` names each parent outside this range with `^`.
+Git considers these parents when it simplifies merges.
+The limited log therefore selects the same commits in the range as the complete walk.
+The log reads the complete history in three cases.
+
+- Drift lacks the parent graph.
+- The graph lacks a start.
+- The boundary exceeds 500 parents (`MAXIMUM_BOUNDARY_COMMITS`).
+
+A shallow boundary acts as a root and keeps the limit.
+`CommittedWriteSelection::observe` uses the same limit.
+It needs its own log because Git simplifies merges according to the entire path list.
+
+One additional walk reads checkpoint ranges for released reservations in the acting worktree whose ranges contain their protected tips.
+Drift skips this walk when no reservation qualifies.
+With a `UsableAncestor`, drift checks the local upstream and reads origin membership once per distinct target.
+It uses the acting session's reservation or each reporting reservation for a run or an unknown identity.
+Classification under the lock and the subsequent report share the batch.
+Neither needs another Git call.
+`IncursionAttributionAnchorState` distinguishes `UsableAncestor`, `NotAncestorOfHead` and `ObjectUnknown`.
+An unreadable anchor yields no report.
 
 ### Answering an overlap
 
@@ -1240,7 +1505,7 @@ If two registrations have the same folder, the list from Git does not show which
 
 ### Alerts and recovery
 
-`Alert` carries six variants. `TargetMissing` names an unreleased reservation whose non-trunk target ref is gone and the `retarget` command that repairs it. `TargetUncovered` names a present non-trunk target that no registered checkout has checked out, with its waiting reservations. `target_uncovered_detail` (`src/alert.rs`) gives its text to the board and to each other command. The text names two steps: a worktree for the target, then `cargo-berth release <id>`. That command ends the reservation, or it tells why the reservation stays open. `MergeExtentUnavailable` keeps a reservation's last observed protection while a branch observation fails. Its text names the ref of a HEAD that no record names. For an active orphan it names the commands that end the reservation. `HolderUnread` names a worktree that `check` or `claim` could not read, its open reservations and the error; only that answer has it, not the board. `OrphanedOutstanding` is a protected reservation with no validated worktree holder. `LostIntegrationEvidence` is a released reservation that no longer has affirmative integration evidence; it carries the reservation id, protected tip, evidence status, and a recovery split into `NameCarryingTrunkCommit { trunk_oid, action, retirement }` and `ResolveTrunkFirst { action }`, so neither case emits an `--integrated-as <target-oid>` instruction naming an integration target tip that does not carry the work, and `resolve` refuses such a commit. `retirement` names `resolve <id> --retire-orphan --why <reason>` for work that landed where git cannot match it. Its rendered notice points at `cargo-berth board --reservation <id> --json`, which reads that one reservation, not the whole board. Its `trunk_oid` is the observed tip of the branch the reservation is judged at. It is derived on every reconciliation from replayed state and that already-materialized tip, so the *first* drift envelope detecting a rewrite reports it, and the derivation is pure — it adds no git subprocess and no per-reservation cost. Alerts travel on every envelope. The board's `BoardAlert` adds the board-only views `StaleReservation` and `UnrecordedBypasses`. An orphan alert carries everything needed to act: `protected_tip`, `BoardBranchRefStatus`, `ObjectAvailability`, `BoardRetentionRefStatus`, `RecoverabilityVerdict`, `OrphanRecoveryConsequence`, and an `OrphanResolutionAction` built from the already-observed tip of the orphan's judged branch: `Recover` offers `resolve <id> --recovered` plus `--integrated-as <commit>` only when reconciliation proved an integration target commit carries the work, otherwise `--recovered`, `--retire-orphan`, and `--abandon` with the resolved integration target named as not containing the tip, or states that the integration target must resolve first, and `RetireOrAbandon` offers `--retire-orphan` and `--abandon` when the commit is unavailable. An orphan does not settle on its own: with no checkout to observe, its merge extent is `unavailable` and its integration judges as `object_unknown`, so it stays outstanding until one of these actions or a `release` runs. `release <id>` ends it when its worktree is gone and the target has the saved commit and the later recorded work. Each session can run it from each worktree. See [Release after the worktree is removed](diagnostics.md#release-after-the-worktree-is-removed-list-6218). `recovery.rs` implements `resolve` and `renew` against those verdicts.
+`Alert` carries six variants. `TargetMissing` names an unreleased reservation whose non-trunk target ref is gone and the `retarget` command that repairs it. `TargetUncovered` names a present non-trunk target that no registered checkout has checked out, with its waiting reservations. `target_uncovered_detail` (`src/alert.rs`) gives its text to the board and to each other command. The text names two steps: a worktree for the target, then `cargo-berth release <id>`. That command ends the reservation, or it tells why the reservation stays open. `MergeExtentUnavailable` keeps a reservation's last observed protection while a branch observation fails. Its text names the ref of a HEAD that no record names. For an active orphan it names the commands that end the reservation. `HolderUnread` names a worktree that `check` or `claim` could not read, its open reservations and the error; only that answer has it, not the board. `OrphanedOutstanding` is a protected reservation with no validated worktree holder. `LostIntegrationEvidence` is a released reservation that no longer has affirmative integration evidence; it carries the reservation id, protected tip, evidence status, and a recovery split into `NameCarryingTrunkCommit { trunk_oid, action, retirement }` and `ResolveTrunkFirst { action }`, so neither case emits an `--integrated-as <target-oid>` instruction naming an integration target tip that does not carry the work, and `resolve` refuses such a commit. `retirement` names `resolve <id> --retire-orphan --why <reason>` for work that landed where git cannot match it. Its rendered notice points at `cargo-berth board --reservation <id> --json`, which reads that one reservation, not the whole board. Its `trunk_oid` is the observed tip of the branch the reservation is judged at. It is derived on every reconciliation from replayed state and that already-materialized tip, so the *first* drift envelope detecting a rewrite reports it, and the derivation is pure — it adds no git subprocess and no per-reservation cost. Alerts travel on every envelope. The board's `BoardAlert` adds the board-only views `StaleReservation` and `UnrecordedBypasses`. An orphan alert carries everything needed to act: `protected_tip`, `BoardBranchRefStatus`, `ObjectAvailability`, `BoardRetentionRefStatus`, `RecoverabilityVerdict`, `OrphanRecoveryConsequence`, and an `OrphanResolutionAction` built from the already-observed tip of the orphan's judged branch: `Recover` offers `resolve <id> --recovered` plus `--integrated-as <commit>` only when reconciliation proved an integration target commit carries the work, otherwise `--recovered`, `--retire-orphan`, and `--abandon` with the resolved integration target named as not containing the tip, or states that the integration target must resolve first, and `RetireOrAbandon` offers `--retire-orphan` and `--abandon` when the commit is unavailable. An orphan does not settle on its own: with no checkout to observe, its merge extent is `unavailable` and its integration judges as `object_unknown`, so it stays outstanding until one of these actions or a `release` runs. `release <id>` ends the orphan reservation if its worktree is gone and `kept` lists no paths. The target must also contain the saved commit and the later recorded work. Each session can run it from each worktree. See [Release after the worktree is removed](diagnostics.md#release-after-the-worktree-is-removed-list-6218). `recovery.rs` implements `resolve` and `renew` against those verdicts.
 
 ### Coordination identity and recovery commands
 
@@ -1286,24 +1551,90 @@ reservations.
 
 Full drift reads foreign protection before it applies containment. For committed files, it also
 checks active claims that the merge extent does not yet include. It reads the history of those files
-before it takes the lock. Under the lock, drift checks current protection with containment. A holder
-from the first read can block the file after reconciliation updates its extent. The first read keeps
+before it takes the lock. Reconciliation can record a new merge extent for a holder from the first read.
+Drift can also read history for committed files in that extent.
+The path history starts at the lane's phase start. Write selection can exclude commits from earlier side branches.
+The new extent gives the holder no additional standing at the first read.
+A known holder held the file at the first read, including by declaration.
+Drift reads a simplified log for those files alone.
+It reads a separate `--full-history` log for files with holders that reconciliation first records.
+One reservation can be known for one file and new for another.
+A file with both kinds of holder enters both logs.
+Drift uses the log that fits the holder for classification, claims at the write and the incursion report.
+Under the lock, one reservation represents each foreign worktree for all its files.
+If a new reservation represents a known worktree, drift uses the `--full-history` log for that reservation, also for a file with a known holder.
+
+In the target checkout, drift checks a cover (`ClaimSource::Cover`) through `covered_path_contribution` first.
+For a new holder outside this cover check, one tip must prove both the commits and the file version.
+Drift checks the live claim branch tip and the protected tip separately.
+The first-parent line of that tip must contain every remaining file commit outside the integration target that the lane received.
+The merge at `HEAD` keeps its separate check for a file that matches the first parent and the live holder.
+The unique merge base of `HEAD` and that same tip must also be on the tip's first-parent line.
+Drift then compares the file at `HEAD` with the file at that base.
+The object ID and mode must match. Two absent entries match.
+An unknown tip, a missing or ambiguous base, or a failed read gives no proof for that tip.
+Only holders from the first read can use earlier chains from the reflog.
+Drift uses the same rule to classify the write and list the commits of an incursion.
+For an ordinary new holder, finished work from a sibling or another unit does not prove receipt.
+If no holder held the file at the first read, claim times cannot prevent a collision either.
+Earlier lane work or work that the holder committed before its claim can cause a collision.
+A fast-forward, rebase, cherry-pick or squash of unrecorded work can also cause a collision.
+The next full drift finds the holder at its first read. It then uses the claim time and can give no stop.
+If the earlier history read in `select_unit_writes` fails, drift ends with an error.
+If the log for new holders fails or times out, drift keeps their blockers and continues.
+The failure does not remove a stop for a known holder.
+One incident can hold evidence from both logs.
+If the log for new holders fails, that incident can show unavailable history for a known holder too.
+A failure of the simplified log ends drift with an error.
+If shared attribution fails, drift ends with an error only when a committed candidate has a known holder.
+Otherwise, drift keeps the blockers and continues.
+Reconciliation keeps the new extent after this error.
+The next check then finds that holder at its first read, and the collision of the first check can be absent.
+
+Under the lock, drift checks current protection with containment. The first read keeps
 every reservation that contributes to the foreign worktree's protection. A different reservation can
 represent the same worktree under the lock without causing a collision. Drift checks the evidence
-for each blocker. If no holder held the file at the first read, drift has no history for it.
-A new blocker then causes a collision. If a holder held the file, drift checks the history of
-committed changes. A new blocker causes no collision if all changes predate its claim or the
-integration target already contains them. If a write enters a holder's scope, drift reports an
+for each blocker. A new reservation, a new declaration or an extent change after reconciliation
+can leave drift without history for the file. A new blocker then causes a collision.
+With history, a new blocker causes no collision if the integration target already contains all changes.
+If a write enters a holder's scope, drift reports an
 incursion for a holder from the first read. For a new blocker, drift reports a collision even if
 another worktree already held the file.
 
-Known limit: a second reservation of a worktree can block a file for the first time under the lock.
-Drift has no history for that reservation from the first read. Then drift can report an incursion for
-work that the unit received from this worktree. This false stop is rare. No correct stop is lost.
+A second reservation of the same worktree can first block the file under the lock.
+If a change after reconciliation leaves drift without history for that reservation, drift can report a false incursion for received work.
+
+Full drift has seven known limits after a merge.
+
+- Drift can lack proof from a new holder's first-parent line.
+  The holder can rewrite its branch, merge the target or lane, or merge its own topic branch with the change.
+  The holder can leave the claim branch or detach `HEAD` without a protected tip that proves receipt.
+  A shallow repository, multiple merge bases or an octopus merge at `HEAD` can also cause a false stop.
+- Git can combine the holder's change with a change from the target or another unit.
+  The combined file differs from the holder's version, so drift can stop even when the lane wrote nothing.
+  A merge of two new holders of one file can give the same result.
+- In the target checkout, a new cover can account for all listed commits without a file comparison.
+  Drift can miss work before the phase start or a rejection of the cover's change followed by another commit.
+  A fast-forward can also pass this check.
+- If the file matches the holder's version, drift can miss earlier lane work that the lane replaced, reverted or shared with the holder.
+- A merge can reject the holder's change and keep an earlier version from the holder.
+  If another commit follows before the first drift, lane write selection can exclude the file before the comparison.
+  A lane or target checkout can also miss the rejection if the first read already found the holder for that file.
+- When reconciliation first records received work, drift can report no new problem.
+  The next full drift can name the same file as committed and unreserved.
+  Only the next check can use the recorded extent to check containment.
+- A new reservation can represent a worktree that has a known holder of the file.
+  If that worktree merged a side commit on the file and kept its own version, the `--full-history` log lists that commit.
+  Drift can then report a false incursion. The journal keeps the incursion until an answer.
+
+A new file in the call can also correct the result for a known file.
+The new file can make drift read the first-parent chain of the reservation that represents the worktree.
+That chain can prove that the lane only received the known file.
+Without the new file, drift can report a false incursion for the known file.
 
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree
-edits. For committed changes alone, it checks holders at the time of the commit.
+edits.
 `DriftPathAttributionOutcome` names six results, including `first_touch_claimed` and
 `post_write_incursion`. `PostWriteFreePathProtection` describes a write to an unclaimed path.
 `DriftEffect` records the result.
@@ -1314,7 +1645,29 @@ Drift selects only `Active` reservations. An `Outstanding` reservation is past t
 
 **Pending Git operations defer drift.** `git::WorktreeOperation::observe` reads one shared marker set: `rebase-merge` and `rebase-apply` name `Rebase`, `MERGE_HEAD` names `Merge`, `CHERRY_PICK_HEAD` names `CherryPick`, and `REVERT_HEAD` names `Revert`; no marker means `Idle`. `comparable_worktree`, inside `prepare_drift_execution`, returns the unchanged empty report for every pending operation before fingerprint observation, upstream lookup, committed-history attribution, or first-touch acquisition. Enrollment reads the same type. Rewrite reconciliation defers only for `Rebase`. After an abort, a clean tree reports nothing; after a completed merge, committed-origin classification applies. A cherry-pick or revert with `--no-commit` that completes leaves no pending marker, so its dirty paths read as this worktree's edits.
 
-**Acquisition needs a path that carries work; classification does not.** Widening adds a scope, so `ObservedDriftChanges::carries_work` gates it: a cheap comparison reports a symmetric difference, which names a path restored to its committed content alongside one that was edited, and only the fingerprint about to be cached separates them. Incursion and collision classification keep the unfiltered set, where "what moved since the last observation" is the right question. Every component of a full comparison is a positive statement about the present, so none of them can name a restored path.
+**Acquisition needs a path that carries work.** Drift classifies incursions and collisions for all observed changes.
+`ObservedDriftChanges::carries_work` excludes restored files from widening.
+During ledger preparation, drift checks for overlap before it checks free files for new protection.
+`src/verb/claim/post_write_protection.rs` defines `PostWriteProtection` and `FreePathDecision`.
+If Git listed a file only as untracked, `PostWriteProtection` checks that file on disk.
+Before a first claim, the Bash hook checks paths that the second Git status omits.
+Beside an active claim, it checks only rewrites outside local reservations that the second status omits.
+It removes files that became clean from the changes, the fingerprint and the Bash baseline.
+It keeps vanished untracked files for the overlap check.
+After the ledger acquires the lock, drift checks the decisions again.
+Only `NotFound` and `NotADirectory` indicate a vanished file. A broken symbolic link counts as present.
+Git can list a file as both tracked and untracked after `git rm --cached`. The tracked change takes precedence.
+In a full comparison, a phase commit also takes precedence. Drift compares these paths with the repository’s case policy.
+If drift cannot read that policy, it keeps possible case aliases.
+
+Three limits apply to file selection and preparation.
+
+- On a case-sensitive disk with `core.ignoreCase=true`, two untracked names can differ only in case.
+  If one vanishes, the first claim can omit the remaining file.
+- A run with two active reservations can get an ambiguous ownership request for a free file that already vanished.
+  The Bash baseline keeps the file entry, so an identical rewrite causes no second request.
+- After eight failed attempts, the ledger runs the full preparation under the lock.
+  A changed file decision, journal or session index can cause an attempt to fail.
 
 **A drift-added file without work leaves the reservation.** Each drift check removes a file from an active reservation when all of these are true:
 
@@ -1418,11 +1771,14 @@ cover prevents that proof. Without proof, a commit outside the integration targe
 `phase_authored` states only “on this phase's own line, not on the first-parent line of a named
 holder”.
 
-**Drift checks the claim time of each holder for committed changes.** For each blocker,
-drift finds the latest entering commit on the path that the unit did not receive from that blocker.
-A commit from one holder can still enter another holder's scope. Drift excludes finished work
-and commits that the integration target already contains. It drops a blocker only if its claim
-follows the latest applicable commit. Without a commit time, drift keeps the blocker.
+**Drift checks claim times only for files with a holder at the first read.**
+For committed changes alone, drift uses the file history to check every blocker, including one that claimed the file between reads.
+Drift excludes finished work and commits that the integration target already contains from the claim time check.
+For a holder from the first read, drift also excludes each commit that the lane received from that holder.
+A cover in the target checkout can prove integration before this check.
+For an ordinary new holder with incomplete proof, drift checks claim time without excluding any commits by receipt.
+A commit from one holder can still enter another holder's scope.
+Drift drops a blocker only if its claim follows the latest applicable commit. Without a commit time, drift keeps the blocker.
 `RecordedAt::follows` compares whole seconds, so a claim in the same second as the commit counts.
 Drift uses the original claim time even when the holder added the path later. For staged,
 unstaged or untracked changes, drift checks the current blockers without a time filter.
@@ -1567,7 +1923,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Live reservation state is derived only by the journal replay's record-by-record fold through `RetainedReservationSet::apply`; `RetainedReservationSet::replay` is test-only.
 - Coordination readers receive only `coordination_events()`. A reader that needs an operation `is_coordination_record` excludes moves that operation into the predicate, whose match has no wildcard arm, so a new operation is placed on one side at compile time.
 - A transaction replays the journal once. An append advances the held replay over the appended bytes; only a journal found shorter than the replay's end offset is replayed again.
-- Berth ignores `replay-checkpoint.json` if a header check or decoding fails. Deleting an older checkpoint lets replay replace old activity times for past releases. This is the only change to the result. `FOLD_FORMAT_VERSION` changes with any change to the serialized form of `JournalReplay` or a type it holds.
+- Berth ignores `replay-checkpoint.json` if a header check or decoding fails. Deleting an older checkpoint lets replay replace old activity times for past releases. This is the only change to the result. `FOLD_FORMAT_VERSION` changes with any change to the serialized form of `JournalReplay` or a type it holds. Version 16 adds the `kept` field to `RetainedMergeEvidence::Protected`.
 - `lifecycle.rs` and `evidence.rs` carry no `Option`. A new state is a new variant.
 - The four lifecycle types stay orthogonal. Fusing them into one stage enum is not an available simplification.
 - Integration evidence is derived from git, never a stored boolean: ancestry against the retention ref, scoped patch equivalence when ancestry fails, or witness ancestry for a rewritten integration. `trunk_oid` is always the evaluated tip of the reservation's judging branch, and the integration commit always comes from `witness.resolve(trunk_oid)`.
@@ -1595,7 +1951,11 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The overlap answer set is closed. A new answer is a new `ConflictAuthorization` variant, not a flag on an existing one.
 - An overlap answer is bound to the holder it names and to the conflicts recomputed under the lock; any other conflicting holder refuses it.
 - Drift creates no first touch or incursion while `WorktreeOperation` names a pending operation; only recorded Git state supplies this guarantee.
-- A post-write first-touch claim acquires only paths modified at the time of the claim. Drift reporting still classifies every path that moved.
+- A post-write first-touch claim considers only paths that Git reported as modified. It skips free untracked files that disappeared before the disk check.
+  Drift still reports other holders. Another program can remove a file or create it again after the final check under the ledger lock.
+  A file that returns after that check has no protection until the next check or claim.
+  A file that disappears after acquisition keeps its reservation until the usual rules remove it.
+  The edit hook, `check` and explicit `claim` can still reserve files before creation.
 - A path that reached a drift observation only through a commit is classified against the holders whose `claimed_at` does not follow that commit's committer time; a path the working tree holds open is classified against the present. The commits an incursion names are cut the same way. Incursion attribution reads git once, before the lock, and never inside it.
 - Reconciliation raises an alert when it cannot determine whether an orphan's
   work is safe. A user can abandon, retire, or recover the reservation.
@@ -1664,7 +2024,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `maximum_ordering_edges` | 512 |
 | Cheap drift comparison | 2 git calls |
 | Full drift comparison | 3 git calls, batched: one `diff-tree` over every phase start and the target, one ancestry walk, one working-tree status |
-| Target upstream read | one `git fetch` for each target branch with a remote upstream and a locally merged reservation, in a `claim`, a `release` or a hand-run `board`; outside the journal lock; one retry if the tracking ref is locked; 5 seconds for all reads of one command; none with `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` or `--abandon` |
+| Target upstream read | In each pass, `claim`, `release` and a manual `board` fetch each target branch with a remote upstream and a locally merged reservation. Each pass shares a 5-second limit across all remote reads. A `release` can make two passes. Git runs outside the journal lock. If the tracking ref is locked, cargo-berth retries once. `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` and `--abandon` each prevent the fetch. |
 | Incursion attribution | Before the lock, a committed file with a present foreign holder requires a path log with `%ct`. Each target adds an origin walk and a local upstream lookup. Drift reads the range graph and one claim reference per holder in process in ordinary repositories. It reads missing holder intervals in process and accepts only a first-parent line to the phase start. If history requires Git, each missing interval uses one `rev-list --first-parent --parents` process. The merge checks above can add a merge comparison and a second-parent diff. |
 | `DELETE_CONTROL_BYTE` | `0x7f`, rejected in ref names |
 | `SCOPED_PATCH_TARGET_RETENTION_LIMIT` | 2 trunk targets |
@@ -1674,7 +2034,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `CURRENT_PROJECTION_SCHEMA_VERSION` | 3, independent of the journal's 2 |
 | `REPLAY_CHECKPOINT_INTERVAL_BYTES` | 256 KiB folded past the replay's start before the checkpoint is rewritten |
 | `REPLAY_CHECKPOINT_INTERVAL_RECORDS` | 256 records folded past the replay's start before the checkpoint is rewritten |
-| `FOLD_FORMAT_VERSION` | 15 |
+| `FOLD_FORMAT_VERSION` | 16 |
 | `COMPACTION_PLAN_VERSION` | 1. Increase it when a plan writes new facts or removes other records |
 | `LARGEST_HISTORY_ROOTS` | 10 roots in `journal-operations.json` |
 | `JOURNAL_COMPACTION_THRESHOLD_BYTES` | 16 MiB of superseded merge extent observations and expired finished history before a transaction compacts the journal, 16 MiB more of them after a plan that freed too little, and 16 MiB appended past a failed automatic attempt before the next |
@@ -1779,7 +2139,19 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 
 **Merging ends the run.** A run that has done work — an observation once found unmerged paths, its checkout committed past the phase start, or its claim is `ClaimSource::Enrolled` — ends on the first reconciliation that sees its checkout clean, with no net branch change, at a head its recorded target contains, and finds no unmerged path of the reservation on its claim branch. When that target has a remote upstream, the run ends only in a hand-run `board`, a `claim` or a `release` that fetched the upstream. A failed fetch keeps the run open. An uncommitted edit to `.claude/config/berth.toml` does not make a checkout dirty for this purpose, tracked or not. Reconciliation checkpoints it at that head and, when `judge_integration` returns `Integrated` for its `Empty` extent, settles it as integrated in one append, so it becomes the same released reservation settlement produces. Nothing in the ordinary workflow calls `release`: sessions commit and merge, and a first-touch reservation that waited for a release verb stayed active for days, widening across unrelated tasks and blocking every other run in its checkout. A clean tree can hide work in a stash or an ignored file, but in this repository `git stash` is denied and the tool has one user, so that risk does not justify a release step nobody runs. A clean claim that has not written yet keeps running, so a pre-edit check is never ended before its write lands.
 
-**A stacked checkout already holds the work it was stacked on.** A foreign holder protects only what its head would still bring to the acting checkout's HEAD — the paths `git merge-tree` of the two heads changes relative to that HEAD, plus its conflicted paths — plus the holder's uncommitted paths. A worktree branched from a holder's branch therefore edits those committed paths freely, while commits the holder makes afterwards stay protected. `ActingHeadContainment` in `reservation/containment.rs` observes only foreign checkouts with a blocking holder whose protection meets the requested paths, since containment can remove protection and never add it. For those it reads HEAD and, per distinct holder head, one merge-tree pair and one name-only diff from the trunk to the result tree before the decision. The diff is read in process through gix, with `git diff` only when Git is required. It reads nothing when no candidate holder has committed protection. The merge pairs go through one `git merge-tree --stdin` session per checkout, held with the pair cache in the `RepositorySnapshot`. The locked replay matches each holder by the head it observed; a holder whose head moved, whose extent has no key, or whose read failed keeps its complete protection. `RetainedReservationSet` carries the choice as `ForeignProtectionPolicy::{FullProtection, ExcludeContainedWork(ActingHeadContainment)}`, set by `with_acting_head_containment`. Check, claim, first touch, drift and enrollment all decide through this narrowing.
+**A stacked checkout already contains the commits of its base branch.**
+Containment compares the merge result with the acting HEAD. It protects changed and conflicted paths, dirty paths and scopes in `kept`.
+A stacked checkout can edit inherited files when the current comparison explains them. Later holder changes stay protected.
+`ActingHeadContainment` in `reservation/containment.rs` selects foreign holders whose protection overlaps the requested paths.
+It reads HEAD and compares each distinct holder head with the acting HEAD.
+It reads one merge pair and one name-only diff from the trunk to the result tree.
+It uses gix for the diff and calls `git diff` when necessary.
+It skips these reads when no candidate holder has committed protection.
+One `git merge-tree --stdin` session serves each checkout. The `RepositorySnapshot` caches the pairs.
+Under the lock, replay checks each holder against its observed head.
+A changed head, a missing key or a failed read preserves all protection.
+`RetainedReservationSet` stores the policy in `ForeignProtectionPolicy`. The method `with_acting_head_containment` selects `ExcludeContainedWork`.
+Check, claim, first touch, drift and enrollment use this policy.
 
 **Fail open for editing, closed for integration.** These have asymmetric costs. If the ledger is unreadable and editing is blocked, the tool has bricked the repository for everyone — a coordination aid that stops work is worse than no aid. If the ledger is unreadable and integration proceeds, an unverified merge lands on trunk. So the cheap-to-recover direction fails open and the expensive-to-recover direction fails closed.
 
@@ -1795,7 +2167,64 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 
 **Drift detects after the write.** Intercepting writes would mean sitting in front of the editor, which is neither possible nor desirable. Comparing what the worktree actually touched against what it claimed catches the same divergence with no interception, and the cheap fingerprint comparison keeps the common case at two git calls so the check can run often.
 
-**Moving and being modified are different questions.** The cheap comparison is a symmetric difference against the last fingerprint, so it answers "which paths moved since the last observation" — and a path that moved because it was restored to its committed content is in that answer. Reporting drift against a reservation wants exactly that question. Acquiring a new reservation does not: a restored path carries no work to protect, and the first-touch reservation it would take blocks every other worktree until a person resolves it by hand. So the post-write claim intersects the observed paths with the fingerprint it is about to cache, which lists only paths modified at the moment of the call, and both comparison modes reach the same answer for the same working tree.
+**Moving and being modified are different questions.** The cheap comparison starts with the symmetric difference between the last fingerprint and the current one.
+It includes files that returned to their committed contents. A post-write claim covers only files that still have changes.
+
+The Bash hook also checks files that both fingerprints list.
+It checks them for a first claim and beside an active claim.
+With multiple eligible claims of the acting run, the hook reports `attribution_required` once and widens none.
+A file counts as changed again if the hook knows both contents and the current contents differ from the saved baseline.
+The cheap comparison skips rewrites of files that an open reservation in the same worktree covers, even across runs.
+A mark from the Edit hook prevents the cheap comparison from adding the rewrite.
+
+**A first claim checks authorship for each conflicting file.**
+When drift lacks a usable fingerprint, the full comparison can include earlier writes and committed files.
+The Bash baseline proves only working tree writes. It proves a write when a file first becomes dirty or its known contents change.
+The hook needs known current contents in both cases.
+An Edit mark, unknown contents on either side or a missing baseline leaves the writer unknown.
+The fallback report names only files with proof and the holders of those files.
+The claim still protects free files even when the hook cannot identify the writer.
+The hook saves the new baseline before the claim. The next call stays quiet if the contents stay the same.
+
+The following limits apply to writes between Bash checks.
+
+- A command can rewrite a changed file and then release it with `--keep-work` or `--abandon`.
+  The hook can claim it again after the command, even if direct drift ran between the rewrite and the release.
+- The cheap comparison gives no new claim for a shell rewrite of a file with an Edit mark.
+  A quiet answer keeps the mark. The next complete comparison saves the new contents and removes the mark.
+  Only a later write with different contents can then trigger a claim for that file.
+- A busy baseline lock prevents a completed check from saving a quiet note.
+  The next Bash call can detect the rewrite if the lock is free and the old baseline remains.
+- If the baseline lock is busy and the hook then stops, the next call can miss an incursion for this reader.
+  Another hook can already have saved the new contents.
+- If `update_baseline` cannot acquire the lock, it discards the baseline even if this call replaced nothing.
+  This can occur when the hook removes a vanished file. The fingerprint still lists the rewritten file, so the rewrite stays hidden.
+- A failed hook also discards the baseline if a parallel hook holds the lock. If that other hook passes and publishes the fingerprint with the file, the write of the failed hook can stay hidden.
+- If the process ends after it saves the baseline but before it claims the file, the baseline can hide a rewrite.
+- A parallel hook can overwrite another hook’s baseline with an older status.
+  The next call can name the same file again. The told record hides the repeated line for the same reader.
+  A subagent with a separate record can still receive it.
+- Two hooks of one reader can run at the same time. If one saves a quiet note and the other restores the baseline, the note can delay the retry by up to 5 minutes.
+- Two hooks can start without a saved baseline. If one fails and the other publishes the drift fingerprint, a write of the failed hook can stay hidden.
+  The fingerprint lists the file, and its saved contents are unknown. The write stays hidden until the contents change after the next Bash check.
+- A hook can read the baseline again for more history. If a parallel hook restores the baseline between the two reads, the write of that hook can stay hidden.
+- Direct drift can publish the fingerprint while the saved contents of a file are unknown. A rewrite before the next Bash check can then stay hidden.
+- With unrelated histories, Git cannot prove that this worktree already contains the work of the holder.
+  The hook stops as a precaution.
+- A failed baseline save hides the rewrite.
+- The hook reads reservations before it locks the ledger.
+  If a parallel command releases the file then, the hook can still count it as held and skip the rewrite.
+- Another process can end the only active claim between the first reservation read and the ledger lock.
+  The hook then has no claim to widen and makes no first claim. The write stays hidden.
+
+Both comparison modes exclude vanished free untracked files from new protection.
+Drift omits free files that the final preparation marked as vanished from the fingerprint it publishes.
+The Bash hook removes their entries and marks from the baseline.
+It also removes entries and marks for files that became clean between status reads. It keeps the earlier contents of other files.
+The hook also removes these entries when an incursion prevents publication but drift permits acquisition.
+Direct drift refreshes the baseline after publication. If either update fails, the caller discards the baseline without waiting for its lock.
+The next Bash hook can then detect a file with the same name and contents.
+If both deletion and truncation fail, the old baseline can still hide the write.
 
 **The commit-time drift check warns and never blocks.** A post-commit hook that fails leaves the user with a commit already made and a tool telling them it should not exist. Warning after the fact, and always exiting 0, keeps the commit valid and puts the finding where the user can act on it.
 

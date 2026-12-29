@@ -8,8 +8,15 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::Connection;
+use rusqlite::Row;
+use toml::value::Date;
+use toml::value::Datetime;
+use toml::value::Offset;
+use toml::value::Time;
 
 use super::checkpoint::OpenTicketFootprints;
+use super::constants::CLOSED_DECISION;
+use super::constants::NEWER_JUDGMENTS;
 use super::decision_work::DecisionBatch;
 use super::decision_work::DecisionLoop;
 use super::decision_work::DecisionProjection;
@@ -53,6 +60,11 @@ use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites::Catalog;
+
+enum CellJudgments {
+    AllNewer,
+    KeepTicket,
+}
 
 /// The kind of refill this turn runs.
 pub(super) enum Turn {
@@ -145,6 +157,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
                     && (ticket.kind != TicketKind::Proposal || !ticket.finding_ids.is_empty())
             })
             .collect::<Vec<_>>();
+        self.check_queued(&queued)?;
+        queued.retain(|ticket| !self.dropped.contains(&ticket.id));
         let mut work = self.decision_selection().prepare_decisions(&queued)?;
         let has_build_work = !work.pending.is_empty()
             || queued
@@ -586,6 +600,74 @@ impl<'repo> TicketSelection<'_, 'repo> {
         Ok(None)
     }
 
+    fn check_queued(&mut self, queued: &[&StoredTicket]) -> Result<(), QueueError> {
+        if queued.is_empty() {
+            return Ok(());
+        }
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT id,created_at FROM tickets WHERE unit=?1 AND state='queued'")
+            .map_err(LedgerReadFailure::from)?;
+        let created = statement
+            .query_map([&self.state.queue.unit.staff_id], |row| {
+                Ok((row.get::<_, String>(0)?, ledger_time(row, 1)?))
+            })
+            .map_err(LedgerReadFailure::from)?
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map_err(LedgerReadFailure::from)?;
+        for &ticket in queued {
+            if !self.state.queue.in_pilot_scope(&ticket.member) {
+                continue;
+            }
+            if ticket.kind == TicketKind::Proposal {
+                let decisions = self.decision_selection();
+                if ticket
+                    .issues()
+                    .iter()
+                    .any(|issue| decisions.decision_closed(issue))
+                {
+                    self.drop_ticket(ticket, CLOSED_DECISION.to_owned());
+                }
+            } else if let Some(&Some(time)) = created.get(&ticket.id)
+                && matches!(self.cell_judgments(ticket, time)?, CellJudgments::AllNewer)
+            {
+                self.drop_ticket(ticket, NEWER_JUDGMENTS.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn cell_judgments(
+        &self,
+        ticket: &StoredTicket,
+        created: (Date, Time),
+    ) -> Result<CellJudgments, QueueError> {
+        let selection = ticket.selection();
+        let cells = coverage_cells(&selection);
+        if cells.is_empty() {
+            return Ok(CellJudgments::KeepTicket);
+        }
+        let mut judgments = self
+            .connection
+            .prepare_cached("SELECT recorded_at FROM active_judgments WHERE rule=?1 AND path=?2")
+            .map_err(LedgerReadFailure::from)?;
+        'cells: for cell in cells {
+            let times = judgments
+                .query_map(cell, |row| ledger_time(row, 0))
+                .map_err(LedgerReadFailure::from)?;
+            for time in times {
+                if time
+                    .map_err(LedgerReadFailure::from)?
+                    .is_some_and(|time| time > created)
+                {
+                    continue 'cells;
+                }
+            }
+            return Ok(CellJudgments::KeepTicket);
+        }
+        Ok(CellJudgments::AllNewer)
+    }
+
     fn queued_checkpoint(
         &self,
         files: &[String],
@@ -621,34 +703,16 @@ impl<'repo> TicketSelection<'_, 'repo> {
     fn assign_queued(&mut self, ticket: &StoredTicket) -> Result<NextOutcome, QueueError> {
         self.check_assignment(ticket)?;
         self.assign(&ticket.id);
-        if self.state.open_tickets <= 1 {
-            for extra in self
-                .queued
-                .iter()
-                .filter(|extra| extra.id != ticket.id && extra.family == ticket.family)
-            {
-                if self.dropped.contains(&extra.id)
-                    || matches!(
-                        (ticket.kind, extra.kind),
-                        (TicketKind::Structure, TicketKind::Proposal)
-                            | (TicketKind::Proposal, TicketKind::Structure)
-                    )
-                {
-                    continue;
-                }
-                let plans = if extra.kind == TicketKind::Proposal {
-                    let ids = self.decision_selection().queued_names(extra)?;
-                    let Some(plans) = self.queued_moves(extra, &ids)? else {
-                        continue;
-                    };
-                    plans
-                } else {
-                    Vec::new()
-                };
-                if !self.wait_for_destination(extra, &plans)? {
-                    self.drop_ticket(extra, "files busy".to_owned());
-                }
+        for waiting in self.queued.iter().filter(|waiting| {
+            waiting.family == ticket.family
+                && waiting.kind == TicketKind::Proposal
+                && waiting.id != ticket.id
+        }) {
+            if self.dropped.contains(&waiting.id) {
+                continue;
             }
+            let ids = self.decision_selection().queued_names(waiting)?;
+            let _ = self.queued_moves(waiting, &ids)?;
         }
         if ticket.kind == TicketKind::Proposal {
             self.effects.extend(
@@ -932,6 +996,56 @@ pub(super) const fn family_name(family: Family) -> &'static str {
         Family::Values => "values",
         Family::Types => "types",
         Family::Modules => "modules",
+    }
+}
+
+/// Compare UTC dates and times without rounding the fractional seconds.
+fn ledger_time(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<(Date, Time)>> {
+    let Some(stamp) = row
+        .get_ref(column)?
+        .as_str()
+        .ok()
+        .and_then(|text| text.parse::<Datetime>().ok())
+    else {
+        return Ok(None);
+    };
+    Ok(match stamp.offset {
+        Some(Offset::Z | Offset::Custom { minutes: 0 }) => {
+            stamp.date.zip(stamp.time).map(|(date, mut time)| {
+                time.nanosecond = Some(time.nanosecond.unwrap_or_default());
+                (date, time)
+            })
+        },
+        _ => None,
+    })
+}
+
+/// Use the same rule and path pairs as the ticket writer.
+fn coverage_cells(ticket: &Ticket) -> BTreeSet<(&str, &str)> {
+    match &ticket.work {
+        TicketWork::Read { rules } => rules
+            .iter()
+            .flat_map(|rule| {
+                ticket
+                    .files
+                    .iter()
+                    .map(move |path| (rule.as_str(), path.as_str()))
+            })
+            .collect(),
+        TicketWork::Listed { rule, .. } => ticket
+            .files
+            .iter()
+            .map(|path| (rule.as_str(), path.as_str()))
+            .collect(),
+        TicketWork::Structure { rules, cells, .. } if cells.is_empty() => rules
+            .iter()
+            .map(|rule| (rule.as_str(), ticket.member.as_str()))
+            .collect(),
+        TicketWork::Structure { cells, .. } => cells
+            .iter()
+            .map(|(rule, path)| (rule.as_str(), path.as_str()))
+            .collect(),
+        TicketWork::Proposal { .. } => BTreeSet::new(),
     }
 }
 

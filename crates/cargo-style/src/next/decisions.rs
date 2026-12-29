@@ -142,7 +142,8 @@ impl DecisionContent {
     }
 }
 
-// The queue runs on the selection thread. A retry drops the previous scan.
+// The queue runs on the selection thread. A retry can keep observations from a dropped
+// attempt because each use checks the current stamp.
 thread_local! {
     static DECISION_SCAN: RefCell<Weak<RefCell<ObservedInputs>>> = const { RefCell::new(Weak::new()) };
 }

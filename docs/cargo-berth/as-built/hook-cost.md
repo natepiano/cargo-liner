@@ -1,10 +1,83 @@
 # cargo-berth: post-tool-use hook cost
 
+## Board calls that the front end can omit
+
+After Bash, `changed_file_holders` can replace the board read for dirty paths.
+The hook reuses Git status and the reservation facts. A widen supplies the final replay of its transaction.
+First-touch acquisition discards the replay. The holder report adds no journal content read or replay.
+The hook can read journal metadata for the report.
+A later incursion check in the same call can supply the report from its snapshot.
+If the report is absent, the front end still needs the board.
+Before an edit, `check --accept-held` can replace the board read for files that the selected reservation already declares.
+The early answer starts no Git process, takes no lock and writes nothing.
+Outside a merge, the holder report starts no Git process and reads no additional configuration.
+During an open merge, the report uses the target commit from reconciliation.
+It reuses the worktree status when available. An uncached status can start one Git process, for example when the index has a conflict.
+For staged files and one known parent, the comparison starts one `git diff --cached` process.
+If the parent differs from the target tip, the comparison first starts one `git merge-base --is-ancestor` process.
+An unknown target or an inconclusive ancestry check prevents the diff.
+A second holder read reuses the same paths without another Git comparison.
+Command startup can still save a replay checkpoint or the session index, as it can for `board`.
+
 ## What it is
 
 `cargo-berth hook post-tool-use` runs drift after each completed foreground Bash call.
 Reconciliation creates a missing worktree identity before drift observes the files.
 `RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
+
+The Bash hook detects rewrites from the contents it already reads for the baseline.
+The content comparison starts no Git process.
+When the cheap comparison adds rewrites, drift reads and writes the fingerprint file one extra time.
+This applies to first claims and to rewrites beside active claims.
+Drift removes only those paths and keeps any mark for unchecked history.
+Drift removes the paths before the second status read.
+On an execution error, a refusal of scope acquisition or an incomplete file judgment, the hook tries to restore the prior Bash baseline.
+This costs one read and one write of the baseline file under its lock. It also reads the `.git` metadata to find the repository. It starts no Git process and reads no working files.
+The hook keeps the files from its last save until the check ends.
+It restores only entries that still match that save. Later Edit marks take precedence over earlier marks.
+A prior baseline can prove the write even without a drift fingerprint. The hook saves no quiet note for a pending retry.
+If a parallel hook saves a quiet note before the restore, that note can delay the retry by up to 5 minutes.
+If the process ends after it saves the baseline but before it claims the file, the baseline can hide the rewrite.
+When another holder blocks a widening, drift permits scope acquisition but reports the collision.
+The hook keeps the new baseline and reports the collision only once.
+If the extra fingerprint write and the restore both fail, the old fingerprint can hide the rewrite.
+
+The cheap comparison also finds a new write to a file that the old fingerprint still lists but the baseline does not.
+This occurs after a failed check that saw the file clean. The hook handles this write as a rewrite, at the same cost.
+A usual new file is already in the comparison, so it adds no status read and no fingerprint write.
+
+The first call has no baseline.
+A failure before the comparison keeps the old baseline, so the next complete check finds the write.
+Without a prior baseline, the hook marks matching entries as `Unknown`. A full comparison can still claim free files.
+If the lock, read or write fails during the restore, the hook removes the baseline without waiting.
+If the restore fails, a full comparison can leave a rewrite in the fingerprint.
+That fingerprint can hide the rewrite if the active claim ends before the next call.
+Without a baseline, the hook cannot detect another write to a file that the fingerprint already lists.
+That call saves a baseline. The next write with different contents triggers a claim if the file remains free.
+
+When untracked paths and other changes coexist, drift reads the Git configuration to compare paths by the repository’s case policy.
+Tracked changes and changes from phase commits take precedence over an untracked entry.
+Before a first claim, the Bash hook compares two Git status results if the comparison leaves candidates.
+Beside an active claim, a rewrite outside local reservations costs one extra Git status read per observation.
+The usual call without such a rewrite needs no extra status read.
+Both cheap and full comparisons check only these rewrites for restoration beside an active claim.
+For each solely untracked path missing from the second result, it calls `symlink_metadata` to distinguish a vanished file from a clean file.
+If any files became clean, the hook removes them from the fingerprint and updates the saved baseline once for those files.
+It reads no other working files for this update.
+During preparation, a post-write claim or widening calls `symlink_metadata` once per remaining free untracked candidate.
+Under the lock, the ledger checks the journal and the session index first.
+If both still agree, drift calls `symlink_metadata` once more per candidate until it finds a changed decision or finishes.
+The metadata checks skip tracked files and start no Git process.
+A changed decision causes another preparation. After eight failed attempts, the ledger runs the full preparation under the lock.
+This preparation can run Git. Each request for more journal history repeats validation and the candidate reads.
+
+When drift permits acquisition, the Bash hook removes vanished free paths and their marks from the saved baseline.
+This includes an incursion that prevents fingerprint publication. The hook reads no working files again for this removal.
+When direct drift publishes a fingerprint, it updates the paths in an existing baseline.
+It keeps existing entries and Edit marks. It reads only new files. A cheap comparison can claim a file with unknown contents only if its entry in the fingerprint path lists changed.
+A full comparison can also claim it.
+If a baseline update fails, the caller discards the baseline without waiting for its lock.
+A file that disappears after acquisition keeps its reservation until the usual rules remove it.
 
 ### Session selection and file ownership
 
@@ -64,8 +137,28 @@ When a rewrite of the branch moved the start of the work, a second `git log` com
 Full drift reads the history of committed files with a foreign holder before it applies containment.
 This includes the first full drift after a merge when the lane already contains the holder's work.
 It also includes full drift in a target checkout that received files from a holder.
-With a usable phase start, drift runs one `git log` and reads the commit ranges in parallel.
-Drift can also compare merges. The claim time check uses this history without another Git call.
+Reconciliation can first record a holder's work on a file that no holder protected at the first read.
+This can start a history read during full drift after a commit.
+It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
+For new holders alone, drift skips the attribution read when each phase is linear and starts at the local target without an upstream or cover.
+With a usable phase start, drift reads the commit ranges and path logs in parallel.
+It runs one simplified `git log` for files with known holders.
+It runs one `git log --full-history` for files with new holders to retain commits that a merge rejected.
+Only a call with both kinds needs both logs.
+They share the anchors, ranges, target membership, covers and holder chains.
+If the log for new holders fails or times out, drift keeps their blockers and continues.
+Known holders keep their stops, but one incident can hold evidence from both logs. A failure of the simplified log ends drift with an error.
+For ordinary new holders, drift compares versions only for tips whose first-parent lines pass the commit check.
+The tips share one history. A linear phase needs no merge base comparison.
+The version comparison runs in process and starts no Git command.
+Drift can use `git rev-list --parents` for ranges and `git rev-list` for commit origins.
+It can also use `git rev-list --first-parent` for each holder's history.
+Merge comparisons can use `git merge-tree` and `git diff-tree`.
+The claim time check uses this history without another Git call.
+
+Before full drift widens a reservation to a committed file, it checks if `HEAD` came by a fast-forward to the claim branch of a holder.
+This check reads the reflog and the file of each claim branch in process.
+It starts no Git process, except one `git rev-list --first-parent` for each interval that needs Git.
 
 ### Saved merges
 
@@ -88,10 +181,17 @@ If a claim branch needs Git, drift runs `git show-ref --exists` for that holder.
 It also runs `git rev-parse` if the ref exists.
 The reflog and earlier tips of a rewritten claim branch never start Git.
 
-The `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`). Thus the first such call after a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
+With no changed files, the `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`).
+The first check of a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
 A merge that fails or ends at the Git limit of 30 s has no answer to save. `FailedMerges` (`git/failed_merge.rs`) keeps its commits for one hour in `merge-failures.json`, and in that time the hook states the mismatch without a new merge. Thus one slow merge costs one wait.
 `drift` and the post-commit hook do not use this record. They ask Git each time. Without an answer, they count each listed file as a write. At `HEAD`, they also check omitted files against the second parent.
-Without a merge commit to judge, this check starts only its one `git rev-list`, as before.
+Without a merge commit to judge, this check starts one `git rev-list`, as before. With or without changed files, an unusual repository can also need a Git process for a reference or an object that berth cannot read in process.
+
+With a changed file, the refused check now reads the configuration, the `HEAD` attachment, the integration references, their upstreams and the commit objects (List 6158).
+It starts one `git rev-list`.
+The check starts no merge comparison and saves no merge failure.
+The warning reads the work name from the claim, so the name needs no additional read of the session index.
+
 `the_hook_and_drift_share_the_merge_of_a_merge_commit` in `tests/hooks.rs` counts the merges.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
 
@@ -286,14 +386,20 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 The position check reads merge parents when at least two target commits changed affected files and one was a merge.
 This adds one `git rev-list --parents` per such comparison, even without a copy.
 
-The coverage check runs when the position check would ignore shared target commits or exclude holder merges from unmatched work.
-It skips coverage if no scoped target commit would remain or no protected patch needs a separate copy.
-It also skips coverage for a rename within the reservation.
+Coverage runs when the first position check would ignore shared target commits or exclude holder merges from unmatched work.
+That check skips coverage if no scoped target commit would remain or no protected patch needs a separate copy.
+If the copies remain separate, a second position check can exclude omitted merges.
+It needs a known copy and the coverage result.
+An omitted merge is a merge that Git leaves out of its list, because its files are equal to those of one parent.
+An initial or new `Unproven` can also require coverage before the check counts unmatched phase merges.
+The checks skip coverage replays for a rename within the reservation.
 Coverage can run even when the replay from the phase start already reports missing work.
 
 1. A replay from the real merge base starts up to two processes, `git merge-tree` and `git diff`.
-2. If the replay finds no change or conflict, one `git rev-list --full-history` lists holder commits that changed reserved files during the phase.
+2. If replay finds no change or conflict, one `git rev-list --full-history` lists commits that changed a reserved file.
+   The protected tip reaches each commit, and the phase start does not.
    The check excludes commits on the target's first-parent line.
+   If the holder merged main, N includes qualifying commits from side branches that main merged earlier.
 3. Each of the N remaining commits costs up to two replay processes.
    The check stops at the first replay that does not confirm the work.
 
@@ -302,6 +408,124 @@ N has no limit.
 One evaluation can compare a historical candidate and then the current target.
 If both lists have N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
 The parent reads cost up to two more processes in that evaluation.
+
+### The cost of finding phase merges
+
+The check can run `git rev-list <protected_tip> ^<phase_start>` once per whole phase comparison.
+The initial position must be `Separated` or `Unproven`.
+All these conditions apply.
+
+- The protected work has no unmatched commit or protected rename.
+- No remaining scoped target commit is a patch copy or brought one.
+- The phase start or the protected tip reaches a parent after the first of a remaining scoped merge.
+- After `Separated`, a different remaining merge must be an omitted merge without a patch copy.
+  An initial `Unproven` needs no omitted merge.
+
+The command lists commits that the protected tip reaches and the phase start does not.
+A scoped merge with one of these commits as a later parent then counts as a known copy.
+One evaluation starts at most two such processes, one for a historical candidate and one for the current target.
+Each nonempty phase part adds a comparison but starts no such process.
+The target reaches every parent of its merges and no commit in a part.
+After `Separated`, the check first excludes omitted merges without copies.
+Only an initial or new `Unproven` can then require removal of phase merges from the unmatched set.
+Both steps use the same list.
+An initial `Unproven` can start the lookup and the coverage processes above.
+In this case, the lookup and coverage run before the check of separate files.
+If a Git process fails in either one, the comparison gives no verdict.
+If the position check proves the work directly, the comparison starts no more processes.
+Some phases get their proof from their parts, or from a later comparison with the current target.
+Such a phase can start coverage checks before it gets that proof.
+All position checks in one comparison share one coverage result.
+
+### The cost of checking restored files
+
+This check runs only when counting phase merges would prove the position.
+It reuses the phase commit list and the paths from the first-parent log of main.
+If no shared main commit changed a reserved file without a net change, the check starts no process.
+Otherwise, one `git log --no-walk` reads the paths of all phase commits outside that line, if any.
+For a phase merge, Git compares the result with each parent in that process.
+A difference from any parent counts as a change.
+The target log compares each main merge with its first parent.
+The check adds no replay unless both logs list the same reserved file without a net phase change.
+Main alone can change a file and undo the change.
+If the holder merges main after each edit, both merges can list the file and trigger replays.
+
+Each shared first-parent commit that changed a restored file adds one replay.
+Each replay starts `git merge-tree` and at most one `git diff`.
+If replay from an older commit changes the target, a second replay can check the latest shared main commit from the same base.
+Equal results mean that main alone accounts for the change.
+The check starts at each phase commit outside the first-parent line of main that changed a restored file.
+It follows first parents in the path log, including commits that changed only other files.
+The second replay does not run if any chain fails to reach the first-parent line of main at the latest shared commit.
+R counts shared main commits that changed a qualifying file. R has no limit.
+C counts second replays and cannot exceed R.
+The check adds at most `1 + 2R + 2C` Git processes per comparison.
+One evaluation can compare a historical candidate and the current target.
+For equal counts, the two comparisons can cost up to `2 × (1 + 2R + 2C)` extra processes.
+A failed read or replay gives `Unavailable`.
+
+### Commands and hooks that can check shared history
+
+The following commands and hooks can reach the shared history check.
+
+- A complete pass can reach it. The commands `board`, `check`, `drift`, `claim`, `sequence`, `retarget`, `renew`, `release`, `resolve` and `integrate` can make a complete pass. The edit hook, the shell hook, the session start hook, the post-commit hook, the prepared gate and the committed gate can also make one.
+- An explicit `release` compares the work of its reservation itself. It does not use the recorded answer, unless an earlier proof is still in the history of the target. It can also compare the work with the repository trunk and with local branches. It can compare later commits. It can repeat the parts to name the part without proof.
+- `resolve --integrated-as` compares the work with the commit that the command names.
+- A `board` or `release` that is not a hook call examines kept commits. It proves at most 8 commits, with at most two comparisons for each commit. Kept commits have their own record.
+- The end of a removed holder, and a checkpoint that ends earlier work, can compare saved work with the target.
+- The check of an ordering edge can compare the earlier work with the `HEAD` of the waiting worktree. One preparation admits one such comparison and records its answer for that `HEAD`.
+
+A complete pass records each finished answer for the protected work and the target commit.
+It also records the answer that the work is not proved.
+The next pass uses that answer until the target moves or the protected work changes.
+A reservation keeps the answers for its last two targets.
+Without preparation retries, complete passes evaluate one reservation once per target commit, with these exceptions:
+
+- A comparison that Git could not finish records no answer, and a later pass makes it again.
+- A pass that stops before it writes its records loses the answer.
+- A plan hold with committed work and no unmerged file is compared in each pass until it ends. The gate, `drift` and the capacity pass of `claim` do not do this.
+- A stale reservation with unchanged files and a live holder is compared again until it ends. Each direct `board`, each screen refresh of `board` and each capacity pass of `claim` makes this comparison.
+
+The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
+
+A pass prepares its answer outside the ledger lock.
+If another process changes the journal before the pass acquires the lock, the pass prepares again.
+After eight failed attempts outside the lock, the pass holds the lock for the ninth preparation.
+Each preparation has a new evaluation budget and a new cache.
+Thus one pass can cost up to nine times the process counts for one preparation.
+
+One preparation admits one new evaluation for each target commit.
+A gate pass can evaluate two target commits, the current tip and the proposed commit.
+One evaluation starts at most `2 × S` coverage processes.
+S is the sum of `2 + 1 + 2N` for the whole phase and for each nonempty part, each with its own N.
+For a phase without parts, one evaluation starts at most `2 × (2 + 1 + 2N)` coverage processes.
+
+Without retries or the exceptions above, a new target commit costs at most R evaluations for R reservations without proof.
+R includes a released reservation that lost its proof.
+These evaluations need at least R passes, if no two reservations have the same comparison.
+All of them together start at most the sum of `2 × S` over the R reservations.
+For example, take 20 reservations without parts, with 10 commits each.
+For one target commit, the following coverage limits apply if none of the exceptions occur.
+
+- Without retries, coverage starts at most 46 processes in one pass and 920 in all 20 passes.
+- With nine preparations per pass, coverage starts at most 414 processes in one pass and 8,280 in all 20 passes.
+
+If the target moves before these passes are complete, some reservations get no evaluation for the earlier commit. The count starts again for the new commit.
+A reservation with a proof starts no coverage process while the commit of that proof stays in the history of the target.
+
+These limits count only the coverage checks, and they come from the code, not from a measurement.
+
+After a refusal, one `git rev-list --parents` lists the phase commits that the target lacks.
+This step skips mapped rewrites and phases with no change to reserved files.
+The check ends after the parent list if the walk finds no merge.
+It also ends there if a merge has more than two parents or both parents appear on the list.
+The same applies if one parent is on the list and the other is the phase start.
+Otherwise, each merge on the walk separates parts.
+Each separating merge costs up to two processes, `git merge-tree` and `git diff`.
+Each nonempty part costs one comparison, including any coverage checks.
+The check starts at the tip and stops at the first part without proof.
+An explicit `release` repeats the check to name that part only when the committed work lacks proof.
+If the walk finds parts, one extra `git diff` lists the reserved files that the phase changed.
 
 ## The cost of a stopped rewrite
 
@@ -469,11 +693,11 @@ Measured for List 6407 and List 6510: a release build on natedev, one `board` co
 
 ### Test fixtures
 
-`crates/cargo-berth-test-support`:
+The fixtures live in `crates/cargo-berth/tests/support/fixtures`.
 
 - `RepositoryTemplate` in `repository_template.rs` builds a repository in the fixture cache once per build of a test binary. `instantiate()` restores a private copy and renews its repository and worktree identities. [Fixture cache and scratch roots](test-git-and-discovery.md#fixture-cache-and-scratch-roots)
 - `IntegrationRepository::from_template(template: RepositoryTemplate) -> Self` (`integration_repository.rs`) prepares the integration pair once per template through `PreparedIntegrationPair`: the `integration` checkout and its first hooked commit. Each copy renews both checkout identities.
-- `DirectorySnapshot` (`directory_snapshot.rs`) holds a directory tree in memory. `capture`, `replace_text` and `restore` let a fixture built once start several cases with no processes.
+- `DirectorySnapshot` (`tests/support/fixtures/directory_snapshot.rs`) holds a directory tree in memory. `capture`, `replace_text` and `restore` let a fixture built once start several cases. Restoration starts no process, except to run each new cached hook one time.
 
 `crates/cargo-berth/tests`:
 
@@ -552,3 +776,65 @@ Current hook cost: the complete post-Bash hook, release build, on the real cargo
 - Incursion membership uses an id set. Finding each incident's reservation by a linear search over all reservations costs reservations × incidents.
 - Test fixtures come from templates and snapshots. Most of each slow test's time was repeated git and `cargo-berth init` setup that writes no ledger records. Hooked steps still run per test, so every hook a test pins still runs.
 - The test gate deadline is short because the tests that wait on it only need it to expire. The production deadline is unchanged.
+
+## Temporary record of slow calls
+
+Use `cargo-berth/slow-calls.jsonl` in the common Git directory to find which steps take the most time.
+Remove the recorder when the cause is clear.
+The recorder never deletes the file. The change that removes the recorder must also remove `slow-calls.jsonl`.
+Versions without the recorder ignore the file.
+
+A release build tries to append one JSON line after the answer for calls above two seconds.
+This includes a Bash hook that uses a saved quiet answer.
+A debug build writes only when you set `CARGO_BERTH_SLOW_CALL_MS`.
+The value can shorten the limit in milliseconds. Release builds ignore the variable.
+
+- `ended_at` gives the UTC end time. `call` names the command and any hook.
+- `ms` and `processor_ms` give elapsed time and process CPU time in milliseconds.
+  Timing starts at `Cli::run`. It excludes program startup and argument parsing.
+- Each entry in `steps` gives a name and the same two times.
+  Process CPU time includes parallel work during the step.
+  `Other` includes work without a step, including hook output.
+  The hooks read input and make decisions inside `write_response`, so only command output has an `AnswerWrite` step.
+  The gate report keeps its 11 steps. The record also includes `EnginePreparation`.
+  Outside the gate, `BashStateRead` includes the digest and Git status.
+  `EditPathObservation` covers the first edit check across worktrees.
+  `RemoteRead` covers the reads of target branches from their remotes.
+  `JournalLockWait` and `EngineLockWait` measure waits for the journal and engine locks.
+  An automatic compaction and its wait for the journal lock count as `Validation`.
+  `LockWait` covers only the mutation lock.
+  During drift, `HolderWorktrees` can include time that holder checks spend waiting for the status of the caller's worktree.
+- `holders` counts unreleased reservations in the first reconciliation pass.
+  `reserved_files` counts their file scopes. The count excludes tree scopes.
+  Both counts are `null` without reconciliation, as on the usual edit hook path for a file the caller already holds.
+- `git_processes` counts Git processes that started.
+  `git_ms` sums the lifetimes of finished processes, including idle time between requests.
+- `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
+  `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
+  The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
+  A build with `cargo-style` can enable that feature.
+  The Git and status totals can include overlapping intervals. Do not add them to the step times.
+
+### Cost at or below two seconds
+
+The recorder starts no Git process, reads no file and writes nothing.
+It reads two clocks at the start and one at the end.
+Each step adds four clock reads and two updates to the timing map under a mutex.
+With a current engine and a held file, the usual edit hook enters three steps without a retry or lock wait.
+`EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
+A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
+Each Git process adds two clock reads. Each successful status read inside the program adds four.
+
+### Missing or incomplete records
+
+The interactive board, argument errors and calls that end before the program finds the ledger directory produce no line.
+The recorder creates no directory. A missing or unwritable directory prevents a record.
+A signal or a panic on the main thread can prevent a record.
+Unknown values are `null`. The record excludes arguments, paths and file contents.
+
+The recorder ignores write errors and never trims the file.
+It skips a line that would exceed 1 MiB.
+
+- The write has no time limit and can start while the worker still holds the mutation lock after a gate timeout.
+- A partial write on a full disk leaves a broken line that can also contain the next record.
+- N simultaneous calls can exceed 1 MiB by N − 1 lines.

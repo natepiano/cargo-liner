@@ -6,31 +6,28 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::git_command;
-use cargo_berth_test_support::json as json_output;
-use cargo_berth_test_support::pending_markers;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::reservation_row;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::json;
 use split_rebase::write_first_rebase_action;
 use tempfile::tempdir;
 
 use super::split_rebase;
+use crate::fixtures;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
+use crate::fixtures::json as json_output;
+use crate::git::CommandDeadlineExt as _;
 use crate::git_configuration;
 use crate::linked_checkout;
 use crate::loose_refs;
@@ -180,7 +177,7 @@ pub(super) const TWO_CHECKPOINTS_WITH_PENDING_AMENDS: LedgerTemplate = LedgerTem
             amend_with_unreserved_file(&holder, "holder-new.txt");
             amend_with_unreserved_file(&other_reservation_worktree(root), "other-new.txt");
             fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
-            assert_eq!(pending_markers(root).len(), 2);
+            assert_eq!(fixtures::pending_markers(root).len(), 2);
         },
         ..REWRITE_MAIN
     },
@@ -195,7 +192,7 @@ fn restore_two_checkpoints(root: &Path) {
         &other_reservation_worktree(root),
         &["release", &other_id, "--json"],
     );
-    assert_reservation_open(&release);
+    fixtures::assert_reservation_open(&release);
 }
 
 /// The worktree of the other reservation in [`CHECKPOINT_BEFORE_OTHER_REBASE`].
@@ -392,6 +389,125 @@ pub(super) const CHECKPOINT_BEFORE_OTHER_REBASE: LedgerTemplate = LedgerTemplate
     ..TWO_REBASE_HISTORY
 };
 
+pub(super) const PENDING_REWRITE_WITH_OTHER_ACTIVE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "pending-rewrite-with-other-active",
+        build: |root| build_pending_rewrite(root, SplitReservationStage::Active),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+pub(super) const PENDING_REWRITE_WITH_OTHER_OUTSTANDING: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "pending-rewrite-with-other-outstanding",
+        build: |root| build_pending_rewrite(root, SplitReservationStage::Outstanding),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+pub(super) const REFUSED_REF_WITH_OTHER_ACTIVE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "refused-ref-with-other-active",
+        build: |root| build_refused_ref(root, PENDING_REWRITE_WITH_OTHER_ACTIVE),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+pub(super) const REFUSED_REF_WITH_OTHER_OUTSTANDING: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "refused-ref-with-other-outstanding",
+        build: |root| build_refused_ref(root, PENDING_REWRITE_WITH_OTHER_OUTSTANDING),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PendingRewriteState {
+    pub(super) reservations:    OtherReservationState,
+    pub(super) original_marker: PathBuf,
+}
+
+fn build_pending_rewrite(root: &Path, other_stage: SplitReservationStage) {
+    match other_stage {
+        SplitReservationStage::Active => CHECKPOINT_BEFORE_OTHER_REBASE.restore_into(root),
+        SplitReservationStage::Outstanding => restore_two_checkpoints(root),
+    }
+    let reservations: OtherReservationState = read_state(root);
+    if matches!(other_stage, SplitReservationStage::Outstanding) {
+        let other = other_reservation_worktree(root);
+        // The judgment reads through the checkpoint. The ref for the later HEAD adds an unread tip.
+        fs::write(other.join("other.txt"), "later work\n").expect("the file should change");
+        GIT.run(
+            &other,
+            [
+                "commit",
+                "--quiet",
+                "-m",
+                "later work",
+                "--only",
+                "--",
+                "other.txt",
+            ],
+        );
+        board(root);
+        let head = GIT.stdout(&other, ["rev-parse", "HEAD"]);
+        assert_ref_holds_commit(root, &reservations.other_id, &head);
+    }
+    let marker = RewriteRepository::at_root(root).deferred_amend("base", "later");
+    let original_marker = marker
+        .strip_prefix(root)
+        .expect("the marker belongs to this repository")
+        .to_owned();
+    write_state(
+        root,
+        &PendingRewriteState {
+            reservations,
+            original_marker,
+        },
+    );
+}
+
+fn build_refused_ref(root: &Path, pending: LedgerTemplate) {
+    pending.restore_into(root);
+    let fixture = RewriteRepository::at_root(root);
+    let state: PendingRewriteState = read_state(root);
+    let OtherReservationState { id, old_tip, .. } = state.reservations;
+    let amended = fixture.head();
+    remove_commit_ref(root, &id, &amended);
+    fixture.land_old_tip(&old_tip);
+    let _ = fixtures::lock_reference(root, &commit_reference(&id, &amended));
+    // Each board can compare one reservation. The marker records completed_subjects.
+    board(root);
+    board(root);
+}
+
+/// The reservation can be open or ended, so the ref can be a recorded HEAD or a kept commit.
+#[track_caller]
+pub(super) fn assert_ref_holds_commit(root: &Path, id: &str, commit: &str) {
+    let references = GIT.stdout(
+        root,
+        [
+            "for-each-ref",
+            "--format=%(objectname)",
+            &format!("refs/cargo-berth/*/{id}/{commit}"),
+        ],
+    );
+    assert_eq!(references, commit);
+}
+
+pub(super) fn commit_reference(id: &str, commit: &str) -> String {
+    format!("refs/cargo-berth/heads/{id}/{commit}")
+}
+
+/// Remove the ref of this commit. An earlier hook or command can already give it.
+pub(super) fn remove_commit_ref(root: &Path, id: &str, commit: &str) {
+    GIT.run_without_hooks(root, ["update-ref", "-d", &commit_reference(id, commit)]);
+}
+
 fn build_before_other_rebase(root: &Path, stage: SplitReservationStage) {
     REWRITE_MAIN.restore_into(root);
     let fixture = RewriteRepository::at_root(root);
@@ -473,7 +589,7 @@ fn build_apply_checkpoint(root: &Path, preparation: ApplyPreparation) {
     );
     let trunk = GIT.stdout(root, ["rev-parse", "main"]);
     assert_ne!(trunk, old_start);
-    assert_eq!(pending_markers(root), [] as [PathBuf; 0]);
+    assert_eq!(fixtures::pending_markers(root), [] as [PathBuf; 0]);
     write_state(
         root,
         &ApplyCheckpointState {
@@ -502,7 +618,7 @@ fn build_accepted_file_checkpoint(root: &Path, preparation: ApplyPreparation, ch
     }
     fixture.commit("two", "base");
     let old_tip = fixture.head();
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         &fixture.holder,
         &["release", &checkpoint.id, "--json"],
     ));
@@ -711,6 +827,69 @@ impl RewriteRepository {
         )
     }
 
+    /// Block journal writes so the committed hook leaves its marker.
+    pub(super) fn deferred_amend(&self, first: &str, later: &str) -> PathBuf {
+        let old_tip = self.head();
+        self.amend_without_journal(first, later);
+        let markers = fixtures::pending_markers(self.root());
+        assert_eq!(
+            markers.len(),
+            1,
+            "the committed hook must durably capture the rewrite: {markers:?}"
+        );
+        let marker: Value =
+            serde_json::from_slice(&fs::read(&markers[0]).expect("captured marker should read"))
+                .expect("captured marker should decode");
+        assert_eq!(marker["kind"], "branch_rewrite");
+        assert_eq!(
+            marker["worktree_administrative_directory"],
+            GIT.stdout(&self.holder, ["rev-parse", "--absolute-git-dir"])
+        );
+        assert_eq!(
+            marker["pairs"],
+            json!([{"old": old_tip, "new": self.head()}])
+        );
+        markers[0].clone()
+    }
+
+    /// Amend the checkpoint while the hooks cannot write to the journal.
+    pub(super) fn amend_without_journal(&self, first: &str, later: &str) {
+        fs::write(self.holder.join("phase.txt"), contents(first, later))
+            .expect("amend source should write");
+        self.rewrite_without_journal(
+            &self.holder,
+            &[
+                "commit",
+                "--amend",
+                "--quiet",
+                "-m",
+                "deferred rewritten checkpoint",
+                "--only",
+                "--",
+                "phase.txt",
+            ],
+        );
+    }
+
+    /// Run the rewrite in `worktree` while the hooks cannot write to the journal.
+    pub(super) fn rewrite_without_journal(&self, worktree: &Path, arguments: &[&str]) {
+        let journal = self.root().join(JOURNAL_PATH);
+        let permissions = make_read_only(&journal);
+        let rewritten = GIT.output(worktree, arguments);
+        fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
+        assert!(
+            rewritten.status.success(),
+            "committed hook must not undo the rewrite: {}",
+            String::from_utf8_lossy(&rewritten.stderr)
+        );
+    }
+
+    pub(super) fn land_old_tip(&self, old_tip: &str) {
+        GIT.run_without_hooks(self.root(), ["merge", "--quiet", "--ff-only", old_tip]);
+        GIT.run_without_hooks(&self.holder, ["switch", "--quiet", "--detach", "main"]);
+        GIT.run_without_hooks(self.root(), ["branch", "--quiet", "-D", "holder"]);
+    }
+
     pub(super) fn start_phase(&self) -> String {
         let claimed = claim(&self.holder, "file:phase.txt", FIRST_RUN);
         assert!(
@@ -747,7 +926,7 @@ impl RewriteRepository {
 
     pub(super) fn checkpoint(&self, id: &str) {
         let checkpoint = run_berth(&self.holder, &["release", id, "--json"]);
-        assert_reservation_open(&checkpoint);
+        fixtures::assert_reservation_open(&checkpoint);
         assert_eq!(json_output(&checkpoint)["status"], "outstanding");
     }
 
@@ -789,7 +968,7 @@ impl RewriteRepository {
         )
         .expect("conflict resolution should keep the protected hunk");
         GIT.run(&self.holder, ["add", "phase.txt"]);
-        let continued = git_command(BERTH_EXECUTABLE)
+        let continued = fixtures::git_command(BERTH_EXECUTABLE)
             .args(["rebase", "--continue"])
             .env("GIT_EDITOR", "true")
             .current_dir(&self.holder)
@@ -819,7 +998,7 @@ fn build_two_rebase_history(root: &Path) {
     let first_rebased_tip = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD^"]);
     assert_ne!(first_old_tip, first_rebased_tip);
     assert_latest_anchors(&fixture, &first, &first_rebased_tip);
-    let events = read_journal(fixture.root());
+    let events = fixtures::read_journal(fixture.root());
     let second_anchor = events.iter().rev().find(|event| {
         event["op"] == "resnapshot"
             && event["reservation_id"] == second
@@ -936,11 +1115,11 @@ pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
 }
 
 pub(super) fn snapshot<'board>(board: &'board Value, id: &str) -> &'board Value {
-    reservation_row(board, id)
+    fixtures::reservation_row(board, id)
 }
 
 pub(super) fn assert_latest_anchors(fixture: &RewriteRepository, id: &str, tip: &str) {
-    let events = read_journal(fixture.root());
+    let events = fixtures::read_journal(fixture.root());
     let accepted = events.iter().rev().find(|event| {
         event["op"] == "resnapshot"
             && event["reservation_id"] == id
@@ -978,9 +1157,9 @@ pub(super) fn drain_markers(
     placement: CheckpointPlacement,
 ) {
     for _ in 0..=ids.len() {
-        let previous_events = read_journal(fixture.root()).len();
+        let previous_events = fixtures::read_journal(fixture.root()).len();
         let observed = board_with_rewrite_trace(fixture.root());
-        let events = read_journal(fixture.root());
+        let events = fixtures::read_journal(fixture.root());
         let accepted_count = events[previous_events..]
             .iter()
             .filter(|event| {
@@ -993,7 +1172,7 @@ pub(super) fn drain_markers(
         );
         if placement == CheckpointPlacement::OnTrunk {
             for id in ids {
-                let events = read_journal(fixture.root());
+                let events = fixtures::read_journal(fixture.root());
                 let accepted = events.iter().rev().find(|event| {
                     event["op"] == "resnapshot"
                         && event["reservation_id"] == *id
@@ -1017,7 +1196,7 @@ pub(super) fn drain_markers(
                 }
             }
         }
-        if pending_markers(fixture.root()).is_empty() {
+        if fixtures::pending_markers(fixture.root()).is_empty() {
             if placement == CheckpointPlacement::OnTrunk {
                 for id in ids {
                     assert_eq!(
@@ -1039,7 +1218,7 @@ pub(super) fn drain_markers(
         }
     }
     assert!(
-        pending_markers(fixture.root()).is_empty(),
+        fixtures::pending_markers(fixture.root()).is_empty(),
         "rewrite marker did not drain within one pass per subject"
     );
 }
@@ -1074,7 +1253,7 @@ pub(super) fn assert_unreserved_file_is_not_declared(root: &Path, id: &str) {
             .as_array()
             .is_some_and(|scopes| scopes.iter().any(|scope| scope["path"] == "unreserved.txt"))
     };
-    for event in read_journal(root) {
+    for event in fixtures::read_journal(root) {
         if event["reservation_id"] != id || event["cause"]["kind"] == "drift" {
             continue;
         }
@@ -1320,7 +1499,7 @@ pub(super) fn assert_split_anchors(
     first_split_tip: &str,
     stage: SplitReservationStage,
 ) {
-    let events = read_journal(fixture.root());
+    let events = fixtures::read_journal(fixture.root());
     let accepted = events
         .iter()
         .rev()
@@ -1392,7 +1571,7 @@ pub(super) fn continue_split(
     split_rebase::continue_rebase(&fixture.holder);
     let new_upper = fixture.head();
     assert_ne!(old_upper, new_upper);
-    let markers = pending_markers(fixture.root());
+    let markers = fixtures::pending_markers(fixture.root());
     assert!(
         !markers.is_empty(),
         "the real committed hook must retain its rewrite map"
@@ -1441,7 +1620,7 @@ pub(super) fn drain_split(
         new_upper,
         mut active_phases,
     } = state;
-    let markers = pending_markers(fixture.root());
+    let markers = fixtures::pending_markers(fixture.root());
     for upper in &active_phases {
         assert_split_anchors(
             fixture,
@@ -1595,7 +1774,7 @@ pub(super) const DRAINED_SPLIT_SWITCHED_CHECKPOINT: LedgerTemplate = LedgerTempl
 
 fn build_continued_split(root: &Path, change: SplitRefChange) {
     let fixture = RewriteRepository::at_root(root);
-    let editor_directory = cargo_berth_test_support::fixture_tempdir("split-editor-");
+    let editor_directory = fixtures::fixture_tempdir("split-editor-");
     let state = continue_split(
         &fixture,
         read_state(root),
@@ -1894,7 +2073,7 @@ fn prepare_first_split(
     stage: SplitReservationStage,
 ) -> CompletedSplitState {
     let fixture = RewriteRepository::at_root(root);
-    let editor_directory = cargo_berth_test_support::fixture_tempdir("first-split-editor-");
+    let editor_directory = fixtures::fixture_tempdir("first-split-editor-");
     let SplitPhaseState { id, old_tip } = serde_json::from_slice(
         &fs::read(fixture.root().join(STATE_PATH)).expect("split state should read"),
     )
@@ -1936,7 +2115,7 @@ fn prepare_first_stacked_split(
     order: StackedBranchWriteOrder,
 ) -> CompletedStackedSplitState {
     let fixture = RewriteRepository::at_root(root);
-    let editor_directory = cargo_berth_test_support::fixture_tempdir("stacked-split-editor-");
+    let editor_directory = fixtures::fixture_tempdir("stacked-split-editor-");
     let StackedUpperCheckpointState {
         trunk,
         upper,

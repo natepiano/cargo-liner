@@ -3,13 +3,12 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::berth_command;
-
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::berth_command;
 use crate::git_configuration;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.

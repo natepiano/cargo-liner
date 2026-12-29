@@ -9,17 +9,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::git_command;
-use cargo_berth_test_support::spawn_hook_verb;
 #[allow(unused_imports, reason = "Only hooks.rs reads the hook responses.")]
 pub(super) use reader_compat_hooks::HookFeedback;
 #[allow(unused_imports, reason = "Only hooks.rs reads the hook responses.")]
@@ -35,6 +24,15 @@ use serde_json::Value;
 
 use super::git_configuration;
 use super::prepared_lock_tests::HOOK_WORKTREE;
+use crate::fixtures;
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::berth_command;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -201,7 +199,7 @@ pub(super) fn checkpoint_phase(holder: &Path, acquisition: &[&str]) -> TestResul
         &["release", completed_id, "--json"],
         "director.phase-1",
     )?;
-    assert_reservation_open(&release);
+    fixtures::assert_reservation_open(&release);
     assert_eq!(
         json_output(&release)?["payload"]["data"]["status"],
         "checkpointed"
@@ -285,7 +283,7 @@ pub(super) fn run_berth_with_claude_code_session(
 }
 
 pub(super) fn run_git(repository_root: &Path, arguments: &[&str]) -> TestResult {
-    let output = git_command(BERTH_EXECUTABLE)
+    let output = fixtures::git_command(BERTH_EXECUTABLE)
         .args(arguments)
         .current_dir(repository_root)
         .output()?;
@@ -381,7 +379,7 @@ pub(super) fn run_post_tool_use_with_ambient_session(
     payload: &Value,
     ambient_session: &AmbientHarnessSession<'_>,
 ) -> TestResult<Output> {
-    spawn_hook_verb(
+    fixtures::spawn_hook_verb(
         Path::new(BERTH_EXECUTABLE),
         working_directory,
         "post-tool-use",

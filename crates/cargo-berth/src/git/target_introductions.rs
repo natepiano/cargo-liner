@@ -39,30 +39,8 @@ impl TargetIntroductions {
         target: &GitObjectId,
         first_parent_commits: &[GitObjectId],
     ) -> Result<Self, GitError> {
-        let reply = command::query(
-            repository_root,
-            [
-                GIT_REV_LIST_COMMAND.to_owned(),
-                GIT_PARENTS_ARG.to_owned(),
-                target.to_string(),
-                format!("{GIT_EXCLUDE_REVISION_PREFIX}{phase_start_head}"),
-                format!("{GIT_EXCLUDE_REVISION_PREFIX}{protected_tip}"),
-            ],
-        )?
-        .success()?;
-        let GitText {
-            source: description,
-            text: output,
-        } = GitText::decode(reply.source, reply.output.stdout)?;
-        let source = GitOutputSource::Child(&description);
-        let mut parents = HashMap::new();
-        for line in output.lines() {
-            let mut commit_and_parents = line.split_whitespace().map(|id| source.object_id(id));
-            let Some(commit) = commit_and_parents.next().transpose()? else {
-                return Err(source.invalid_record(line.to_owned()));
-            };
-            parents.insert(commit, commit_and_parents.collect::<Result<Vec<_>, _>>()?);
-        }
+        let parents =
+            parents_by_commit(repository_root, target, [phase_start_head, protected_tip])?;
         Ok(Self::from_parents(&parents, first_parent_commits))
     }
 
@@ -92,4 +70,38 @@ impl TargetIntroductions {
     pub(super) fn brought_by(&self, commit: &GitObjectId) -> Option<&GitObjectId> {
         self.brought_by.get(commit)
     }
+}
+
+/// The parents of each commit that `tip` reaches and no commit of `excluded` reaches.
+pub(super) fn parents_by_commit(
+    repository_root: &Path,
+    tip: &GitObjectId,
+    excluded: [&GitObjectId; 2],
+) -> Result<HashMap<GitObjectId, Vec<GitObjectId>>, GitError> {
+    let [first_excluded, second_excluded] = excluded;
+    let reply = command::query(
+        repository_root,
+        [
+            GIT_REV_LIST_COMMAND.to_owned(),
+            GIT_PARENTS_ARG.to_owned(),
+            tip.to_string(),
+            format!("{GIT_EXCLUDE_REVISION_PREFIX}{first_excluded}"),
+            format!("{GIT_EXCLUDE_REVISION_PREFIX}{second_excluded}"),
+        ],
+    )?
+    .success()?;
+    let GitText {
+        source: description,
+        text: output,
+    } = GitText::decode(reply.source, reply.output.stdout)?;
+    let source = GitOutputSource::Child(&description);
+    let mut parents = HashMap::new();
+    for line in output.lines() {
+        let mut commit_and_parents = line.split_whitespace().map(|id| source.object_id(id));
+        let Some(commit) = commit_and_parents.next().transpose()? else {
+            return Err(source.invalid_record(line.to_owned()));
+        };
+        parents.insert(commit, commit_and_parents.collect::<Result<Vec<_>, _>>()?);
+    }
+    Ok(parents)
 }

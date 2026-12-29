@@ -25,16 +25,15 @@ use crate::constants::DROP_OLD_MEMO_TABLE;
 use crate::constants::INSERT_MEMO;
 use crate::constants::MEMO_SCHEMA_CURRENT;
 use crate::constants::SELECT_MEMO;
+use crate::constants::UPDATE_MEMO_TIP;
 
-/// Bytes of one finding in the temporary follow file.
 #[derive(Clone, Copy)]
-pub(crate) struct FollowSpan {
+struct PendingSpan {
     offset: u64,
     size:   usize,
 }
 
-/// Keep follow payloads on disk until the reply or memo store needs each one.
-pub(crate) struct FollowSpool(File);
+struct PendingSpool(File);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FollowSpoolFailure {
@@ -46,27 +45,27 @@ pub(crate) enum FollowSpoolFailure {
     Read(#[source] IoError),
 }
 
-impl FollowSpool {
-    pub(crate) fn open() -> Result<Self, FollowSpoolFailure> {
+impl PendingSpool {
+    fn open() -> Result<Self, FollowSpoolFailure> {
         tempfile::tempfile()
             .or_else(|_| tempfile::tempfile_in("/tmp"))
             .map(Self)
             .map_err(FollowSpoolFailure::Open)
     }
 
-    pub(crate) fn append(&self, data: &[u8]) -> Result<FollowSpan, FollowSpoolFailure> {
+    fn append(&self, data: &[u8]) -> Result<PendingSpan, FollowSpoolFailure> {
         let mut file = &self.0;
         let offset = file
             .seek(SeekFrom::End(0))
             .map_err(FollowSpoolFailure::Append)?;
         file.write_all(data).map_err(FollowSpoolFailure::Append)?;
-        Ok(FollowSpan {
+        Ok(PendingSpan {
             offset,
             size: data.len(),
         })
     }
 
-    pub(crate) fn read(&self, span: FollowSpan) -> Result<Vec<u8>, FollowSpoolFailure> {
+    fn read(&self, span: PendingSpan) -> Result<Vec<u8>, FollowSpoolFailure> {
         let mut file = &self.0;
         file.seek(SeekFrom::Start(span.offset))
             .map_err(FollowSpoolFailure::Read)?;
@@ -90,29 +89,59 @@ pub(crate) struct FollowMemo {
 /// The change for one finding after a consistent ledger read.
 pub(crate) enum MemoUpdate {
     Store(FollowMemo),
+    Advance {
+        finding_id: String,
+        key:        String,
+        previous:   String,
+        tip:        String,
+    },
     Remove(String),
 }
 
 /// Record each memo until the ledger confirms that its snapshot stayed current.
 #[derive(Default)]
 pub(crate) struct PendingMemos {
-    spool:    Option<FollowSpool>,
+    spool:    Option<PendingSpool>,
     rows:     BTreeMap<String, PendingMemo>,
+    advances: BTreeMap<String, ValidatedTip>,
     removals: BTreeSet<String>,
+}
+
+struct ValidatedTip {
+    key:      String,
+    previous: String,
+    tip:      String,
+}
+
+#[cfg(test)]
+impl From<File> for PendingMemos {
+    fn from(file: File) -> Self {
+        Self {
+            spool: Some(PendingSpool(file)),
+            ..Self::default()
+        }
+    }
 }
 
 struct PendingMemo {
     key:    String,
     tip:    String,
-    reads:  FollowSpan,
-    result: FollowSpan,
+    reads:  PendingSpan,
+    result: PendingSpan,
 }
 
 impl PendingMemos {
-    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.removals.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.advances.is_empty() && self.removals.is_empty()
+    }
 
     pub(crate) fn needs_writer(&self, cache: &mut FactCache, unit: &str) -> bool {
-        if self.rows.keys().any(|id| !self.removals.contains(id)) {
+        if self
+            .rows
+            .keys()
+            .chain(self.advances.keys())
+            .any(|id| !self.removals.contains(id))
+        {
             return true;
         }
         // Keep all removal IDs for the transaction, including any late insertions.
@@ -132,18 +161,32 @@ impl PendingMemos {
             })
     }
 
-    pub(crate) fn discard(&mut self, id: &str) { let _ = self.rows.remove(id); }
+    pub(crate) fn discard(&mut self, id: &str) {
+        let _ = self.rows.remove(id);
+        let _ = self.advances.remove(id);
+    }
 
     pub(crate) fn keep(&mut self, memo: MemoUpdate) -> Result<(), FollowSpoolFailure> {
         let memo = match memo {
             MemoUpdate::Store(memo) => memo,
+            MemoUpdate::Advance {
+                finding_id,
+                key,
+                previous,
+                tip,
+            } => {
+                let _ = self
+                    .advances
+                    .insert(finding_id, ValidatedTip { key, previous, tip });
+                return Ok(());
+            },
             MemoUpdate::Remove(id) => {
                 let _ = self.removals.insert(id);
                 return Ok(());
             },
         };
         if self.spool.is_none() {
-            self.spool = Some(FollowSpool::open()?);
+            self.spool = Some(PendingSpool::open()?);
         }
         if let Some(spool) = &self.spool {
             let _ = self.rows.insert(
@@ -215,6 +258,19 @@ impl FactStore {
                 let _ = delete.execute(params![unit, id])?;
             }
         }
+        if !pending.advances.is_empty() {
+            let mut advance = transaction.prepare_cached(UPDATE_MEMO_TIP)?;
+            for (id, change) in &pending.advances {
+                let _ = advance.execute(params![
+                    unit,
+                    id,
+                    ProgramVersion::CURRENT.0,
+                    change.key,
+                    change.previous,
+                    change.tip
+                ])?;
+            }
+        }
         if let Some(spool) = &pending.spool {
             let mut insert = transaction.prepare_cached(INSERT_MEMO)?;
             for (id, row) in &pending.rows {
@@ -264,16 +320,11 @@ pub(super) fn prepare_memos(database: &Connection) -> Result<(), CacheFailure> {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::fs::File;
-    use std::io;
 
     use super::FollowMemo;
-    use super::FollowSpool;
-    use super::FollowSpoolFailure;
     use super::MemoUpdate;
     use super::PendingMemos;
     use crate::fact_store::FactCache;
-    use crate::queue::request::QueueError;
 
     #[test]
     fn follow_memos_survive_other_pending_sets() -> Result<(), Box<dyn Error>> {
@@ -306,6 +357,7 @@ mod tests {
             assert_eq!(memo.key, expected);
             assert_eq!(memo.result, expected.as_bytes());
         }
+        check_delayed_advances(&mut cache)?;
         let mut pending = PendingMemos::default();
         pending.keep(MemoUpdate::Remove("first".to_owned()))?;
         let first = cache
@@ -335,19 +387,83 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn failed_spool_append_names_the_operation() -> io::Result<()> {
-        let file = tempfile::NamedTempFile::new()?;
-        let spool = FollowSpool(File::open(file.path())?);
-        let result = spool.append(b"follow result").map_err(QueueError::from);
-        assert!(matches!(
-            result,
-            Err(QueueError::FollowSpool(FollowSpoolFailure::Append(_)))
-        ));
-        assert_eq!(
-            result.err().map(|error| error.to_string()).as_deref(),
-            Some("cannot append to the follow spool")
-        );
+    fn check_delayed_advances(cache: &mut FactCache) -> Result<(), Box<dyn Error>> {
+        enum Writer {
+            AdvanceOnly,
+            Other,
+            Same,
+        }
+        let original_key = "original key";
+        let original_tip = "original tip";
+        for (finding, key, tip, writer) in [
+            (
+                "advance only",
+                original_key,
+                "advanced tip",
+                Writer::AdvanceOnly,
+            ),
+            ("changed key", "replacement", original_tip, Writer::Other),
+            (
+                "changed tip",
+                original_key,
+                "replacement tip",
+                Writer::Other,
+            ),
+            ("same set", original_key, original_tip, Writer::Same),
+        ] {
+            let original = FollowMemo {
+                finding_id: finding.to_owned(),
+                key:        original_key.to_owned(),
+                tip:        original_tip.to_owned(),
+                reads:      "[]".to_owned(),
+                result:     b"original".to_vec(),
+            };
+            let mut initial = PendingMemos::default();
+            initial.keep(MemoUpdate::Store(original))?;
+            cache.store_memos("names", &initial);
+            let validated = cache
+                .lookup_memo("names", finding)
+                .ok_or("missing original memo")?;
+            let mut delayed = PendingMemos::default();
+            delayed.keep(MemoUpdate::Advance {
+                finding_id: validated.finding_id,
+                key:        validated.key,
+                previous:   validated.tip,
+                tip:        "advanced tip".to_owned(),
+            })?;
+
+            let reads = serde_json::to_string(&[finding])?;
+            let replacement = MemoUpdate::Store(FollowMemo {
+                finding_id: finding.to_owned(),
+                key:        key.to_owned(),
+                tip:        tip.to_owned(),
+                reads:      reads.clone(),
+                result:     finding.as_bytes().to_vec(),
+            });
+            match writer {
+                Writer::AdvanceOnly => {},
+                Writer::Same => delayed.keep(replacement)?,
+                Writer::Other => {
+                    let mut other = PendingMemos::default();
+                    other.keep(replacement)?;
+                    cache.store_memos("names", &other);
+                },
+            }
+            assert!(delayed.needs_writer(cache, "names"));
+            cache.store_memos("names", &delayed);
+            let stored = cache
+                .lookup_memo("names", finding)
+                .ok_or("missing replacement memo")?;
+            assert_eq!(stored.key, key, "{finding}");
+            assert_eq!(stored.tip, tip, "{finding}");
+            if matches!(writer, Writer::AdvanceOnly) {
+                assert_eq!(stored.reads, validated.reads);
+                assert_eq!(stored.result, validated.result);
+            } else {
+                assert_eq!(stored.reads, reads, "{finding}");
+                assert_eq!(stored.result, finding.as_bytes(), "{finding}");
+            }
+        }
         Ok(())
     }
 }

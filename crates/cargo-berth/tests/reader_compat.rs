@@ -3,6 +3,11 @@
 //! Set `CARGO_BERTH_EXECUTABLE` to the reader under inspection. Each test restores its
 //! own repository, so an incompatible reader cannot damage another test's ledger.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/reader_compat_hooks.rs"]
 #[expect(
     dead_code,
@@ -17,20 +22,21 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::EXECUTABLE_ENVIRONMENT;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::git_command;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::spawn_hook_verb;
 use reader_compat_hooks::HookResponseEvent;
 use reader_compat_hooks::begin_bash_with;
 use reader_compat_hooks::expected_hook_feedback;
 use reader_compat_hooks::hook_feedback;
 use serde_json::Value;
 use tempfile::TempDir;
+
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::EXECUTABLE_ENVIRONMENT;
+use crate::fixtures::berth_command;
+use crate::fixtures::git_command;
+use crate::fixtures::journal_events;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::read_journal;
+use crate::fixtures::spawn_hook_verb;
 
 /// Setup uses this binary only to renew activity, keeping the frozen journal intact.
 const BUILT_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");

@@ -21,9 +21,12 @@ use crate::project::LocalGitState;
 use crate::project::ProjectCiData;
 use crate::project::ProjectCiInfo;
 use crate::project::PushState;
+use crate::project::RemoteFetchUrl;
 use crate::project::RemoteInfo;
 use crate::project::RemoteKind;
 use crate::project::RemoteList;
+use crate::project::RemoteOwnerName;
+use crate::project::RemoteRepositoryName;
 use crate::project::RepoInfo;
 use crate::project::RepositoryProbe;
 use crate::project::ResolvedBranch;
@@ -60,9 +63,9 @@ fn sync_width_app() -> anyhow::Result<(App, RemoteInfo)> {
     }));
     let remote = RemoteInfo {
         name:         "origin".to_string(),
-        url:          Some("https://github.com/acme/proof".to_string()),
-        owner:        Some("acme".to_string()),
-        repo:         Some("proof".to_string()),
+        url:          RemoteFetchUrl::Normalized("https://github.com/acme/proof".to_string()),
+        owner:        RemoteOwnerName::Extracted("acme".to_string()),
+        repo:         RemoteRepositoryName::Extracted("proof".to_string()),
         tracked_ref:  TrackedRef::Named("origin/fleet".to_string()),
         ahead_behind: Comparison::NotCompared,
         kind:         RemoteKind::Clone,

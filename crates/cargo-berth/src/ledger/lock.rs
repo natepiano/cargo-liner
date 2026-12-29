@@ -1,5 +1,6 @@
 //! Descriptor-held serialization for every ledger mutation.
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
@@ -65,6 +66,28 @@ pub(crate) fn notify_mutation_lock_waits(notice: impl Fn() + Send + Sync + 'stat
     std::mem::drop(MUTATION_LOCK_WAIT_NOTICE.set(Box::new(notice)));
 }
 
+#[derive(Clone, Copy)]
+enum MutationLockWait {
+    CallerLimit,
+    TryOnce,
+}
+
+thread_local! {
+    static MUTATION_LOCK_WAIT: Cell<MutationLockWait> = const { Cell::new(MutationLockWait::CallerLimit) };
+}
+
+/// Try each mutation lock once during this operation. Restore the previous policy on return.
+pub(crate) fn without_mutation_lock_wait<Output>(operation: impl FnOnce() -> Output) -> Output {
+    struct RestoreWait(MutationLockWait);
+
+    impl Drop for RestoreWait {
+        fn drop(&mut self) { MUTATION_LOCK_WAIT.set(self.0); }
+    }
+
+    let _restore = RestoreWait(MUTATION_LOCK_WAIT.replace(MutationLockWait::TryOnce));
+    operation()
+}
+
 /// An immediate grant or one kernel-queued acquisition, before applying the caller's deadline.
 enum MutationLockRequest {
     Granted(MutationLock),
@@ -86,10 +109,13 @@ impl MutationLock {
         acquisition_timeout: Duration,
     ) -> Result<Self, MutationLockError> {
         let _step = GateStep::LockWait.enter();
-        let acquisition_timeout = constants::shortened_by_environment(
-            MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
-            acquisition_timeout,
-        );
+        let acquisition_timeout = match MUTATION_LOCK_WAIT.get() {
+            MutationLockWait::CallerLimit => constants::shortened_by_environment(
+                MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
+                acquisition_timeout,
+            ),
+            MutationLockWait::TryOnce => Duration::ZERO,
+        };
         match Self::request(lock_path, acquisition_timeout)? {
             MutationLockRequest::Granted(lock) => Ok(lock),
             MutationLockRequest::Queued(receiver) => {
@@ -284,12 +310,12 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use cargo_berth_test_support::ChildDeadlineExt as _;
-    use cargo_berth_test_support::FixtureCommand as Command;
     use tempfile::tempdir;
 
     use super::MutationLock;
     use super::MutationLockError;
+    use crate::fixtures::FixtureCommand as Command;
+    use crate::git::ChildDeadlineExt as _;
 
     const HOLDER_LOCK_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_LOCK_PATH";
     const HOLDER_READY_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_READY_PATH";

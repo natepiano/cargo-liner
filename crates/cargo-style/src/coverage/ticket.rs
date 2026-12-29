@@ -33,6 +33,7 @@ use super::CoveredPath;
 use super::CrateFilter;
 use super::HeldCoverage;
 use super::LintCoverage;
+use super::LintInputs;
 use super::LintTool;
 use super::Mechanism;
 use super::ReplyDetail;
@@ -1342,6 +1343,7 @@ impl CoverageFilter {
                     pins: &pins,
                     sites: &sites,
                 },
+                &LintInputs::default(),
             )?
         };
         report.order_for_ticket(native);

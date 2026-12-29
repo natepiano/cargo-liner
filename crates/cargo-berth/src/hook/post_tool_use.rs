@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::bash_observation;
+use super::PriorBaseline;
 use super::constants::UNFINISHED_CHECK_DETAIL;
 use super::constants::UNFINISHED_CHECK_SUMMARY;
 use super::constants::UNSAVED_STATE_DETAIL;
@@ -142,8 +142,10 @@ enum PostToolUseAnswer {
 enum LiveIncursionState {
     /// The reservations of this report state which incidents are still outstanding.
     Read(Box<ReconciliationReport>),
-    /// The reconciliation failed, so nothing confirms whether the reported incursions still stand.
-    Unverifiable,
+    /// No reconciliation started. The drift report still applies.
+    NotStarted,
+    /// The reconciliation failed after it could have changed the journal.
+    Failed,
 }
 
 impl BashLaunch {
@@ -229,28 +231,36 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
+        let mut prior_baseline = PriorBaseline::default();
         let (output, rendering, told_incursions) = answer_for(
-            drift::execute(request, &drift_recovery(), foreign_held_files),
+            drift::execute(
+                request,
+                &drift_recovery(),
+                foreign_held_files,
+                &mut prior_baseline,
+            ),
             &reader,
+            foreign_held_files,
         );
-        // A load of drift or of the incursion check stopped. A stopped load looks like an
-        // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
-        // because the next call does not find it again. That call sees these files again and
-        // states their incursions.
+        // A lock stopped the drift check or the incursion check.
+        // A stopped load looks like an unreadable ledger, so the hook suppresses that error.
+        // The hook reports recorded results now because the next call cannot find them again.
         if Ledger::has_stopped_hook() {
-            discard_current_baseline();
+            restore_current_baseline(&mut prior_baseline);
             return Ok(PostToolUseAnswer::recorded_by(&output)
-                .told_once_to(&reader, &told_incursions)
+                .told_once_to(&reader, &told_incursions, &[])
+                .answer
                 .after_stop()
                 .with_holder_notice(&output));
         }
-        // The next call must see these files again, so that it states their incursions.
+        // If this call replaced the baseline, try to restore it for the next incursion check.
         let Ok(rendering) = rendering else {
-            discard_current_baseline();
+            restore_current_baseline(&mut prior_baseline);
             let recorded = PostToolUseAnswer::recorded_by(&output);
             let effect = recorded.effect();
             return Ok(recorded
-                .told_once_to(&reader, &told_incursions)
+                .told_once_to(&reader, &told_incursions, &[])
+                .answer
                 .with_unverified_incursions(effect)
                 .with_holder_notice(&output));
         };
@@ -259,7 +269,8 @@ impl ObservedBashCall {
         // The next reconciliation must try the deferred maintenance again.
         let repeats = !output.has_deferred_maintenance() && stated.repeats_after(drift_check_end);
         let answer = stated
-            .told_once_to(&reader, &told_incursions)
+            .told_once_to(&reader, &told_incursions, &output.mismatch_warnings())
+            .with_work_reasons(&output)
             .with_holder_notice(&output);
         // Drift appended a record, and then another process held the mutation lock.
         if matches!(drift_check_end, DriftCheckEnd::NotCompleted)
@@ -269,11 +280,12 @@ impl ObservedBashCall {
             return Ok(PostToolUseAnswer::unfinished_check());
         }
         if repeats
+            && !prior_baseline.retry_pending()
             && matches!(answer, PostToolUseAnswer::Silent)
             && let Some(files) = foreign_held_files.checked_files()
             && let Some(observed_state) = observed_state
             && (matches!(drift_check_end, DriftCheckEnd::WorktreeMismatch)
-                || observed_state.has_baseline())
+                || (prior_baseline.was_replaced() && observed_state.has_baseline()))
         {
             observed_state.remember_quiet_answer(files);
         }
@@ -325,6 +337,25 @@ impl From<PostToolUseRendering> for PostToolUseAnswer {
                 effect,
             },
         }
+    }
+}
+
+/// The answer after the hook removes lines that this reader already knows.
+struct ReaderAnswer {
+    answer:         PostToolUseAnswer,
+    first_new_line: usize,
+}
+
+impl ReaderAnswer {
+    /// Reasons explain a new mismatch line. They never cause a notice.
+    fn with_work_reasons(mut self, output: &OutputEnvelope) -> PostToolUseAnswer {
+        if let PostToolUseAnswer::Stated { detail, .. } = &mut self.answer {
+            for reason in output.mismatch_reasons(self.first_new_line) {
+                detail.push('\n');
+                detail.push_str(&reason);
+            }
+        }
+        self.answer
     }
 }
 
@@ -459,25 +490,38 @@ impl PostToolUseAnswer {
     /// [`FeedbackEffect::Notice`] keeps only the untold lines.
     /// The `summary` stays as the engine stated it, so the user still reads the whole state.
     /// `told_incursions` gives the facts of the incursion lines in `detail`.
-    fn told_once_to(self, hook_reader: &HookReader, told_incursions: &ToldIncursions) -> Self {
-        match self {
+    fn told_once_to(
+        self,
+        hook_reader: &HookReader,
+        told_incursions: &ToldIncursions,
+        mismatch_warnings: &[String],
+    ) -> ReaderAnswer {
+        let mut first_new_line = 0;
+        let answer = match self {
             Self::Silent => Self::Silent,
             Self::Unchecked => Self::Unchecked,
             Self::Stated {
                 summary,
                 detail,
                 effect,
-            } => match hook_reader.tell_once(&detail, told_incursions) {
+            } => match hook_reader.tell_once(&detail, told_incursions, mismatch_warnings) {
                 UntoldDetail::NothingNew => Self::Silent,
-                UntoldDetail::Untold(untold_lines) => Self::Stated {
-                    summary,
-                    detail: match effect {
-                        FeedbackEffect::Stop(_) => detail,
-                        FeedbackEffect::Notice => untold_lines,
-                    },
-                    effect,
+                UntoldDetail::Untold(lines) => {
+                    first_new_line = lines.first_line;
+                    Self::Stated {
+                        summary,
+                        detail: match effect {
+                            FeedbackEffect::Stop(_) => detail,
+                            FeedbackEffect::Notice => lines.text,
+                        },
+                        effect,
+                    }
                 },
             },
+        };
+        ReaderAnswer {
+            answer,
+            first_new_line,
         }
     }
 
@@ -566,10 +610,10 @@ fn current_worktree() -> Result<WorktreeContext, LedgerError> {
     WorktreeContext::discover(&ledger::current_directory()?)
 }
 
-/// Make the next Bash call compare each file again.
-fn discard_current_baseline() {
+/// Restore the prior baseline so the next call can retry.
+fn restore_current_baseline(prior_baseline: &mut PriorBaseline) {
     if let Ok(directory) = ledger::current_directory() {
-        bash_observation::discard_baseline(&directory);
+        prior_baseline.restore_for_retry(&directory);
     }
 }
 
@@ -582,6 +626,7 @@ fn discard_current_baseline() {
 fn answer_for(
     output: OutputEnvelope,
     reader: &HookReader,
+    foreign_held_files: &mut ForeignHeldFiles,
 ) -> (
     OutputEnvelope,
     Result<PostToolUseRendering, UndecidedIncursions>,
@@ -591,9 +636,15 @@ fn answer_for(
     if rendering.is_ok() {
         return (output, rendering, ToldIncursions::default());
     }
-    let LiveIncursionState::Read(live_report) = live_incursion_state() else {
-        return (output, rendering, ToldIncursions::default());
+    let live_report = match live_incursion_state() {
+        LiveIncursionState::Read(report) => report,
+        LiveIncursionState::NotStarted => return (output, rendering, ToldIncursions::default()),
+        LiveIncursionState::Failed => {
+            foreign_held_files.invalidate_holders();
+            return (output, rendering, ToldIncursions::default());
+        },
     };
+    foreign_held_files.refresh_holders(&live_report.journal_snapshot);
     let output = output
         .with_retention_maintenance(&live_report.retention_maintenance)
         .with_automatic_releases(&live_report.settlements);
@@ -609,11 +660,12 @@ fn answer_for(
 /// after drift recorded it.
 fn live_incursion_state() -> LiveIncursionState {
     let Ok(directory) = session::command_directory() else {
-        return LiveIncursionState::Unverifiable;
+        return LiveIncursionState::NotStarted;
     };
     match reconcile::reconcile_for_incursion_alert(&directory) {
         Ok(Enrollment::Enrolled(report)) => LiveIncursionState::Read(Box::new(report)),
-        Ok(Enrollment::Unconfigured { .. }) | Err(_) => LiveIncursionState::Unverifiable,
+        Ok(Enrollment::Unconfigured { .. }) => LiveIncursionState::NotStarted,
+        Err(_) => LiveIncursionState::Failed,
     }
 }
 
@@ -640,8 +692,10 @@ mod tests {
     use super::ObservedBashCall;
     use super::PostToolUseAnswer;
     use super::PostToolUseObservationError;
+    use super::answer_for;
     use crate::drift::DriftNotCheckedReason;
     use crate::drift::DriftOutcome;
+    use crate::drift::ForeignHeldFiles;
     use crate::feedback_effect::FeedbackEffect;
     use crate::feedback_effect::StopCause;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
@@ -664,7 +718,8 @@ mod tests {
             None,
         );
 
-        let (output, rendering, _) = super::answer_for(output, &reader);
+        let (output, rendering, _) =
+            answer_for(output, &reader, &mut ForeignHeldFiles::Unavailable);
 
         assert!(matches!(rendering, Ok(PostToolUseRendering::NoFeedback)));
         assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);

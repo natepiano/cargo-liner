@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
-use cargo_berth_test_support::FixtureCommand;
+use crate::fixtures::FixtureCommand;
 
 /// A FIFO that a paused program reads.
 ///
