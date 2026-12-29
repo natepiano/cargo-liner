@@ -22,6 +22,8 @@ pub(crate) const HOOK: &str = "hook";
 pub(crate) const LINE_BREAKS: [char; 10] = [
     '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
+/// Other readers match this spelling.
+pub(crate) const NATIVE_ID_LABEL: &str = "Sender native id:";
 pub(crate) const OPTION_PREFIX: char = '-';
 pub(crate) const PROGRAM: &str = "cargo-courier";
 pub(crate) const SEND_HINT: &str = "Use send.py";

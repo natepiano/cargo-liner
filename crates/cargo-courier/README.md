@@ -78,6 +78,8 @@ Without a waiter, only an urgent message makes `send` signal a Codex agent direc
 Routine mail without a waiter always gives `, not live`.
 The staff row must supply the Codex home folder and current thread.
 On Linux, `send` omits `, not live` when it finds a waiter, finds no new due mail in the direct scan, or signals Codex.
+A closed Codex agent can receive a direct signal in its queue. It reads the mail when it opens.
+If the queue accepts the signal, `send` omits `, not live`.
 In all other cases, including on other systems, `send` adds the suffix.
 A signal error goes to standard error. The message stays saved and the command returns 0.
 `SAVED` means the message is complete in the mailbox. The program does not wait for the disk.
@@ -124,6 +126,7 @@ The error gives the new path and cause. A successful move frees mailbox capacity
 
 Use `cargo-courier status ID` with the version 7 UUID from `SAVED`.
 The command checks file names without opening messages or creating folders.
+It changes no mailbox. With valid settings, it empties the existing `settings-notice` mark.
 
 | Result | Meaning |
 | --- | --- |
@@ -137,14 +140,18 @@ A malformed ID gives `REFUSED`.
 ### Hook
 
 Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from standard input.
-A user prompt starts quiet time before the hook resets mail signals.
-`SessionStart` resets signals without changing quiet time so unread mail can signal again after a restart.
+Only a user prompt starts quiet time. The hook then resets mail signals.
+Generated prompts and `SessionStart` reset signals and preserve quiet time.
+A waiter signal or `Stop` leaves both unchanged.
+The hook uses the agent family and the event session ID for settings notices.
 The hook starts the waiter for the current staff member.
 
 ### Wait
 
 Only the hook starts `cargo-courier wait`. It runs beside one agent on Linux.
 The Claude form is `cargo-courier wait claude <mailbox ID> <process ID>`. Both forms exit when the agent ends.
+Before it waits for mail, the waiter releases clean pages of the program and its libraries.
+It releases the program code last, just before `poll`.
 When mail is due, the waiter wakes a Claude session or queues a message for Codex.
 Quiet time and a pause delay routine signals. Urgent signals ignore both.
 For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.

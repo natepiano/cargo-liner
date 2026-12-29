@@ -5,12 +5,34 @@ use std::fs;
 use rustix::mm;
 use rustix::mm::Advice;
 
-pub(super) fn release() {
+#[derive(Default)]
+pub(super) struct CleanRanges(Vec<(usize, usize)>);
+
+impl CleanRanges {
+    pub(super) fn release(&mut self) {
+        while let Some((start, length)) = self.0.pop() {
+            discard(start, length);
+        }
+    }
+}
+
+pub(super) fn clean_ranges() -> CleanRanges {
     // The kernel can deny access to smaps. Mail does not depend on this optimization.
     let Ok(maps) = fs::read_to_string("/proc/self/smaps") else {
-        return;
+        return CleanRanges::default();
     };
-    releasable_ranges(&maps, discard);
+    let mut ranges = Vec::new();
+    releasable_ranges(&maps, |start, length| ranges.push((start, length)));
+    drop(maps);
+    // Release the mapping that contains our code last.
+    let text = (discard as *const ()).addr();
+    if let Some(index) = ranges
+        .iter()
+        .position(|&(start, length)| (start..start + length).contains(&text))
+    {
+        ranges.swap(0, index);
+    }
+    CleanRanges(ranges)
 }
 
 fn releasable_ranges(maps: &str, mut visit: impl FnMut(usize, usize)) {

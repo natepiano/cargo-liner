@@ -36,9 +36,12 @@ The waiter and `read` use the same rule for the due time of each message.
 - A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The staff folder watch ends with the hold.
 
 The waiter polls inotify and the process descriptor of the agent until the next due time. Without a deadline, it waits for an event.
-After an interruption, it resumes the wait. Before it waits for mail, it releases pages of read-only program and library mappings.
+Before it waits for mail, the waiter collects the read-only ranges of the program and its libraries.
 It checks that the mapping has no private copied page in memory or in swap.
 Both `Anonymous` and `Swap` must be zero in `/proc/self/smaps`.
+The waiter frees the text of `smaps` and calculates the timeout.
+It releases the clean ranges in one loop, with the program code last, then calls `poll`.
+After an interruption, it calculates the timeout again and retries without releasing pages.
 The waiter skips page release during retries for `waiter.lock`.
 
 ### Signals

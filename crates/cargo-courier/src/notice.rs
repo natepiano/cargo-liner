@@ -33,10 +33,15 @@ const LIMITS: Limits = Limits {
     bytes:    262_144,
 };
 
-pub(crate) fn settings(
-    fault: &SettingFault,
-    caller: Result<NativeId, Problem>,
-) -> Result<(), Problem> {
+pub(crate) fn settings(fault: &SettingFault, caller: Result<NativeId, Problem>) {
+    if let Err(error) = store_settings(fault, caller) {
+        output::error(outcome::one_line(&format!(
+            "cannot store the settings notice: {error}"
+        )));
+    }
+}
+
+fn store_settings(fault: &SettingFault, caller: Result<NativeId, Problem>) -> Result<(), Problem> {
     let root = constants::state_root().map_err(Problem::refuse)?;
     mailbox::folder(&root)?;
     let duty = config::notice_duty().unwrap_or_else(|_| DUTY.to_owned());
