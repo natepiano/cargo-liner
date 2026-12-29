@@ -893,7 +893,7 @@ fn next_reports_each_owned_family_that_waits() -> TestResult<()> {
             ]),
         )
     })?;
-    // The follow withdraws the names member. Types work stays open at the old path of the member.
+    // The missing file keeps its names finding. Both paths wait for types.
     with_next_fixture("follow-withdrawals", |answers| {
         answers.add_types_rule("docs/style/types.md")?;
         let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
@@ -909,6 +909,8 @@ fn next_reports_each_owned_family_that_waits() -> TestResult<()> {
         answers.check_rank_waits(
             &["names", "types"],
             &json!([
+                {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/lib.rs",
+                    "higher_family": "types"},
                 {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/other.rs",
                     "higher_family": "types"},
             ]),

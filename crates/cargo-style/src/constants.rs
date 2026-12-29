@@ -182,6 +182,8 @@ pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histori
 pub(crate) const SELECT_MEMO: &str = "SELECT memo_key, tip, reads, result FROM follow_memos \
      WHERE unit = ?1 AND program_version = ?2 AND finding_id = ?3";
 pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
+pub(crate) const UPDATE_MEMO_TIP: &str = "UPDATE follow_memos SET tip = ?6 \
+     WHERE unit = ?1 AND finding_id = ?2 AND program_version = ?3 AND memo_key = ?4 AND tip = ?5";
 pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \
      (unit, finding_id, program_version, memo_key, tip, reads, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
      ON CONFLICT (unit, finding_id) DO UPDATE SET program_version = excluded.program_version, \

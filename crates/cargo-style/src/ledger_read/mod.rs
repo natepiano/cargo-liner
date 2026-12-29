@@ -529,6 +529,9 @@ impl LedgerSnapshot<()> {
     ) -> Result<R, E> {
         let mut connection =
             sqlite_read::open_read_only(path, mode).map_err(LedgerReadFailure::from)?;
+        connection
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(LedgerReadFailure::from)?;
         let snapshot = connection.transaction().map_err(LedgerReadFailure::from)?;
         check_schema(&snapshot)?;
         let result = read(&snapshot)?;

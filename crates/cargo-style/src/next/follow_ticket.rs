@@ -160,7 +160,7 @@ impl TicketFollow {
                 let item = if self.revalidate {
                     reader.revalidate(source, &held, &tip)?
                 } else {
-                    reader.prove(source, id, &held, &tip, |_| Ok(()))?.0
+                    reader.prove(source, id, &held, &tip)?
                 };
                 let mut row = serde_json::to_value(Reading {
                     id,

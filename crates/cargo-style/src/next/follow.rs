@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use rusqlite::Connection;
 
@@ -19,7 +18,6 @@ use super::follow_memo::FollowMemos;
 use super::reply::Effect;
 use super::reply::FollowNoteRefusal;
 use super::reply::FollowOutcome;
-use super::reply::FollowOutsideRefusal;
 use super::reply::FollowResult;
 use super::reply::Note;
 use crate::declaration_reading::Answer;
@@ -28,8 +26,6 @@ use crate::declaration_reading::DeclarationAnswer;
 use crate::declaration_reading::DeclarationOutcome;
 use crate::declaration_reading::OutsideEvidence;
 use crate::declaration_source::StatementRefusal;
-use crate::fact_store::FollowSpan;
-use crate::fact_store::FollowSpool;
 use crate::finding::RuleFindingReader;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
@@ -83,10 +79,11 @@ pub(super) struct FollowInputs<'a> {
 }
 
 struct RecordedFollow {
-    index:    usize,
-    span:     FollowSpan,
-    decision: DecisionSignal,
-    writes:   bool,
+    index:       usize,
+    anchor:      FindingAnchor,
+    answer:      DeclarationAnswer,
+    observation: FollowObservation,
+    refusal:     FollowNoteRefusal,
 }
 
 enum DecisionSignal {
@@ -192,20 +189,18 @@ impl FollowReader {
         })
     }
 
-    pub(super) fn prove<T>(
+    pub(super) fn prove(
         &mut self,
         source: &mut FindingSource<'_>,
         id: &str,
         site: &HeldSite,
         tip: &str,
-        save: impl FnOnce(&[u8]) -> Result<T, QueueError>,
-    ) -> Result<(FollowResult, T), QueueError> {
+    ) -> Result<FollowResult, QueueError> {
         let key = self.memos.key(site);
         Ok(match self.memos.recall(source, id, &key, tip) {
             Ok(item) => {
                 Reuse::FollowMemos.hit();
-                let span = save(&serde_json::to_vec(&item)?)?;
-                (*item, span)
+                *item
             },
             Err(reason) => {
                 Reuse::FollowMemos.miss(reason);
@@ -214,9 +209,8 @@ impl FollowReader {
                 let reads = tip_reads::finish();
                 let item = read?;
                 let bytes = serde_json::to_vec(&item)?;
-                let span = save(&bytes)?;
                 FollowMemos::keep(source, id, key, tip, reads, bytes);
-                (item, span)
+                item
             },
         })
     }
@@ -231,22 +225,27 @@ impl FollowInputs<'_> {
         tip: &str,
         ids: Vec<String>,
     ) -> Result<FollowRun, QueueError> {
-        let spool = Rc::new(FollowSpool::open()?);
-        let mut followed = self.read(connection, source, pins, tip, ids, &spool)?;
+        let mut followed = self.read(connection, source, pins, tip, ids)?;
         let mut run = FollowRun::default();
         self.check_decisions(&followed, &mut run);
         followed.retain(|item| {
             !run.skipped
                 .contains(&self.rows.findings[item.index].proposal)
         });
-        let writes = followed.iter().any(|item| item.writes);
+        let writes = followed.iter().any(|item| changes_finding(&item.answer));
         let mut sites = writes.then(|| SiteRows::prepare(connection)).transpose()?;
         let mut outcomes = Vec::new();
-        for RecordedFollow { index, span, .. } in followed {
+        for RecordedFollow {
+            index,
+            anchor,
+            answer,
+            refusal,
+            observation,
+        } in followed
+        {
             let row = &mut self.rows.findings[index];
-            let item: FollowResult = serde_json::from_slice(&spool.read(span)?)?;
             if !matches!(
-                item.answer.declaration,
+                answer.declaration,
                 DeclarationOutcome::NotRead
                     | DeclarationOutcome::InPlace
                     | DeclarationOutcome::RenameAwaitingApproval
@@ -257,29 +256,30 @@ impl FollowInputs<'_> {
                     path:            row.path.clone(),
                     line:            row.line,
                     tip:             tip.to_owned(),
-                    outcome:         Box::new(item.answer.clone()),
-                    outside_refusal: match item.outside_refusal {
-                        FollowOutsideRefusal::None => FollowNoteRefusal::None,
-                        FollowOutsideRefusal::Refused { .. } => FollowNoteRefusal::Staged {
-                            spool: Rc::clone(&spool),
-                            span,
-                        },
-                    },
+                    outcome:         Box::new(answer.clone()),
+                    outside_refusal: refusal,
                 });
             }
             if let Some(sites) = &mut sites {
                 let held = self.held.get_mut(&row.id);
-                if let Some(built) = apply_follow(row, held, &item, tip, sites)? {
+                if let Some(built) = apply_follow(row, held, &anchor, &answer, tip, sites)? {
                     self.built.push(connection, built)?;
                 }
             }
-            let observation = FollowObservation::from(&item);
+            let observation = match answer.declaration {
+                DeclarationOutcome::GoneFromFile { .. }
+                    if source.blob(tip, &row.path)?.is_none() =>
+                {
+                    FollowObservation::Left(missing_file_reason(&row.path))
+                },
+                _ => observation,
+            };
             let _ = run.observations.insert(row.id.clone(), observation);
             if writes {
                 outcomes.push(FollowOutcome {
                     finding_id: row.id.clone(),
-                    anchor:     item.anchor,
-                    answer:     item.answer,
+                    anchor,
+                    answer,
                 });
             }
         }
@@ -304,7 +304,6 @@ impl FollowInputs<'_> {
         pins: &RuleSnapshot,
         tip: &str,
         ids: Vec<String>,
-        spool: &FollowSpool,
     ) -> Result<Vec<RecordedFollow>, QueueError> {
         let missing: Vec<_> = ids
             .iter()
@@ -349,13 +348,14 @@ impl FollowInputs<'_> {
             else {
                 continue;
             };
-            let (item, span) =
-                reader.prove(source, &id, site, tip, |bytes| Ok(spool.append(bytes)?))?;
+            let result = reader.prove(source, &id, site, tip)?;
+            let refusal = FollowNoteRefusal::from(&result.outside_refusal);
             followed.push(RecordedFollow {
                 index,
-                span,
-                decision: DecisionSignal::from(&item.answer),
-                writes: changes_finding(&item.answer),
+                observation: FollowObservation::read(&result.answer, &refusal),
+                refusal,
+                anchor: result.anchor,
+                answer: result.answer,
             });
         }
         Ok(followed)
@@ -368,7 +368,7 @@ impl FollowInputs<'_> {
                 let row = &self.rows.findings[item.index];
                 (row.state == DecisionFindingState::Filed
                     && matches!(
-                        item.decision,
+                        DecisionSignal::from(&item.answer),
                         DecisionSignal::Check | DecisionSignal::CheckAndWait
                     ))
                 .then_some(&row.proposal)
@@ -398,7 +398,7 @@ impl FollowInputs<'_> {
                 if row.proposal == *issue
                     && row.state == DecisionFindingState::Filed
                     && matches!(
-                        item.decision,
+                        DecisionSignal::from(&item.answer),
                         DecisionSignal::Wait | DecisionSignal::CheckAndWait
                     )
                 {
@@ -569,11 +569,11 @@ const fn changes_finding(answer: &DeclarationAnswer) -> bool {
 fn apply_follow(
     row: &mut DecisionFinding,
     held: Option<&mut HeldSite>,
-    item: &FollowResult,
+    anchor: &FindingAnchor,
+    answer: &DeclarationAnswer,
     tip: &str,
     sites: &mut SiteRows<'_>,
 ) -> Result<Option<BuiltRow>, LedgerReadFailure> {
-    let answer = &item.answer;
     let (path, line) = match &answer.declaration {
         DeclarationOutcome::Removed { .. } => {
             row.state =
@@ -602,7 +602,7 @@ fn apply_follow(
     let Some(held) = held else {
         return Ok(None);
     };
-    let read = match &item.anchor {
+    let read = match anchor {
         FindingAnchor::Anchored(anchor) => anchor.commit.as_str(),
         FindingAnchor::NeedsJudgment { .. } => "",
     };
@@ -649,21 +649,25 @@ fn skip(notes: &mut Vec<Note>, run: &mut FollowRun, issue: &Path, reason: String
     });
 }
 
-impl From<&FollowResult> for FollowObservation {
-    fn from(item: &FollowResult) -> Self {
-        match item.answer.declaration {
+impl FollowObservation {
+    fn read(answer: &DeclarationAnswer, refusal: &FollowNoteRefusal) -> Self {
+        match answer.declaration {
             DeclarationOutcome::NotRead => Self::Unread,
             DeclarationOutcome::RenameAwaitingApproval => Self::ApprovalLost,
             DeclarationOutcome::Removed { .. } | DeclarationOutcome::Renamed { .. } => {
                 Self::Resolved
             },
-            _ => left_reason(item).map_or(Self::Read, Self::Left),
+            _ => left_reason(answer, refusal).map_or(Self::Read, Self::Left),
         }
     }
 }
 
-fn left_reason(item: &FollowResult) -> Option<String> {
-    let (mut reason, outside) = match &item.answer.declaration {
+pub(super) fn missing_file_reason(path: &str) -> String {
+    format!("{path} is gone. Its code may have moved and needs a new reading.")
+}
+
+fn left_reason(answer: &DeclarationAnswer, refusal: &FollowNoteRefusal) -> Option<String> {
+    let (mut reason, outside) = match &answer.declaration {
         DeclarationOutcome::SeveralFiles {
             paths, evidence, ..
         } => {
@@ -698,15 +702,15 @@ fn left_reason(item: &FollowResult) -> Option<String> {
             )
         },
         DeclarationOutcome::OutsideRenameUnresolved { .. } => {
-            return item.outside_refusal.summary();
+            return refusal.summary().map(str::to_owned);
         },
         _ => return None,
     };
     if matches!(outside, OutsideEvidence::OutsideRenameNotProven)
-        && let Some(refusal) = item.outside_refusal.summary()
+        && let Some(summary) = refusal.summary()
     {
         reason.push_str("; ");
-        reason.push_str(&refusal);
+        reason.push_str(summary);
     }
     Some(reason)
 }
