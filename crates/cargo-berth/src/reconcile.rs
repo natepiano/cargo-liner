@@ -250,6 +250,7 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
+    /// Whether this reservation is an empty orphan that waits for a board and holds a refused scope.
     pub(crate) fn can_check_orphan_retirement(
         &self,
         reservation: &Reservation,
