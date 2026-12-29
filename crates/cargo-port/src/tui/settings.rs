@@ -66,6 +66,7 @@ use crate::config::LintCommandConfig;
 use crate::constants::APP_NAME;
 use crate::constants::CONFIG_FILE;
 use crate::constants::MIN_CPU_POLL_MS;
+use crate::support::branch_names;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingOption {
@@ -936,14 +937,14 @@ fn get_main_branch(table: &Table) -> String {
 }
 
 fn set_main_branch(table: &mut Table, value: &str) -> Result<(), SettingsError> {
-    let branch = config::normalize_branch_name(value, "tui.main_branch")
+    let branch = branch_names::normalize_branch_name(value, "tui.main_branch")
         .map_err(|err| settings_invalid("tui", "main_branch", err))?;
     write_value(table, "tui", "main_branch", branch.into())
 }
 
 fn set_other_primary_branches(value: &str, table: &mut Table) -> Result<(), SettingsError> {
     let branches =
-        config::normalize_branch_list(&parse_dir_list(value), "tui.other_primary_branches")
+        branch_names::normalize_branch_list(&parse_dir_list(value), "tui.other_primary_branches")
             .map_err(|err| settings_invalid("tui", "other_primary_branches", err))?;
     write_string_array(table, "tui", "other_primary_branches", branches)
 }
@@ -2043,14 +2044,16 @@ fn apply_general_settings_edit(
             }
         },
         SettingOption::MainBranch => {
-            let branch = config::normalize_branch_name(value, "Main branch")?;
+            let branch = branch_names::normalize_branch_name(value, "Main branch")?;
             let _ = save_app_setting_with_toast(app, |table| {
                 write_value(table, "tui", "main_branch", branch.into())
             });
         },
         SettingOption::OtherPrimaryBranches => {
-            let branches =
-                config::normalize_branch_list(&parse_dir_list(value), "Other primary branches")?;
+            let branches = branch_names::normalize_branch_list(
+                &parse_dir_list(value),
+                "Other primary branches",
+            )?;
             let _ = save_app_setting_with_toast(app, |table| {
                 write_string_array(table, "tui", "other_primary_branches", branches)
             });

@@ -34,8 +34,8 @@ impl HttpClient {
         };
         // Return `ServiceSignal::RateLimited(ServiceKind::CratesIo)` for HTTP 429.
         // This lets service recovery pause, probe and fetch missing versions again.
-        // Without this check, `crates_io_info_from_crate` could return no version
-        // while `fetch_crates_io_info_async` reports `ServiceSignal::Reachable`.
+        // Without this check, `fetch_crates_io_info_async` could report
+        // `ServiceSignal::Reachable` without a version after HTTP 429.
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return (
                 None,
@@ -58,8 +58,12 @@ impl HttpClient {
         let Some(krate) = json.get(CRATES_IO_CRATE_KEY) else {
             return (None, Some(ServiceSignal::Reachable(ServiceKind::CratesIo)));
         };
+        let release = match ReleaseConversion::from(krate) {
+            ReleaseConversion::Complete(release) => Some(release),
+            ReleaseConversion::MissingVersion | ReleaseConversion::MissingDownloadCount => None,
+        };
         (
-            crates_io_info_from_crate(krate),
+            release,
             Some(ServiceSignal::Reachable(ServiceKind::CratesIo)),
         )
     }
@@ -71,29 +75,33 @@ impl HttpClient {
     }
 }
 
-/// Read the version fields and download count from a crates.io `crate` object.
-fn crates_io_info_from_crate(krate: &Value) -> Option<CratesIoRelease> {
-    let stable = krate
-        .get(CRATES_IO_MAX_STABLE_VERSION_KEY)
-        .and_then(serde_json::Value::as_str);
-    let newest = krate
-        .get(CRATES_IO_MAX_VERSION_KEY)
-        .and_then(serde_json::Value::as_str);
-    let downloads = krate
-        .get(CRATES_IO_DOWNLOADS_KEY)
-        .and_then(serde_json::Value::as_u64)?;
-    CratesIoRelease::from_versions(stable, newest, downloads)
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseConversion {
+    Complete(CratesIoRelease),
+    MissingVersion,
+    MissingDownloadCount,
+}
+
+impl From<&Value> for ReleaseConversion {
+    fn from(krate: &Value) -> Self {
+        let Some(downloads) = krate.get(CRATES_IO_DOWNLOADS_KEY).and_then(Value::as_u64) else {
+            return Self::MissingDownloadCount;
+        };
+        let stable = krate
+            .get(CRATES_IO_MAX_STABLE_VERSION_KEY)
+            .and_then(Value::as_str);
+        let newest = krate.get(CRATES_IO_MAX_VERSION_KEY).and_then(Value::as_str);
+        CratesIoRelease::from_versions(stable, newest, downloads)
+            .map_or(Self::MissingVersion, Self::Complete)
+    }
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    reason = "tests should panic on unexpected values"
-)]
 mod tests {
     use serde_json::Value;
 
-    use super::crates_io_info_from_crate;
+    use super::CratesIoRelease;
+    use super::ReleaseConversion;
 
     #[test]
     fn stable_with_newer_prerelease_returns_both() {
@@ -102,10 +110,14 @@ mod tests {
             "max_version": "0.21.0-rc.2",
             "downloads": 663,
         });
-        let crates_io_release = crates_io_info_from_crate(&krate).expect("info");
-        assert_eq!(crates_io_release.version, "0.20.2");
-        assert_eq!(crates_io_release.prerelease.as_deref(), Some("0.21.0-rc.2"));
-        assert_eq!(crates_io_release.downloads, 663);
+        assert_eq!(
+            ReleaseConversion::from(&krate),
+            ReleaseConversion::Complete(CratesIoRelease {
+                version:    "0.20.2".to_string(),
+                prerelease: Some("0.21.0-rc.2".to_string()),
+                downloads:  663,
+            })
+        );
     }
 
     #[test]
@@ -115,9 +127,14 @@ mod tests {
             "max_version": "1.2.3",
             "downloads": 10,
         });
-        let crates_io_release = crates_io_info_from_crate(&krate).expect("info");
-        assert_eq!(crates_io_release.version, "1.2.3");
-        assert_eq!(crates_io_release.prerelease, None);
+        assert_eq!(
+            ReleaseConversion::from(&krate),
+            ReleaseConversion::Complete(CratesIoRelease {
+                version:    "1.2.3".to_string(),
+                prerelease: None,
+                downloads:  10,
+            })
+        );
     }
 
     #[test]
@@ -127,9 +144,14 @@ mod tests {
             "max_version": "0.1.0-alpha.1",
             "downloads": 5,
         });
-        let crates_io_release = crates_io_info_from_crate(&krate).expect("info");
-        assert_eq!(crates_io_release.version, "0.1.0-alpha.1");
-        assert_eq!(crates_io_release.prerelease, None);
+        assert_eq!(
+            ReleaseConversion::from(&krate),
+            ReleaseConversion::Complete(CratesIoRelease {
+                version:    "0.1.0-alpha.1".to_string(),
+                prerelease: None,
+                downloads:  5,
+            })
+        );
     }
 
     #[test]
@@ -139,22 +161,37 @@ mod tests {
                 "max_stable_version": "1.2.3",
                 "downloads": downloads,
             });
-            assert!(crates_io_info_from_crate(&krate).is_none());
+            assert_eq!(
+                ReleaseConversion::from(&krate),
+                ReleaseConversion::MissingDownloadCount
+            );
         }
         let krate = serde_json::json!({ "max_stable_version": "1.2.3" });
-        assert!(crates_io_info_from_crate(&krate).is_none());
+        assert_eq!(
+            ReleaseConversion::from(&krate),
+            ReleaseConversion::MissingDownloadCount
+        );
     }
 
     #[test]
     fn zero_downloads_is_a_real_release_value() {
         let krate = serde_json::json!({ "max_stable_version": "1.2.3", "downloads": 0 });
-        let crates_io_release = crates_io_info_from_crate(&krate).expect("complete release");
-        assert_eq!(crates_io_release.downloads, 0);
+        assert_eq!(
+            ReleaseConversion::from(&krate),
+            ReleaseConversion::Complete(CratesIoRelease {
+                version:    "1.2.3".to_string(),
+                prerelease: None,
+                downloads:  0,
+            })
+        );
     }
 
     #[test]
-    fn no_versions_returns_none() {
+    fn no_versions_reports_missing_version() {
         let krate = serde_json::json!({ "downloads": 0 });
-        assert!(crates_io_info_from_crate(&krate).is_none());
+        assert_eq!(
+            ReleaseConversion::from(&krate),
+            ReleaseConversion::MissingVersion
+        );
     }
 }
