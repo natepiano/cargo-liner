@@ -44,6 +44,7 @@ const DUTY: &str = "s00000000005";
 const URGENT: &str = "1-urgent-01900000-0000-7000-8000-00000000000b";
 const OTHER: &str = "2-urgent-01900000-0000-7000-8000-00000000000c";
 const LIMIT: Duration = Duration::from_secs(5);
+const RECORDER_LIMIT: (&str, &str) = ("size.short.seconds=30", "size.short.seconds=3600");
 
 struct Agent<'a> {
     child: Child,
@@ -389,7 +390,7 @@ fn codex_defers_startup_resume_and_clear_to_the_first_prompt() -> io::Result<()>
         ("clear", "continue"),
         ("startup", SIGNAL),
     ] {
-        let machine = Machine::new(&[])?;
+        let machine = Machine::new(&[RECORDER_LIMIT])?;
         let root = machine.0.path();
         install_recorder(root)?;
         let folder = mailbox(&machine, CODEX_INBOX);
@@ -421,6 +422,7 @@ fn codex_defers_startup_resume_and_clear_to_the_first_prompt() -> io::Result<()>
             })?;
             let expected = format!("{pid}|queue|--thread|{SENDER}|--message|{SIGNAL}");
             assert_eq!(log, expected);
+            signal_lock_released(root)?;
         }
         assert_eq!(fs::read_to_string(&path)?, names);
     }
@@ -468,7 +470,7 @@ fn signal_lock_released(root: &Path) -> io::Result<()> {
 
 #[test]
 fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Result<()> {
-    let machine = Machine::new(&[("batch.messages=8", "batch.messages=1")])?;
+    let machine = Machine::new(&[RECORDER_LIMIT, ("batch.messages=8", "batch.messages=1")])?;
     let root = machine.0.path();
     let folder = mailbox(&machine, CODEX_INBOX);
     let new = folder.join("new");
@@ -539,7 +541,7 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
 
 #[test]
 fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
-    let machine = Machine::new(&[])?;
+    let machine = Machine::new(&[RECORDER_LIMIT])?;
     let root = machine.0.path();
     let folder = mailbox(&machine, CODEX_INBOX);
     fs::create_dir_all(folder.join("new"))?;
@@ -557,11 +559,11 @@ fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
             assert_eq!(agent.result(0)?, "");
         }
         recorded_signals(root, count)?;
+        signal_lock_released(root)?;
         assert_eq!(
             fs::read_to_string(folder.join("signaled"))?,
             format!("{URGENT}\n")
         );
-        signal_lock_released(root)?;
         // The waiter must consume its own rename before the next SessionStart.
         let stat = format!("/proc/{pid}/stat");
         until(|| {
@@ -585,9 +587,10 @@ fn codex_waiter_follows_the_agent_after_the_hook_exits() -> io::Result<()> {
     let end = process::pidfd_open(waiter, PidfdFlags::empty())?;
     let args = fs::read_to_string(format!("/proc/{}/cmdline", waiter.as_raw_nonzero()))?;
     assert!(args.ends_with(&format!(
-        "\0wait\0codex\0s00000000001\0{}\0{}\0",
+        "\0wait\0codex\0s00000000001\0{}\0{}\0{}\0",
         agent.child.id(),
-        30
+        30_000,
+        60_000
     )));
     assert_eq!(process::getpgid(Some(waiter))?, waiter);
     let folder = PathBuf::from(format!("/proc/{}", waiter.as_raw_nonzero()));

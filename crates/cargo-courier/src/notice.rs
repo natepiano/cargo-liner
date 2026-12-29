@@ -26,6 +26,8 @@ use crate::outcome::Outcome;
 use crate::outcome::Problem;
 use crate::routing::Staff;
 
+#[cfg(target_os = "linux")]
+const SIGNAL_MARK: &str = "signal-notice";
 const DUTY: &str = "message-owner-notices";
 const MARK: &str = "settings-notice";
 const LIMITS: Limits = Limits {
@@ -91,6 +93,42 @@ pub(crate) fn full(
             settings.limits(Priority::Urgent),
         ))
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn signal(folder: &Path, id: &str, name: &str, detail: &str) -> Result<(), Problem> {
+    let path = folder.join(SIGNAL_MARK);
+    // Skip both reads for a known fault. The store checks the mark under the lock.
+    if path
+        .symlink_metadata()
+        .is_ok_and(|info| info.is_file() && info.len() != 0)
+    {
+        return Ok(());
+    }
+    let settings = Settings::load().map_err(Problem::refuse)?;
+    let staff = Staff::load()?;
+    let holder = staff.duty(&settings.duty)?;
+    if holder.id.to_string() == id {
+        return Ok(());
+    }
+    store(&path, || {
+        Ok((
+            urgent(
+                Sender::delivery_service(),
+                settings.duty.clone(),
+                holder.id.clone(),
+                outcome::one_line(&format!("cannot signal Codex agent {name}: {detail}")),
+            ),
+            settings.limits(Priority::Urgent),
+        ))
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_signal(folder: &Path) {
+    if let Err(error) = clear(&folder.join(SIGNAL_MARK)) {
+        output::error(format_args!("cannot clear the signal notice: {error}"));
+    }
 }
 
 fn urgent(from: Sender, to: String, recipient: StaffId, body: String) -> StoredMessage {

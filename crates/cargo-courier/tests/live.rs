@@ -20,7 +20,10 @@ const CODEX_INBOX: &str = "s00000000009";
 const THREAD: &str = "00000000-0000-4000-8000-000000000009";
 
 fn recording_machine(exit_code: u8) -> io::Result<Machine> {
-    let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=1440")])?;
+    let machine = Machine::new(&[
+        ("session_batch_minutes=15", "session_batch_minutes=1440"),
+        ("size.short.seconds=30", "size.short.seconds=3600"),
+    ])?;
     let script = machine.0.path().join("codex");
     fs::write(
         &script,
@@ -115,10 +118,15 @@ fn each_direct_signal_counts_only_new_urgent_mail() -> io::Result<()> {
         "{}|5|queue|--thread|{THREAD}|--message|1 message ",
         home.display()
     );
+    let folder = machine.mailbox(CODEX_INBOX);
+    fs::create_dir_all(&folder)?;
+    let mark = folder.join("signal-notice");
     let mut names = Vec::new();
     for body in ["first", "second"] {
+        fs::write(&mark, "previous fault")?;
         let output = machine.send("receiver", body).arg("--urgent").output()?;
         let id = check_saved(&output, Delivery::Live)?;
+        assert_eq!(fs::read_to_string(&mark)?, "");
         names.push(urgent_name(&machine, &id)?);
         let calls = fs::read_to_string(root.join("calls"))?;
         assert_eq!(calls.lines().count(), names.len(), "{calls}");
@@ -126,7 +134,7 @@ fn each_direct_signal_counts_only_new_urgent_mail() -> io::Result<()> {
             calls.lines().all(|line| line.starts_with(&prefix)),
             "{calls}"
         );
-        let signaled = fs::read_to_string(machine.mailbox(CODEX_INBOX).join("signaled"))?;
+        let signaled = fs::read_to_string(folder.join("signaled"))?;
         for name in &names {
             assert!(signaled.lines().any(|line| line == name), "{signaled}");
         }
