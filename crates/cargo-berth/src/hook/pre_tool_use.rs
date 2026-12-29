@@ -626,7 +626,7 @@ fn render_authorized(output_envelope: &OutputEnvelope) -> ExitCode {
         EnvelopePresentation::RenderedBlocks { blocks } => write_allow_notice_with_context(
             AUTHORIZED_SYSTEM_MESSAGE,
             &context_notice::render_blocks(blocks.as_slice()),
-            output_envelope.unread_holder_text().as_deref(),
+            output_envelope.caller_alert_text().as_deref(),
         ),
         EnvelopePresentation::NothingToShow | EnvelopePresentation::NotProvided => {
             ExitCode::SUCCESS

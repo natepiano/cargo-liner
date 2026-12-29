@@ -847,6 +847,11 @@ error. Repair that cause first, then repeat the command. For example, the lock
 file `earlier-claims.lock` cannot be opened. No other field carries the cause.
 See [worktree-coordination.md](worktree-coordination.md).
 
+A permitted `claim`, `check` or `drift` can include an alert with `kind = "uncovered_work"` in `payload.alerts`.
+Its `data` gives the holder's `reservation_id` and `worktree`, the `target`, the `trunk` and the matching `files` as reservation scopes.
+If the comparison fails, `files` lists the overlapping holder scopes and `failure` gives the error on one line.
+The alert does not change the exit code.
+
 `check`, `claim` and `drift` return `status = "holder_unread"` and `exit_code = 6` when a failed holder read alone prevents acquisition.
 Git can fail to read the worktree or its target branch. The worktree can also move during the check.
 The second read can find work in a requested file that no reservation protects yet.

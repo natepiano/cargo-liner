@@ -1,6 +1,7 @@
 //! Shared liveness, evidence, retention-ref, and marker reconciliation.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -231,6 +232,7 @@ pub(crate) struct ReconciliationReport {
     /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
     pub(crate) covers:                        TargetCovers,
+    pub(crate) uncovered:                     RefCell<UncoveredPaths>,
     /// The holders whose files this pass did not observe.
     pub(crate) unread_holders:                UnreadHolders,
     /// Mapping publication returned by the requesting reconciliation transaction.
@@ -1885,6 +1887,7 @@ struct ReconciliationAction {
     active_holders:                Vec<ActiveHolder>,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
     covers:                        TargetCovers,
+    uncovered:                     UncoveredPaths,
     unread_holders:                UnreadHolders,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
     repository_root:               PathBuf,
@@ -5184,6 +5187,7 @@ fn build_plan_from_observations(
             active_holders: active_reservation_holders(reservations),
             cover_marker_publications: Vec::new(),
             covers: TargetCovers::default(),
+            uncovered: UncoveredPaths::default(),
             unread_holders: UnreadHolders::new(),
             marker_contexts: worktree_registry.marker_sweep_contexts(common_git_directory),
             repository_root: worktree_context.repository_root().to_path_buf(),
@@ -5295,8 +5299,8 @@ fn complete_reconciliation_plan(
     };
     let mut uncovered = UncoveredTargetChanges {
         merges:    EnrollmentMerges::new(context.repository.repository_root()),
-        paths:     HashMap::new(),
         path_case: policy,
+        paths:     UncoveredPaths::default(),
     };
     append_orphan_retirements(context, reservations, plan, &mut uncovered);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
@@ -5309,6 +5313,7 @@ fn complete_reconciliation_plan(
             &mut uncovered,
         )?;
     }
+    plan.action.uncovered = uncovered.paths;
     end_planned_releases(&mut snapshots, &plan.operations, &merged_runs);
     let successors = successor_incorporation_evidence(
         &plan.action.repository_root,
@@ -8319,7 +8324,25 @@ fn orphan_branch_work(
 struct UncoveredTargetChanges<'root> {
     merges:    EnrollmentMerges<'root>,
     path_case: Result<PathCase, PathCaseError>,
-    paths:     HashMap<GitObjectId, Result<Vec<ReservationScopePath>, GitError>>,
+    paths:     UncoveredPaths,
+}
+
+/// Keep successful and failed comparisons for requests after the pass.
+#[derive(Default)]
+pub(crate) struct UncoveredPaths(HashMap<GitObjectId, Result<Vec<ReservationScopePath>, GitError>>);
+
+impl UncoveredPaths {
+    pub(crate) fn compare(
+        &mut self,
+        merges: &mut EnrollmentMerges<'_>,
+        trunk: &GitObjectId,
+        target: &GitObjectId,
+    ) -> Result<&[ReservationScopePath], &GitError> {
+        self.0
+            .entry(target.clone())
+            .or_insert_with(|| merges.paths(trunk, target))
+            .as_deref()
+    }
 }
 
 impl UncoveredTargetChanges<'_> {
@@ -8371,11 +8394,7 @@ impl UncoveredTargetChanges<'_> {
             Ok(policy) => *policy,
             Err(error) => return failed(CoverCause::Comparison(error.to_string())),
         };
-        let paths = match self
-            .paths
-            .entry(target.clone())
-            .or_insert_with(|| self.merges.paths(trunk, target))
-        {
+        let paths = match self.paths.compare(&mut self.merges, trunk, target) {
             Ok(paths) => paths,
             Err(error) => {
                 return failed(CoverCause::Comparison(error.to_string()));
@@ -9360,6 +9379,7 @@ impl ReconciliationAction {
             stale_unlanded: self.stale_unlanded,
             target_upstreams: self.target_upstreams,
             covers: self.covers,
+            uncovered: RefCell::new(self.uncovered),
             unread_holders: self.unread_holders,
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,
@@ -9581,6 +9601,7 @@ mod tests {
     use super::ScopedPatchComparisonDestination;
     use super::ScopedPatchEvaluationKey;
     use super::SettlementSelection;
+    use super::UncoveredPaths;
     use super::holder_read_in_worktree;
     use super::later_claim_allows_settlement;
     use super::rewrite_target_judgment;
@@ -9602,6 +9623,7 @@ mod tests {
     use crate::gate::permit::PendingBranchRewriteMarker;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
+    use crate::git::EnrollmentMerges;
     use crate::git::Reachability;
     use crate::git::ScopedPatchComparison;
     use crate::git::ScopedPatchComparison as Comparison;
@@ -9645,6 +9667,21 @@ mod tests {
     const TIP: &str = "2222222222222222222222222222222222222222";
     /// The requester of the sequence edge whose predecessor is `RESERVATION_ID`.
     const SUCCESSOR_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f";
+
+    #[test]
+    fn a_stored_target_comparison_needs_no_repository() -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let mut merges = EnrollmentMerges::new(directory.path());
+        let target: GitObjectId = TIP.parse()?;
+        let mut paths = UncoveredPaths::default();
+        paths.0.insert(target.clone(), Ok(Vec::new()));
+        assert!(
+            paths
+                .compare(&mut merges, &TRUNK.parse()?, &target)
+                .is_ok_and(<[_]>::is_empty)
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_cover_at_the_previous_tip_cannot_authorize_a_release() -> Result<(), Box<dyn Error>> {

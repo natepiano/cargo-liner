@@ -7239,6 +7239,62 @@
               "type": "object"
             },
             {
+              "description": "A permitted change can conflict with saved work on a target without a cover.",
+              "properties": {
+                "data": {
+                  "properties": {
+                    "failure": {
+                      "description": "The comparison error in one line.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "files": {
+                      "description": "The files that can conflict, or the overlapping holder scopes if the comparison fails.",
+                      "items": {
+                        "$ref": "#/$defs/ReservationScope"
+                      },
+                      "type": "array"
+                    },
+                    "reservation_id": {
+                      "$ref": "#/$defs/uuid_v7_identifier",
+                      "description": "The reservation that saved the work."
+                    },
+                    "target": {
+                      "$ref": "#/$defs/IntegrationTarget",
+                      "description": "The branch that received the work."
+                    },
+                    "trunk": {
+                      "$ref": "#/$defs/IntegrationTarget",
+                      "description": "The repository trunk."
+                    },
+                    "worktree": {
+                      "$ref": "#/$defs/canonical_worktree_root",
+                      "description": "The folder of the holder worktree."
+                    }
+                  },
+                  "required": [
+                    "reservation_id",
+                    "worktree",
+                    "target",
+                    "trunk",
+                    "files"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "uncovered_work",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
               "description": "A released reservation no longer has affirmative integration evidence.",
               "properties": {
                 "data": {

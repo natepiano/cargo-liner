@@ -245,6 +245,16 @@ pub(crate) fn tell_repository_once(ledger_directory: &Path, detail: &str) -> Unt
     )
 }
 
+/// Read the current repository lines without recording a request.
+pub(crate) fn repository_lines(ledger_directory: &Path) -> BTreeSet<String> {
+    ToldRecordFile::read_unexpired(
+        &repository_record_path(ledger_directory),
+        ToldRecordFile::empty(None, None),
+        SystemTime::now(),
+    )
+    .lines
+}
+
 fn repository_record_path(ledger_directory: &Path) -> PathBuf {
     ledger_directory.join(format!(
         "{TOLD_RECORD_FILE_PREFIX}{REPOSITORY_RECORD_NAME}{READER_FILE_SUFFIX}"

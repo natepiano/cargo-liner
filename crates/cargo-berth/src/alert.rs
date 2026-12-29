@@ -24,6 +24,7 @@ use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
+use crate::ledger::ReservationScope;
 use crate::output::EngineAnswerOccasion;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::ProtectedReservationTip;
@@ -33,6 +34,7 @@ use crate::reservation::ReservationEvidenceState;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
+use crate::unread_holder;
 use crate::worktree::WorktreeLiveness;
 
 /// The JSON gives the target and the reservations only.
@@ -171,6 +173,22 @@ pub(crate) enum Alert {
         /// The error of the read, in one line.
         failure:      String,
     },
+    /// A permitted change can conflict with saved work on a target without a cover.
+    UncoveredWork {
+        /// The reservation that saved the work.
+        reservation_id: ReservationId,
+        /// The folder of the holder worktree.
+        worktree:       CanonicalWorktreeRoot,
+        /// The branch that received the work.
+        target:         IntegrationTarget,
+        /// The repository trunk.
+        trunk:          IntegrationTarget,
+        /// The files that can conflict, or the overlapping holder scopes if the comparison fails.
+        files:          Vec<ReservationScope>,
+        /// The comparison error in one line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure:        Option<String>,
+    },
     /// A released reservation no longer has affirmative integration evidence.
     LostIntegrationEvidence(LostIntegrationEvidenceAlert),
     /// A protected reservation has no validated worktree holder.
@@ -178,6 +196,11 @@ pub(crate) enum Alert {
 }
 
 impl Alert {
+    /// These alerts address the caller that can change the files.
+    pub(crate) const fn for_caller(&self) -> bool {
+        matches!(self, Self::HolderUnread { .. } | Self::UncoveredWork { .. })
+    }
+
     /// A failed target read takes precedence over a failed holder read.
     pub(crate) const fn concerns_holder(&self, target: &TargetObservation) -> bool {
         match self {
@@ -216,6 +239,7 @@ impl Alert {
     fn reservation_id(&self) -> ReservationId {
         match self {
             Self::TargetMissing { reservation_id, .. }
+            | Self::UncoveredWork { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => *reservation_id,
             Self::TargetUncovered {
                 waiting_reservations,
@@ -256,6 +280,7 @@ impl Alert {
     const fn reservation_ids(&self) -> &[ReservationId] {
         match self {
             Self::TargetMissing { reservation_id, .. }
+            | Self::UncoveredWork { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => {
                 std::slice::from_ref(reservation_id)
             },
@@ -280,6 +305,7 @@ impl Alert {
             | Self::TargetUncovered { .. }
             | Self::MergeExtentUnavailable { .. }
             | Self::HolderUnread { .. }
+            | Self::UncoveredWork { .. }
             | Self::LostIntegrationEvidence(_) => 0,
             Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
                 match orphaned_outstanding_alert.branch_ref_status {
@@ -316,6 +342,10 @@ impl Alert {
             ),
             Self::MergeExtentUnavailable { reservation_id, .. } => format!(
                 "cargo-berth could not observe the merge extent of reservation {reservation_id}, which keeps its previous protection"
+            ),
+            Self::UncoveredWork { target, .. } => format!(
+                "Your change can conflict with work on {}.",
+                target.short_name()
             ),
             Self::HolderUnread { worktree, .. } => {
                 format!("cargo-berth could not read the work of the worktree {worktree}")
@@ -356,6 +386,28 @@ impl Display for Alert {
                 formatter,
                 "Reservation {reservation_id} retains its previous merge protection: {failure}."
             ),
+            Self::UncoveredWork {
+                reservation_id,
+                worktree,
+                target,
+                trunk,
+                files,
+                failure,
+            } => {
+                let target = target.short_name();
+                let trunk = trunk.short_name();
+                let names = unread_holder::named_files(files);
+                let comparison = match failure {
+                    Some(error) => {
+                        format!(". cargo-berth cannot compare {target} with {trunk}: {error}.")
+                    },
+                    None => format!(", and {trunk} does not have it."),
+                };
+                write!(
+                    formatter,
+                    "WARNING: {names} also changed in reservation {reservation_id} of {worktree}. That work is on {target}{comparison} No reservation protects it. Your change can conflict with it when {target} merges. For the other files of that reservation, run `cargo-berth board --reservation {reservation_id} --json`."
+                )
+            },
             Self::HolderUnread {
                 worktree, failure, ..
             } => write!(
@@ -505,7 +557,7 @@ impl AlertRouting {
     pub(crate) fn route(&self, alerts: Vec<Alert>) -> Vec<Alert> {
         alerts
             .into_iter()
-            .filter(|alert| self.delivers(alert.reservation_ids()))
+            .filter(|alert| alert.for_caller() || self.delivers(alert.reservation_ids()))
             .collect()
     }
 

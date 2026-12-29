@@ -658,6 +658,22 @@ When the scan cannot verify the saved work on the target, `board`, `claim` and `
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
 
+### Saved work without a cover
+
+A claim, a widening, an edit check or a Bash hook can warn about a file that another worktree saved.
+The warning applies when the target differs from the trunk in that file and no cover or holder extent protects it.
+If the comparison fails, the warning includes the error.
+The warning permits the change.
+It does not appear if your HEAD contains the saved commit.
+Each worktree gets one warning per reservation and target in 24 hours, even if another file matches.
+The next check after a Bash call includes edits to files you already hold.
+It checks the open reservations for committed changes and dirty files that your target lacks.
+An earlier change can also give the warning.
+If the check cannot read an extent, it can miss files outside the protection that it retains.
+A commit from a worktree without a reservation gives no warning until that worktree has a reservation and another check runs.
+If the holder discards an uncommitted change that protected the file, the Bash hook can delay the warning for up to five minutes.
+For a commit outside the agent's Bash tool, only the next check can give the warning.
+
 ### Stale work on an uncovered target
 
 Here the trunk is `main`. The stale scan checks the reserved files and the files that the checkpoint accepted.

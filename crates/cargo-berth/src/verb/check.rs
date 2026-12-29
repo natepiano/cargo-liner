@@ -51,6 +51,7 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 use crate::scope::PathCaseError;
 use crate::session;
+use crate::uncovered_work;
 use crate::unread_holder;
 
 /// How a check treats files that the selected reservation declares.
@@ -364,20 +365,31 @@ fn reconcile_and_retry(
                 &retried_decision.reservations,
                 &retried_decision.scopes,
             ) {
-                Ok(alerts) => alerts.show_on(render_acquisition(
-                    acquire_first_touch(
+                Ok(mut alerts) => {
+                    let answer = render_acquisition(
+                        acquire_first_touch(
+                            ledger,
+                            repository,
+                            declared_scopes,
+                            reservation_selection,
+                            FirstTouchObservation::Retained,
+                            recovery_command_line,
+                            capacity_recovery,
+                        ),
+                        retried_decision.approver,
+                        retried_decision.requester,
                         ledger,
-                        repository,
-                        declared_scopes,
-                        reservation_selection,
-                        FirstTouchObservation::Retained,
-                        recovery_command_line,
-                        capacity_recovery,
-                    ),
-                    retried_decision.approver,
-                    retried_decision.requester,
-                    ledger,
-                )),
+                    );
+                    if answer.checked_run().is_some() {
+                        let report = capacity_recovery.latest_or(&reconciliation_report);
+                        alerts
+                            .alerts
+                            .extend(uncovered_work::judge(report, repository, || {
+                                retried_decision.scopes.as_slice().into()
+                            }));
+                    }
+                    alerts.show_on(answer)
+                },
                 Err(refusal) => OutputEnvelope::holder_unread(CommandVerb::Check, refusal),
             }
         } else {

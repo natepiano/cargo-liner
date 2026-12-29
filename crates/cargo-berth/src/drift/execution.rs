@@ -65,6 +65,7 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::exit::BerthExit;
 use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::CheckoutChanges;
@@ -97,6 +98,7 @@ use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
+use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
@@ -120,7 +122,9 @@ use crate::session;
 use crate::session::EarlierClaimsNotRead;
 use crate::session::LocalSessionClaim;
 use crate::session::SessionClaims;
+use crate::uncovered_work;
 use crate::unread_holder;
+use crate::unread_holder::CallerAlerts;
 use crate::unread_holder::DriftFileJudgment;
 use crate::verb::claim;
 use crate::verb::claim::ClaimCapacityRecovery;
@@ -614,7 +618,7 @@ pub(crate) fn execute(
     };
     let ReconciledDriftPreflight {
         repository,
-        report: reconciliation_report,
+        report,
         ledger,
         mut observation,
     } = reconciled_drift_preflight;
@@ -626,13 +630,8 @@ pub(crate) fn execute(
     ) {
         prior_baseline.restore_for_retry(&invocation_directory);
     }
-    *foreign_held_files = check_bash_files(
-        &repository,
-        &reconciliation_report,
-        dirty_files,
-        &mut observation,
-    );
-    let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
+    *foreign_held_files = check_bash_files(&repository, &report, dirty_files, &mut observation);
+    let mut recovery = claim::ClaimCapacityRecovery::default();
     let mut replay = DriftReplay {
         ledger: &ledger,
         foreign_held_files,
@@ -644,22 +643,22 @@ pub(crate) fn execute(
             &repository,
             &mut replay,
             prepared,
-            &reconciliation_report,
+            &report,
             recovery_command_line,
-            &mut capacity_recovery,
+            &mut recovery,
         )
     });
-    replay.include_holders(&reconciliation_report.journal_snapshot);
+    replay.include_holders(&report.journal_snapshot);
     restore_after_drift(
         &result,
         prior_baseline,
         &invocation_directory,
         failure_fingerprint,
         &repository,
-        &reconciliation_report,
+        &report,
     );
-    let output = drift_result(result, &ledger, &repository, &reconciliation_report);
-    finish_drift_output(output, reconciliation_report, capacity_recovery)
+    let output = drift_result(result, &ledger, &repository, &report);
+    finish_drift_output(output, report, recovery, &repository, request.reservation)
 }
 
 fn restore_after_drift(
@@ -877,10 +876,28 @@ fn judge_drift_files(
 }
 
 fn finish_drift_output(
-    output_envelope: OutputEnvelope,
+    mut output_envelope: OutputEnvelope,
     reconciliation_report: ReconciliationReport,
     capacity_recovery: ClaimCapacityRecovery,
+    repository: &RepositorySnapshot,
+    selection: DriftReservationSelection,
 ) -> OutputEnvelope {
+    // The managed Git hook suppresses a clear answer. Leave the warning for the next Bash check.
+    let managed_hook = matches!(
+        selection,
+        DriftReservationSelection::EveryActiveForPostCommit { .. }
+    ) && !completed_bash_call();
+    if !managed_hook
+        && output_envelope.exit_code() == BerthExit::Clear
+        && matches!(output_envelope.drift_check_end(), DriftCheckEnd::Completed)
+    {
+        let report = capacity_recovery.latest_or(&reconciliation_report);
+        let alerts = uncovered_work::judge_drift(report, repository);
+        if !alerts.is_empty() {
+            output_envelope =
+                CallerAlerts::new(report, repository, alerts).show_on(output_envelope);
+        }
+    }
     let alert_routing = reconciliation_report.alert_routing(EngineAnswerOccasion::current());
     let output_envelope = output_envelope
         .with_alerts(alert_routing.route(reconciliation_report.alerts))

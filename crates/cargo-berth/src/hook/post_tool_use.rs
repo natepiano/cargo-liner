@@ -414,11 +414,20 @@ impl PostToolUseAnswer {
         }
     }
 
-    /// State each failed read after the hook removes repeated lines.
+    /// Add caller alerts after the hook removes repeated lines and before it saves a quiet answer.
     fn with_holder_notice(self, output: &OutputEnvelope) -> Self {
-        let Some(message) = output.drift_holder_notice() else {
-            return self;
+        let answer = if let Some(text) = output.caller_alert_text() {
+            self.with_notice("cargo-berth found work in another worktree.", &text)
+        } else {
+            self
         };
+        let Some(message) = output.drift_holder_notice() else {
+            return answer;
+        };
+        answer.with_notice("cargo-berth could not check another worktree.", message)
+    }
+
+    fn with_notice(self, heading: &str, message: &str) -> Self {
         match self {
             Self::Stated {
                 summary,
@@ -435,9 +444,7 @@ impl PostToolUseAnswer {
                     effect,
                 }
             },
-            Self::Silent | Self::Unchecked => {
-                Self::notice("cargo-berth could not check another worktree.", message)
-            },
+            Self::Silent | Self::Unchecked => Self::notice(heading, message),
         }
     }
 
