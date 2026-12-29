@@ -72,9 +72,10 @@ For parallel phases in one worktree, Berth checks each reservation on its
 own paths. Unclaimed dirty or unmerged paths keep every phase open.
 You can safely repeat `release`.
 
-`release` exits with 0 only when the reservation ended. It exits with 8 when the
-reservation is still open, for example after a checkpoint. It exits with 9 when
-Berth cannot judge the open reservation, and the message gives the reason.
+`release` exits with 0 only when the reservation ended. If Berth saves a new
+checkpoint and the reservation stays open, it exits with 8 even if the comparison fails.
+If Berth cannot judge an open reservation, it exits with 9 only when it saved no new checkpoint.
+The message gives the reason.
 
 When `release` finds differing files, its message names the branch and
 the commit that judge the reservation. It lists the pending paths of the
@@ -530,8 +531,8 @@ The meanings in this table are the executable's public contract:
 | 5 | The command line is invalid. |
 | 6 | Another mutation holds the ledger lock, or the first read of the earlier claims after an update is not complete, or a worktree with a reservation could not be read; if the message names a cause, repair it first, then retry the command. |
 | 7 | The board was handed a terminal and the terminal failed. |
-| 8 | `release` finished, and the reservation stays open until its work is integrated, or until a read of the remote confirms the merge. |
-| 9 | `release` cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |
+| 8 | `release` finished, and the reservation stays open until its work is integrated, or until a read of the remote confirms the merge. This includes a failed comparison after a new checkpoint. |
+| 9 | `release` saved no new checkpoint and cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |
 
 `hook post-tool-use` and `hook session-start` always exit 0. They report on work
 that is already finished and block nothing, so their whole answer is in the

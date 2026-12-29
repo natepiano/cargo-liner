@@ -375,9 +375,23 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
     ) = recorded_sibling_phases();
     let root = unit.as_path();
 
-    for (id, session, path) in [
-        (&first, "dir-sid.phase-1", "a.rs"),
-        (&second, "dir-sid.phase-2", "b.rs"),
+    let judged = GIT.stdout(root, ["rev-parse", "main"]);
+    let tip = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    for (id, session, path, step) in [
+        (
+            &first,
+            "dir-sid.phase-1",
+            "a.rs",
+            "Merge the work into main.".to_owned(),
+        ),
+        (
+            &second,
+            "dir-sid.phase-2",
+            "b.rs",
+            format!(
+                "main has the saved commit {tip:.8}, but not the later work. Commit and merge the later work into main."
+            ),
+        ),
     ] {
         let checkpoint = run_berth_with_session(root, &["release", id, "--json"], session);
         assert_reservation_open(&checkpoint);
@@ -392,7 +406,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
             checkpoint["message"]
                 .as_str()
                 .expect("checkpoint message")
-                .contains(&format!("; pending paths: {path}. The checkpoint is saved.\nReservation {id} remains outstanding")),
+                .ends_with(&format!("; pending paths: {path}. The checkpoint is saved.\nReservation {id} remains outstanding: its recorded target is main, judged at main ({judged:.8}). Pending paths: {path}. {step} Then run `cargo-berth release {id}`.")),
             "{checkpoint}"
         );
     }

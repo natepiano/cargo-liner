@@ -1608,6 +1608,10 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
         &["release", &sole_reservation_id, "--json"],
     );
     fixtures::assert_integrated(&released);
+    assert_eq!(
+        json_output(&released)["payload"]["data"]["marker"]["status"],
+        "removed"
+    );
     assert!(!sole_repository.path().join(MARKER_PATH).exists());
 
     let newer_run_repository = initialized_repository();
@@ -1649,6 +1653,10 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
         &["release", &first_reservation_id, "--json"],
     );
     fixtures::assert_integrated(&released);
+    assert_eq!(
+        json_output(&released)["payload"]["data"]["marker"]["status"],
+        "preserved_for_active_reservation"
+    );
     assert_eq!(
         fs::read_to_string(shared_run_repository.path().join(MARKER_PATH))
             .expect("shared marker should remain")
@@ -2189,7 +2197,7 @@ fn the_occupancy_refusals_recovery_action_admits_the_run_it_refused() {
 
     for action in &actions {
         let performed = run_recovery_action(action);
-        fixtures::assert_success(&performed);
+        fixtures::assert_integrated(&performed);
     }
 
     let retried = claim(repository.path(), "file:separate.rs", SECOND_RUN);

@@ -334,51 +334,32 @@ fn multi_path_first_touch_widens_the_single_answered_reservation() {
 
 #[test]
 fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
-    let repository = initialized_repository();
+    for path in ["src/lib.rs", "src/other.rs"] {
+        let repository = initialized_repository();
+        let root = repository.path();
+        GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
+        fixtures::assert_success(&check(root, &["file:src/lib.rs"], SECOND_RUN));
+        let id = reservation_id_from_last_journal_event(root);
+        commit_file(root, "src/lib.rs", "first work\n", "first work");
+        fixtures::assert_reservation_open(&run_berth(root, ["release", &id, "--json"]));
 
-    assert!(
-        check(repository.path(), &["file:src/lib.rs"], SECOND_RUN)
-            .status
-            .success()
-    );
-    let checkpointed_reservation_id = reservation_id_from_last_journal_event(repository.path());
-    fixtures::assert_integrated(&run_berth(
-        repository.path(),
-        ["release", &checkpointed_reservation_id, "--json"],
-    ));
-
-    assert!(
-        check(repository.path(), &["file:src/lib.rs"], SECOND_RUN)
-            .status
-            .success()
-    );
-    let replacement = last_journal_event(repository.path());
-    assert_eq!(replacement["op"], "claim");
-    assert_eq!(replacement["source"]["kind"], "first_touch");
-    assert_ne!(replacement["reservation_id"], checkpointed_reservation_id);
-    let replacement_reservation_id = replacement["reservation_id"]
-        .as_str()
-        .expect("replacement reservation identifier should be a string")
-        .to_owned();
-    fixtures::assert_integrated(&run_berth(
-        repository.path(),
-        ["release", &replacement_reservation_id, "--json"],
-    ));
-
-    assert!(
-        check(repository.path(), &["file:src/other.rs"], SECOND_RUN)
-            .status
-            .success()
-    );
-    let separate = last_journal_event(repository.path());
-    assert_eq!(separate["op"], "claim");
-    assert_eq!(separate["source"]["kind"], "first_touch");
-    assert_ne!(separate["reservation_id"], checkpointed_reservation_id);
-    assert_ne!(separate["reservation_id"], replacement_reservation_id);
-    assert_eq!(
-        separate["scopes"],
-        serde_json::json!([{"kind": "file", "path": "src/other.rs"}])
-    );
+        fixtures::assert_success(&check(root, &[&format!("file:{path}")], SECOND_RUN));
+        let next = last_journal_event(root);
+        assert_eq!(next["op"], "claim");
+        assert_eq!(next["source"]["kind"], "first_touch");
+        assert_ne!(next["reservation_id"], id);
+        assert_eq!(
+            next["scopes"],
+            serde_json::json!([{"kind": "file", "path": path}])
+        );
+        let board = run_berth(root, ["board", "--reservation", &id, "--json"]);
+        fixtures::assert_success(&board);
+        assert_eq!(
+            json_output(&board)["payload"]["data"]["lifecycle"]["status"],
+            "outstanding",
+            "{board:?}"
+        );
+    }
 }
 
 /// `check` documents that an unprefixed path is one exact file, and `claim` recorded it as a tree,

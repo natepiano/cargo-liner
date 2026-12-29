@@ -4819,6 +4819,22 @@ impl OutputEnvelope {
         ended
     }
 
+    /// Only some release answers have a marker field.
+    pub(crate) fn release_marker_mut(&mut self) -> Option<&mut CoordinationRunMarkerRetirement> {
+        match &mut self.payload.facts {
+            OutputFacts::Release(
+                ReleasePayload::Checkpointed { marker, .. }
+                | ReleasePayload::CheckpointedPendingPathsUnavailable { marker, .. }
+                | ReleasePayload::Resnapshotted { marker, .. }
+                | ReleasePayload::ResnapshottedPendingPathsUnavailable { marker, .. }
+                | ReleasePayload::Released { marker, .. }
+                | ReleasePayload::EvidenceRevalidated { marker, .. }
+                | ReleasePayload::Outstanding { marker, .. },
+            ) => Some(marker),
+            _ => None,
+        }
+    }
+
     /// Use the alerts and maintenance result of the last complete reconciliation.
     pub(crate) fn after_checkpoint(
         mut self,
@@ -4840,7 +4856,32 @@ impl OutputEnvelope {
         };
         let alerts = take(&mut latest.payload.alerts);
         let maintenance = take(&mut latest.maintenance_notice);
+        // A settlement can report absence because the first pass removed the marker.
+        let first = self.release_marker_mut().cloned();
+        let later = second.release_marker_mut().cloned();
         let mut answer = self.checkpoint_answer(second, id, &alerts);
+        if let Some(CoordinationRunMarkerRetirement::Unavailable { diagnostic }) = &first
+            && (answer.release_marker_mut().is_none()
+                || matches!(later, Some(CoordinationRunMarkerRetirement::Removed)))
+        {
+            answer = answer.with_notices(
+                "The first pass could not retire the coordination-run marker.",
+                vec![format!(
+                    "The first pass could not retire the coordination-run marker. {diagnostic}"
+                )],
+            );
+        }
+        if let Some(field) = answer.release_marker_mut() {
+            match (first, later) {
+                (_, Some(CoordinationRunMarkerRetirement::Removed)) => {
+                    *field = CoordinationRunMarkerRetirement::Removed;
+                },
+                (Some(marker @ CoordinationRunMarkerRetirement::Unavailable { .. }), _)
+                | (Some(marker), None | Some(CoordinationRunMarkerRetirement::AlreadyAbsent))
+                | (_, Some(marker)) => *field = marker,
+                (None, None) => {},
+            }
+        }
         answer.payload.alerts = alerts;
         answer.maintenance_notice = maintenance;
         answer.with_notices(
