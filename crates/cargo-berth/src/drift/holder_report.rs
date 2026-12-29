@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::classification::reservation_covers_path;
 use super::observation::HolderPaths;
 use crate::board;
 use crate::board::HolderBranch;
@@ -17,6 +18,7 @@ use crate::ledger::CanonicalWorktreeRoot;
 use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
+use crate::scope::PathCase;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -70,6 +72,7 @@ impl HolderReport {
         reservations: &RetainedReservationSet,
         worktree: WorktreeId,
         paths: &HolderPaths,
+        path_case: PathCase,
     ) -> Self {
         if !reservations.has_settled_history(worktree)
             || reservations.has_failed_holder_read_outside(worktree)
@@ -80,6 +83,7 @@ impl HolderReport {
             reservations.checkpoint(),
             worktree,
             paths,
+            path_case,
         ))
     }
 }
@@ -125,9 +129,14 @@ pub(super) struct ChangedFileHolders {
 }
 
 impl ChangedFileHolders {
-    /// Match literal Git paths even when HEAD contains the foreign work.
+    /// Use the repository case rule even when HEAD contains the foreign work.
     /// Report target files separately so the script checks them after a local edit.
-    fn collect(facts: &ReservationFacts, worktree: WorktreeId, paths: &HolderPaths) -> Self {
+    fn collect(
+        facts: &ReservationFacts,
+        worktree: WorktreeId,
+        paths: &HolderPaths,
+        path_case: PathCase,
+    ) -> Self {
         let mut result = Self::default();
         let mut named = HashSet::new();
         for path in &paths.dirty {
@@ -137,7 +146,7 @@ impl ChangedFileHolders {
             let mut local = LocalCoverage::None;
             for reservation in facts.iter() {
                 if reservation.actor().worktree == worktree {
-                    if reservation.scopes().covers_path(bytes) {
+                    if reservation_covers_path(reservation, path, path_case) {
                         local = match (local, reservation.lifecycle()) {
                             (LocalCoverage::Active, _) | (_, ReservationLifecycle::Active) => {
                                 LocalCoverage::Active
@@ -150,7 +159,7 @@ impl ChangedFileHolders {
                             },
                         };
                     }
-                } else if reservation.protects_path_in_worktree(worktree, bytes) {
+                } else if reservation.protects_path_in_worktree(worktree, bytes, path_case) {
                     foreign.push(reservation.id());
                     if !imported && named.insert(reservation.id()) {
                         result.holders.push(FileHolder {

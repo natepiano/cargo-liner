@@ -5902,17 +5902,76 @@ impl MismatchedWorktree {
     }
 }
 
-#[test]
-fn post_tool_use_reports_the_release_time_after_a_later_write() -> TestResult {
-    let mismatched = MismatchedWorktree::new()?;
-    let root = mismatched.worktree.repository.path();
-    let id = claim_path(root, "released.rs", WIDENING_SESSION)?;
+fn release_local_file(root: &Path, path: &str) -> TestResult<String> {
+    let id = claim_path(root, path, WIDENING_SESSION)?;
     let release = run_berth_with_session(
         root,
         &["release", &id, "--abandon", "--why", "finished", "--json"],
         WIDENING_SESSION,
     )?;
     require_success(&release, "release the file")?;
+    Ok(id)
+}
+
+#[test]
+fn post_tool_use_matches_local_and_foreign_holders_with_the_repository_case_rule() -> TestResult {
+    for ignore_case in ["true", "false"] {
+        let mismatched = MismatchedWorktree::new()?;
+        let repository = &mismatched.worktree.repository;
+        let root = repository.path();
+        run_git(root, &["config", "core.ignorecase", ignore_case])?;
+        let (_directory, holder) = add_worktree(repository, "case-holder")?;
+        let released = release_local_file(root, "src/Old.rs")?;
+        claim_path(root, "src/Lib.rs", WIDENING_SESSION)?;
+        let foreign = claim_path(&holder, "src/Lib.rs", HOLDER_SESSION)?;
+        dirty_source(&holder, "src/Lib.rs")?;
+        dirty_source(root, "src/lib.rs")?;
+        dirty_source(root, "src/old.rs")?;
+        let output = mismatched.worktree.answer()?;
+        let report = changed_file_holders(&output)?;
+        if ignore_case == "false" {
+            assert_foreign_files(&output, &[])?;
+            assert_no_file_holders(&output)?;
+        } else {
+            assert_foreign_files(&output, &["src/lib.rs"])?;
+            assert_eq!(
+                report["files"],
+                json!([{
+                    "path": "src/lib.rs", "reservation_ids": [foreign], "held_here": true
+                }])
+            );
+            let board = json_output(&run_berth(root, &["board", "--json"])?)?;
+            let time = &reservation_row(&board, &released)["freshness"]["last_activity_at"];
+            assert!(time.is_string());
+            assert_eq!(
+                report["released_here"],
+                json!([{
+                    "path": "src/old.rs", "last_activity_at": time
+                }])
+            );
+        }
+        commit_nothing(&mismatched.holder);
+        GIT.run_without_hooks(root, ["merge", "--no-ff", "--no-commit", "mismatch-holder"]);
+        assert_eq!(
+            git_revision(root, "MERGE_HEAD")?,
+            git_revision(&mismatched.holder, "HEAD")?
+        );
+        let merging = mismatched.worktree.answer()?;
+        assert!(
+            json_output(&merging)?["hookSpecificOutput"]["berth"]
+                .get("foreign_held_files")
+                .is_none()
+        );
+        assert_eq!(changed_file_holders(&merging)?, report);
+    }
+    Ok(())
+}
+
+#[test]
+fn post_tool_use_reports_the_release_time_after_a_later_write() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let root = mismatched.worktree.repository.path();
+    let id = release_local_file(root, "released.rs")?;
     claim_path(root, "active.rs", WIDENING_SESSION)?;
     dirty_source(root, "released.rs")?;
     dirty_source(root, "active.rs")?;

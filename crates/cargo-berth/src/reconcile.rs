@@ -199,8 +199,16 @@ pub(crate) enum RecoveredBypassReporting {
     Defer,
 }
 
+/// The repository rule for comparing paths in this pass.
+#[derive(Clone, Copy)]
+pub(crate) enum ReconciledPathCase {
+    Known(PathCase),
+    Unavailable,
+}
+
 /// Alerts that remain after one complete reconciliation.
 pub(crate) struct ReconciliationReport {
+    pub(crate) path_case:                     ReconciledPathCase,
     /// Release uses this reader to confirm a missing commit after reconciliation.
     pub(crate) object_reader:                 OperationObjectReader,
     pub(crate) retention_maintenance:         RetentionMaintenance,
@@ -1859,6 +1867,7 @@ impl UnrecordedCommits {
 }
 
 struct ReconciliationAction {
+    path_case:                     ReconciledPathCase,
     journal:                       PathBuf,
     active_holders:                Vec<ActiveHolder>,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
@@ -5077,6 +5086,7 @@ fn build_plan(
         operations:   changes.operations,
         cover_actors: HashMap::new(),
         action:       ReconciliationAction {
+            path_case: ReconciledPathCase::Unavailable,
             journal: worktree_context.journal_path(),
             active_holders: active_reservation_holders(reservations),
             cover_marker_publications: Vec::new(),
@@ -5172,6 +5182,8 @@ fn complete_reconciliation_plan(
     plan.action.unread_holders = extents.unread_by_holder;
     plan.operations.extend(extents.operations);
     let path_case = PathCase::read(context.repository.context().common_git_directory()).ok();
+    plan.action.path_case =
+        path_case.map_or(ReconciledPathCase::Unavailable, ReconciledPathCase::Known);
     let settlement_extents = judge_live_integration(reservations, &mut snapshots, plan, path_case)?;
     append_evidence_operations(reservations, plan)?;
     append_settlement_operations(
@@ -9126,6 +9138,7 @@ impl ReconciliationAction {
             RecoveredBypassReporting::Defer => Vec::new(),
         };
         Ok(ReconciliationReport {
+            path_case: self.path_case,
             object_reader: self.object_reader,
             refused_commit_refs: self.unrecorded_commits.refused_reservations(),
             retention_maintenance: self

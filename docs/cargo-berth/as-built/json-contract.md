@@ -722,6 +722,7 @@ The reservation must be active with `race_extent.status` equal to `editing`.
 Each requested path must have a file scope in that reservation. A file that drift added qualifies.
 Neither a tree request nor a tree scope qualifies.
 If a local plan hold covers a requested path, the ordinary check runs to transfer the hold.
+If `--accept-held` detects a change in journal length, the ordinary check reads the inputs again before it decides.
 
 When these conditions hold, the command returns `clear` and exits with code 0 before reconciliation or conflict checks.
 This applies even if another worktree protects a file or the repository has a default answer.
@@ -1179,7 +1180,7 @@ Use the board when `changed_file_holders` is absent.
 
 After any Git status recheck, the hook saves one set of paths.
 The holder report uses that set and the final reservation state.
-`files`, `held_here` and `released_here` compare the letters of each path exactly, even when the repository ignores letter case.
+`files`, `held_here` and `released_here` use the repository rule for letter case, including during an open merge.
 During an open merge, drift defers the foreign file check.
 The hook can still give `changed_file_holders` without `foreign_held_files`.
 

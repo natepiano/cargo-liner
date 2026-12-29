@@ -563,10 +563,18 @@ impl Reservation {
     }
 
     /// Check the board protection without a containment test.
-    pub(crate) fn protects_path_in_worktree(&self, worktree: WorktreeId, path: &[u8]) -> bool {
+    pub(crate) fn protects_path_in_worktree(
+        &self,
+        worktree: WorktreeId,
+        path: &[u8],
+        path_case: PathCase,
+    ) -> bool {
         match self.protection_in_worktree(worktree) {
             ReservationProtection::Clear => false,
-            ReservationProtection::Protected(scopes) => scopes.covers_path(path),
+            ReservationProtection::Protected(scopes) => scopes
+                .as_slice()
+                .iter()
+                .any(|scope| scope.contains_file_path(path, path_case)),
         }
     }
 

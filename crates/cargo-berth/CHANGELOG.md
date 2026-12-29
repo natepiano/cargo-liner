@@ -216,6 +216,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `check --accept-held` reads the inputs again if the journal length changes before the early answer (List 7124).
+- The Bash holder report uses the repository rule for letter case, including during an open merge (List 7124).
+
 - `release` now distinguishes checkpoint differences from the later integration check (List 7124).
   It reports the latest comparison and the release notices from both passes.
   It reports a successful end after a checkpoint in the same command.
