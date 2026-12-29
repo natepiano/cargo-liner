@@ -23,7 +23,7 @@ use tempfile::TempDir;
 use super::child_wait;
 use super::child_wait::ChildWait;
 
-const LIMIT: Duration = Duration::from_secs(30);
+pub(super) const LIMIT: Duration = Duration::from_secs(30);
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(2);
 static SPAWN: Mutex<()> = Mutex::new(());
 
