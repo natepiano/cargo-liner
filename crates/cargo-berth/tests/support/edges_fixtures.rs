@@ -1252,7 +1252,7 @@ pub(super) const PARTLY_LANDED_PREDECESSOR: LedgerTemplate =
         commit_later_predecessor_work(&repo);
         repo.git_without_hooks(
             &repo.integration,
-            &["merge", "--no-ff", "--no-edit", &predecessor.protected_tip],
+            &IntegrationRepository::merge_by_commit_arguments(&predecessor.protected_tip),
         );
 
         recorded_history::save(destination, repo.root(), &predecessor);
@@ -1266,10 +1266,10 @@ pub(super) const FULLY_LANDED_PREDECESSOR: LedgerTemplate =
             root,
             IntegrationRepository::INTEGRATION_BRANCH,
         );
-        IntegrationRepository::merge_by_commit_at(
+        IntegrationRepository::git_without_hooks_at(
             BERTH_EXECUTABLE,
             &integration,
-            EARLY_PREDECESSOR,
+            &IntegrationRepository::merge_by_commit_arguments(EARLY_PREDECESSOR),
         );
     });
 

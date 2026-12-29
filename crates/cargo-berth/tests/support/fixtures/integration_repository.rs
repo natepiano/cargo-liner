@@ -554,7 +554,15 @@ impl IntegrationRepository {
     /// # Panics
     /// Panics when git fails.
     pub fn git_without_hooks(&self, checkout: &Path, arguments: &[&str]) {
-        self.git_driver().run_without_hooks(checkout, arguments);
+        Self::git_without_hooks_at(self.executable, checkout, arguments);
+    }
+
+    pub(crate) fn git_without_hooks_at(
+        executable: &'static str,
+        checkout: &Path,
+        arguments: &[&str],
+    ) {
+        Self::driver_for(executable).run_without_hooks(checkout, arguments);
     }
 
     /// Capture the main worktree and every linked worktree, for [`Self::restore`].
@@ -618,15 +626,11 @@ impl IntegrationRepository {
     ///
     /// Panics when the merge fails.
     pub fn merge_by_commit(&self, branch: &str) {
-        Self::merge_by_commit_at(self.executable, &self.integration, branch);
+        self.git(&self.integration, &Self::merge_by_commit_arguments(branch));
     }
 
-    /// Merge a branch into an integration checkout during a template build or a test.
-    ///
-    /// # Panics
-    /// Panics if Git cannot merge the branch.
-    pub fn merge_by_commit_at(executable: &'static str, integration: &Path, branch: &str) {
-        Self::driver_for(executable).run(integration, ["merge", "--no-ff", "--no-edit", branch]);
+    pub(crate) const fn merge_by_commit_arguments(branch: &str) -> [&str; 4] {
+        ["merge", "--no-ff", "--no-edit", branch]
     }
 
     /// Fast-forward `integration` to `branch`.
