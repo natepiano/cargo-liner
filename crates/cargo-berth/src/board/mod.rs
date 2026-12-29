@@ -17,4 +17,6 @@ pub(crate) use report::reservation_lifecycle_presentation;
 pub(crate) use report::reservation_lifecycle_snapshot;
 pub(crate) use rows::BoardModel;
 pub(crate) use rows::BoardReportRendering;
+pub(crate) use rows::HolderBranch;
 pub(crate) use rows::ReservationOrderingEdge;
+pub(crate) use rows::holder_branch;

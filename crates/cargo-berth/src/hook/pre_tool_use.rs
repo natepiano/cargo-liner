@@ -40,6 +40,7 @@ use crate::presentation::EnvelopePresentation;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::verb::check;
 use crate::verb::check::CheckRequest;
+use crate::verb::check::HeldFilePolicy;
 use crate::verb::claim::CheckReservationSelection;
 
 const BLOCKING_EXIT_CODE: u8 = 2;
@@ -518,6 +519,7 @@ fn check_request(repository_relative_path: &str) -> Result<CheckRequest, String>
         ScopeKind::File,
     )
     .map(|declared_reservation_scope_set| CheckRequest {
+        held_file_policy:      HeldFilePolicy::CheckConflicts,
         declared_scopes:       declared_reservation_scope_set,
         reservation_selection: CheckReservationSelection::EditHook,
     })

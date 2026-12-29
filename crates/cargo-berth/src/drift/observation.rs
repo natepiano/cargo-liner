@@ -23,6 +23,7 @@ use super::selection::DriftComparisonChoice;
 use super::writes;
 use super::writes::PhaseCommitOrigin;
 use crate::config::BerthConfig;
+use crate::edge::JudgedTargetTip;
 use crate::git;
 use crate::git::CheckoutStatus;
 use crate::git::CommitCandidateReachability;
@@ -931,13 +932,9 @@ fn merge_fingerprint(
 ) -> Result<WorkingTreeFingerprint, FailedGitRead> {
     let mut status = git_output::parse_working_tree_status(&output.porcelain)
         .map_err(|error| FailedGitRead::Diagnostic(error.output_at(&output.source).to_string()))?;
-    if !status.staged.is_empty()
-        && let TrunkMergeIndex::Pending { own_paths } =
-            git::TrunkMergeIndex::observe(repository_root, trunk)
-                .map_err(|error| FailedGitRead::from(&error))?
-    {
-        status.staged.retain(|path| own_paths.contains(path));
-    }
+    let index = TrunkMergeIndex::observe(repository_root, trunk, &status.staged)
+        .map_err(|error| FailedGitRead::from(&error))?;
+    status.staged.retain(|path| !index.imports(path));
     let configuration_path = BerthConfig::relative_path();
     for paths in [
         &mut status.staged,
@@ -951,6 +948,51 @@ fn merge_fingerprint(
         untracked_paths: status.untracked,
     }
     .normalized())
+}
+
+/// Keep one path classification for each replay of the holder report.
+pub(crate) struct HolderPaths {
+    pub(super) dirty:       Vec<ReservationScopePath>,
+    pub(super) from_target: HashSet<ReservationScopePath>,
+}
+
+impl From<Vec<ReservationScopePath>> for HolderPaths {
+    fn from(mut dirty: Vec<ReservationScopePath>) -> Self {
+        ordering::normalize_paths(&mut dirty);
+        Self {
+            dirty,
+            from_target: HashSet::new(),
+        }
+    }
+}
+
+impl HolderPaths {
+    pub(super) fn during_merge(
+        repository: &RepositorySnapshot,
+        trunk: &JudgedTargetTip,
+    ) -> Result<Self, DriftFingerprintError> {
+        let status = observe_working_tree_status(repository)?;
+        let index = match trunk {
+            JudgedTargetTip::Resolved(commit) => {
+                TrunkMergeIndex::observe(repository.repository_root(), commit, &status.staged)
+                    .unwrap_or(TrunkMergeIndex::Absent)
+            },
+            JudgedTargetTip::ObjectUnknown => TrunkMergeIndex::Absent,
+        };
+        let mut from_target = status
+            .staged
+            .iter()
+            .filter(|path| index.imports(path))
+            .cloned()
+            .collect::<HashSet<_>>();
+        let mut dirty = status.staged;
+        for path in status.unstaged.into_iter().chain(status.untracked) {
+            from_target.remove(&path);
+            dirty.push(path);
+        }
+        ordering::normalize_paths(&mut dirty);
+        Ok(Self { dirty, from_target })
+    }
 }
 
 fn observe_working_tree_status(

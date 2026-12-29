@@ -80,6 +80,16 @@ pub(crate) struct ReplayPosition {
     fingerprint:           JournalFingerprint,
 }
 
+impl ReplayPosition {
+    /// The byte offset after the last complete record.
+    pub(crate) const fn end_offset(self) -> JournalByteOffset { self.end_offset }
+
+    /// An incomplete record or an append can extend the file beyond the replay.
+    pub(crate) fn matches_length(path: &Path, end_offset: JournalByteOffset) -> bool {
+        fs::metadata(path).is_ok_and(|file| file.len() == u64::from(end_offset))
+    }
+}
+
 impl From<&JournalReplay> for ReplayPosition {
     fn from(replay: &JournalReplay) -> Self {
         Self {

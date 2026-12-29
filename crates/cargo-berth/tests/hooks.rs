@@ -152,6 +152,10 @@ use std::time::SystemTime;
 
 use pause_pipe::PausePipe;
 use serde_json::Value;
+use serde_json::from_slice;
+use serde_json::from_str;
+use serde_json::json;
+use serde_json::to_vec;
 use tempfile::TempDir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
@@ -2227,6 +2231,8 @@ enum FailedRead {
     Status,
     /// Fail every holder status read with the Git configuration override.
     AllStatus,
+    /// Fail the holder status read only after drift records the incursion.
+    AfterIncursion,
     /// Fail the first holder status read and restore in-process reads.
     TransientStatus,
     /// Fail every holder status read but keep the in-process reflog read.
@@ -2249,6 +2255,7 @@ impl FailedRead {
             Self::CatFile => "cat-file",
             Self::RecordedCommit => "recorded-commit",
             Self::Status => "status",
+            Self::AfterIncursion => "after-incursion",
             Self::AllStatus | Self::SplitIndexStatus => "all-status",
             Self::TransientStatus => "transient-status",
             Self::FirstWorktreeList => "first-worktree",
@@ -2295,6 +2302,12 @@ selected() {
             done
             exit 0 ;;
         first-worktree) [ "$2" = worktree ] && [ "$3" = list ]; return ;;
+        after-incursion)
+            [ "$2" = status ] && [ "${PWD##*/}" = other ] || return 1
+            grep -q '"op":"incursion"' "$FAIL_JOURNAL" || return 1
+            : > "$FAIL_DIR/after-incursion"
+            echo "fatal: injected holder failure after incursion" >&2
+            exit 128 ;;
         all-status|transient-status) [ "$2" = status ] && [ "${PWD##*/}" = other ]; return ;;
     esac
     [ "$2" = "$FAIL_READ" ] || return 1
@@ -2337,6 +2350,7 @@ exec "$REAL_GIT" "$@"
         .env("PATH", path_with_first(directory.path())?)
         .env("REAL_GIT", git_binary()?)
         .env("FAIL_READ", call.wrapper_selector())
+        .env("FAIL_JOURNAL", root.join(JOURNAL_PATH))
         .env("FAIL_DIR", directory.path())
         .env_remove("CARGO_BERTH_RUN")
         .env(SESSION_ENVIRONMENT, WIDENING_SESSION)
@@ -2349,6 +2363,9 @@ exec "$REAL_GIT" "$@"
         serde_json::to_vec(payload)?
     };
     let output = TestProcessGroup::spawn(&mut command)?.output_with_input(&input)?;
+    if call == FailedRead::AfterIncursion {
+        assert!(directory.path().join("after-incursion").is_file());
+    }
     if call == FailedRead::TransientStatus {
         assert_eq!(
             fs::read_to_string(directory.path().join("failed-command"))?,
@@ -5340,8 +5357,63 @@ fn assert_foreign_files_unavailable(output: &Output) -> TestResult {
     let response = json_output(output)?;
     let berth = &response["hookSpecificOutput"]["berth"];
     assert!(
-        berth.is_object() && berth.get("foreign_held_files").is_none(),
+        berth.is_object()
+            && berth.get("foreign_held_files").is_none()
+            && berth.get("changed_file_holders").is_none(),
         "{response}"
+    );
+    Ok(())
+}
+
+fn assert_holder_report_absent(output: &Output) -> TestResult {
+    let response = json_output(output)?;
+    let berth = &response["hookSpecificOutput"]["berth"];
+    assert!(
+        berth.is_object() && berth.get("changed_file_holders").is_none(),
+        "{response}"
+    );
+    Ok(())
+}
+
+fn changed_file_holders(output: &Output) -> TestResult<Value> {
+    let response = json_output(output)?;
+    let holders = &response["hookSpecificOutput"]["berth"]["changed_file_holders"];
+    assert!(holders.is_object(), "{response}");
+    Ok(holders.clone())
+}
+
+fn assert_file_holders(
+    root: &Path,
+    output: &Output,
+    path: &str,
+    mut ids: Vec<String>,
+    held_here: bool,
+) -> TestResult {
+    let board = json_output(&run_berth(root, &["board", "--json"])?)?;
+    ids.sort();
+    let holders = ids
+        .iter()
+        .map(|id| {
+            let holder = &reservation_row(&board, id)["holder"];
+            json!({"reservation_id": id, "holder": {
+                "worktree_root": holder["worktree_root"], "branch": holder["branch"]
+            }})
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        changed_file_holders(output)?,
+        json!({
+            "files": [{"path": path, "reservation_ids": ids, "held_here": held_here}],
+            "holders": holders, "released_here": []
+        })
+    );
+    Ok(())
+}
+
+fn assert_no_file_holders(output: &Output) -> TestResult {
+    assert_eq!(
+        changed_file_holders(output)?,
+        json!({"files": [], "holders": [], "released_here": []})
     );
     Ok(())
 }
@@ -5534,6 +5606,10 @@ fn assert_repeats_without_a_journal_read(
     let remembered = answer()?;
 
     assert_quiet_post_tool_use(&remembered)?;
+    assert_eq!(
+        changed_file_holders(&remembered)?,
+        changed_file_holders(&repeated)?
+    );
     assert_foreign_files(&remembered, foreign_files)
 }
 
@@ -5648,6 +5724,19 @@ fn a_half_written_quiet_note_leads_to_a_complete_check() -> TestResult {
             .ok_or_else(|| failure("the note should have two halves"))?,
     )?;
 
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_quiet_note_without_file_holders_requires_a_complete_check() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let note = worktree.quiet_note()?;
+    let mut saved: Value = from_slice(&fs::read(&note)?)?;
+    let fields = saved
+        .as_object_mut()
+        .ok_or_else(|| failure("expected a quiet note"))?;
+    assert!(fields.remove("changed_file_holders").is_some());
+    fs::write(note, to_vec(&saved)?)?;
     worktree.assert_checked_again()
 }
 
@@ -5811,6 +5900,34 @@ impl MismatchedWorktree {
             _holder_directory: holder_directory,
         })
     }
+}
+
+#[test]
+fn post_tool_use_reports_the_release_time_after_a_later_write() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let root = mismatched.worktree.repository.path();
+    let id = claim_path(root, "released.rs", WIDENING_SESSION)?;
+    let release = run_berth_with_session(
+        root,
+        &["release", &id, "--abandon", "--why", "finished", "--json"],
+        WIDENING_SESSION,
+    )?;
+    require_success(&release, "release the file")?;
+    claim_path(root, "active.rs", WIDENING_SESSION)?;
+    dirty_source(root, "released.rs")?;
+    dirty_source(root, "active.rs")?;
+    // The mismatch keeps the hook from claiming the new write.
+    let output = mismatched.worktree.answer()?;
+    let board = json_output(&run_berth(root, &["board", "--json"])?)?;
+    let time = &reservation_row(&board, &id)["freshness"]["last_activity_at"];
+    assert!(time.is_string());
+    assert_eq!(
+        changed_file_holders(&output)?,
+        json!({
+            "files": [], "holders": [], "released_here": [{"path": "released.rs", "last_activity_at": time}]
+        })
+    );
+    Ok(())
 }
 
 #[test]
@@ -6509,19 +6626,55 @@ fn a_clean_merge_of_the_trunk_stays_quiet_until_the_next_commit() -> TestResult 
 
 #[test]
 fn a_dirty_file_skips_the_clean_merge_comparison() -> TestResult {
-    let workless = WorklessMismatch::new()?;
+    for staged in [false, true] {
+        let workless = WorklessMismatch::new()?;
+        let root = workless.repository.path();
+        commit_fixture_file(root, "next.rs")?;
+        assert!(merge_main(&workless.issuing, "--no-edit")?);
+        let head = git_revision(&workless.issuing, "HEAD")?;
+        fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+        if staged {
+            GIT.run_without_hooks(&workless.issuing, ["add", "local.rs"]);
+        }
+        assert_dirty_merge_warning(&workless, &head)?;
+    }
+    Ok(())
+}
+
+fn assert_dirty_merge_warning(workless: &WorklessMismatch, head: &str) -> TestResult {
     let root = workless.repository.path();
-    commit_fixture_file(root, "next.rs")?;
-    assert!(merge_main(&workless.issuing, "--no-edit")?);
-    let head = git_revision(&workless.issuing, "HEAD")?;
-    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
     let trace = root.join(".git/dirty-merge-trace");
     let output = capture_git_trace(&mut workless.hook()?, &trace)?;
+    assert_no_file_holders(&output)?;
     let context = stated_mismatch(&output)?;
     assert!(context.contains(&format!(
         "Berth found merge {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation. Berth did not check the merge results because a changed file already causes this warning."
     )), "{context}");
+    // The command summary omits the installation probe. Count every Git start in the raw trace.
+    let mut verbs = Vec::new();
+    for line in fs::read_to_string(trace.with_extension("events"))?.lines() {
+        let event: Value = from_str(line)?;
+        if event["event"] == "start" {
+            let arguments = required_array(&event, "/argv", "Git start")?;
+            let verb = arguments
+                .iter()
+                .skip(1)
+                .filter_map(Value::as_str)
+                .find(|argument| !argument.starts_with('-'))
+                .ok_or_else(|| failure(format!("Git start has no verb in {line}")))?;
+            verbs.push(verb.to_owned());
+        }
+    }
+    assert_eq!(verbs, ["config", "rev-list"]);
     let commands = fs::read_to_string(trace)?;
+    assert_eq!(
+        commands
+            .lines()
+            .filter(|line| line.starts_with("diff --cached "))
+            .count(),
+        0,
+        "{commands}"
+    );
     assert_eq!(
         commands
             .lines()
@@ -8791,6 +8944,8 @@ fn an_incursion_beside_a_failed_reconciliation_stops_as_unverified() -> TestResu
     let output = incursion_after_ledger_restore(repository.path(), CORRUPT_JOURNAL_RECORD)?;
 
     assert_stop_causes(&output, &["incursion_unverified"])?;
+    assert_foreign_files(&output, &["path-0.rs"])?;
+    assert_holder_report_absent(&output)?;
     let board = run_berth(repository.path(), &["board", "--json"])?;
     assert!(!board.status.success(), "{board:?}");
     Ok(())
@@ -9803,7 +9958,15 @@ fn post_tool_use_does_not_charge_a_trial_merge_to_an_active_reservation() -> Tes
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
 
-    trial.assert_silent_without_edit_records(&before)
+    let output = trial.assert_silent_without_edit_records(&before)?;
+    let holders = changed_file_holders(&output)?;
+    assert!(
+        required_array(&holders, "/files", "side branch files")?
+            .iter()
+            .any(|file| file["path"] == "peer.rs")
+    );
+    assert!(holders.get("from_target").is_none());
+    Ok(())
 }
 
 #[test]
@@ -9831,7 +9994,7 @@ fn post_tool_use_defers_a_cherry_pick_stopped_on_a_real_conflict() -> TestResult
     );
     assert!(trial.subject_root.join("free.rs").exists());
 
-    trial.assert_silent_without_edit_records(&before)
+    trial.assert_silent_without_edit_records(&before).map(drop)
 }
 
 #[test]
@@ -10033,8 +10196,9 @@ impl PendingPeerOperation {
         )
     }
 
-    fn assert_silent_without_edit_records(&self, before: &[Value]) -> TestResult {
-        assert_quiet_post_tool_use(&self.check()?)?;
+    fn assert_silent_without_edit_records(&self, before: &[Value]) -> TestResult<Output> {
+        let output = self.check()?;
+        assert_quiet_post_tool_use(&output)?;
         let events = read_journal(self.repository.path());
         let edit_records = events[before.len()..]
             .iter()
@@ -10049,7 +10213,7 @@ impl PendingPeerOperation {
             edit_records.is_empty(),
             "a pending operation must neither first-touch, claim, widen nor record incursions: {edit_records:?}"
         );
-        Ok(())
+        Ok(output)
     }
 }
 
@@ -11090,7 +11254,210 @@ fn post_tool_use_lists_foreign_files_even_with_local_protection() -> TestResult 
     let payload = begin_bash(root, "local")?;
     dirty_source(root, "shared.rs")?;
     let output = run_post_tool_use(root, &payload)?;
+    assert_file_holders(
+        root,
+        &output,
+        "shared.rs",
+        vec![claimed_reservation_id(&foreign)?],
+        true,
+    )?;
     assert_foreign_files(&output, &["shared.rs"])
+}
+
+#[test]
+fn post_tool_use_names_both_holders_including_a_detached_holder() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_first_directory, first) = add_worktree(&repository, "first")?;
+    let (_second_directory, second) = add_worktree(&repository, "second")?;
+    GIT.run_without_hooks(&second, ["checkout", "--detach"]);
+    let first_id = claim_path(&first, "shared.rs", "first")?;
+    let second_id = claim_path(&second, "shared.rs", "second")?;
+    for folder in [first.as_path(), second.as_path(), root] {
+        dirty_source(folder, "shared.rs")?;
+    }
+    // The next call reads the dirty paths without a first-touch acquisition.
+    let payload = begin_bash(root, "reader")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_file_holders(root, &output, "shared.rs", vec![first_id, second_id], false)?;
+    let holders = changed_file_holders(&output)?;
+    assert!(
+        required_array(&holders, "/holders", "file holders")?
+            .iter()
+            .any(|entry| entry["holder"]["branch"]["kind"] == "detached")
+    );
+    Ok(())
+}
+
+#[test]
+fn post_tool_use_separates_target_files_until_a_local_edit() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_acting_directory, acting) = add_worktree(&repository, "acting")?;
+    let (_holder_directory, holder) = add_worktree(&repository, "holder")?;
+    let released = claim_path(&acting, "released.rs", WIDENING_SESSION)?;
+    let release = run_berth_with_session(
+        &acting,
+        &[
+            "release",
+            &released,
+            "--abandon",
+            "--why",
+            "finished",
+            "--json",
+        ],
+        WIDENING_SESSION,
+    )?;
+    require_success(&release, "release the file")?;
+    let claim = run_berth_with_session(
+        &holder,
+        &[
+            "claim",
+            "file:conflict.rs",
+            "file:main.rs",
+            "file:other.rs",
+            "--json",
+        ],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "claim the peer files")?;
+    let id = claimed_reservation_id(&claim)?;
+    for path in ["conflict.rs", "main.rs", "other.rs"] {
+        dirty_source(&holder, path)?;
+    }
+    commit_fixture_file(&acting, "conflict.rs")?;
+    for path in ["conflict.rs", "main.rs", "released.rs", "free.rs"] {
+        fs::write(root.join(path), "main version\n")?;
+    }
+    GIT.run_without_hooks(
+        root,
+        ["add", "conflict.rs", "main.rs", "released.rs", "free.rs"],
+    );
+    GIT.run_without_hooks(root, ["commit", "-qm", "change main"]);
+    assert!(!merge_main(&acting, "--no-edit")?);
+    assert_eq!(
+        git_revision(&acting, "MERGE_HEAD")?,
+        git_revision(root, "HEAD")?
+    );
+
+    let payload = bash_payload(&acting, WIDENING_SESSION);
+    let check = || run_post_tool_use(&acting, &payload);
+    let output = check()?;
+    assert_quiet_post_tool_use(&output)?;
+    assert!(
+        json_output(&output)?["hookSpecificOutput"]["berth"]
+            .get("foreign_held_files")
+            .is_none()
+    );
+    let holders = changed_file_holders(&output)?;
+    let conflict = json!({"path": "conflict.rs", "reservation_ids": [id], "held_here": false});
+    assert_eq!(holders["files"], json!([conflict]));
+    assert_eq!(holders["from_target"], json!(["main.rs", "released.rs"]));
+    assert_eq!(holders["released_here"], json!([]));
+    assert_eq!(holders["holders"][0]["reservation_id"], id);
+
+    let check_edit = || -> TestResult {
+        let edited = changed_file_holders(&check()?)?;
+        assert_eq!(
+            edited["files"],
+            json!([
+                conflict,
+                {"path": "main.rs", "reservation_ids": [id], "held_here": false}
+            ])
+        );
+        assert_eq!(edited["holders"], holders["holders"]);
+        assert_eq!(edited["from_target"], json!(["released.rs"]));
+        Ok(())
+    };
+    dirty_source(&acting, "main.rs")?;
+    check_edit()?;
+    GIT.run_without_hooks(&acting, ["add", "main.rs"]);
+    check_edit()
+}
+
+#[test]
+fn an_open_merge_omits_the_report_when_a_holder_read_fails() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "other")?;
+    let id = claim_path(&holder, "seed.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "seed.rs")?;
+    commit_fixture_file(root, "incoming.rs")?;
+    GIT.run_without_hooks(root, ["switch", "-qc", "acting", "HEAD^"]);
+    assert!(merge_main(root, "--no-commit")?);
+    dirty_source(root, "seed.rs")?;
+    let read = |session| run_post_tool_use(root, &bash_payload(root, session));
+    let readable = read(WIDENING_SESSION)?;
+    require_success(&readable, "read holders during the merge")?;
+    assert_eq!(
+        changed_file_holders(&readable)?["files"],
+        json!([{"path": "seed.rs", "reservation_ids": [id], "held_here": false}])
+    );
+    fs::remove_file(root.join("seed.rs"))?;
+    dirty_source(&holder, "hidden.rs")?;
+    dirty_source(root, "hidden.rs")?;
+    fs::write(root.join(".git/worktrees/other/index"), "broken index")?;
+    for session in [HOLDER_SESSION, WIDENING_SESSION] {
+        let output = read(session)?;
+        require_success(&output, "read holders with a broken index during the merge")?;
+        assert_foreign_files_unavailable(&output)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_holder_read_after_an_incursion_removes_the_report() -> TestResult {
+    let fixture = CommitFixture::new()?;
+    let root = fixture.repository.path();
+    dirty_source(&fixture.other, "taken.rs")?;
+    claim_path(&fixture.other, "taken.rs", HOLDER_SESSION)?;
+    claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::write(root.join("taken.rs"), "// local edit\n")?;
+    let output = fail_holder_read(
+        root,
+        FailedRead::AfterIncursion,
+        &["hook", "post-tool-use"],
+        &payload,
+    )?;
+    assert_states_an_incursion(&output)?;
+    assert_foreign_files(&output, &["taken.rs"])?;
+    assert_holder_report_absent(&output)
+}
+
+#[test]
+fn post_tool_use_keeps_a_held_file_when_the_merge_comparison_fails() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "holder")?;
+    let id = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "incoming.rs")?;
+    commit_fixture_file(root, "incoming.rs")?;
+    GIT.run_without_hooks(root, ["switch", "-qc", "acting", "HEAD^"]);
+    assert!(merge_main(root, "--no-commit")?);
+    // The index matches main, but Git cannot compare a blob as a merge parent.
+    let blob = git_revision(root, ":incoming.rs")?;
+    fs::write(root.join(".git/MERGE_HEAD"), format!("{blob}\n"))?;
+    let output = run_post_tool_use(root, &bash_payload(root, WIDENING_SESSION))?;
+    assert_file_holders(root, &output, "incoming.rs", vec![id], false)
+}
+
+#[test]
+fn post_tool_use_names_a_holder_even_when_head_contains_its_work() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (_directory, holder) = add_worktree(&repository, "holder")?;
+    let id = claim_path(&holder, "shared.rs", HOLDER_SESSION)?;
+    commit_fixture_file(&holder, "shared.rs")?;
+    let (_acting_directory, acting) = add_worktree(&repository, "acting")?;
+    GIT.run_without_hooks(&acting, ["reset", "--hard", "holder"]);
+    fs::write(acting.join("shared.rs"), "later edit")?;
+    let payload = begin_bash(&acting, "reader")?;
+    let output = run_post_tool_use(&acting, &payload)?;
+    assert_foreign_files(&output, &[])?;
+    let holders = changed_file_holders(&output)?;
+    assert_eq!(holders["files"][0]["reservation_ids"], json!([id]));
+    assert_eq!(holders["files"][0]["path"], "shared.rs");
+    Ok(())
 }
 
 #[test]
@@ -11462,6 +11829,14 @@ fn post_tool_use_reports_foreign_files_without_a_local_reservation() -> TestResu
     let unseen = run_post_tool_use(&fresh, &bash_payload(&fresh, "fresh-reader"))?;
     assert_quiet_post_tool_use(&unseen)?;
     assert_foreign_files(&unseen, &["held.rs"])?;
+    let repeated = run_post_tool_use(&fresh, &bash_payload(&fresh, "fresh-reader"))?;
+    assert_file_holders(
+        &fresh,
+        &repeated,
+        "held.rs",
+        vec![claimed_reservation_id(&claim)?],
+        false,
+    )?;
     let payload = begin_bash(root, "reader")?;
     let claims = journal_events(root, "claim").len();
     fs::write(root.join("held.rs"), "foreign")?;
@@ -13259,12 +13634,29 @@ fn a_shell_edit_after_a_release_claims_a_file_that_was_already_changed() -> Test
 }
 
 #[test]
+fn a_first_touch_without_an_incursion_omits_the_holder_report_after_a_release() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::Abandon)?;
+    let root = fixture.repository.path();
+    assert!(root.join("a.rs").is_file());
+    fs::write(root.join("b.rs"), "new shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    require_success(&output, "claim b.rs after the release of a.rs")?;
+    assert_only_new_claim(root, 1, "b.rs");
+    assert_foreign_files(&output, &[])?;
+    // No incursion supplies a later snapshot. The reader must ask the board about a.rs.
+    assert_holder_report_absent(&output)?;
+    Ok(())
+}
+
+#[test]
 fn bash_widens_the_active_claim_once_after_a_rewrite() -> TestResult {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();
     let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
     fs::write(root.join("a.rs"), "second shell write")?;
-    require_success(&run_post_tool_use(root, &payload)?, "rewrite beside b.rs")?;
+    let output = run_post_tool_use(root, &payload)?;
+    require_success(&output, "rewrite beside b.rs")?;
+    assert_no_file_holders(&output)?;
     assert_single_widen(root, "a.rs");
     assert_eq!(journal_events(root, "widen")[0]["reservation_id"], active);
     let before = read_journal(root);

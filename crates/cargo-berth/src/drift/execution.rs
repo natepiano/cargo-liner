@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
@@ -10,6 +11,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::io::ErrorKind;
+use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +21,9 @@ use super::classification::PreLockForeignPathClassification;
 use super::classification::RefusedRunPathEntry;
 use super::fingerprint;
 use super::git_output::DriftFingerprintError;
+use super::holder_report::CheckedBashFiles;
+use super::holder_report::ForeignFileCheck;
+use super::holder_report::HolderReport;
 use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
 use super::identity::DriftRunValidation;
@@ -28,6 +33,7 @@ use super::observation;
 use super::observation::ComparedHistory;
 use super::observation::FailedComparison;
 use super::observation::FingerprintObservation;
+use super::observation::HolderPaths;
 use super::observation::ObservedDriftChanges;
 use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
@@ -72,6 +78,7 @@ use crate::git::WorktreeSettlement;
 use crate::hook;
 use crate::hook::PriorBaseline;
 use crate::ids::CoordinationRunId;
+use crate::ids::JournalByteOffset;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
@@ -86,6 +93,7 @@ use crate::ledger::LedgerReconciliationOutcome;
 use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayPosition;
+use crate::ledger::ReplayedLedgerState;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::WorktreeContext;
@@ -167,20 +175,139 @@ struct ObservedDriftExecution {
 pub(crate) enum ForeignHeldFiles {
     /// The hook could not establish which paths other units protect.
     Unavailable,
-    /// No reservation of another unit names a dirty path.
-    Unclaimed,
-    /// The hook compared the paths with the work of other units. An empty list means that this
-    /// worktree already contains that work.
-    Checked(Vec<ReservationScopePath>),
+    /// The hook checked foreign protection.
+    Checked(CheckedBashFiles),
+    /// A second reconciliation can change the holders before the hook reports an incursion.
+    Observed {
+        files:        CheckedBashFiles,
+        worktree:     WorktreeId,
+        holder_paths: HolderPaths,
+    },
 }
 
 impl ForeignHeldFiles {
-    /// The dirty paths that other units protect, when the hook could establish them.
-    pub(crate) fn checked_files(&self) -> Option<&[ReservationScopePath]> {
+    pub(crate) const fn checked_files(&self) -> Option<&CheckedBashFiles> {
         match self {
             Self::Unavailable => None,
-            Self::Unclaimed => Some(&[]),
-            Self::Checked(paths) => Some(paths),
+            Self::Checked(files) | Self::Observed { files, .. } => Some(files),
+        }
+    }
+
+    /// Drift defers all writes during a merge. Read the paths only for the holder report.
+    fn during_merge(repository: &RepositorySnapshot, report: &ReconciliationReport) -> Self {
+        let Ok(holder_paths) =
+            HolderPaths::during_merge(repository, report.repository_snapshot.repository_trunk())
+        else {
+            return Self::Unavailable;
+        };
+        Self::Observed {
+            files: CheckedBashFiles {
+                foreign_held_files:   ForeignFileCheck::Deferred,
+                changed_file_holders: HolderReport::Unknown,
+            },
+            worktree: report.invoking_worktree(),
+            holder_paths,
+        }
+    }
+
+    /// Keep the paths for an incursion check even if first touch discards the replay.
+    fn keep_paths(&mut self, observation: BashObservation) {
+        let (
+            Self::Checked(files),
+            BashObservation::Observed {
+                authorization,
+                paths,
+                ..
+            },
+        ) = (&mut *self, observation)
+        else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let worktree = authorization.worktree_id;
+        files.changed_file_holders = HolderReport::Unknown;
+        *self = Self::Observed {
+            files: mem::take(files),
+            worktree,
+            holder_paths: paths.into(),
+        };
+    }
+
+    /// A failed reconciliation can change the journal before it reports the error.
+    pub(crate) fn invalidate_holders(&mut self) {
+        match self {
+            Self::Checked(files) | Self::Observed { files, .. } => {
+                files.changed_file_holders = HolderReport::Unknown;
+            },
+            Self::Unavailable => {},
+        }
+    }
+
+    pub(crate) fn refresh_holders(&mut self, snapshot: &ReconciledJournalSnapshot) {
+        if let Self::Observed {
+            files,
+            worktree,
+            holder_paths,
+        } = self
+        {
+            files.changed_file_holders =
+                HolderReport::collect(snapshot.reservations(), *worktree, holder_paths);
+        }
+    }
+}
+
+/// Only the transaction that owns the replay can supply an update after drift.
+enum HolderRead {
+    Original,
+    Updated(JournalByteOffset),
+    Unavailable,
+}
+
+struct DriftReplay<'a> {
+    ledger:             &'a Ledger,
+    foreign_held_files: &'a mut ForeignHeldFiles,
+    holder_read:        HolderRead,
+}
+
+impl DriftReplay<'_> {
+    fn discard(&mut self) {
+        self.holder_read = HolderRead::Unavailable;
+        self.ledger.discard_retained_replay();
+    }
+
+    /// The ledger releases the lock before it gives us the final replay.
+    fn classified(&mut self, state: &ReplayedLedgerState<'_>) {
+        if let ForeignHeldFiles::Observed {
+            files,
+            worktree,
+            holder_paths,
+        } = self.foreign_held_files
+        {
+            if let Ok(reservations) = state.reservations() {
+                files.changed_file_holders =
+                    HolderReport::collect(reservations, *worktree, holder_paths);
+                self.holder_read = HolderRead::Updated(state.journal_end_offset());
+            } else {
+                self.holder_read = HolderRead::Unavailable;
+            }
+        }
+    }
+
+    fn include_holders(self, snapshot: &ReconciledJournalSnapshot) {
+        if !matches!(self.foreign_held_files, ForeignHeldFiles::Observed { .. }) {
+            return;
+        }
+        let journal = self.ledger.journal_path();
+        match self.holder_read {
+            HolderRead::Original
+                if ReplayPosition::matches_length(journal, snapshot.journal_end_offset()) =>
+            {
+                self.foreign_held_files.refresh_holders(snapshot);
+            },
+            HolderRead::Updated(offset) if ReplayPosition::matches_length(journal, offset) => {},
+            _ => self.foreign_held_files.invalidate_holders(),
         }
     }
 }
@@ -368,7 +495,6 @@ struct DriftMutationContext<'observation> {
     file_judgment:                        DriftFileJudgment,
     widening_authorization:               DriftWideningAuthorization,
     request:                              DriftRequest,
-    ledger:                               &'observation Ledger,
     worktree_context:                     &'observation WorktreeContext,
     acting_identity:                      DriftActingIdentity,
     resolved_edit_authorization:          ResolvedEditAuthorization,
@@ -494,32 +620,68 @@ pub(crate) fn execute(
     } = reconciled_drift_preflight;
     // A Git operation can start after an earlier observation saved the Bash baseline.
     // `CompletedUnchanged` then compares nothing, so the next call must check these files again.
-    if matches!(
+    let deferred = matches!(
         observation,
         Ok(PreparedDriftExecution::CompletedUnchanged(_))
-    ) {
+    );
+    if deferred {
         prior_baseline.restore_for_retry(&invocation_directory);
     }
-    *foreign_held_files = check_bash_files(
-        &repository,
-        &reconciliation_report.journal_snapshot,
-        &dirty_files,
-        &mut observation,
-    );
+    *foreign_held_files = if completed_bash_call()
+        && deferred
+        && WorktreeOperation::observe(repository.context().administrative_directory())
+            == WorktreeOperation::Merge
+    {
+        ForeignHeldFiles::during_merge(&repository, &reconciliation_report)
+    } else {
+        check_bash_files(
+            &repository,
+            &reconciliation_report.journal_snapshot,
+            &dirty_files,
+            &mut observation,
+        )
+    };
     let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
+    foreign_held_files.keep_paths(dirty_files);
+    let mut replay = DriftReplay {
+        ledger: &ledger,
+        foreign_held_files,
+        holder_read: HolderRead::Original,
+    };
     let result = observation.and_then(|prepared| {
         execute_inner(
             request,
             &repository,
-            &ledger,
+            &mut replay,
             prepared,
             &reconciliation_report,
             recovery_command_line,
             &mut capacity_recovery,
         )
     });
+    replay.include_holders(&reconciliation_report.journal_snapshot);
+    restore_after_drift(
+        &result,
+        prior_baseline,
+        &invocation_directory,
+        failure_fingerprint,
+        &repository,
+        &reconciliation_report,
+    );
+    let output = drift_result(result, &ledger, &repository, &reconciliation_report);
+    finish_drift_output(output, reconciliation_report, capacity_recovery)
+}
+
+fn restore_after_drift(
+    result: &Result<Enrollment<DriftReport>, DriftExecutionError>,
+    prior_baseline: &mut PriorBaseline,
+    invocation_directory: &Path,
+    failure_fingerprint: FailureFingerprint,
+    repository: &RepositorySnapshot,
+    reconciliation_report: &ReconciliationReport,
+) {
     // A busy baseline lock prevents replacement. In that case the retry keeps the saved baseline.
-    let retry = match &result {
+    let retry = match result {
         Ok(Enrollment::Enrolled(report)) => {
             report.file_judgment.withheld()
                 || report.file_judgment.needs_recheck()
@@ -529,7 +691,7 @@ pub(crate) fn execute(
         Err(_) => true,
     };
     if retry {
-        prior_baseline.restore_for_retry(&invocation_directory);
+        prior_baseline.restore_for_retry(invocation_directory);
     }
     if result.is_err() {
         failure_fingerprint.apply(
@@ -537,23 +699,20 @@ pub(crate) fn execute(
             reconciliation_report.invoking_worktree(),
         );
     }
-    let output = match &result {
-        Err(DriftExecutionError::Fingerprint(failure))
-            if !reconciliation_report.unread_holders.is_empty() =>
-        {
-            failed_comparison(&failure.error, &repository, &reconciliation_report)
-        },
-        _ => drift_result(result, &ledger, &repository),
-    };
-    finish_drift_output(output, reconciliation_report, capacity_recovery)
 }
 
 fn drift_result(
     result: Result<Enrollment<DriftReport>, DriftExecutionError>,
     ledger: &Ledger,
     repository: &RepositorySnapshot,
+    reconciliation_report: &ReconciliationReport,
 ) -> OutputEnvelope {
     match result {
+        Err(DriftExecutionError::Fingerprint(failure))
+            if !reconciliation_report.unread_holders.is_empty() =>
+        {
+            failed_comparison(&failure.error, repository, reconciliation_report)
+        },
         Ok(Enrollment::Enrolled(report)) => {
             if let DriftFileJudgment::Alerts(alerts)
             | DriftFileJudgment::Recheck { alerts, .. }
@@ -804,7 +963,7 @@ fn failed_preflight(
             .symlink_metadata()
             .is_err_and(|error| error.kind() == ErrorKind::NotFound)
     {
-        *foreign_held_files = ForeignHeldFiles::Unclaimed;
+        *foreign_held_files = ForeignHeldFiles::Checked(CheckedBashFiles::default());
     }
     error.into_output(CommandVerb::Drift)
 }
@@ -833,7 +992,7 @@ fn check_bash_files(
     };
     let reservations = snapshot.reservations();
     if paths.is_empty() || reservations.iter().next().is_none() {
-        return ForeignHeldFiles::Unclaimed;
+        return ForeignHeldFiles::Checked(CheckedBashFiles::default());
     }
     let Ok(path_case) = PathCase::read(repository.context().common_git_directory()) else {
         return ForeignHeldFiles::Unavailable;
@@ -846,7 +1005,7 @@ fn check_bash_files(
         return ForeignHeldFiles::Unavailable;
     }
     if !reservations.has_foreign_drift_overlap(&dirty, *authorization, path_case) {
-        return ForeignHeldFiles::Unclaimed;
+        return ForeignHeldFiles::Checked(CheckedBashFiles::default());
     }
     let containment = match scope {
         ProtectionScope::DirtyFiles => ActingHeadContainment::observe_for_dirty_files(
@@ -874,7 +1033,12 @@ fn check_bash_files(
     let result = reservations
         .foreign_file_probe(*authorization, &containment, path_case)
         .map_or(ForeignHeldFiles::Unavailable, |probe| {
-            ForeignHeldFiles::Checked(classification::foreign_held_files(&probe, paths))
+            ForeignHeldFiles::Checked(CheckedBashFiles {
+                foreign_held_files: ForeignFileCheck::Checked(classification::foreign_held_files(
+                    &probe, paths,
+                )),
+                ..CheckedBashFiles::default()
+            })
         });
     if matches!(scope, ProtectionScope::AllChanges)
         && let Ok(PreparedDriftExecution::Observed(drift)) = prepared
@@ -1181,7 +1345,7 @@ fn foreign_holder_read(
 struct PreLockDrift<'drift> {
     containment:                 DriftContainment,
     initial_reservations:        Arc<RetainedReservationSet>,
-    reporting:                   &'drift [ReservationId],
+    subjects:                    &'drift ResolvedDriftSubjects,
     observation:                 &'drift FingerprintObservation,
     acting_identity:             DriftActingIdentity,
     resolved_edit_authorization: ResolvedEditAuthorization,
@@ -1197,7 +1361,7 @@ fn pre_lock_reservations_and_classification(
         classify_foreign_paths_before_lock(
             repository,
             reservations,
-            drift.reporting,
+            drift.subjects.reporting.as_slice(),
             drift.observation,
             drift.acting_identity,
             reconciliation_report,
@@ -1233,11 +1397,45 @@ fn pre_lock_reservations_and_classification(
 fn classify_writes(
     repository: &RepositorySnapshot,
     reconciliation: &ReconciliationReport,
-    subjects: &ResolvedDriftSubjects,
-    mut context: DriftMutationContext<'_>,
+    request: DriftRequest,
+    drift: PreLockDrift<'_>,
+    identity_validation: CoordinationIdentityValidationContext,
+    unchanged_drift_files: &UnchangedDriftFiles,
+    replay: &mut DriftReplay<'_>,
 ) -> Result<DriftReport, DriftExecutionError> {
+    let PreLockDrift {
+        subjects,
+        observation,
+        acting_identity,
+        resolved_edit_authorization,
+        path_case,
+        ..
+    } = drift;
+    let reporting = subjects.reporting.as_slice();
+    let (pre_lock_reservations, pre_lock_foreign_path_classification) =
+        pre_lock_reservations_and_classification(repository, reconciliation, drift)?;
+    let mut context = DriftMutationContext {
+        fast_forward_holders: pre_lock_reservations.fast_forward_holders(
+            repository,
+            reporting,
+            &observation.changes,
+            path_case,
+        ),
+        file_judgment: DriftFileJudgment::Clear,
+        widening_authorization: DriftWideningAuthorization::Permitted,
+        request,
+        worktree_context: repository.context(),
+        acting_identity,
+        resolved_edit_authorization,
+        identity_validation,
+        path_case,
+        observation,
+        pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
+        pre_lock_reservations: &pre_lock_reservations,
+        unchanged_drift_files,
+    };
     context.file_judgment = judge_drift_files(repository, reconciliation, &mut context, subjects);
-    let (mut report, maintenance) = classify_with_commit_names(&context)?;
+    let (mut report, maintenance) = classify_with_commit_names(&context, replay)?;
     maintenance.report_new_deletion(&reconciliation.retention_maintenance);
     if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) {
         report.file_judgment = context.file_judgment;
@@ -1248,7 +1446,7 @@ fn classify_writes(
 fn execute_inner(
     request: DriftRequest,
     repository: &RepositorySnapshot,
-    ledger: &Ledger,
+    replay: &mut DriftReplay<'_>,
     prepared: PreparedDriftExecution,
     reconciliation_report: &ReconciliationReport,
     recovery_command_line: &RecoveryCommandLine,
@@ -1313,59 +1511,34 @@ fn execute_inner(
         && first_touch_required
         && reconciliation_report.unread_holders.is_empty()
     {
-        ledger.discard_retained_replay();
+        replay.discard();
         let report =
             claim_unassigned_changes(&observation, recovery_command_line, capacity_recovery)?;
         finish_drift_fingerprint(repository, &report, &cache_path, &observation);
         return Ok(Enrollment::Enrolled(report));
     }
-    let path_case = PathCase::read(repository.context().common_git_directory())?;
-    let (pre_lock_reservations, pre_lock_foreign_path_classification) =
-        pre_lock_reservations_and_classification(
-            repository,
-            reconciliation_report,
-            PreLockDrift {
-                containment,
-                initial_reservations,
-                reporting,
-                observation: &observation,
-                acting_identity,
-                resolved_edit_authorization,
-                path_case,
-            },
-        )?;
-    let drift_mutation_context = DriftMutationContext {
-        fast_forward_holders: pre_lock_reservations.fast_forward_holders(
-            repository,
-            reporting,
-            &observation.changes,
-            path_case,
-        ),
-        file_judgment: DriftFileJudgment::Clear,
-        widening_authorization: DriftWideningAuthorization::Permitted,
-        request,
-        ledger,
-        worktree_context: repository.context(),
-        acting_identity,
-        resolved_edit_authorization,
-        identity_validation,
-        path_case,
-        observation: &observation,
-        pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
-        pre_lock_reservations: &pre_lock_reservations,
-        unchanged_drift_files: &unchanged_drift_files,
-    };
     let mut report = classify_writes(
         repository,
         reconciliation_report,
-        &initial_subjects,
-        drift_mutation_context,
+        request,
+        PreLockDrift {
+            containment,
+            initial_reservations,
+            subjects: &initial_subjects,
+            observation: &observation,
+            acting_identity,
+            resolved_edit_authorization,
+            path_case: PathCase::read(repository.context().common_git_directory())?,
+        },
+        identity_validation,
+        &unchanged_drift_files,
+        replay,
     )?;
     if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted)
         && !report.file_judgment.withheld()
         && first_touch_required
     {
-        ledger.discard_retained_replay();
+        replay.discard();
         claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?
             .add_to(&mut report);
     }
@@ -1842,8 +2015,9 @@ fn paths_from_scopes(
 /// Classify under the ledger lock, then name the commits of each incursion in the report.
 fn classify_with_commit_names(
     context: &DriftMutationContext<'_>,
+    replay: &mut DriftReplay<'_>,
 ) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
-    let (mut report, maintenance) = transact_classification(context)?;
+    let (mut report, maintenance) = transact_classification(context, replay)?;
     provenance::name_incursion_commits(
         &context.pre_lock_reservations.reservations,
         &context.observation.changes,
@@ -1892,9 +2066,82 @@ fn attribute_entry(
     }
 }
 
+fn validate_classification(
+    context: &DriftMutationContext<'_>,
+    state: ReplayedLedgerState<'_>,
+    issuer: IssuingWorktreeRun,
+) -> ReconciliationValidation<DriftTransactionRejection, DriftReport> {
+    context.observation.protection.begin_preparation();
+    let reservations = match state.reservations() {
+        Ok(reservations) => context
+            .pre_lock_reservations
+            .at(state.replay_position(), reservations),
+        Err(error) => {
+            return ReconciliationValidation::Reject(DriftTransactionRejection::Replay(error));
+        },
+    };
+    let acquisition = match DriftRunValidation::resolve(context.resolved_edit_authorization)
+        .authorize_scope_acquisition(
+            &reservations,
+            context.worktree_context,
+            &context.identity_validation,
+        ) {
+        Ok(acquisition) => acquisition,
+        Err(error) => {
+            return ReconciliationValidation::Reject(
+                DriftTransactionRejection::CoordinationIdentity(error),
+            );
+        },
+    };
+    let subjects = match context
+        .request
+        .reservation
+        .resolve(&reservations, context.acting_identity)
+    {
+        Ok(subject_ids) => subject_ids,
+        Err(error) => {
+            return ReconciliationValidation::Reject(DriftTransactionRejection::Selection(error));
+        },
+    };
+    let may_widen = matches!(acquisition, DriftScopeAcquisition::Permitted)
+        && !context.file_judgment.withheld();
+    match classification::classify_locked(
+        &reservations,
+        &subjects,
+        context.observation,
+        context.pre_lock_foreign_path_classification,
+        context.path_case,
+        &context.fast_forward_holders,
+        if may_widen {
+            &context.widening_authorization
+        } else {
+            &DriftWideningAuthorization::Withheld
+        },
+    ) {
+        Ok(mut decision) => {
+            if may_widen {
+                context
+                    .unchanged_drift_files
+                    .remove_from(&reservations, &mut decision);
+            }
+            let mut report = decision.report;
+            report.scope_acquisition = acquisition;
+            attribute_entry(&mut report, &reservations, &subjects, context, issuer);
+            ReconciliationValidation::Apply {
+                operations:             decision.operations,
+                cover_actors:           HashMap::default(),
+                recoverable_operations: Vec::new(),
+                action:                 report,
+            }
+        },
+        Err(error) => ReconciliationValidation::Reject(DriftTransactionRejection::Replay(error)),
+    }
+}
+
 /// Commit the classification only if the journal, session mappings and file decisions still agree.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
+    replay: &mut DriftReplay<'_>,
 ) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
     let actor_run = context
         .acting_identity
@@ -1904,94 +2151,26 @@ fn transact_classification(
         .resolved_edit_authorization
         .journal_mutation_actor_for(actor_run);
     let protection = &context.observation.protection;
-    let outcome = context.ledger.transact_with_rechecked_reconciliation(
+    let ledger = replay.ledger;
+    let outcome = ledger.transact_with_rechecked_reconciliation(
         journal_mutation_actor.worktree_id,
         journal_mutation_actor.coordination_run_id,
         |state| {
-            protection.begin_preparation();
-            let reservations = match state.reservations() {
-                Ok(reservations) => context
-                    .pre_lock_reservations
-                    .at(state.replay_position(), reservations),
-                Err(error) => {
-                    return ReconciliationValidation::Reject(DriftTransactionRejection::Replay(
-                        error,
-                    ));
+            validate_classification(
+                context,
+                state,
+                IssuingWorktreeRun {
+                    coordination_run_id: actor_run,
+                    worktree_id:         journal_mutation_actor.worktree_id,
                 },
-            };
-            let acquisition = match DriftRunValidation::resolve(context.resolved_edit_authorization)
-                .authorize_scope_acquisition(
-                    &reservations,
-                    context.worktree_context,
-                    &context.identity_validation,
-                ) {
-                Ok(acquisition) => acquisition,
-                Err(error) => {
-                    return ReconciliationValidation::Reject(
-                        DriftTransactionRejection::CoordinationIdentity(error),
-                    );
-                },
-            };
-            let subjects = match context
-                .request
-                .reservation
-                .resolve(&reservations, context.acting_identity)
-            {
-                Ok(subject_ids) => subject_ids,
-                Err(error) => {
-                    return ReconciliationValidation::Reject(DriftTransactionRejection::Selection(
-                        error,
-                    ));
-                },
-            };
-            let may_widen = matches!(acquisition, DriftScopeAcquisition::Permitted)
-                && !context.file_judgment.withheld();
-            match classification::classify_locked(
-                &reservations,
-                &subjects,
-                context.observation,
-                context.pre_lock_foreign_path_classification,
-                context.path_case,
-                &context.fast_forward_holders,
-                if may_widen {
-                    &context.widening_authorization
-                } else {
-                    &DriftWideningAuthorization::Withheld
-                },
-            ) {
-                Ok(mut decision) => {
-                    if may_widen {
-                        context
-                            .unchanged_drift_files
-                            .remove_from(&reservations, &mut decision);
-                    }
-                    let mut report = decision.report;
-                    report.scope_acquisition = acquisition;
-                    attribute_entry(
-                        &mut report,
-                        &reservations,
-                        &subjects,
-                        context,
-                        IssuingWorktreeRun {
-                            coordination_run_id: actor_run,
-                            worktree_id:         journal_mutation_actor.worktree_id,
-                        },
-                    );
-                    ReconciliationValidation::Apply {
-                        operations:             decision.operations,
-                        cover_actors:           std::collections::HashMap::default(),
-                        recoverable_operations: Vec::new(),
-                        action:                 report,
-                    }
-                },
-                Err(error) => {
-                    ReconciliationValidation::Reject(DriftTransactionRejection::Replay(error))
-                },
-            }
+            )
         },
         || protection.decisions_still_current(),
         |report, _, failures| Ok::<_, Infallible>((report, failures.head_maintenance.clone())),
-        |output, _, _| Ok(output),
+        |output, state, _| {
+            replay.classified(state);
+            Ok(output)
+        },
     );
     finish_classification(outcome)
 }
@@ -2154,18 +2333,25 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::Value;
+    use serde_json::to_value;
     use tempfile::TempDir;
     use tempfile::tempdir;
 
     use super::BashObservation;
+    use super::CheckedBashFiles;
     use super::DriftExecutionError;
+    use super::DriftReplay;
     use super::DriftSelectionError;
+    use super::ForeignFileCheck;
+    use super::ForeignHeldFiles;
     use super::HeadCommitRecord;
+    use super::HolderRead;
     use super::IssuingWorktreeWork;
     use super::PathCase;
     use super::PostWriteClaimRejection;
     use super::PreparedDriftExecution;
     use super::PriorBaseline;
+    use super::ReservationScopePath;
     use super::RetainedReservationSet;
     use super::WorktreeId;
     use super::changed_files;
@@ -2418,7 +2604,11 @@ mod tests {
             let Enrollment::Enrolled(drift_report) = execute_inner(
                 self.request(),
                 &repository,
-                &ledger,
+                &mut DriftReplay {
+                    ledger:             &ledger,
+                    foreign_held_files: &mut ForeignHeldFiles::Unavailable,
+                    holder_read:        HolderRead::Original,
+                },
                 observation.expect("drift should observe the change"),
                 &report,
                 &RecoveryCommandLine::current_process(),
@@ -2543,6 +2733,36 @@ mod tests {
             serde_json::to_value(added_scopes).expect("scopes should serialize"),
             serde_json::json!([{"path": ChangedFileFixture::NEW_FILE, "kind": "file"}])
         );
+    }
+
+    #[test]
+    fn a_failed_holder_read_keeps_the_foreign_files() -> Result<(), Box<dyn Error>> {
+        let fixture = ChangedFileFixture::new()?;
+        let preflight = fixture.observe();
+        let authorization = ledger::resolve_identity(preflight.repository.context())?;
+        let observation = BashObservation::from_status(&preflight.repository, authorization);
+        let BashObservation::Observed { paths, .. } = &observation else {
+            panic!("the fixture must have dirty paths");
+        };
+        let expected = paths.clone();
+        assert_ne!(expected, [] as [ReservationScopePath; 0]);
+        let mut result = ForeignHeldFiles::Checked(CheckedBashFiles {
+            foreign_held_files: ForeignFileCheck::Checked(expected.clone()),
+            ..CheckedBashFiles::default()
+        });
+        fs::remove_file(preflight.ledger.journal_path())?;
+        result.keep_paths(observation);
+        DriftReplay {
+            ledger:             &preflight.ledger,
+            foreign_held_files: &mut result,
+            holder_read:        HolderRead::Original,
+        }
+        .include_holders(&preflight.report.journal_snapshot);
+        let files = result.checked_files().expect("the first check succeeded");
+        let answer = to_value(files)?;
+        assert_eq!(answer["foreign_held_files"], to_value(expected)?);
+        assert!(answer.get("changed_file_holders").is_none());
+        Ok(())
     }
 
     #[test]

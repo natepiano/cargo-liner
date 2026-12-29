@@ -36,9 +36,21 @@ pub(crate) enum TrunkMergeIndex {
 }
 
 impl TrunkMergeIndex {
+    /// Only a successful comparison can exclude a staged path.
+    pub(crate) fn imports(&self, path: &ReservationScopePath) -> bool {
+        matches!(self, Self::Pending { own_paths } if !own_paths.contains(path))
+    }
+
     /// Compare the index with `MERGE_HEAD` if the target contains that commit.
     /// Otherwise, compare the index with the current target when Git confirms both commits exist.
-    pub(crate) fn observe(root: &Path, trunk: &GitObjectId) -> Result<Self, GitError> {
+    pub(crate) fn observe(
+        root: &Path,
+        trunk: &GitObjectId,
+        staged: &[ReservationScopePath],
+    ) -> Result<Self, GitError> {
+        if staged.is_empty() {
+            return Ok(Self::Absent);
+        }
         let worktree_context =
             WorktreeContext::discover(root).map_err(|error| GitError::RepositoryReadFailed {
                 activity:   "locate merge state",
