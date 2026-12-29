@@ -215,8 +215,7 @@ fn claimed_marker_failure_renders_its_diagnostic_and_restore_action() -> TestRes
     let seed_envelope = json_output(&seed)?;
     let seed_id = required_string(&seed_envelope, "/payload/data/reservation_id")?;
     let released = run_berth(&worktree_root, &["release", seed_id, "--json"])?;
-    assert_reservation_open(&released);
-    // Settle the seed here, so that the claim below reports only its own marker.
+    fixtures::assert_integrated(&released);
     let settled = run_berth(&worktree_root, &["board", "--json"])?;
     require_success(&settled, "marker fixture seed settlement")?;
 
@@ -291,7 +290,7 @@ fn release_resolve_and_renew_presentations_are_engine_considered() -> TestResult
     let releasable_envelope = json_output(&releasable)?;
     let releasable_id = required_string(&releasable_envelope, "/payload/data/reservation_id")?;
     let released = run_berth(repository.path(), &["release", releasable_id, "--json"])?;
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
     assert_nonempty_rendered_blocks(&json_output(&released)?, "release")
 }
 

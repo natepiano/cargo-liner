@@ -60,7 +60,6 @@ use gate_mode::set_gate_mode;
 use crate::fixtures::CONFIGURATION_PATH;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::FIRST_RUN;
-use crate::fixtures::RESERVATION_OPEN_EXIT_CODE;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::USAGE_ERROR_EXIT_CODE;
@@ -173,8 +172,6 @@ const REAL_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_REAL_PATH";
 /// The branch of the lane in `FinishedPeerWork`.
 const RECEIVING_BRANCH: &str = "receiving-lane";
 
-const RESERVATION_OPEN_EXIT_CODE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_RESERVATION_OPEN_EXIT_CODE";
-
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
 const TRACE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_TRACE";
@@ -215,8 +212,7 @@ if [ "$1" = "--no-optional-locks" ] && [ "$2" = "diff-tree" ] \
         cd "$CARGO_BERTH_TEST_MARKER_RELEASE_ROOT"
         PATH="$CARGO_BERTH_TEST_REAL_PATH" \
             "$CARGO_BERTH_TEST_BINARY" release \
-            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json ||
-            [ "$?" -eq "$CARGO_BERTH_TEST_RESERVATION_OPEN_EXIT_CODE" ]
+            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json
     ) > "$CARGO_BERTH_TEST_MARKER_RELEASE_OUTPUT"
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
@@ -245,11 +241,7 @@ fn drift_state_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 fn assert_drift_revalidates_marker_after_observation(marker_repository: &TempDir) {
     let marker_reservation_id = claim(marker_repository.path(), "file:marker", FIRST_RUN);
-    fs::write(
-        marker_repository.path().join("marker-change.txt"),
-        "changed\n",
-    )
-    .expect("marker observation path should write");
+    commit_path_without_hooks(marker_repository.path(), "marker-change.txt", "changed\n");
     let wrapper_directory = fixture_tempdir("marker-release-");
     let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
     let release_output_path = wrapper_directory.path().join("release.json");
@@ -279,10 +271,6 @@ fn assert_drift_revalidates_marker_after_observation(marker_repository: &TempDir
         )
         .env(MARKER_RELEASE_ROOT_ENVIRONMENT, marker_repository.path())
         .env(MARKER_RELEASE_TRIGGER_ENVIRONMENT, &release_trigger_path)
-        .env(
-            RESERVATION_OPEN_EXIT_CODE_ENVIRONMENT,
-            RESERVATION_OPEN_EXIT_CODE.to_string(),
-        )
         .env(REAL_GIT_ENVIRONMENT, git_binary())
         .env(REAL_PATH_ENVIRONMENT, real_path)
         .env_remove(BYPASS_ENVIRONMENT)
@@ -290,12 +278,11 @@ fn assert_drift_revalidates_marker_after_observation(marker_repository: &TempDir
         .env_remove(POST_COMMIT_ENVIRONMENT)
         .output()
         .expect("marker revalidation drift should run");
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(
-            &fs::read(release_output_path).expect("marker release output should read")
-        )
-        .is_ok()
-    );
+    let release: serde_json::Value =
+        serde_json::from_slice(&fs::read(release_output_path).expect("read the marker release"))
+            .expect("read the release JSON");
+    assert_eq!(release["exit_code"], 0);
+    assert_eq!(release["status"], "integrated");
     assert_eq!(marker_rejection.status.code(), Some(USAGE_ERROR_EXIT_CODE));
     assert_coordination_identity_rejection(
         &json_output(&marker_rejection),
@@ -2126,7 +2113,7 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     );
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         session_repository.path(),
         &["release", &session_reservation_id, "--json"],
     ));
@@ -2290,7 +2277,7 @@ fn explicit_reservation_widens_its_holder_until_release() {
     );
     assert!(board.status.success(), "{board:?}");
     let released = run_berth(&owned.second_root, &["release", second, "--json"]);
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
     let refused = run_berth_with_session(
         owned.repository.path(),
         &["drift", "--full", "--reservation", second, "--json"],

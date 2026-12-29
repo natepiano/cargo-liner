@@ -337,12 +337,19 @@ fn multi_path_first_touch_widens_the_single_answered_reservation() {
 fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
     let repository = initialized_repository();
 
+    GIT.run_without_hooks(repository.path(), ["switch", "--quiet", "-c", "phase"]);
     assert!(
         check(repository.path(), &["file:src/lib.rs"], SECOND_RUN)
             .status
             .success()
     );
     let checkpointed_reservation_id = reservation_id_from_last_journal_event(repository.path());
+    commit_file(
+        repository.path(),
+        "src/lib.rs",
+        "first work\n",
+        "first work",
+    );
     assert_reservation_open(&run_berth(
         repository.path(),
         ["release", &checkpointed_reservation_id, "--json"],
@@ -361,6 +368,12 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
         .as_str()
         .expect("replacement reservation identifier should be a string")
         .to_owned();
+    commit_file(
+        repository.path(),
+        "src/lib.rs",
+        "replacement work\n",
+        "replacement work",
+    );
     assert_reservation_open(&run_berth(
         repository.path(),
         ["release", &replacement_reservation_id, "--json"],
@@ -3152,11 +3165,7 @@ fn an_answer_is_invalid_input_once_its_sole_holder_is_released() {
     );
     let holder_id = reservation_id(&holder);
     fs::remove_file(repository.path().join("src/lib.rs")).expect("holder restores its work");
-    assert_reservation_open(&run_berth(
-        repository.path(),
-        ["release", &holder_id, "--json"],
-    ));
-    assert_success(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         repository.path(),
         ["release", &holder_id, "--json"],
     ));
@@ -3295,7 +3304,7 @@ fn assert_answer_marker_revalidation(repository: &TempDir, second_root: &Path) {
     ];
     let mut applying_claim = PausedBerthProcess::spawn(second_root, &arguments);
     applying_claim.wait_until_paused();
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         second_root,
         ["release", &marker_seed_id, "--json"],
     ));
@@ -3337,11 +3346,10 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         second_root,
         ["release", &mapped_reservation_id, "--json"],
     ));
-    // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(run_berth(second_root, ["board", "--json"]).status.success());
     let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
         .expect("index with a journal position");
@@ -4519,8 +4527,7 @@ fn wait_for_path(path: &Path, child: &mut Child) {
     assert!(path.exists(), "git wrapper did not reach its pause point");
 }
 
-/// A holder of `src/lib.rs` in the main worktree, on trunk, released as integrated: the first
-/// `release` checkpoints `HEAD`, already on trunk, and the second settles it.
+/// Release the claim on the trunk in one command.
 fn integrated_holder_of_the_library(repository: &Path) -> String {
     let holder_id = reservation_id(&claim_explicit(
         repository,
@@ -4528,8 +4535,6 @@ fn integrated_holder_of_the_library(repository: &Path) -> String {
         FIRST_RUN,
         "protect the holder file",
     ));
-    let checkpointed = run_berth(repository, ["release", &holder_id, "--json"]);
-    assert_reservation_open(&checkpointed);
     let released = run_berth(repository, ["release", &holder_id, "--json"]);
     let envelope = json_output(&released);
     assert!(released.status.success(), "{envelope:#}");

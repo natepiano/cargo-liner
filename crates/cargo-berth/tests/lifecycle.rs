@@ -1603,10 +1603,11 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
     let sole_repository = initialized_repository();
     let sole_claim = claim(sole_repository.path(), "file:a", FIRST_RUN);
     let sole_reservation_id = reservation_id(&sole_claim);
-    fixtures::assert_success(&run_berth(
+    let released = run_berth(
         sole_repository.path(),
-        &["release", &sole_reservation_id],
-    ));
+        &["release", &sole_reservation_id, "--json"],
+    );
+    fixtures::assert_integrated(&released);
     assert!(!sole_repository.path().join(MARKER_PATH).exists());
 
     let newer_run_repository = initialized_repository();
@@ -1617,10 +1618,11 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
         format!("{SECOND_RUN}\n"),
     )
     .expect("newer run marker should write");
-    fixtures::assert_success(&run_berth(
+    let released = run_berth(
         newer_run_repository.path(),
-        &["release", &newer_run_reservation_id],
-    ));
+        &["release", &newer_run_reservation_id, "--json"],
+    );
+    fixtures::assert_integrated(&released);
     assert!(
         !newer_run_repository.path().join(MARKER_PATH).exists(),
         "reconciliation should sweep a marker with no matching active reservation"
@@ -1642,10 +1644,11 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
             .status
             .success()
     );
-    fixtures::assert_success(&run_berth(
+    let released = run_berth(
         shared_run_repository.path(),
-        &["release", &first_reservation_id],
-    ));
+        &["release", &first_reservation_id, "--json"],
+    );
+    fixtures::assert_integrated(&released);
     assert_eq!(
         fs::read_to_string(shared_run_repository.path().join(MARKER_PATH))
             .expect("shared marker should remain")
@@ -1998,10 +2001,8 @@ fn fast_path_declines_a_released_session_mapping() {
     );
     assert_success(&claimed);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
-    fixtures::assert_success(&run_berth(
-        root,
-        &["release", &reservation_id(&claimed), "--json"],
-    ));
+    let released = run_berth(root, &["release", &reservation_id(&claimed), "--json"]);
+    fixtures::assert_integrated(&released);
     let mappings = stale_session_index::without_journal_position(&mappings)
         .expect("index with a journal position");
     fs::write(root.join(SESSION_MAPPING_PATH), mappings).expect("restore stale mapping");
@@ -4057,11 +4058,9 @@ mod merge_extent {
                 .expect("session mappings should be JSON");
         assert_eq!(mappings["identities"][session]["reservation_id"], id);
 
-        fixtures::assert_success(&berth(
-            &fixture.holder,
-            &["release", &id, "--json"],
-            FIRST_RUN,
-        ));
+        let release = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        let answer = assert_release_answer(&release, 0, "ended_now");
+        assert_eq!(answer["status"], "integrated");
         let retired: Value =
             serde_json::from_slice(&fs::read(mapping_path).expect("retired mappings should read"))
                 .expect("retired mappings should be JSON");

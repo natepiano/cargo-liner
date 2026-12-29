@@ -896,11 +896,18 @@ fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -
         .expect("cargo-berth runs")
 }
 
-/// Assert `output` reports a reservation that stays open, showing both of its
-/// streams when it does not.
+/// Check that the release command reports integration.
 ///
-/// A release that saves a checkpoint, or that waits for the merge or for pending
-/// paths, exits with code 8.
+/// # Panics
+///
+/// Panics if the command fails or the JSON status differs from the expected status.
+#[track_caller]
+pub fn assert_integrated(output: &Output) {
+    exit_code::assert_success(output);
+    assert_eq!(json(output)["status"], "integrated");
+}
+
+/// Check that the reservation stays open after release.
 ///
 /// # Panics
 ///

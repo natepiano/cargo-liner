@@ -727,11 +727,8 @@ fn a_phase_checkpoint_does_not_adopt_a_released_siblings_committed_paths() {
     GIT.run(root, ["add", "a.rs"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "phase 15 checkpoint"]);
     let r16 = open_phase(root, "file:b.rs", "dir-sid.phase-16");
-    assert_success(&run_berth_with_session(
-        root,
-        &["release", &r15, "--json"],
-        "dir-sid.phase-15",
-    ));
+    let released = run_berth_with_session(root, &["release", &r15, "--json"], "dir-sid.phase-15");
+    fixtures::assert_integrated(&released);
     fs::write(
         root.join("phase16-extra.rs"),
         "// phase 16 unclaimed work\n",
@@ -970,7 +967,7 @@ fn releasing_one_phase_retires_only_its_session_mapping() {
     );
 
     let released = run_berth_with_session(root, &["release", &r15, "--json"], "dir-sid.phase-15");
-    fixtures::assert_success(&released);
+    fixtures::assert_integrated(&released);
     let after = session_mappings(root);
     assert!(
         after["identities"].get("dir-sid.phase-15").is_none(),
@@ -1230,11 +1227,8 @@ fn named_claim_inactive_selection_is_mutation_free() {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
     let ended = open_phase(root, "file:ended.rs", "ended-phase");
-    fixtures::assert_success(&run_berth_with_session(
-        root,
-        &["release", &ended, "--json"],
-        "ended-phase",
-    ));
+    let released = run_berth_with_session(root, &["release", &ended, "--json"], "ended-phase");
+    fixtures::assert_integrated(&released);
     // Check the ended phase before the helper measures the refused claim.
     let board = phase_board(root);
     assert_eq!(

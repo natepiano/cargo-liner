@@ -761,7 +761,7 @@ fn a_second_coordination_run_is_refused_the_incumbents_paths() -> TestResult {
     );
 
     let released = run_berth(repository.path(), &["release", &incumbent_id, "--json"])?;
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
     let permitted = spawn_pre_tool_use_with_run(
         repository.path(),
         &edit_payload(repository.path(), "src/lib.rs", None),
@@ -1559,7 +1559,7 @@ fn stale_marker_recovery_preserves_the_frozen_corpus_text() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let (marker_seed_id, paused) = pause_an_edit_beside_a_marker(repository.path())?;
     let released = run_berth(repository.path(), &["release", &marker_seed_id, "--json"])?;
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
     let output = paused.continue_and_wait()?;
 
     let repository_root = fs::canonicalize(repository.path())?;
@@ -2597,7 +2597,7 @@ fn assert_first_claim_after_failure(failure: PreflightFailure) -> TestResult {
     let fixture = CommitFixture::new()?;
     let root = fixture.repository.path();
     let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
-    assert_reservation_open(&run_berth_with_session(
+    fixtures::assert_integrated(&run_berth_with_session(
         root,
         &["release", &earlier, "--json"],
         WIDENING_SESSION,
@@ -3226,7 +3226,7 @@ fn bash_withholds_a_first_claim_after_a_failed_read() -> TestResult {
     let root = repository.path();
     let (_directory, other) = add_worktree(&repository, "other")?;
     let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
-    assert_reservation_open(&run_berth_with_session(
+    fixtures::assert_integrated(&run_berth_with_session(
         root,
         &["release", &earlier, "--json"],
         WIDENING_SESSION,
@@ -4213,7 +4213,7 @@ fn create_stale_session_mapping(repository: &TempDir, session_id: &str) -> TestR
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path)?;
     let released = run_berth(repository.path(), &["release", reservation_id, "--json"])?;
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
     let settled = run_berth(repository.path(), &["board", "--json"])?;
     require_success(&settled, "settle mapped reservation")?;
     let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
@@ -8193,7 +8193,7 @@ fn check_holder_incursion(write: impl FnOnce(&Path, &Value) -> TestResult<Output
     let root = repository.path();
     let (_directory, other) = add_worktree(&repository, "foreign")?;
     let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
-    assert_reservation_open(&run_berth_with_session(
+    fixtures::assert_integrated(&run_berth_with_session(
         root,
         &["release", &earlier, "--json"],
         WIDENING_SESSION,
@@ -8220,7 +8220,7 @@ fn bash_claims_an_identical_rewrite_after_an_incursion() -> TestResult {
     let root = repository.path();
     let (_directory, other) = add_worktree(&repository, "foreign")?;
     let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
-    assert_reservation_open(&run_berth_with_session(
+    fixtures::assert_integrated(&run_berth_with_session(
         root,
         &["release", &earlier, "--json"],
         WIDENING_SESSION,
@@ -9669,7 +9669,7 @@ fn session_start_on_a_settled_board_emits_nothing() -> TestResult {
         repository.path(),
         &["release", &claimed_reservation_id(&claimed)?, "--json"],
     )?;
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
 
     let output = run_session_start(
         repository.path(),
@@ -12855,7 +12855,7 @@ fn xrev2_4_release_ends_the_check_exclusion() -> TestResult {
         .ok_or_else(|| failure("missing first claim"))?;
     let id = required_string(claim, "/reservation_id", "first claim")?;
     let release = run_berth_with_session(root, &["release", id, "--json"], HOLDER_SESSION)?;
-    assert_reservation_open(&release);
+    fixtures::assert_integrated(&release);
     assert_first_bash_claim(root, root)
 }
 
@@ -13199,7 +13199,7 @@ fn prepare_bash_write(history: BashWriteHistory) -> TestResult<(CommitFixture, V
     if matches!(history, BashWriteHistory::FirstWrite) {
         // A clean call can leave drift without a fingerprint. Give both writers a cheap comparison.
         let seed = claim_path(root, "seed.rs", WIDENING_SESSION)?;
-        assert_reservation_open(&run_berth_with_session(
+        fixtures::assert_integrated(&run_berth_with_session(
             root,
             &["release", &seed, "--json"],
             WIDENING_SESSION,
