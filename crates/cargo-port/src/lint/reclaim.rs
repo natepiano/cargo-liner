@@ -7,7 +7,7 @@ use super::paths;
 /// on missing or locked paths. Called from the dismiss flow when
 /// the project at `project_root` is gone from disk so a future
 /// worktree/branch reusing this exact path starts clean.
-pub(super) fn reclaim_project_cache(project_root: &Path) {
+pub(crate) fn reclaim_project_cache(project_root: &Path) {
     reclaim_project_cache_under(paths::cache_root().as_path(), project_root);
 }
 
