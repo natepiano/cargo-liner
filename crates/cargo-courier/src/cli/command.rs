@@ -3,6 +3,8 @@ use std::process::ExitCode;
 
 use super::arguments::Arguments;
 use super::arguments::HUMAN;
+use super::arguments::PROGRAM_OPTION;
+use super::arguments::SEND_OPTIONS;
 use super::arguments::TEXT;
 use super::arguments::TO;
 use super::arguments::URGENT;
@@ -17,19 +19,17 @@ use crate::constants::VERSION_OPTION;
 use crate::constants::WAIT;
 #[cfg(target_os = "linux")]
 use crate::hook;
-use crate::identity::NativeId;
 use crate::notice;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
 use crate::read;
-use crate::routing;
+use crate::routing::Caller;
 use crate::send;
 use crate::status;
 
 const STATUS: &str = "status";
 const SEND: &str = "send";
 enum Command {
-    Send(NativeId),
     Read,
     Status,
 }
@@ -37,7 +37,7 @@ enum Command {
 fn usage() -> String {
     format!(
         "Usage: {PROGRAM} <command> [options]
-  {SEND} {TO} NAME [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
+  {SEND} {TO} NAME [{PROGRAM_OPTION} NAME] [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
   {READ}   Prints due mail and archives it. Moves invalid mail to damaged/.
   {STATUS} ID   Shows waiting, read or unknown mail. Changes no mailbox.
   {HOOK}   Only for the hook entries: saves the prompt time and starts the waiter.
@@ -55,10 +55,7 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
         Some(VERSION_OPTION) => {
             return output::information(format_args!("{PROGRAM} {}", env!("CARGO_PKG_VERSION")));
         },
-        Some(SEND) => match routing::sender_id() {
-            Ok(id) => Command::Send(id),
-            Err(error) => return output::report(error.outcome(), error),
-        },
+        Some(SEND) => return report(send_mail(&Arguments::new(words))),
         Some(STATUS) => Command::Status,
         #[cfg(target_os = "linux")]
         Some(HOOK) => return hook::run(&Arguments::new(words), load_settings()),
@@ -81,16 +78,11 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
     let args = Arguments::new(words);
     let settings = load_settings().map_err(|fault| {
         if !matches!(command, Command::Status) {
-            notice::settings(&fault, routing::sender_id());
+            notice::settings(&fault, Caller::for_read());
         }
         Problem::refuse(fault)
     });
-    let report = |result: Result<(Outcome, String), Problem>| match result {
-        Ok((outcome, detail)) => output::report(outcome, detail),
-        Err(error) => output::report(error.outcome(), error),
-    };
     match command {
-        Command::Send(id) => report(settings.and_then(|settings| send::run(&args, &settings, id))),
         Command::Status => report(settings.and_then(|settings| status::run(&args, &settings))),
         Command::Read => match settings.and_then(|settings| read::run(&args, &settings)) {
             Ok(()) => ExitCode::SUCCESS,
@@ -103,12 +95,31 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
+fn report(result: Result<(Outcome, String), Problem>) -> ExitCode {
+    result.map_or_else(
+        |error| output::report(error.outcome(), error),
+        |(outcome, detail)| output::report(outcome, detail),
+    )
+}
+
+fn send_mail(args: &Arguments) -> Result<(Outcome, String), Problem> {
+    let options = args.read(&SEND_OPTIONS)?;
+    options.no_words()?;
+    let caller = Caller::for_send(&options)?;
+    let settings = match load_settings() {
+        Ok(settings) => settings,
+        Err(fault) => {
+            notice::settings(&fault, Ok(caller));
+            return Err(Problem::refuse(fault));
+        },
+    };
+    send::run(&options, &settings, caller)
+}
+
 fn load_settings() -> Result<Settings, SettingFault> {
-    let settings = Settings::load();
-    if settings.is_ok()
-        && let Err(error) = notice::clear_settings()
-    {
+    let settings = Settings::load()?;
+    if let Err(error) = notice::clear_settings() {
         output::error(format_args!("cannot clear the settings notice: {error}"));
     }
-    settings
+    Ok(settings)
 }

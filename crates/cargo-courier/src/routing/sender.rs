@@ -3,6 +3,9 @@ use std::env;
 use super::Staff;
 use super::staff::StaffMatch;
 use super::staff_row::StaffRow;
+use crate::cli::arguments::PROGRAM_OPTION;
+use crate::cli::arguments::ReadArguments;
+use crate::constants::PROGRAM;
 use crate::constants::STAFF_PREFIX;
 use crate::identity::Family;
 use crate::identity::NativeId;
@@ -29,20 +32,114 @@ fn conversation(family: Family) -> Result<NativeId, ConversationError> {
     NativeId::new(family, &value.to_string_lossy()).map_err(|_| ConversationError::Invalid(key))
 }
 
-pub(crate) fn sender_id() -> Result<NativeId, Problem> {
-    let caller = match conversation(Family::Codex) {
+pub(crate) struct ProgramName(String);
+
+impl TryFrom<&str> for ProgramName {
+    type Error = Problem;
+
+    fn try_from(name: &str) -> Result<Self, Self::Error> {
+        if !(1..=Self::LIMIT).contains(&name.len())
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+        {
+            return Err(Problem::Refused(format!(
+                "{PROGRAM_OPTION} needs 1 to {} characters from a-z, 0-9, - and _",
+                Self::LIMIT
+            )));
+        }
+        if name == PROGRAM {
+            return Err(Problem::Refused(format!(
+                "{PROGRAM_OPTION} cannot use the reserved name {PROGRAM}"
+            )));
+        }
+        Ok(Self(name.to_owned()))
+    }
+}
+
+impl ProgramName {
+    const LIMIT: usize = 48;
+
+    fn check_staff(&self, staff: &Staff) -> Result<(), Problem> {
+        if staff.has_name(&self.0) {
+            return Err(Problem::Refused(format!(
+                "{PROGRAM_OPTION} cannot use a current or former staff name: {}",
+                self.0
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum Caller {
+    Agent(NativeId),
+    Program(ProgramName),
+    StartedProgram(ProgramName, NativeId),
+}
+
+impl From<NativeId> for Caller {
+    fn from(id: NativeId) -> Self { Self::Agent(id) }
+}
+
+impl Caller {
+    pub(crate) fn for_send(options: &ReadArguments) -> Result<Self, Problem> {
+        match (current_conversation(), options.value(PROGRAM_OPTION)?) {
+            (Err(ConversationError::Invalid(key)), _) => {
+                Err(Problem::Refused(format!("{key} has an invalid ID.")))
+            },
+            (Ok(id), None) => Ok(Self::Agent(id)),
+            (Ok(id), Some(name)) => Ok(Self::StartedProgram(ProgramName::try_from(name)?, id)),
+            (Err(ConversationError::NoSession), Some(name)) => {
+                Ok(Self::Program(ProgramName::try_from(name)?))
+            },
+            (Err(ConversationError::NoSession), None) => Err(Problem::Refused(format!(
+                "Only an agent or a program can send. An agent needs a valid ID in {CODEX} or {CLAUDE}. A program needs {PROGRAM_OPTION} NAME."
+            ))),
+        }
+    }
+
+    pub(crate) fn for_read() -> Result<Self, Problem> {
+        current_conversation()
+            .map(Self::Agent)
+            .map_err(|_| Problem::refuse("no valid conversation"))
+    }
+
+    pub(crate) fn sender(
+        self,
+        staff: &Staff,
+        ambiguity: AmbiguousAgent,
+    ) -> Result<Sender, Problem> {
+        let agent = |id: NativeId| match ambiguity {
+            AmbiguousAgent::Refuse => staff.sender(id),
+            AmbiguousAgent::UseAddress => Ok(staff
+                .sender(id.clone())
+                .unwrap_or_else(|_| Sender::from(id))),
+        };
+        match self {
+            Self::Agent(id) => agent(id),
+            Self::Program(name) => {
+                name.check_staff(staff)?;
+                Ok(Sender::program(name.0))
+            },
+            Self::StartedProgram(name, id) => {
+                name.check_staff(staff)?;
+                Ok(Sender::started_by(&name.0, agent(id)?))
+            },
+        }
+    }
+}
+
+fn current_conversation() -> Result<NativeId, ConversationError> {
+    match conversation(Family::Codex) {
         Err(ConversationError::NoSession) => conversation(Family::Claude),
         other => other,
-    };
-    caller.map_err(|error| {
-        let detail = match error {
-            ConversationError::NoSession => "Both variables are empty or absent.".to_owned(),
-            ConversationError::Invalid(key) => format!("{key} has an invalid ID."),
-        };
-        Problem::Refused(format!(
-            "Only an agent can send. The agent needs a valid ID in {CODEX} or {CLAUDE}. {detail}"
-        ))
-    })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AmbiguousAgent {
+    Refuse,
+    UseAddress,
 }
 
 impl Staff {

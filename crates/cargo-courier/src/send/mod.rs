@@ -1,17 +1,15 @@
 mod body;
 mod live;
 
-use crate::cli::arguments::Arguments;
 use crate::cli::arguments::Flag;
 use crate::cli::arguments::HUMAN;
-use crate::cli::arguments::SEND_OPTIONS;
+use crate::cli::arguments::ReadArguments;
 use crate::cli::arguments::TEXT;
 use crate::cli::arguments::TO;
 use crate::cli::arguments::URGENT;
 use crate::cli::output;
 use crate::config::Settings;
 use crate::identity::MessageId;
-use crate::identity::NativeId;
 use crate::identity::Priority;
 use crate::mailbox::Delivery;
 use crate::mailbox::Mailbox;
@@ -23,20 +21,20 @@ use crate::notice;
 use crate::outcome;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
+use crate::routing::AmbiguousAgent;
+use crate::routing::Caller;
 use crate::routing::Staff;
 
 pub(crate) fn run(
-    args: &Arguments,
+    options: &ReadArguments,
     settings: &Settings,
-    id: NativeId,
+    caller: Caller,
 ) -> Result<(Outcome, String), Problem> {
-    let options = args.read(&SEND_OPTIONS)?;
-    options.no_words()?;
     let to = options.required(TO)?;
     let urgent = options.flag(URGENT);
     let staff = Staff::load()?;
+    let from = caller.sender(&staff, AmbiguousAgent::Refuse)?;
     let recipient = staff.recipient(to, settings)?;
-    let from = staff.sender(id)?;
     let body = body::read(options.value(TEXT)?, settings.body_bytes)?;
     let priority = message::priority(urgent, &body, recipient.role());
     let message = StoredMessage {

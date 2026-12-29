@@ -6,11 +6,13 @@ use crate::constants::OPTION_PREFIX;
 use crate::identity::MessageId;
 use crate::outcome::Problem;
 
+pub(crate) const PROGRAM_OPTION: &str = "--program";
 pub(crate) const TO: &str = "--to";
 pub(crate) const URGENT: &str = "--urgent";
 pub(crate) const TEXT: &str = "--text";
 pub(crate) const HUMAN: &str = "--human";
-pub(crate) const SEND_OPTIONS: [(&str, OptionForm); 4] = [
+pub(super) const SEND_OPTIONS: [(&str, OptionForm); 5] = [
+    (PROGRAM_OPTION, OptionForm::Value),
     (HUMAN, OptionForm::Flag),
     (TO, OptionForm::Value),
     (URGENT, OptionForm::Flag),

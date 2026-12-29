@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use support::entries;
 use support::machine::INBOX;
 use support::machine::Machine;
+use support::machine::SENDER;
 use support::saved;
 
 const DUTY: &str = "s00000000005";
@@ -116,6 +117,15 @@ fn valid_settings_clear_the_mark_and_allow_a_second_notice() -> io::Result<()> {
     assert_eq!(machine.snapshot()?, before);
 
     fs::write(&zone, "zone=UTC\n")?;
+    let staff = machine.0.path().join("staff.json");
+    let record = fs::read(&staff)?;
+    fs::write(&staff, b"invalid")?;
+    let refused = machine.send("reader", "draft").output()?;
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert_eq!(original.metadata()?.len(), 0);
+    assert_eq!(notices(&machine, DUTY, 1)?, first);
+    fs::write(staff, record)?;
+    fs::write(&mark, "notice")?;
     saved(
         &machine
             .command(&["send", "--to", "writer"])
@@ -196,6 +206,41 @@ fn settings_notice_identifies_the_caller_without_a_reply_address() -> io::Result
             "{text}"
         );
         assert!(text.contains("Reply to: unavailable"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_notices_name_only_valid_programs() -> io::Result<()> {
+    let address = format!("night-check, started by codex:{SENDER}");
+    for (program, caller, ambiguous) in [
+        ("night-check", "night-check, started by writer", false),
+        ("night-check", address.as_str(), true),
+        ("helper", "an unknown caller", false),
+    ] {
+        let machine = Machine::new(&[("zone=UTC", "zone=Invalid/Zone")])?;
+        if ambiguous {
+            let path = machine.0.path().join("staff.json");
+            let record = fs::read_to_string(&path)?;
+            fs::write(
+                path,
+                record.replace("00000000-0000-4000-8000-000000000009", SENDER),
+            )?;
+        }
+        let mut command = machine.send("reader", "report");
+        command.args(["--program", program]);
+        fault(
+            &machine,
+            command,
+            "user_zone.conf",
+            ExpectedFault::Key("zone"),
+        )?;
+        let paths = notices(&machine, DUTY, 1)?;
+        let mail: serde_json::Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
+        assert_eq!(
+            mail["from"]["name"],
+            format!("cargo-courier, started by {caller}")
+        );
     }
     Ok(())
 }

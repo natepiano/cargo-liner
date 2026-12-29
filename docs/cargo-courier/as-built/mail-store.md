@@ -2,12 +2,23 @@
 
 The program uses one mailbox per staff ID.
 A new conversation for the same member can read mail that arrived during the previous conversation.
-Only an agent can send mail. The command checks `CODEX_THREAD_ID` first.
+Agents and programs can send mail. The command checks `CODEX_THREAD_ID` first.
 It uses `CLAUDE_CODE_SESSION_ID` only when `CODEX_THREAD_ID` is absent or empty.
-A missing or invalid ID stops the send before any file write, including a change to the settings notice.
+An invalid ID always stops the send before any write. A missing ID requires `--program NAME`.
+The option takes one value and can occur once.
+The name has 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
+The command checks all current and former staff names without regard to letter case.
+This check includes workers, removed members and members on other machines.
+The name `cargo-courier` belongs to the delivery service. No other program can use it.
+The command checks the conversation ID and the program name format before it writes any files.
+It also refuses a missing, repeated or reserved program value before any write.
+After a successful settings load, it clears the settings mark before it reads the staff record.
+A staff name conflict stops the send without a mailbox change.
 The sender reads the schema 2 staff record once to resolve the address and identify the sender.
 It uses the staff name for a known sender and the conversation address for a sender without a staff row.
-Only a service notice without a valid caller has the identity kind `unavailable` and the reason `service_notice`.
+A program without a conversation uses its own name and the identity kind `unavailable` with reason `service_notice`.
+A program that an agent starts uses `<program>, started by <agent>` and the `session` identity with the conversation ID.
+The stored fields stay the same. Programs never store a staff ID in the sender identity.
 It checks the address, sender and body before it creates a mailbox.
 For a current or former name, only members who are not workers enter the candidate list.
 If only workers match, the command refuses the send and recommends `send.py`.
@@ -40,7 +51,8 @@ The minimum values are one second and three copies.
 The guard selects urgent names by the time in the version 7 UUID.
 It checks `new/` and only the local dates of `read/` that intersect the window.
 It opens only candidate files and skips damaged or unreadable copies.
-It compares bodies and staff IDs. Without two staff IDs, it compares conversation IDs.
+It compares bodies. For two agents, it compares staff IDs if both have one. Otherwise it compares conversation IDs.
+For programs, it compares only the names before the first `, started by `. An agent never matches a program.
 If the next copy reaches the limit, the command prints `HELD`, saves no message and returns 3.
 Valid settings can still cause the command to empty the settings mark.
 Only `--human` bypasses this guard for an urgent send.
@@ -157,6 +169,8 @@ The limit allows two names from the 16 MiB staff record, the escaped body and th
 The move preserves the name and frees capacity. The error names the destination and the cause.
 A failed move leaves the file in `new/`.
 An error in one file does not stop the reader or change the exit code. A mailbox error stops the reader.
+Single messages and group entries show `Reply to: unavailable` for programs.
+The native ID line shows the starting conversation or `unavailable (a program wrote this message)`.
 The group heading uses the first name for each staff ID across all conversations.
 
 The reader prints `Mail from other agents of your user:` and a blank line before the first message.
@@ -191,9 +205,11 @@ The first settings error stops `send`, `read` and `status`.
 The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
 All marks keep their original files.
-Settings and full mailbox notices use `cargo-courier, started by <agent>` and the conversation identity with no reply address.
-The agent name comes from the staff row or the conversation address.
-Without a valid ID, the sender name ends with `started by an unknown caller`.
+Settings and full mailbox notices use `cargo-courier, started by <sender>` with no reply address.
+The notice includes the complete sender name, including the agent who started a program.
+It keeps the conversation ID when available.
+If several rows claim the conversation, the settings notice uses the conversation address for the agent.
+If the staff record rejects the program name, the settings notice uses `cargo-courier, started by an unknown caller`.
 
 An empty mark permits one urgent notice.
 The program reads the duty separately so another invalid setting cannot hide it.
@@ -213,6 +229,14 @@ Paths in this table start at `crates/cargo-courier/`.
 
 | Invariant | Check |
 | --- | --- |
+| Program option, invalid ID, name limits and staff conflicts | `tests/send.rs` · `invalid_program_calls_save_no_mail` |
+| Missing ID without the option | `tests/send.rs` · `invalid_send_arguments_and_missing_identity_leave_no_mailbox` |
+| Stored program, single message and group | `tests/send.rs` · `a_program_without_a_conversation_has_no_reply_address` |
+| Starting agent with and without a staff row | `tests/send.rs` · `a_program_keeps_the_conversation_of_the_starting_agent` |
+| Program names and sender forms | `src/message/mod.rs` · `program_names_preserve_the_caller_and_identify_the_outer_program` |
+| Program repeat counts | `tests/send.rs` · `urgent_copies_count_by_program_across_conversations` |
+| Full mailbox after program mail | `tests/notices.rs` · `a_full_mailbox_notice_names_the_program` |
+| Settings faults and name conflicts | `tests/settings.rs` · `settings_notices_name_only_valid_programs` |
 | Canonical names and numeric order | `src/mailbox/name.rs` tests |
 | Address forms and former names | `src/address.rs` and `src/routing/staff.rs` tests |
 | Result code after a failed output write | `src/cli/output.rs` and `tests/send.rs` |
