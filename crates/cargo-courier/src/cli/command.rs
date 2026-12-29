@@ -69,6 +69,11 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
         },
         Some(READ) => Command::Read,
         _ => {
+            let reason = first.as_deref().map_or_else(
+                || "no command given".to_owned(),
+                |word| format!("unknown command {}", word.to_string_lossy()),
+            );
+            output::error(Outcome::Refused.line(reason));
             output::error(usage());
             return Outcome::Refused.exit();
         },

@@ -63,7 +63,7 @@ After archiving mail, `read` also resets signals if a batch limit leaves names o
 The count includes first and second signals in this batch. For example, two messages give this line.
 
 ```text
-2 messages wait for you from other agents of your user. Read them now: cargo-courier read
+2 messages wait for you from other agents of your user. Run this shell command now: cargo-courier read
 ```
 
 Claude receives the line on standard error. Both waiters check the agent before they record a signal.

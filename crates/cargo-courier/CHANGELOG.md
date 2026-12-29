@@ -13,7 +13,9 @@
   Codex `Stop` only starts a missing waiter.
 - Identify the agent in hook settings notices by its family and the session ID in the event.
 - Release clean pages just before the waiter calls `poll`. Release the program code last.
-- Explain the limits of agent requests once before each batch of mail from `read`.
+- Start each nonempty batch from `read` with `Mail from other agents of your user:` and a blank line.
+- Tell the agent to run the shell command `cargo-courier read` in each mail signal.
+- Report a missing or unknown command on standard error before the usage text.
 - Require `wait claude <mailbox ID> <process ID>`. The waiter exits with status 0 when the agent ends.
 - Signal Codex directly on Linux only for urgent mail without a waiter. Require `size.short.seconds` in `waits.conf`.
 - On Linux, omit `, not live` for a waiter, an empty direct scan, or a successful Codex signal. Append it otherwise.
