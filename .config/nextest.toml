@@ -138,6 +138,7 @@ slow-timeout = { period = "180s", terminate-after = 1 }
 
 [[profile.default.scripts]]
 filter = """
+binary_id(=cargo-style::selection_changes) |
 binary_id(=cargo-style::ticket) & (
     test(=ticket_extension_clippy) |
     test(=ticket_install_faults_leave_no_files) |

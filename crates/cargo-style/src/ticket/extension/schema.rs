@@ -126,6 +126,7 @@ pub(super) fn open(db: &Connection) -> Result<Reply, WriteError> {
          CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id);",
     )?;
     db.execute_batch(guards)?;
+    db.execute_batch(&selection_sql())?;
     Ok(Reply::Applied)
 }
 
@@ -162,4 +163,95 @@ fn migrate(db: &Connection, migrations: &str, mut version: i64) -> Result<(), Wr
         return Err(WriteError::Refused("incomplete ledger migration".into()));
     }
     Ok(())
+}
+
+// Each entry gives the table, its primary key in order and the additional links.
+// The links include the complete secondary unique keys of judgments and lint_runs.
+// An explicit rowid replacement can hide a displaced key when recursive triggers are off.
+const SELECTION_SOURCES: &[(&str, &str, &str)] = &[
+    ("tickets", "id", "unit rule state proposal"),
+    ("ticket_proposals", "ticket proposal", ""),
+    ("ticket_predecessors", "ticket predecessor", ""),
+    ("ticket_counter", "id", ""),
+    ("ticket_reservations", "ticket", ""),
+    ("ticket_widened_paths", "ticket path", ""),
+    ("ticket_yields", "ticket path", ""),
+    ("sync", "id", "tip"),
+    (
+        "held_findings",
+        "finding_id",
+        "rule path rule_blob ticket state proposal build_ticket",
+    ),
+    ("finding_needs", "finding_id path", ""),
+    ("blocked_finding_needs", "finding_id path", ""),
+    ("bulk_workspace_tickets", "ticket", "batch"),
+    ("rule_texts", "blob", ""),
+    ("rename_dispositions", "finding_id", ""),
+    ("rule_body_withdrawals", "finding_id", "rule_blob"),
+    ("fold_withdrawals", "finding_id", ""),
+    (
+        "judgments",
+        "id",
+        "rule path commit rule_blob input_scope input_fingerprint ticket worker generation",
+    ),
+    ("rule_generations", "rule", "rule_blob generation"),
+    ("lint_runs", "id", "tip tree tool scope config_hash"),
+    ("listed_rules", "rule rule_blob tip", ""),
+    ("listed_sites", "rule rule_blob tip path line text", ""),
+    ("refill_candidates", "catalog rule partition", ""),
+];
+
+fn selection_sql() -> String {
+    let mut sql = vec![String::from(include_str!("selection_changes.sql"))];
+    for &(table, key, links) in SELECTION_SOURCES {
+        let expressions = |side: &str| {
+            let column = |field: &str| {
+                let name = if field == "commit" {
+                    "\"commit\""
+                } else {
+                    field
+                };
+                format!("{side}.{name}")
+            };
+            let fields = key.split_ascii_whitespace();
+            let keys = fields.clone().map(column).collect::<Vec<_>>().join(", ");
+            let pairs = fields
+                .chain(links.split_ascii_whitespace())
+                .map(|field| format!("'{field}', {}", column(field)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!("json_array({keys})"),
+                format!("json_object({pairs})"),
+            )
+        };
+        let (old_key, old_links) = expressions("OLD");
+        let (new_key, new_links) = expressions("NEW");
+        for (op, before, after, prior, current) in [
+            (
+                "insert",
+                "NULL",
+                new_key.as_str(),
+                "NULL",
+                new_links.as_str(),
+            ),
+            ("update", &old_key, &new_key, &old_links, &new_links),
+            ("delete", &old_key, "NULL", &old_links, "NULL"),
+        ] {
+            let event = op.to_ascii_uppercase();
+            sql.push(format!(
+                "
+CREATE TRIGGER IF NOT EXISTS selection_{table}_{op}
+AFTER {event} ON {table} BEGIN
+    UPDATE selection_epoch SET head=head+1 WHERE id=1;
+    INSERT INTO selection_changes(seq, token, source, op, old_key, new_key, old_links, new_links)
+    SELECT head, randomblob(16), '{table}', '{op}', {before}, {after}, {prior}, {current}
+    FROM selection_epoch WHERE id=1;
+    DELETE FROM selection_changes WHERE seq=(SELECT head-100000 FROM selection_epoch WHERE id=1);
+END;
+"
+            ));
+        }
+    }
+    sql.concat()
 }
