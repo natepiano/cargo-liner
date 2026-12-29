@@ -45,9 +45,15 @@ use super::reanchoring_templates::DRAINED_SPLIT_SWITCHED_CHECKPOINT;
 use super::reanchoring_templates::DrainedSplitCheckpointState;
 use super::reanchoring_templates::LOWER_FIRST_SPLIT;
 use super::reanchoring_templates::ONE_HUNK_CHECKPOINT;
+use super::reanchoring_templates::OtherReservationState;
+use super::reanchoring_templates::PENDING_REWRITE_WITH_OTHER_ACTIVE;
+use super::reanchoring_templates::PENDING_REWRITE_WITH_OTHER_OUTSTANDING;
+use super::reanchoring_templates::PendingRewriteState;
 use super::reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use super::reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use super::reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
+use super::reanchoring_templates::REFUSED_REF_WITH_OTHER_ACTIVE;
+use super::reanchoring_templates::REFUSED_REF_WITH_OTHER_OUTSTANDING;
 use super::reanchoring_templates::RewriteRepository;
 use super::reanchoring_templates::SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION;
 use super::reanchoring_templates::SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT;
@@ -114,71 +120,11 @@ impl RewriteFixture {
 
     fn root(&self) -> &Path { self.repository.path() }
 
-    /// Keep the real committed hook's marker by making journal writes fail during amend.
-    fn deferred_amend(&self, first: &str, later: &str) -> PathBuf {
-        let old_tip = self.head();
-        self.amend_without_journal(first, later);
-        let markers = fixtures::pending_markers(self.root());
-        assert_eq!(
-            markers.len(),
-            1,
-            "the committed hook must durably capture the rewrite: {markers:?}"
-        );
-        let marker: Value =
-            serde_json::from_slice(&fs::read(&markers[0]).expect("captured marker should read"))
-                .expect("captured marker should decode");
-        assert_eq!(marker["kind"], "branch_rewrite");
-        assert_eq!(
-            marker["worktree_administrative_directory"],
-            GIT.stdout(&self.holder, ["rev-parse", "--absolute-git-dir"])
-        );
-        assert_eq!(
-            marker["pairs"],
-            serde_json::json!([{"old": old_tip, "new": self.head()}])
-        );
-        markers[0].clone()
-    }
-
     /// Add a worktree of `main` that has no reservation.
     fn add_third_worktree(&self) -> PathBuf {
         let third = self.worktrees.path().join("third");
         GIT.add_worktree_without_hooks(self.root(), &third, "third", "main");
         third
-    }
-
-    /// Amend the checkpoint while the hooks cannot write to the journal.
-    fn amend_without_journal(&self, first: &str, later: &str) {
-        fs::write(
-            self.holder.join("phase.txt"),
-            reanchoring_templates::contents(first, later),
-        )
-        .expect("amend source should write");
-        self.rewrite_without_journal(
-            &self.holder,
-            &[
-                "commit",
-                "--amend",
-                "--quiet",
-                "-m",
-                "deferred rewritten checkpoint",
-                "--only",
-                "--",
-                "phase.txt",
-            ],
-        );
-    }
-
-    /// Run the rewrite in `worktree` while the hooks cannot write to the journal.
-    fn rewrite_without_journal(&self, worktree: &Path, arguments: &[&str]) {
-        let journal = self.root().join(JOURNAL_PATH);
-        let permissions = reanchoring_templates::make_read_only(&journal);
-        let rewritten = GIT.output(worktree, arguments);
-        fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
-        assert!(
-            rewritten.status.success(),
-            "committed hook must not undo the rewrite: {}",
-            String::from_utf8_lossy(&rewritten.stderr)
-        );
     }
 }
 
@@ -551,33 +497,10 @@ fn assert_kept_commit(root: &Path, id: &str, commit: &str) {
     assert_eq!(kept, commit);
 }
 
-/// The reservation can be open or ended, so the ref can be a recorded HEAD or a kept commit.
-#[track_caller]
-fn assert_ref_holds_commit(root: &Path, id: &str, commit: &str) {
-    let references = GIT.stdout(
-        root,
-        [
-            "for-each-ref",
-            "--format=%(objectname)",
-            &format!("refs/cargo-berth/*/{id}/{commit}"),
-        ],
-    );
-    assert_eq!(references, commit);
-}
-
 fn has_ended(root: &Path, id: &str) -> bool {
     fixtures::read_journal(root)
         .iter()
         .any(|event| event["op"] == "release" && event["reservation_id"] == id)
-}
-
-fn commit_reference(id: &str, commit: &str) -> String {
-    format!("refs/cargo-berth/heads/{id}/{commit}")
-}
-
-/// Remove the ref of this commit. An earlier hook or command can already give it.
-fn remove_commit_ref(root: &Path, id: &str, commit: &str) {
-    GIT.run_without_hooks(root, ["update-ref", "-d", &commit_reference(id, commit)]);
 }
 
 /// Claim `third.txt` in this worktree, and return the reservation.
@@ -613,21 +536,19 @@ impl UnprotectedAmend {
             id,
             amended,
         };
-        remove_commit_ref(amend.fixture.root(), &amend.id, &amend.amended);
+        reanchoring_templates::remove_commit_ref(amend.fixture.root(), &amend.id, &amend.amended);
         amend
     }
 
     fn land(fixture: RewriteFixture, id: String, old_tip: &str) -> Self {
         let amend = Self::new(fixture, id);
-        let root = amend.fixture.root();
-        let holder = &amend.fixture.holder;
-        GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", old_tip]);
-        GIT.run_without_hooks(holder, ["switch", "--quiet", "--detach", "main"]);
-        GIT.run_without_hooks(root, ["branch", "--quiet", "-D", "holder"]);
+        amend.fixture.land_old_tip(old_tip);
         amend
     }
 
-    fn reference(&self) -> String { commit_reference(&self.id, &self.amended) }
+    fn reference(&self) -> String {
+        reanchoring_templates::commit_reference(&self.id, &self.amended)
+    }
 
     /// Make Git refuse the ref of the new commit until the test removes the returned lock.
     fn lock_reference(&self) -> PathBuf {
@@ -1015,7 +936,7 @@ pub(super) fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
     let other = reanchoring_templates::other_reservation_worktree(root);
     let rewrites = [(id, &fixture.holder), (other_id, &other)].map(|(id, worktree)| {
         let amended = GIT.stdout(worktree, ["rev-parse", "HEAD"]);
-        remove_commit_ref(root, &id, &amended);
+        reanchoring_templates::remove_commit_ref(root, &id, &amended);
         (id, amended)
     });
     GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", &old_tip]);
@@ -1038,51 +959,14 @@ pub(super) fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
     assert_eq!(&retained_tip(&fixture, open_id), open_commit);
 }
 
-#[derive(Clone, Copy)]
-enum OtherReservation {
-    Active,
-    Outstanding,
-}
-
-/// One outstanding reservation with a pending rewrite, and one other reservation in the second
-/// worktree.
 fn pending_rewrite_fixture(
-    other_reservation: OtherReservation,
-) -> (
-    RewriteFixture,
-    reanchoring_templates::OtherReservationState,
-    PathBuf,
-) {
-    let fixture = RewriteFixture::from_repository(CHECKPOINT_BEFORE_OTHER_REBASE.instantiate());
-    let root = fixture.root();
-    let state: reanchoring_templates::OtherReservationState =
-        reanchoring_templates::read_state(root);
-    if matches!(other_reservation, OtherReservation::Outstanding) {
-        let other = reanchoring_templates::other_reservation_worktree(root);
-        fixtures::assert_reservation_open(&run_berth(
-            &other,
-            &["release", &state.other_id, "--json"],
-        ));
-        // The judgment reads through the checkpoint. The ref for the later HEAD adds an unread tip.
-        fs::write(other.join("other.txt"), "later work\n").expect("the file should change");
-        GIT.run(
-            &other,
-            [
-                "commit",
-                "--quiet",
-                "-m",
-                "later work",
-                "--only",
-                "--",
-                "other.txt",
-            ],
-        );
-        reanchoring_templates::board(root);
-        let head = GIT.stdout(&other, ["rev-parse", "HEAD"]);
-        assert_ref_holds_commit(root, &state.other_id, &head);
-    }
-    let marker = fixture.deferred_amend("base", "later");
-    (fixture, state, marker)
+    template: LedgerTemplate,
+) -> (RewriteFixture, OtherReservationState, PathBuf) {
+    let fixture = RewriteFixture::from_repository(template.instantiate());
+    let state: PendingRewriteState = reanchoring_templates::read_state(fixture.root());
+    assert_eq!(fixtures::pending_markers(fixture.root()).len(), 1);
+    let marker = fixture.root().join(state.original_marker);
+    (fixture, state.reservations, marker)
 }
 
 fn board_rev_list_count(root: &Path) -> usize {
@@ -1095,15 +979,15 @@ fn board_rev_list_count(root: &Path) -> usize {
 }
 
 pub(super) fn a_rebase_skips_rev_list_with_another_active_reservation() {
-    pending_rewrite_history_cost_during_rebase(OtherReservation::Active);
+    pending_rewrite_history_cost_during_rebase(PENDING_REWRITE_WITH_OTHER_ACTIVE);
 }
 
 pub(super) fn a_rebase_skips_rev_list_with_another_outstanding_reservation() {
-    pending_rewrite_history_cost_during_rebase(OtherReservation::Outstanding);
+    pending_rewrite_history_cost_during_rebase(PENDING_REWRITE_WITH_OTHER_OUTSTANDING);
 }
 
-fn pending_rewrite_history_cost_during_rebase(other: OtherReservation) {
-    let (fixture, state, marker) = pending_rewrite_fixture(other);
+fn pending_rewrite_history_cost_during_rebase(template: LedgerTemplate) {
+    let (fixture, state, marker) = pending_rewrite_fixture(template);
     GIT.run_without_hooks(
         &fixture.holder,
         [
@@ -1124,24 +1008,19 @@ fn pending_rewrite_history_cost_during_rebase(other: OtherReservation) {
 }
 
 pub(super) fn a_refused_ref_costs_one_rev_list_per_board_with_another_active_reservation() {
-    pending_rewrite_history_cost_after_a_refused_ref(OtherReservation::Active);
+    pending_rewrite_history_cost_after_a_refused_ref(REFUSED_REF_WITH_OTHER_ACTIVE);
 }
 
 pub(super) fn a_refused_ref_costs_one_rev_list_per_board_with_another_outstanding_reservation() {
-    pending_rewrite_history_cost_after_a_refused_ref(OtherReservation::Outstanding);
+    pending_rewrite_history_cost_after_a_refused_ref(REFUSED_REF_WITH_OTHER_OUTSTANDING);
 }
 
-fn pending_rewrite_history_cost_after_a_refused_ref(other: OtherReservation) {
-    let (fixture, state, marker) = pending_rewrite_fixture(other);
-    let amend = UnprotectedAmend::land(fixture, state.id, &state.old_tip);
-    amend.lock_reference();
-    let root = amend.fixture.root();
-    reanchoring_templates::board(root);
-    // Each pass compares one reservation's commits. The second board compares the other one.
-    reanchoring_templates::board(root);
+fn pending_rewrite_history_cost_after_a_refused_ref(template: LedgerTemplate) {
+    let (fixture, state, marker) = pending_rewrite_fixture(template);
+    let root = fixture.root();
     let counts = [board_rev_list_count(root), board_rev_list_count(root)];
     assert!(marker.exists());
-    assert!(!amend.has_ended());
+    assert!(!has_ended(root, &state.id));
     assert!(!has_ended(root, &state.other_id));
     assert_eq!(counts, [1, 1]);
 }
@@ -1242,7 +1121,7 @@ pub(super) fn a_moved_checkpoint_does_not_lose_the_commit_of_a_second_amend() {
         reanchoring_templates::board(root);
         assert_eq!(retained_tip(&amend.fixture, &amend.id), first_amend);
         assert_eq!(fixtures::pending_markers(root), Vec::<PathBuf>::new());
-        assert_ref_holds_commit(root, &amend.id, &amend.amended);
+        reanchoring_templates::assert_ref_holds_commit(root, &amend.id, &amend.amended);
     }
 }
 
