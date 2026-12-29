@@ -1915,13 +1915,14 @@ impl ReconciliationAction {
         Ok(())
     }
 
+    /// Record the wait if the target lacks a cover.
     fn waits_for_cover(&mut self, id: ReservationId) -> bool {
         let target = self.repository_snapshot.recorded_target(id);
         self.covers.branches.get_mut(target).is_some_and(|cover| {
             if cover.state.check().is_ok() {
                 return false;
             }
-            cover.waiting.push(id);
+            cover.record_wait(id);
             true
         })
     }
@@ -4338,6 +4339,59 @@ struct MergeExtentReconciliation {
     unavailable_by_holder: HashMap<(WorktreeId, IntegrationTarget), String>,
 }
 
+impl MergeExtentReconciliation {
+    fn from_observations(
+        operations: Vec<JournalOperation>,
+        observed_by_holder: HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
+        observations: HolderMergeExtentObservations,
+    ) -> Self {
+        let mut result = Self {
+            operations,
+            observed_by_holder,
+            unread_by_holder: BTreeMap::new(),
+            unavailable_by_holder: HashMap::new(),
+        };
+        for (holder, observation) in observations {
+            match observation {
+                Err(HolderReadFailure::NotRead(error)) => {
+                    result.unread_by_holder.insert(holder, error);
+                },
+                Err(HolderReadFailure::NotAvailable(reason)) => {
+                    result.unavailable_by_holder.insert(holder, reason);
+                },
+                Ok(_) => {},
+            }
+        }
+        result
+    }
+
+    fn cover_failure(
+        &self,
+        holder: &(WorktreeId, IntegrationTarget),
+        snapshot: &RepositorySnapshot,
+        objects: &OperationObjectReader,
+    ) -> String {
+        let mut reason = self
+            .unavailable_by_holder
+            .get(holder)
+            .cloned()
+            .or_else(|| self.unread_by_holder.get(holder).map(ToString::to_string))
+            .unwrap_or_else(|| "This pass has no complete observation of the checkout.".to_owned());
+        if matches!(
+            snapshot.extent_target(&holder.1),
+            TargetObservation::ExtentOnly(_)
+        ) {
+            let target = match snapshot.targets().get(&holder.1) {
+                Some(TargetObservation::Missing) | None => snapshot.repository_trunk_target(),
+                Some(_) => &holder.1,
+            };
+            reason.push(' ');
+            reason.push_str(&missing_upstream_step(objects, target));
+        }
+        reason
+    }
+}
+
 /// Share status and net branch reads across every reservation in the same holder checkout.
 /// The successful key lives in the journal, so process boundaries do not defeat the cache.
 fn derive_merge_extents(
@@ -4544,59 +4598,6 @@ fn derive_merge_extents_with_observer(
         observed_by_holder,
         observed_by_worktree,
     ))
-}
-
-impl MergeExtentReconciliation {
-    fn from_observations(
-        operations: Vec<JournalOperation>,
-        observed_by_holder: HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
-        observations: HolderMergeExtentObservations,
-    ) -> Self {
-        let mut result = Self {
-            operations,
-            observed_by_holder,
-            unread_by_holder: BTreeMap::new(),
-            unavailable_by_holder: HashMap::new(),
-        };
-        for (holder, observation) in observations {
-            match observation {
-                Err(HolderReadFailure::NotRead(error)) => {
-                    result.unread_by_holder.insert(holder, error);
-                },
-                Err(HolderReadFailure::NotAvailable(reason)) => {
-                    result.unavailable_by_holder.insert(holder, reason);
-                },
-                Ok(_) => {},
-            }
-        }
-        result
-    }
-
-    fn cover_failure(
-        &self,
-        holder: &(WorktreeId, IntegrationTarget),
-        snapshot: &RepositorySnapshot,
-        objects: &OperationObjectReader,
-    ) -> String {
-        let mut reason = self
-            .unavailable_by_holder
-            .get(holder)
-            .cloned()
-            .or_else(|| self.unread_by_holder.get(holder).map(ToString::to_string))
-            .unwrap_or_else(|| "This pass has no complete observation of the checkout.".to_owned());
-        if matches!(
-            snapshot.extent_target(&holder.1),
-            TargetObservation::ExtentOnly(_)
-        ) {
-            let target = match snapshot.targets().get(&holder.1) {
-                Some(TargetObservation::Missing) | None => snapshot.repository_trunk_target(),
-                Some(_) => &holder.1,
-            };
-            reason.push(' ');
-            reason.push_str(&missing_upstream_step(objects, target));
-        }
-        reason
-    }
 }
 
 fn missing_upstream_step(objects: &OperationObjectReader, target: &IntegrationTarget) -> String {
@@ -5678,6 +5679,14 @@ struct BranchCover {
     waiting:     Vec<ReservationId>,
     state:       CoverState,
     comparisons: Vec<Alert>,
+}
+
+impl BranchCover {
+    fn record_wait(&mut self, id: ReservationId) {
+        if !self.waiting.contains(&id) {
+            self.waiting.push(id);
+        }
+    }
 }
 
 pub(crate) enum CoverState {
@@ -8342,8 +8351,8 @@ impl UncoveredTargetChanges<'_> {
         let changed = paths
             .iter()
             .any(|path| scopes.contains_file_path(path.as_str().as_bytes(), path_case));
-        if changed && !cover.waiting.contains(&reservation.id()) {
-            cover.waiting.push(reservation.id());
+        if changed {
+            cover.record_wait(reservation.id());
         }
         changed
     }

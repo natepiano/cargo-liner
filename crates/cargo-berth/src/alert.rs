@@ -560,7 +560,6 @@ pub(crate) fn record_missing_cover(
     id: ReservationId,
     cause: CoverCause,
 ) {
-    let mut comparison = false;
     alerts.retain_mut(|alert| {
         if !alert.retain_current_target(id, target) {
             return false;
@@ -568,23 +567,27 @@ pub(crate) fn record_missing_cover(
         if let Alert::TargetUncovered {
             target: branch,
             cause: old,
-            waiting_reservations,
+            ..
         } = alert
             && branch == target
+            && !matches!(old, CoverCause::TrunkUnread(_) | CoverCause::Comparison(_))
+            && *old != cause
         {
-            if matches!(old, CoverCause::TrunkUnread(_) | CoverCause::Comparison(_)) {
-                comparison |= waiting_reservations.contains(&id);
-            } else if *old != cause {
-                // The latest cover decision applies to the whole branch.
-                old.clone_from(&cause);
-            }
+            // The latest cover decision applies to the whole branch.
+            old.clone_from(&cause);
         }
         true
     });
-    if comparison {
-        return;
+    let has_comparison = alerts.iter().any(|alert| {
+        matches!(alert, Alert::TargetUncovered {
+            target: branch,
+            cause: CoverCause::TrunkUnread(_) | CoverCause::Comparison(_),
+            waiting_reservations,
+        } if branch == target && waiting_reservations.contains(&id))
+    });
+    if !has_comparison {
+        add_uncovered(alerts, target, id, cause);
     }
-    add_uncovered(alerts, target, id, cause);
 }
 
 pub(crate) fn add_uncovered(

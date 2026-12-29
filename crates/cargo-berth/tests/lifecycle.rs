@@ -8044,11 +8044,35 @@ mod merge_extent {
     #[test]
     fn accepting_held_files_transfers_a_plan_hold_to_the_next_phase() {
         let (fixture, hold) = checkpoint_gap_plan_hold();
+        claim(&fixture.outsider, "file:other.rs", THIRD_RUN);
+        commit(&fixture.holder, "plan.md", "# Revised plan\n");
+        GIT.run(&fixture.holder, ["branch", "integration"]);
+        succeed(&berth(
+            &fixture.holder,
+            &["retarget", &hold, "--target", "integration", "--json"],
+            FIRST_RUN,
+        ));
         let session = "director.phase-2";
         let run = |args: &[&str]| super::run_berth_with_session(&fixture.holder, args, session);
         let phase = run(&["claim", "file:plan.md", "--json"]);
         succeed(&phase);
-        let claim = &json(&phase)["payload"]["data"];
+        let lists_hold = |answer: &Value| {
+            answer["payload"]["alerts"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .any(|alert| {
+                    alert["kind"] == "target_uncovered"
+                        && alert["data"]["waiting_reservations"]
+                            .as_array()
+                            .expect("waiting reservations")
+                            .iter()
+                            .any(|id| id == hold.as_str())
+                })
+        };
+        let phase = json(&phase);
+        assert!(lists_hold(&phase), "{phase}");
+        let claim = &phase["payload"]["data"];
         for key in ["session_mapping_publication", "marker_publication"] {
             assert_eq!(claim[key]["status"], "published");
         }
@@ -8058,10 +8082,12 @@ mod merge_extent {
         assert!(!before.iter().any(releases_hold));
         let checked = run(&["check", "--accept-held", "file:plan.md", "--json"]);
         succeed(&checked);
+        let checked = json(&checked);
         assert_eq!(
-            json(&checked)["payload"]["data"]["acquisition"]["reservation_id"],
+            checked["payload"]["data"]["acquisition"]["reservation_id"],
             claim["reservation_id"]
         );
+        assert!(!lists_hold(&checked), "{checked}");
         let after = fixtures::read_journal(fixture.trunk());
         let release = after[before.len()..]
             .iter()

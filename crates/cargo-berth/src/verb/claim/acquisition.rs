@@ -475,6 +475,9 @@ pub(crate) struct ReservationAcquisition {
     marker_publication:                     CoordinationRunMarkerPublication,
     /// Whether the harness session mapping records the reservation.
     pub(crate) session_mapping_publication: SessionIdentityMappingPublication,
+    /// Remove waits for plan holds that this transaction ended.
+    #[serde(skip)]
+    pub(crate) transferred_holds:           Vec<ReservationId>,
     /// Other exact paths protected by the same transaction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) additional_acquisitions:     Vec<ExactPathAcquisition>,
@@ -944,6 +947,7 @@ impl<'reservation> FirstTouchReservationSelection<'reservation> {
 }
 
 struct CommittedReservationAcquisition {
+    transferred_holds:       Vec<ReservationId>,
     kind:                    ReservationAcquisitionKind,
     reservation_id:          ReservationId,
     target:                  Box<TargetView>,
@@ -1923,6 +1927,7 @@ fn first_touch_acquisition(
     FirstTouchConflictOutcome,
 ) {
     let CommittedReservationAcquisition {
+        transferred_holds,
         kind,
         reservation_id,
         target,
@@ -1934,6 +1939,7 @@ fn first_touch_acquisition(
     } = committed;
     (
         ReservationAcquisition {
+            transferred_holds,
             kind,
             reservation_id,
             target,
@@ -2941,7 +2947,7 @@ fn release_transferred_holds(
     other_releases: &[JournalOperation],
     mapping: FirstTouchSessionReservationMapping,
 ) -> CommittedActionValidation<FirstTouchClaimRejection, CommittedReservationAcquisition> {
-    let (mut prerequisites, action) = match validation {
+    let (mut prerequisites, mut action) = match validation {
         CommittedActionValidation::Append { operation, action } => (vec![*operation], action),
         // A retry can find that the selected phase already acquired the path.
         CommittedActionValidation::Reject(FirstTouchClaimRejection::AlreadyHeld {
@@ -2952,6 +2958,11 @@ fn release_transferred_holds(
         },
         validation => return validation,
     };
+    for release in other_releases.iter().chain([&last_release]) {
+        if let JournalOperation::Release { reservation_id, .. } = release {
+            action.transferred_holds.push(*reservation_id);
+        }
+    }
     prerequisites.extend_from_slice(other_releases);
     CommittedActionValidation::AppendWithPrerequisites {
         prerequisites,
@@ -2987,6 +2998,7 @@ fn first_touch_claim_operation(
         phase_start_head: prepared_claim.phase_start_head.clone(),
         scopes: prepared_claim.scopes.clone(),
         conflicts,
+        transferred_holds: Vec::new(),
         additional_acquisitions: Vec::new(),
         already_held,
     };
@@ -3305,6 +3317,7 @@ fn widen_first_touch_reservation(
                 phase_start_head: reservation.phase_start_head().clone(),
                 scopes: protected_scopes,
                 conflicts,
+                transferred_holds: Vec::new(),
                 additional_acquisitions: Vec::new(),
                 already_held: Vec::new(),
             },
@@ -3451,6 +3464,7 @@ fn already_held_acquisition(
         phase_start_head: reservation.phase_start_head().clone(),
         scopes,
         conflicts,
+        transferred_holds: Vec::new(),
         additional_acquisitions: Vec::new(),
         already_held: Vec::new(),
     }
@@ -3813,6 +3827,7 @@ fn consume_named(
         ) => {
             let publication = session_mapping_publication.for_explicit_reservation_selection();
             let CommittedReservationAcquisition {
+                transferred_holds,
                 kind,
                 reservation_id,
                 target,
@@ -3834,6 +3849,7 @@ fn consume_named(
                     ),
                     session_mapping_publication: publication,
                     already_held,
+                    transferred_holds,
                     additional_acquisitions: Vec::new(),
                 },
                 scopes,
@@ -3901,6 +3917,7 @@ fn validate_named(
         phase_start_head: selected.phase_start_head().clone(),
         scopes,
         conflicts: FirstTouchConflictOutcome::None,
+        transferred_holds: Vec::new(),
         additional_acquisitions: Vec::new(),
         already_held,
     };

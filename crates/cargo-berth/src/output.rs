@@ -5668,6 +5668,13 @@ impl OutputEnvelope {
             .alerts
             .retain(|alert| matches!(alert, Alert::HolderUnread { .. }));
         self.payload.alerts.extend(alerts);
+        if let OutputFacts::Check(CheckPayload::Clear { acquisition, .. })
+        | OutputFacts::Claim(ClaimPayload::Acquired { acquisition, .. }) = &self.payload.facts
+        {
+            for &id in &acquisition.transferred_holds {
+                alert::remove_reservation_from_alerts(&mut self.payload.alerts, id, |_| true);
+            }
+        }
         if matches!(self.payload.facts, OutputFacts::Drift(_)) {
             self.refresh_post_tool_use_presentation();
         }
