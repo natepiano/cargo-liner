@@ -174,6 +174,43 @@ fn addresses_select_the_worker_and_idle_notices_keep_priority() -> IoResult<()> 
 }
 
 #[test]
+fn tool_events_report_one_settings_fault_and_deliver_mail_after_repair() -> IoResult<()> {
+    let worker = Worker::new("claude")?;
+    let id = support::saved(&worker.director_send("draft")?)?;
+    let pending = worker.new_mail(WORKER)?;
+    assert_eq!(pending.len(), 1);
+    let zone = worker.machine.0.path().join("conf/user_zone.conf");
+    fs::write(&zone, "zone=Invalid/Zone\n")?;
+    for event in ["PostToolUse", "PostToolUseFailure"] {
+        let output = worker.hook(&input(event))?.output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(error.lines().count(), 1, "{error}");
+        assert!(error.contains("user_zone.conf: zone:"), "{error}");
+        assert_eq!(worker.new_mail(WORKER)?, pending);
+    }
+    let notices = worker.new_mail("s00000000005")?;
+    assert_eq!(notices.len(), 1);
+    let notice: Value = serde_json::from_slice(&fs::read(&notices[0])?)?;
+    assert_eq!(notice["priority"], "urgent");
+    assert_eq!(notice["from"]["name"], "cargo-courier, started by helper");
+    assert_eq!(
+        notice["from"]["identity"]["native_id"],
+        format!("session:{SESSION}")
+    );
+    let mark = worker.machine.state().join("settings-notice");
+    assert!(mark.metadata()?.len() > 0);
+
+    fs::write(zone, "zone=UTC\n")?;
+    let event = "PostToolUse";
+    assert!(context(&worker.event(event)?, event)?.contains(&id));
+    assert_eq!(worker.new_mail(WORKER)?, [] as [PathBuf; 0]);
+    assert_eq!(mark.metadata()?.len(), 0);
+    Ok(())
+}
+
+#[test]
 fn tools_and_stop_respect_helpers_and_unread_mail() -> IoResult<()> {
     for (family, prefix) in [("claude", "session"), ("codex", "codex")] {
         let worker = Worker::new(family)?;

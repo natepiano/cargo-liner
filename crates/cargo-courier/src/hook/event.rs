@@ -36,7 +36,7 @@ use crate::routing::StaffMatch;
 use crate::routing::StaffRow;
 use crate::wait::constants::SIGNAL_END;
 
-type LoadSettings = fn() -> Result<Settings, SettingFault>;
+pub(super) type LoadSettings = fn() -> Result<Settings, SettingFault>;
 
 #[derive(Deserialize)]
 struct HookInput {
@@ -157,6 +157,16 @@ pub(crate) fn run(args: &Arguments, load: LoadSettings) -> ExitCode {
     }
 }
 
+pub(super) fn load_settings(
+    load: LoadSettings,
+    conversation: &NativeId,
+) -> Result<Settings, Problem> {
+    load().map_err(|fault| {
+        notice::settings(&fault, Ok(conversation.clone()));
+        Problem::refuse(fault)
+    })
+}
+
 fn start(args: &Arguments, load: LoadSettings) -> Result<(), Problem> {
     args.read(&[])?.no_words()?;
     let mut input = Vec::new();
@@ -174,16 +184,13 @@ fn start(args: &Arguments, load: LoadSettings) -> Result<(), Problem> {
     let (family, pid) = agent::caller(parent.as_raw_nonzero().get())?;
     let conversation = NativeId::new(family, &session_id).map_err(Problem::refuse)?;
     match event {
-        Event::PostToolUse => return worker::tool(&conversation, ContextEvent::PostToolUse),
+        Event::PostToolUse => return worker::tool(&conversation, ContextEvent::PostToolUse, load),
         Event::PostToolUseFailure => {
-            return worker::tool(&conversation, ContextEvent::PostToolUseFailure);
+            return worker::tool(&conversation, ContextEvent::PostToolUseFailure, load);
         },
         _ => {},
     }
-    let settings = load().map_err(|fault| {
-        notice::settings(&fault, Ok(conversation.clone()));
-        Problem::refuse(fault)
-    });
+    let settings = load_settings(load, &conversation);
     // Codex submits the first prompt immediately. Two resets can signal the same mail twice.
     if family == Family::Codex
         && matches!(

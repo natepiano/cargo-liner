@@ -223,7 +223,9 @@ The damaged result names the damage. A malformed ID gives `REFUSED`.
 
 The first settings error stops `send`, `read` and `status`.
 `send` and `status` report the fault once on standard output. `read` reports it once on standard error.
-`send`, `read` and hooks for a main prompt, start or stop send fault notices. The hook uses the agent family and the session ID in the event.
+`send`, `read` and hooks for a main prompt, start or stop send fault notices.
+Tool events with mail for a worker also send fault notices.
+The hook uses the agent family and the session ID in the event.
 The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
 All marks keep their original files.
@@ -243,7 +245,9 @@ The notice has independent limits because the mailbox settings can contain the f
 The program writes the message ID to the mark after publication.
 A failure before publication leaves the mark empty for the next attempt.
 A stop between publication and the mark write can cause a duplicate notice.
-The next command with valid settings empties an existing mark under its lock. Tool and helper events skip this step.
+With valid settings, the next `send`, `read`, `status` or hook event that reads settings empties an existing mark under its lock.
+This includes tool events with mail for a worker. `wait` leaves the mark unchanged.
+Helper events and tool events without worker mail send no notice and leave the mark unchanged.
 
 ## Checks
 

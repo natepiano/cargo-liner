@@ -51,4 +51,4 @@
 - Match machine aliases exactly. Compare only host names by their first part.
 - Resolve current names, former names and conversation addresses directly from the staff record.
 - Report a settings fault once per command. Send one urgent notice to the current duty holder until the settings are valid again.
-- Retry a failed settings notice on the next `send`, `read` or `hook`. `status` never sends a settings notice.
+- Retry a failed settings notice on the next `send`, `read` or `hook` that reads settings. `status` never sends a settings notice.

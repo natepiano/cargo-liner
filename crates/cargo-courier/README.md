@@ -184,10 +184,16 @@ Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from s
 
 The hook ignores events with a non-null `agent_id`.
 For a worker, a prompt records the agent process ID in `turn`.
+A tool event checks settings only when the worker has mail.
+A settings fault triggers a notice. Valid settings clear the notice mark.
 Prompts and tool events return mail in `hookSpecificOutput.additionalContext` or print nothing if no mail waits.
 The JSON output fits in 10,000 bytes. A single large message gives its header and archive path.
 `Stop` empties `turn` if it exists and sends one notice per unread message to the director.
 The worker hook starts no waiter and never holds the turn.
+
+After an interrupt or error, `turn` can identify a live agent until the next `Stop` or process exit.
+During this time, `send` omits `, not in a turn` and sends no notice to the director.
+The next prompt delivers the saved mail to the worker.
 
 For other members, only a user prompt starts quiet time. The hook then resets mail signals.
 Generated prompts and `SessionStart` reset signals and preserve quiet time.
@@ -333,7 +339,8 @@ The two priorities have independent limits. Each file in `new/` counts at its fu
 `send` or `status` writes the fault once on standard output in the `REFUSED` line.
 `read` writes the fault once on standard error.
 For a missing or invalid setting, the error names the key.
-For `send`, `read` and main prompt, start or stop hooks, the program sends one urgent notice to the holder of `courier.alert.duty`.
+On a settings fault, `send`, `read` and main prompt, start or stop hooks send one urgent notice to the holder of `courier.alert.duty`.
+The same rule applies to tool events with mail for a worker.
 Duty selection skips rows with `worktree.state` equal to `removed` or `doc.state` equal to `wrapped`.
 Other state values and missing states do not exclude a row.
 If it cannot read that duty, it uses `message-owner-notices`.
@@ -341,9 +348,12 @@ Only this notice uses built-in limits of 8 urgent messages and 262,144 bytes.
 
 The program writes `settings-notice` after it stores the notice.
 A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
-The next `send`, `read` or hook for a main prompt, start or stop tries again.
+The next `send`, `read` or hook that reads settings tries again.
 `status` never sends a settings notice.
-A command that loads valid settings empties the mark under its lock. Helper and tool events skip this step.
+With valid settings, `send`, `read`, `status` and hook events that read settings empty the mark under its lock.
+`wait` leaves the mark unchanged.
+Helper events and tool events without worker mail skip the settings check.
+They send no notice and leave the mark unchanged.
 
 Settings and full mailbox notices use `cargo-courier, started by <sender>`.
 An agent uses the staff name or the conversation address.

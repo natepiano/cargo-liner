@@ -23,7 +23,13 @@ Tool events for other members also have no effect.
 5. At `Stop`, empty `turn` if it exists before the check for unread mail.
 6. Send one notice per unread message to the director. Use `unread-notices` to exclude earlier notices.
 
-The hook prints nothing without mail. An empty tool event takes no lock and creates no files or folders.
+The hook prints nothing without mail.
+A tool event without worker mail takes no lock and creates no files or folders.
+Like a helper event, it skips settings and leaves the notice mark unchanged.
+A tool event with worker mail loads settings before delivery.
+On a settings fault, the hook leaves the mail in `new/`.
+It sends one urgent notice to the alert duty holder per continuous fault.
+When settings are valid, the hook empties the existing `settings-notice` mark.
 The context starts with the introduction from `read`.
 The 10,000-byte limit includes JSON escapes and the final line feed.
 Later messages stay in `new/` if they exceed the limit.
@@ -31,7 +37,7 @@ For one large message, the hook gives its header and the path for the same archi
 An output failure leaves the batch in `new/`.
 If the move fails after output, the hook reports the error and leaves the message in `new/` for repeat delivery to the worker.
 Workers have no quiet period, signal or waiter. Their `Stop` prints nothing and never holds the turn.
-A notice failure gives one error line and preserves status 0. Other hook failures give status 1.
+A failure to notify the director gives one error line and preserves status 0. Other hook failures give status 1.
 
 ## How it works for other members
 
@@ -93,6 +99,17 @@ After archiving mail, `read` resets signals if a batch limit leaves names on the
 
 ## Limits and gotchas
 
+Claude Code runs `Interrupt` instead of `Stop` when you press Esc.
+On an API error, Claude Code runs `StopFailure` instead of `Stop`.
+Codex 0.180.0 runs `Interrupt` instead of `Stop` on an interrupt.
+Codex also skips `Stop` when a turn ends with an error.
+`cargo-courier` handles neither `Interrupt` nor `StopFailure`.
+
+After these events, `turn` still identifies a live worker process until the next `Stop` or process exit.
+During this time, `send` omits `, not in a turn`.
+The director gets no notice about unread mail.
+The mailbox keeps the mail. The next prompt delivers it to the worker.
+
 A signal after `/clear` can reach the old conversation before the staff row changes.
 The next user prompt permits another signal for unread mail.
 The waiter writes `signaled` without the mailbox lock.
@@ -103,9 +120,9 @@ If the waiter saves `signaled` during a reset, unread mail can miss a second sig
 For members with waiters, the hook still resets signals if the settings or the deadline write fail.
 The hook reports file errors on standard error, including errors at Stop. The hook still starts the waiter.
 For a settings fault, the hook identifies the caller by the agent family and the session ID in the event.
-It sends the notice even if the conversation has no mailbox.
+For a main prompt, start or stop, it sends the notice even if the conversation has no mailbox.
 An invalid event or a missing agent prevents the notice. The next eligible command can send it.
-Claude reports the fault and starts the waiter without a new quiet time.
+For members with waiters, Claude reports the fault and starts the waiter without a new quiet time.
 Codex needs the time limit and exits with status 1.
 
 | Status | Meaning |

@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::event;
+use super::event::LoadSettings;
 use crate::config::Settings;
 use crate::identity::NativeId;
 use crate::mailbox::Mailbox;
@@ -23,7 +24,11 @@ pub(crate) enum ContextEvent {
     PostToolUseFailure,
 }
 
-pub(super) fn tool(conversation: &NativeId, event: ContextEvent) -> Result<(), Problem> {
+pub(super) fn tool(
+    conversation: &NativeId,
+    event: ContextEvent,
+    load: LoadSettings,
+) -> Result<(), Problem> {
     let staff = Staff::load()?;
     let StaffMatch::Unique(row) = staff.conversation(conversation)? else {
         return Ok(());
@@ -31,7 +36,7 @@ pub(super) fn tool(conversation: &NativeId, event: ContextEvent) -> Result<(), P
     if !row.is_worker() || !Mailbox::has_mail(&row.id)? {
         return Ok(());
     }
-    let settings = Settings::load().map_err(Problem::refuse)?;
+    let settings = event::load_settings(load, conversation)?;
     let mailbox = Mailbox::open(&row.id)?;
     deliver(&mailbox, &settings, event)
 }
