@@ -1068,9 +1068,21 @@ impl ReservationFacts {
         authorization: ResolvedEditAuthorization,
     ) -> bool {
         let claims = LazyCell::new(CallerClaims::of_current_process);
+        self.has_failed_holder_read(|holder| is_foreign_file_holder(authorization, &claims, holder))
+    }
+
+    /// The report includes other worktrees even when the caller owns their claims.
+    pub(crate) fn has_failed_holder_read_outside(&self, worktree: WorktreeId) -> bool {
+        self.has_failed_holder_read(|holder| {
+            holder.actor().worktree != worktree
+                && !matches!(holder.lifecycle(), ReservationLifecycle::Released { .. })
+        })
+    }
+
+    fn has_failed_holder_read(&self, includes: impl Fn(&Reservation) -> bool) -> bool {
         self.iter().any(|holder| {
             matches!(holder.merge_extent(), MergeExtent::Unavailable { .. })
-                && is_foreign_file_holder(authorization, &claims, holder)
+                && includes(holder)
                 // A removed folder cannot contain uncommitted files.
                 && !matches!(holder.worktree_root().as_ref().try_exists(), Ok(false))
         })

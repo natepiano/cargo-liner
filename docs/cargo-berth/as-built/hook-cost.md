@@ -4,7 +4,7 @@
 
 After Bash, `changed_file_holders` can replace the board read for dirty paths.
 The hook reuses Git status and the reservation facts. A widen supplies the final replay of its transaction.
-First-touch acquisition discards the replay. Outside a merge, the holder report adds no journal content read or replay.
+First-touch acquisition discards the replay. The holder report adds no journal content read or replay.
 The hook can read journal metadata for the report.
 A later incursion check in the same call can supply the report from its snapshot.
 If the report is absent, the front end still needs the board.
@@ -12,8 +12,6 @@ Before an edit, `check --accept-held` can replace the board read for files that 
 The early answer starts no Git process, takes no lock and writes nothing.
 Outside a merge, the holder report starts no Git process and reads no additional configuration.
 During an open merge, the report uses the target commit from reconciliation.
-Drift defers its comparison before it identifies the Bash caller.
-The report resolves that identity to check for failed holder reads. This can read the session index and later journal records.
 It reuses the worktree status when available. An uncached status can start one Git process, for example when the index has a conflict.
 For staged files and one known parent, the comparison starts one `git diff --cached` process.
 If the parent differs from the target tip, the comparison first starts one `git merge-base --is-ancestor` process.

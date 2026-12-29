@@ -758,6 +758,8 @@ The early answer keeps the identity check and skips these actions.
 - Write reconciliation results.
 - Recover reservation capacity.
 - Report automatic releases and alerts.
+- Report deferred retention maintenance.
+- Report unconfirmed merges.
 
 A clear first-touch `check` that the repository's `default_answer = "first_ready"` permitted carries `payload.data.answered`: the reservation ids of every holder the recorded answer authorized the edit against, with no integration order recorded. The field is absent when no foreign holder overlapped. A `claim` that the default answered reports status `answered` with the same payload shape as an explicit answer claim.
 
@@ -1169,11 +1171,14 @@ The hook usually includes `hookSpecificOutput.berth.changed_file_holders` with `
 First-touch acquisition discards the replay. A later incursion check in the same call can supply a new snapshot.
 Without that snapshot, the hook keeps `foreign_held_files` and omits `changed_file_holders`.
 The hook also omits the report if the snapshot lacks local history or the journal length check fails.
-A failed foreign holder read also suppresses the report, including during a merge or the second check after an incursion.
+The hook omits the report if it cannot read a holder in another worktree, even when the caller owns the claim.
+This rule also applies during a merge and after an incursion.
+If Git status shows no dirty paths, the hook returns an empty report even when it cannot read a holder.
 Use the board when `changed_file_holders` is absent.
 
 After any Git status recheck, the hook saves one set of paths.
 The holder report uses that set and the final reservation state.
+`files`, `held_here` and `released_here` compare the letters of each path exactly, even when the repository ignores letter case.
 During an open merge, drift defers the foreign file check.
 The hook can still give `changed_file_holders` without `foreign_held_files`.
 

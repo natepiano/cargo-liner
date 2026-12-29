@@ -179,9 +179,9 @@ pub(crate) enum ForeignHeldFiles {
     Checked(CheckedBashFiles),
     /// A second reconciliation can change the holders before the hook reports an incursion.
     Observed {
-        files:         CheckedBashFiles,
-        authorization: ResolvedEditAuthorization,
-        holder_paths:  HolderPaths,
+        files:        CheckedBashFiles,
+        worktree:     WorktreeId,
+        holder_paths: HolderPaths,
     },
 }
 
@@ -195,10 +195,6 @@ impl ForeignHeldFiles {
 
     /// Drift defers all writes during a merge. Read the paths only for the holder report.
     fn during_merge(repository: &RepositorySnapshot, report: &ReconciliationReport) -> Self {
-        // Drift defers the comparison before it resolves the Bash caller.
-        let Ok(authorization) = ledger::resolve_identity(repository.context()) else {
-            return Self::Unavailable;
-        };
         let Ok(holder_paths) =
             HolderPaths::during_merge(repository, report.repository_snapshot.repository_trunk())
         else {
@@ -209,7 +205,7 @@ impl ForeignHeldFiles {
                 foreign_held_files:   ForeignFileCheck::Deferred,
                 changed_file_holders: HolderReport::Unknown,
             },
-            authorization,
+            worktree: report.invoking_worktree(),
             holder_paths,
         }
     }
@@ -230,10 +226,11 @@ impl ForeignHeldFiles {
         if paths.is_empty() {
             return;
         }
+        let worktree = authorization.worktree_id;
         files.changed_file_holders = HolderReport::Unknown;
         *self = Self::Observed {
             files: mem::take(files),
-            authorization,
+            worktree,
             holder_paths: paths.into(),
         };
     }
@@ -251,12 +248,12 @@ impl ForeignHeldFiles {
     pub(crate) fn refresh_holders(&mut self, snapshot: &ReconciledJournalSnapshot) {
         if let Self::Observed {
             files,
-            authorization,
+            worktree,
             holder_paths,
         } = self
         {
             files.changed_file_holders =
-                HolderReport::collect(snapshot.reservations(), *authorization, holder_paths);
+                HolderReport::collect(snapshot.reservations(), *worktree, holder_paths);
         }
     }
 }
@@ -284,13 +281,13 @@ impl DriftReplay<'_> {
     fn classified(&mut self, state: &ReplayedLedgerState<'_>) {
         if let ForeignHeldFiles::Observed {
             files,
-            authorization,
+            worktree,
             holder_paths,
         } = self.foreign_held_files
         {
             if let Ok(reservations) = state.reservations() {
                 files.changed_file_holders =
-                    HolderReport::collect(reservations, *authorization, holder_paths);
+                    HolderReport::collect(reservations, *worktree, holder_paths);
                 self.holder_read = HolderRead::Updated(state.journal_end_offset());
             } else {
                 self.holder_read = HolderRead::Unavailable;
@@ -994,15 +991,6 @@ fn check_bash_files(
         return ForeignHeldFiles::Unavailable;
     };
     let reservations = snapshot.reservations();
-    if reservations.has_failed_foreign_holder_read(*authorization) {
-        if paths.is_empty() {
-            return ForeignHeldFiles::Checked(CheckedBashFiles {
-                changed_file_holders: HolderReport::Unknown,
-                ..CheckedBashFiles::default()
-            });
-        }
-        return ForeignHeldFiles::Unavailable;
-    }
     if paths.is_empty() || reservations.iter().next().is_none() {
         return ForeignHeldFiles::Checked(CheckedBashFiles::default());
     }
@@ -1013,6 +1001,9 @@ fn check_bash_files(
         return ForeignHeldFiles::Unavailable;
     };
     let dirty = dirty.into_exact_file_antichain(path_case);
+    if reservations.has_failed_foreign_holder_read(*authorization) {
+        return ForeignHeldFiles::Unavailable;
+    }
     if !reservations.has_foreign_drift_overlap(&dirty, *authorization, path_case) {
         return ForeignHeldFiles::Checked(CheckedBashFiles::default());
     }

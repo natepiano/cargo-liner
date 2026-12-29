@@ -8047,6 +8047,10 @@ mod merge_extent {
         let run = |args: &[&str]| super::run_berth_with_session(&fixture.holder, args, session);
         let phase = run(&["claim", "file:plan.md", "--json"]);
         succeed(&phase);
+        let claim = &json(&phase)["payload"]["data"];
+        for key in ["session_mapping_publication", "marker_publication"] {
+            assert_eq!(claim[key]["status"], "published");
+        }
         let before = fixtures::read_journal(fixture.trunk());
         let releases_hold =
             |event: &Value| event["op"] == "release" && event["reservation_id"] == hold;
@@ -8055,10 +8059,18 @@ mod merge_extent {
         succeed(&checked);
         assert_eq!(
             json(&checked)["payload"]["data"]["acquisition"]["reservation_id"],
-            json(&phase)["payload"]["data"]["reservation_id"]
+            claim["reservation_id"]
         );
         let after = fixtures::read_journal(fixture.trunk());
-        assert!(after[before.len()..].iter().any(releases_hold), "{after:?}");
+        let release = after[before.len()..]
+            .iter()
+            .find(|event| releases_hold(event))
+            .expect("the check must release the plan hold");
+        assert_eq!(release["disposition"]["kind"], "kept_on_branch");
+        assert_eq!(
+            release["kept_work"],
+            serde_json::json!({"kind": "hold_transfer"})
+        );
     }
 
     /// A plan hold ends when its holder has a committed change of the plan. The change of another

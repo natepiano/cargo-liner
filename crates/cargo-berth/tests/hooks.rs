@@ -6626,14 +6626,23 @@ fn a_clean_merge_of_the_trunk_stays_quiet_until_the_next_commit() -> TestResult 
 
 #[test]
 fn a_dirty_file_skips_the_clean_merge_comparison() -> TestResult {
-    let workless = WorklessMismatch::new()?;
+    for staged in [false, true] {
+        let workless = WorklessMismatch::new()?;
+        let root = workless.repository.path();
+        commit_fixture_file(root, "next.rs")?;
+        assert!(merge_main(&workless.issuing, "--no-edit")?);
+        let head = git_revision(&workless.issuing, "HEAD")?;
+        fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+        if staged {
+            GIT.run_without_hooks(&workless.issuing, ["add", "local.rs"]);
+        }
+        assert_dirty_merge_warning(&workless, &head)?;
+    }
+    Ok(())
+}
+
+fn assert_dirty_merge_warning(workless: &WorklessMismatch, head: &str) -> TestResult {
     let root = workless.repository.path();
-    commit_fixture_file(root, "next.rs")?;
-    assert!(merge_main(&workless.issuing, "--no-edit")?);
-    let head = git_revision(&workless.issuing, "HEAD")?;
-    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
-    GIT.run_without_hooks(&workless.issuing, ["add", "local.rs"]);
-    fs::write(workless.issuing.join("untracked.rs"), "// untracked\n")?;
     let trace = root.join(".git/dirty-merge-trace");
     let output = capture_git_trace(&mut workless.hook()?, &trace)?;
     assert_no_file_holders(&output)?;
@@ -11371,16 +11380,29 @@ fn an_open_merge_omits_the_report_when_a_holder_read_fails() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     let (_directory, holder) = add_worktree(&repository, "other")?;
-    claim_path(&holder, "seed.rs", HOLDER_SESSION)?;
-    dirty_source(&holder, "hidden.rs")?;
+    let id = claim_path(&holder, "seed.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "seed.rs")?;
     commit_fixture_file(root, "incoming.rs")?;
     GIT.run_without_hooks(root, ["switch", "-qc", "acting", "HEAD^"]);
     assert!(merge_main(root, "--no-commit")?);
+    dirty_source(root, "seed.rs")?;
+    let read = |session| run_post_tool_use(root, &bash_payload(root, session));
+    let readable = read(WIDENING_SESSION)?;
+    require_success(&readable, "read holders during the merge")?;
+    assert_eq!(
+        changed_file_holders(&readable)?["files"],
+        json!([{"path": "seed.rs", "reservation_ids": [id], "held_here": false}])
+    );
+    fs::remove_file(root.join("seed.rs"))?;
+    dirty_source(&holder, "hidden.rs")?;
     dirty_source(root, "hidden.rs")?;
     fs::write(root.join(".git/worktrees/other/index"), "broken index")?;
-    let output = run_post_tool_use(root, &bash_payload(root, WIDENING_SESSION))?;
-    require_success(&output, "read holders during the merge")?;
-    assert_foreign_files_unavailable(&output)
+    for session in [HOLDER_SESSION, WIDENING_SESSION] {
+        let output = read(session)?;
+        require_success(&output, "read holders with a broken index during the merge")?;
+        assert_foreign_files_unavailable(&output)?;
+    }
+    Ok(())
 }
 
 #[test]
