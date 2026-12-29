@@ -360,6 +360,10 @@ impl Reservation {
     /// Return the reservation's owning actor.
     pub(crate) const fn actor(&self) -> &JournalActor { &self.actor }
 
+    pub(crate) const fn is_unreleased(&self) -> bool {
+        !matches!(self.lifecycle, ReservationLifecycle::Released { .. })
+    }
+
     /// Return whether this reservation is still in `Active`, whoever holds it.
     ///
     /// Every eligibility predicate below is this test plus identity terms, so the `Active`
@@ -571,10 +575,7 @@ impl Reservation {
     ) -> bool {
         match self.protection_in_worktree(worktree) {
             ReservationProtection::Clear => false,
-            ReservationProtection::Protected(scopes) => scopes
-                .as_slice()
-                .iter()
-                .any(|scope| scope.contains_file_path(path, path_case)),
+            ReservationProtection::Protected(scopes) => scopes.contains_file_path(path, path_case),
         }
     }
 

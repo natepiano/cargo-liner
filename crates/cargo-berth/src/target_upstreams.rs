@@ -377,9 +377,7 @@ impl TargetUpstreams {
     ) -> Vec<String> {
         let mut notices = Vec::new();
         for unread in &self.unread {
-            if &unread.target != target {
-                notices.push(self.unread_notice(unread));
-            } else {
+            if &unread.target == target {
                 let mut others = self
                     .waiting_on(target)
                     .filter(|id| *id != reservation_id)
@@ -387,6 +385,8 @@ impl TargetUpstreams {
                 if others.peek().is_some() {
                     notices.push(unread.board_step(others));
                 }
+            } else {
+                notices.push(self.unread_notice(unread));
             }
         }
         notices

@@ -64,6 +64,7 @@ use crate::git::CheckpointRefusal;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::CommitTargetReachabilityObservation;
+use crate::git::EnrollmentMerges;
 use crate::git::FailedGitRead;
 use crate::git::GitError;
 use crate::git::HeldCommits;
@@ -5034,6 +5035,33 @@ fn build_plan(
     worktree_context: &WorktreeContext,
     reconciliation_evidence_context: &mut ReconciliationEvidenceContext<'_>,
 ) -> Result<ReconciliationPlan, ReconciliationBuildError> {
+    let observations = observe_repository_facts(
+        reservations,
+        ordering_graph,
+        repository_observation_scope,
+        worktree_context,
+        reconciliation_evidence_context,
+    )?;
+    build_plan_from_observations(
+        reservations,
+        ordering_graph,
+        repository_observation_scope,
+        ledger_repository,
+        worktree_context,
+        reconciliation_evidence_context,
+        observations,
+    )
+}
+
+fn build_plan_from_observations(
+    reservations: &RetainedReservationSet,
+    ordering_graph: &OrderingGraph,
+    repository_observation_scope: RepositoryObservationScope,
+    ledger_repository: RepoInstanceId,
+    worktree_context: &WorktreeContext,
+    reconciliation_evidence_context: &mut ReconciliationEvidenceContext<'_>,
+    observations: ObservedRepositoryFacts,
+) -> Result<ReconciliationPlan, ReconciliationBuildError> {
     let common_git_directory = worktree_context.common_git_directory();
     let ObservedRepositoryFacts {
         worktree_registry,
@@ -5045,13 +5073,7 @@ fn build_plan(
         repository_evidence_observations,
         trunk_reachability,
         trunk_resolution_calls,
-    } = observe_repository_facts(
-        reservations,
-        ordering_graph,
-        repository_observation_scope,
-        worktree_context,
-        reconciliation_evidence_context,
-    )?;
+    } = observations;
     let ReconciledReservations {
         changes,
         alert_subjects,
@@ -5621,13 +5643,6 @@ fn append_cover_claims(
     }
 }
 
-const fn can_wait_for_cover(reservation: &Reservation) -> bool {
-    !matches!(
-        reservation.lifecycle(),
-        ReservationLifecycle::Released { .. }
-    )
-}
-
 fn waiting_cover_targets(
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
@@ -5635,7 +5650,7 @@ fn waiting_cover_targets(
     let repository_trunk = snapshot.repository_trunk_target();
     let mut waiting: BTreeMap<IntegrationTarget, Vec<ReservationId>> = BTreeMap::new();
     for reservation in reservations.iter() {
-        if !can_wait_for_cover(reservation) {
+        if !reservation.is_unreleased() {
             continue;
         }
         let target = snapshot.recorded_target(reservation.id());
@@ -8141,7 +8156,7 @@ fn orphan_branch_work(
 
 /// A pass compares each uncovered tip with the trunk once, including failed reads.
 struct UncoveredTargetChanges<'root> {
-    merges: git::EnrollmentMerges<'root>,
+    merges: EnrollmentMerges<'root>,
     paths:  HashMap<GitObjectId, Result<Vec<ReservationScopePath>, GitError>>,
 }
 
@@ -8170,9 +8185,7 @@ impl UncoveredTargetChanges<'_> {
         paths.iter().any(|path| {
             reservation
                 .scopes()
-                .as_slice()
-                .iter()
-                .any(|scope| scope.contains_file_path(path.as_str().as_bytes(), path_case))
+                .contains_file_path(path.as_str().as_bytes(), path_case)
         })
     }
 }
@@ -8182,13 +8195,12 @@ fn stale_release_candidate(
     now: &RecordedAt,
     plan: &ReconciliationPlan,
 ) -> bool {
-    !matches!(
-        reservation.lifecycle(),
-        ReservationLifecycle::Released { .. }
-    ) && matches!(
-        reservation.freshness(now),
-        ReservationFreshness::Stale { .. }
-    ) && !has_planned_release(reservation.id(), &plan.operations)
+    reservation.is_unreleased()
+        && matches!(
+            reservation.freshness(now),
+            ReservationFreshness::Stale { .. }
+        )
+        && !has_planned_release(reservation.id(), &plan.operations)
         && !plan.action.target_upstreams.withholds(reservation.id())
 }
 
@@ -9102,7 +9114,9 @@ impl ReconciliationAction {
                 waiting_reservations,
             };
             if alert.retain_reservations(|id| {
-                reservations.reservation(id).is_ok_and(can_wait_for_cover)
+                reservations
+                    .reservation(id)
+                    .is_ok_and(Reservation::is_unreleased)
             }) {
                 alerts.push(alert);
             }

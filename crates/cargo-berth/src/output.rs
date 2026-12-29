@@ -4883,24 +4883,24 @@ impl OutputEnvelope {
     }
 
     const fn release_mapping_failure(&self) -> Option<&str> {
-        let publication = match &self.payload.facts {
-            OutputFacts::Release(
-                ReleasePayload::Checkpointed {
-                    session_mapping_publication,
-                    ..
-                }
-                | ReleasePayload::CheckpointedPendingPathsUnavailable {
-                    session_mapping_publication,
-                    ..
-                }
-                | ReleasePayload::Released {
-                    session_mapping_publication,
-                    ..
-                },
-            ) => session_mapping_publication,
-            _ => return None,
+        let OutputFacts::Release(
+            ReleasePayload::Checkpointed {
+                session_mapping_publication,
+                ..
+            }
+            | ReleasePayload::CheckpointedPendingPathsUnavailable {
+                session_mapping_publication,
+                ..
+            }
+            | ReleasePayload::Released {
+                session_mapping_publication,
+                ..
+            },
+        ) = &self.payload.facts
+        else {
+            return None;
         };
-        match publication {
+        match session_mapping_publication {
             SessionIdentityMappingPublication::Unavailable { diagnostic } => {
                 Some(diagnostic.as_str())
             },

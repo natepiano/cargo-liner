@@ -147,9 +147,7 @@ impl ChangedFileHolders {
                 if reservation.actor().worktree == worktree {
                     if reservation
                         .declared_race_scopes()
-                        .as_slice()
-                        .iter()
-                        .any(|scope| scope.contains_file_path(bytes, path_case))
+                        .contains_file_path(bytes, path_case)
                     {
                         local = match (local, reservation.lifecycle()) {
                             (LocalCoverage::Active, _) | (_, ReservationLifecycle::Active) => {
