@@ -210,6 +210,7 @@ mod tests {
             ),
             (&["-u"], ArgumentError::UnknownOption("-u".to_owned())),
             (&["--to"], ArgumentError::MissingValue("--to")),
+            (&["--text"], ArgumentError::MissingValue("--text")),
             (
                 &["--to", "--urgent", "--to", "stop"],
                 ArgumentError::MissingValue("--to"),

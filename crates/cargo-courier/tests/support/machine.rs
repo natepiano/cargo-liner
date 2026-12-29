@@ -70,6 +70,13 @@ courier.alert.duty=mail-alerts
             "local",
         );
         worker["kind"] = json!("worker");
+        let mut test_worker = member(
+            "s00000000008",
+            "assistant",
+            "00000000-0000-4000-8000-000000000008",
+            "local",
+        );
+        test_worker["kind"] = json!("test_worker");
         let remote = member(
             "s00000000004",
             "away",
@@ -98,7 +105,10 @@ courier.alert.duty=mail-alerts
             "local",
         );
         fallback["duties"] = json!(["message-owner-notices"]);
-        let staff = json!({"schema":2,"rows":[sender,reader,worker,remote,removed,duty,fallback]});
+        let staff = json!({
+            "schema": 2,
+            "rows": [sender, reader, worker, remote, removed, duty, fallback, test_worker]
+        });
         fs::write(root.join("staff.json"), staff.to_string())?;
         Ok(Self(home))
     }

@@ -97,10 +97,16 @@ fn refused_addresses_leave_the_mailbox_tree_absent() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     let tree = machine.state().join("mailboxes");
     assert!(!tree.try_exists()?);
+    let worker = &["is a worker", "send.py"][..];
     for (address, details) in [
         ("unknown", &[][..]),
         ("shared", &["writer", "reader"]),
-        ("helper", &["send.py"]),
+        ("helper", worker),
+        ("staff:s00000000003", worker),
+        ("session:00000000-0000-4000-8000-000000000003", worker),
+        ("assistant", worker),
+        ("staff:s00000000008", worker),
+        ("session:00000000-0000-4000-8000-000000000008", worker),
         ("away", &["remote", "not on this machine", "send.py"]),
     ] {
         let output = machine.send(address, "draft").output()?;

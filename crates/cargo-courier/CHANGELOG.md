@@ -7,7 +7,7 @@
 - Report `SAVED` with exit code 0, `FAILED` with 1 and `REFUSED` with 2.
 - Keep separate limits for routine and urgent mail.
 - Add `read` to print due mail and archive only the messages it prints.
-- Require a registered Codex identity for `read` when the caller sets `CODEX_THREAD_ID`.
+- Require a registered Codex identity for `read` when `CODEX_THREAD_ID` has a nonempty value.
 - Name each staff member once in the group heading.
 - Report each file error with the operation, path and cause. Continue reading the other messages.
 - Support a symbolic link to the state directory.

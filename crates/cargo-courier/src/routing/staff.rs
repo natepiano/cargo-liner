@@ -14,6 +14,11 @@ use crate::support::regular_file;
 
 const RECORD_BYTES: usize = 16_777_216;
 
+pub(super) enum StaffMatch<'a> {
+    NoMatch,
+    Unique(&'a StaffRow),
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Staff {
     schema: u64,
@@ -45,15 +50,15 @@ impl Staff {
         &self,
         key: &str,
         matches: impl Fn(&StaffRow) -> bool,
-    ) -> Result<Option<&StaffRow>, Problem> {
+    ) -> Result<StaffMatch<'_>, Problem> {
         let rows = self
             .rows
             .iter()
             .filter(|row| matches(row))
             .collect::<Vec<_>>();
         match rows.as_slice() {
-            [] => Ok(None),
-            [row] => Ok(Some(*row)),
+            [] => Ok(StaffMatch::NoMatch),
+            [row] => Ok(StaffMatch::Unique(row)),
             _ => {
                 let names = rows
                     .iter()
@@ -67,18 +72,20 @@ impl Staff {
         }
     }
 
-    pub(super) fn conversation(&self, id: &NativeId) -> Result<Option<&StaffRow>, Problem> {
+    pub(super) fn conversation(&self, id: &NativeId) -> Result<StaffMatch<'_>, Problem> {
         self.unique(&id.to_string(), |row| row.owns(id))
     }
 
     pub(crate) fn duty(&self, duty: &str) -> Result<&StaffRow, Problem> {
-        self.unique(duty, |row| row.holds(duty))?
-            .ok_or_else(|| Problem::Refused(format!("no holder of {duty}")))
+        match self.unique(duty, |row| row.holds(duty))? {
+            StaffMatch::Unique(row) => Ok(row),
+            StaffMatch::NoMatch => Err(Problem::Refused(format!("no holder of {duty}"))),
+        }
     }
 
-    fn by_name(&self, name: &str) -> Result<Option<&StaffRow>, Problem> {
+    fn by_name(&self, name: &str) -> Result<StaffMatch<'_>, Problem> {
         let member = self.unique(name, |row| !row.is_worker() && row.named(name))?;
-        if member.is_none()
+        if matches!(member, StaffMatch::NoMatch)
             && self
                 .rows
                 .iter()
@@ -90,12 +97,14 @@ impl Staff {
     }
 
     pub(crate) fn recipient(&self, text: &str, settings: &Settings) -> Result<&StaffRow, Problem> {
-        let row = match Address::try_from(text).map_err(Problem::refuse)? {
+        let member = match Address::try_from(text).map_err(Problem::refuse)? {
             Address::Name(name) => self.by_name(&name),
             Address::Staff(id) => self.unique(text, |row| row.id == id),
             Address::Conversation(id) => self.conversation(&id),
-        }?
-        .ok_or_else(|| Problem::Refused(format!("unknown address {text}")))?;
+        }?;
+        let StaffMatch::Unique(row) = member else {
+            return Err(Problem::Refused(format!("unknown address {text}")));
+        };
         if row.is_worker() {
             return Err(worker_error(&row.name));
         }
@@ -115,6 +124,7 @@ fn worker_error(name: &str) -> Problem {
 )]
 mod tests {
     use super::Staff;
+    use super::StaffMatch;
     use crate::identity::NativeId;
     use crate::message::Sender;
     use crate::message::SenderIdentity;
@@ -131,13 +141,16 @@ mod tests {
         ]}"#).unwrap();
         assert_eq!(staff.duty("owner").unwrap().name, "writer");
         assert_eq!(staff.duty("backup").unwrap().name, "active");
-        assert_eq!(
-            staff.by_name("WRITER").unwrap().unwrap().id,
-            staff.rows.first().unwrap().id
-        );
+        assert!(matches!(
+            staff.by_name("WRITER").unwrap(),
+            StaffMatch::Unique(row) if row.id == staff.rows.first().unwrap().id
+        ));
         assert!(staff.by_name("Former").is_err());
         assert!(staff.by_name("helper").is_err());
-        assert!(staff.by_name("missing").unwrap().is_none());
+        assert!(matches!(
+            staff.by_name("missing").unwrap(),
+            StaffMatch::NoMatch
+        ));
     }
 
     #[test]
