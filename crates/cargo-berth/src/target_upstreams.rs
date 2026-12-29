@@ -355,21 +355,35 @@ impl TargetUpstreams {
 
     /// One line for each failed read and for each branch that has no upstream.
     pub(crate) fn notices(&self) -> Vec<String> {
+        self.unread_notices(None)
+            .chain(self.local_notices())
+            .collect()
+    }
+
+    /// Omit the failure that the release answer already explains.
+    pub(crate) fn unread_notices(
+        &self,
+        explained: Option<&IntegrationTarget>,
+    ) -> impl Iterator<Item = String> {
         self.unread
             .iter()
+            .filter(move |unread| Some(&unread.target) != explained)
             .map(|unread| {
                 format!(
                     "{unread} {}",
                     unread.board_step(self.awaiting.get(&unread.target))
                 )
             })
-            .chain(self.local_only.iter().map(|target| {
-                format!(
-                    "Branch {} has no upstream. cargo-berth compared with the local branch only.",
-                    target.short_name()
-                )
-            }))
-            .collect()
+    }
+
+    /// Name the local branches that supplied the proof for a release.
+    pub(crate) fn local_notices(&self) -> impl Iterator<Item = String> {
+        self.local_only.iter().map(|target| {
+            format!(
+                "Branch {} has no upstream. cargo-berth compared with the local branch only.",
+                target.short_name()
+            )
+        })
     }
 }
 

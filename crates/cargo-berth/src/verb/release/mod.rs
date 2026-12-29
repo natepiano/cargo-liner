@@ -310,7 +310,7 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
         .ended()
         .chain([release_request.reservation_id])
         .collect::<Vec<_>>();
-    let (output, targets) = if let (ReleaseSelection::IntegrationCheckpoint, Some(unread)) = (
+    let (output, unread_targets) = if let (ReleaseSelection::IntegrationCheckpoint, Some(unread)) = (
         &release_request.selection,
         target_upstreams.unread_for(release_request.reservation_id),
     ) {
@@ -328,7 +328,12 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
         } else {
             output
         };
-        (output.with_alerts(reconciliation_report.alerts), Vec::new())
+        (
+            output.with_alerts(reconciliation_report.alerts),
+            target_upstreams
+                .unread_notices(Some(&unread.target))
+                .collect(),
+        )
     } else {
         let output = release_reconciled_request(
             &invocation_directory,
@@ -336,10 +341,11 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
             reconciliation_report,
             &mut target_upstreams,
         );
-        (output, target_upstreams.notices())
+        (output, target_upstreams.unread_notices(None).collect())
     };
     let notices = ReleasePassNotices::Complete {
-        targets,
+        unread_targets,
+        local_only: target_upstreams.local_notices().collect(),
         kept_work: kept_work::review(&invocation_directory, &ended, &observed),
     };
     (output.with_retention_maintenance(&maintenance), notices)
@@ -2505,14 +2511,9 @@ fn judged_evidence_operation(
     judged_branch: JudgedBranch,
     next_step: NextStep<'_>,
 ) -> ReleaseAppend {
-    let checkpoint_detail =
-        if matches!(judgment, ReservationIntegrationJudgment::Outstanding { .. })
-            && !matches!(diagnostic, ReleaseDiagnostic::Conclusive)
-        {
-            CheckpointDetail::Unjudged(diagnostic.recovery(reservation.id()))
-        } else {
-            CheckpointDetail::None
-        };
+    let recovery = (matches!(judgment, ReservationIntegrationJudgment::Outstanding { .. })
+        && !matches!(diagnostic, ReleaseDiagnostic::Conclusive))
+    .then(|| diagnostic.recovery(reservation.id()));
     let mut append = evidence_operation(
         release_repository_context.judging_branch.target(),
         reservation,
@@ -2530,7 +2531,7 @@ fn judged_evidence_operation(
                     protected_tip,
                     evidence,
                     &pending_files,
-                    &checkpoint_detail,
+                    recovery.as_deref(),
                 )),
                 *evidence,
             ),
@@ -2541,7 +2542,7 @@ fn judged_evidence_operation(
         append.payload_seed = ReleasePayloadSeed::Outstanding {
             reservation_id: reservation.id(),
             committed_evidence: committed_evidence.clone(),
-            checkpoint_detail,
+            checkpoint_detail: recovery.map_or(CheckpointDetail::None, CheckpointDetail::Unjudged),
             pending_files,
             judged_branch,
             reason,
@@ -3506,6 +3507,7 @@ mod tests {
     use super::ReleasePayloadSeed;
     use super::ReleasePendingPaths;
     use super::ReleaseRetentionPlan;
+    use super::evidence_operation;
     use super::integrated_release_operation;
     use super::revalidate_integrated_evidence;
     use crate::edge::CrossTargetPredecessorEvidence;
@@ -3524,6 +3526,7 @@ mod tests {
     use crate::ledger::ReleaseSource;
     use crate::output;
     use crate::output::CoordinationRunMarkerRetirement;
+    use crate::output::ReleaseDiagnostic;
     use crate::reservation::IntegrationEvidenceStatus;
     use crate::reservation::IntegrationProof;
     use crate::reservation::IntegrationWitness;
@@ -3743,10 +3746,23 @@ mod tests {
         )?;
         if matches!(reservation_progress, ReservationProgress::Open) {
             match evidence_case {
-                EvidenceCase::MissingTip => assert!(matches!(
-                    release_append.retention_plan,
-                    ReleaseRetentionPlan::Preserve
-                )),
+                EvidenceCase::MissingTip => {
+                    assert!(matches!(
+                        release_append.retention_plan,
+                        ReleaseRetentionPlan::Preserve
+                    ));
+                    let other = evidence_operation(
+                        &target,
+                        reservation,
+                        IntegrationEvidenceStatus::ObjectUnknown,
+                        ProtectedReservationTip::from(head),
+                        ReleaseDiagnostic::MissingObject(tip.as_ref().clone()),
+                    );
+                    assert!(matches!(
+                        other.retention_plan,
+                        ReleaseRetentionPlan::RetainProtectedTip { .. }
+                    ));
+                },
                 EvidenceCase::MissingHolder | EvidenceCase::TreeAsTip => assert!(matches!(
                     release_append.retention_plan,
                     ReleaseRetentionPlan::RetainProtectedTip { .. }

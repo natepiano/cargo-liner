@@ -216,12 +216,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `release` now distinguishes checkpoint differences from the later integration check (List 7124).
-  It reports the latest comparison, pending paths and target notices. It identifies reservations
-  that ended during the command. It no longer assumes that a branch or an original commit still exists.
+  It reports the latest comparison and the release notices from both passes.
+  It reports a successful end after a checkpoint in the same command.
 
-- A stale reservation now protects committed changes until its integration target has a cover (List 7124).
+- A stale reservation stays open when its uncovered target has changes in the reserved files that the trunk lacks (List 7124).
+  Without a registered checkout, the board keeps the `target_uncovered` alert. The cover protects the files when it exists.
 
-- When Git lacks the saved commit, `release` now names it in `object_missing` and returns exit 9 with `object_unknown`. The reservation stays open (List 7124).
+- When Git lacks the saved commit, `release` names it and keeps the reservation open (List 7124).
+  It creates no ref for the missing commit. A live holder with pending files gets exit 8.
+  Without pending files, the missing commit gives exit 9 with `object_missing` and `object_unknown`.
 
 - When Git loses a saved predecessor commit after a negative integration check, the board now asks the user to repair the object. The merge gate gives the `release` command that checks the cause (List 6851).
 

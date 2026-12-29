@@ -153,6 +153,7 @@ use crate::reservation::Reservation;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationEvidenceState;
 use crate::reservation::ReservationFacts;
+use crate::reservation::ReservationFreshness;
 use crate::reservation::ReservationIntegrationJudgment;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
@@ -7601,6 +7602,21 @@ fn integrated_disposition(
     }
 }
 
+fn record_settlement(
+    plan: &mut ReconciliationPlan,
+    reservation_id: ReservationId,
+    disposition: ReleaseDisposition,
+) {
+    plan.operations.push(JournalOperation::Release {
+        reservation_id,
+        release: JournalRelease::reconciled(disposition.clone()),
+    });
+    plan.action.settlements.push(ReconciledSettlement {
+        reservation_id,
+        disposition,
+    });
+}
+
 /// Finish ordinary actual-trunk settlement after fresh merge extents and evidence are planned.
 fn append_settlement_operations(
     reservations: &RetainedReservationSet,
@@ -7668,17 +7684,7 @@ fn append_settlement_operations(
                 status,
                 edit_blocking_status: EditBlockingStatus::Clear,
             });
-        reconciliation.operations.push(JournalOperation::Release {
-            reservation_id: reservation.id(),
-            release:        JournalRelease::reconciled(disposition.clone()),
-        });
-        reconciliation
-            .action
-            .settlements
-            .push(ReconciledSettlement {
-                reservation_id: reservation.id(),
-                disposition:    disposition.clone(),
-            });
+        record_settlement(reconciliation, reservation.id(), disposition.clone());
         settled.insert(reservation.id(), disposition);
     }
     rebuild_settlement_retention(reservations, ordering_graph, &settled, reconciliation)
@@ -8117,12 +8123,61 @@ fn orphan_branch_work(
     }
 }
 
-/// Release stale declarations only from complete current holder observations.
-/// One diff and the already shared status read serve every reservation in a holder/target. Each
-/// `Outstanding` reservation that passes the earlier conditions adds its own comparison.
-/// A holder without an accepted extent in this pass has no complete current observation.
-/// An `Outstanding` reservation ends only when the target also has the work of its protected
-/// commit.
+/// A pass compares each uncovered tip with the trunk once, including failed reads.
+struct UncoveredTargetChanges<'root> {
+    merges: git::EnrollmentMerges<'root>,
+    paths:  HashMap<GitObjectId, Result<Vec<ReservationScopePath>, GitError>>,
+}
+
+impl UncoveredTargetChanges<'_> {
+    /// The cover protects the files. An outstanding reservation with an empty extent does not.
+    fn keeps_open(
+        &mut self,
+        action: &ReconciliationAction,
+        target: &GitObjectId,
+        reservation: &Reservation,
+        path_case: PathCase,
+    ) -> bool {
+        if !action.cover_is_missing(reservation.id()) {
+            return false;
+        }
+        let JudgedTargetTip::Resolved(trunk) = action.repository_snapshot.repository_trunk() else {
+            return true;
+        };
+        let Ok(paths) = self
+            .paths
+            .entry(target.clone())
+            .or_insert_with(|| self.merges.paths(trunk, target))
+        else {
+            return true;
+        };
+        paths.iter().any(|path| {
+            reservation
+                .scopes()
+                .as_slice()
+                .iter()
+                .any(|scope| scope.contains_file_path(path.as_str().as_bytes(), path_case))
+        })
+    }
+}
+
+fn stale_release_candidate(
+    reservation: &Reservation,
+    now: &RecordedAt,
+    plan: &ReconciliationPlan,
+) -> bool {
+    !matches!(
+        reservation.lifecycle(),
+        ReservationLifecycle::Released { .. }
+    ) && matches!(
+        reservation.freshness(now),
+        ReservationFreshness::Stale { .. }
+    ) && !has_planned_release(reservation.id(), &plan.operations)
+        && !plan.action.target_upstreams.withholds(reservation.id())
+}
+
+/// Release stale declarations only after a complete observation of the holder.
+/// A saved checkpoint also needs proof that its work reached the target.
 fn append_stale_unchanged_releases(
     repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
@@ -8135,41 +8190,30 @@ fn append_stale_unchanged_releases(
     };
     let now = RecordedAt::now();
     let mut observations = HashMap::new();
+    let mut uncovered = UncoveredTargetChanges {
+        merges: git::EnrollmentMerges::new(repository.repository_root()),
+        paths:  HashMap::new(),
+    };
     for reservation in reservations.iter() {
-        if matches!(
-            reservation.lifecycle(),
-            ReservationLifecycle::Released { .. }
-        ) || !matches!(
-            reservation.freshness(&now),
-            reservation::ReservationFreshness::Stale { .. }
-        ) || has_planned_release(reservation.id(), &plan.operations)
-            || plan.action.target_upstreams.withholds(reservation.id())
-        {
+        if !stale_release_candidate(reservation, &now, plan) {
             continue;
         }
-        let Ok(holder) = plan
-            .action
-            .repository_snapshot
-            .reservation(reservation.id())
-        else {
+        let snapshot = &plan.action.repository_snapshot;
+        let Ok(holder) = snapshot.reservation(reservation.id()) else {
             continue;
         };
         let observed_holder = (
             reservation.actor().worktree,
-            plan.action
-                .repository_snapshot
-                .recorded_target(reservation.id())
-                .clone(),
+            snapshot.recorded_target(reservation.id()).clone(),
         );
         if holder.worktree_liveness != WorktreeLiveness::Live
             || !observed_by_holder.contains_key(&observed_holder)
         {
             continue;
         }
-        let (WorktreeHead::Resolved(head), JudgedTargetTip::Resolved(target)) = (
-            &holder.worktree_head,
-            plan.action.repository_snapshot.target_for(reservation.id()),
-        ) else {
+        let (WorktreeHead::Resolved(head), JudgedTargetTip::Resolved(target)) =
+            (&holder.worktree_head, snapshot.target_for(reservation.id()))
+        else {
             continue;
         };
         let root = current_worktree_root(reservation, &plan.operations);
@@ -8200,13 +8244,11 @@ fn append_stale_unchanged_releases(
             plan.action.stale_unlanded.push(unlanded);
             continue;
         }
-        // A cover must protect committed changes before the holder can stop protecting them.
-        let committed =
-            committed_in_scopes(repository, reservation, root.as_ref(), head, path_case);
-        if committed && plan.action.cover_is_missing(reservation.id()) {
+        if uncovered.keeps_open(&plan.action, target, reservation, path_case) {
             continue;
         }
-        if (committed || !target_holds_claimed_work(repository, reservation))
+        if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
+            || !target_holds_claimed_work(repository, reservation))
             && matches!(
                 plan.action.confirm_merge(reservation.id()),
                 MergeConfirmation::Withheld
@@ -8220,15 +8262,11 @@ fn append_stale_unchanged_releases(
         ) {
             continue;
         }
-        let disposition = ReleaseDisposition::UnchangedScopes(evidence);
-        plan.operations.push(JournalOperation::Release {
-            reservation_id: reservation.id(),
-            release:        JournalRelease::reconciled(disposition.clone()),
-        });
-        plan.action.settlements.push(ReconciledSettlement {
-            reservation_id: reservation.id(),
-            disposition,
-        });
+        record_settlement(
+            plan,
+            reservation.id(),
+            ReleaseDisposition::UnchangedScopes(evidence),
+        );
     }
     let settled = plan
         .action

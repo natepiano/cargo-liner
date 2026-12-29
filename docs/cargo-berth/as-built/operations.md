@@ -636,31 +636,33 @@ Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-be
 
 ### Stale work on an uncovered target
 
-If the holder has committed changes in the reserved paths, a present target
-other than the trunk needs a cover. Here the trunk is `main`. Without a
-registered checkout, the board lists the reservation under `target_uncovered`.
-A claim with no work can still end.
+Here the trunk is `main`. The stale scan keeps the reservation open when
+the uncovered target has changes in the reserved files that `main` lacks.
+A holder reset does not change this check. A failed comparison keeps the reservation open.
+
+Without a registered target checkout, the board keeps the `target_uncovered` alert.
+An outstanding reservation with an empty merge extent allows other worktrees
+to claim the files. The cover protects the files when it exists.
 
 - Register a worktree for the target. A live claim there against the parent
-  branch provides cover. Otherwise, `cargo-berth board --json` claims the
-  differences or confirms that none remain. The first scan that verifies
-  cover can release the reservation.
-- A merge into `main` alone leaves the cover check in place while the target
-  exists. Register its checkout or retarget the reservation to `main`.
-- If you delete or rename the target, cargo-berth checks the old name.
-  It uses `main` when that name is absent. The reservation can end when
-  `main` has the work.
-- Use `cargo-berth retarget <id> --target <branch>` to select another branch,
-  including the new name. Run `cargo-berth release <id>` when that branch
-  has the work and any required cover.
+  branch provides cover after a fresh observation at the current target tip.
+  Otherwise, `cargo-berth board --json` claims the differences or confirms that none remain.
+- Merge the work into `main`. When the target adds no change in the reserved
+  files, the stale scan can end the reservation without a cover.
+- If you delete or rename the target, cargo-berth uses `main` when the old
+  name is absent. The reservation can end when `main` has the work.
+- Use `cargo-berth retarget <id> --target <branch>` to select another branch.
+  You cannot select the original claim branch, even when it is `main`.
+  Run `cargo-berth release <id>` when the target has the work and any required cover.
 
 Two explicit forms of `release` end an active or outstanding reservation without a cover.
 
 - `release <id> --keep-work --why <text>` records `kept_on_branch` for work
   that the owner keeps for a later phase. The claim branch can be absent.
-  The ref `refs/cargo-berth/kept-work/<id>` keeps the kept tip. The protected
-  commit and each recorded commit also keep a ref until the kept tip contains
-  them or the target has them.
+  When cargo-berth knows the holder's HEAD, `refs/cargo-berth/kept-work/<id>` keeps the tip.
+  With an unknown HEAD, cargo-berth creates no such ref.
+  The protected commit and each recorded commit keep a ref until the kept tip
+  contains them or the target has them.
   If the claim branch can have other work of the
   reservation, the message names the branch. Do not delete that branch until the
   integration target has the work.

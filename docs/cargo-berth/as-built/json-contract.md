@@ -1225,8 +1225,8 @@ exit code 5 and no JSON.
 
 | `reservation_state` | Meaning | `exit_code` |
 |---|---|---|
-| `ended_now` | The reservation was open when the command started and has now ended. | 0 |
-| `already_ended` | The reservation ended before the command started. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
+| `ended_now` | This command ended the reservation, or the reservation ended after this command saved a checkpoint. | 0 |
+| `already_ended` | The command found a recorded release. This includes cases where Berth lost the integration evidence. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
 | `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
 | `open` with `cause` | Berth cannot judge the open reservation. | 9 |
 | `not_found` | No reservation has this ID. | 5 |
@@ -1257,7 +1257,8 @@ values:
   If the holder is gone and the target contains the checkpoint, `kept` scopes can still prevent release.
   In this case, `detail` names the paths that the recorded commits cannot explain.
 
-For `checkpointed` and `resnapshotted`, `pending_paths` lists the files that differ in the latest comparison.
+For `checkpointed` and `resnapshotted`, `pending_paths` uses the second comparison when the message gives it.
+Otherwise, the first list stays.
 Statuses ending in `_pending_paths_unavailable` omit `pending_paths`.
 If the second pass compares files, the message names them.
 The checkpoint status and exit code 8 stay the same while the reservation stays open.
@@ -1310,6 +1311,7 @@ returns exit 2. The message names the recorded target and the missing commit.
 Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
+For an open reservation, a missing saved commit gives exit 8 when its live holder has pending files and exit 9 otherwise.
 For a reservation that ended, `object_unknown` returns exit 0. For an open
 reservation, it returns exit 9 with `cause` if the command saved no new
 checkpoint. The `message` names the unavailable holder worktree or describes the failed check. Only a confirmed

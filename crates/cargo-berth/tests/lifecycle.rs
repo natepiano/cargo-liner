@@ -11476,6 +11476,26 @@ mod merge_extent {
     }
 
     #[test]
+    fn a_live_holder_with_pending_files_keeps_its_missing_checkpoint_open() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        let id = save_checkpoint(&fixture);
+        let missing = head_of(&fixture.holder);
+        reset_claim_branch(&fixture.holder);
+        GIT.run(&fixture.holder, ["update-ref", "-d", "ORIG_HEAD"]);
+        prune_commit(root, &missing);
+        write(&fixture.holder, "branch.rs", "pending work\n");
+
+        let refs = || GIT.stdout(root, ["for-each-ref", "refs/cargo-berth/"]);
+        let before = refs();
+        let release = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        let answer = assert_release_answer(&release, RESERVATION_OPEN_EXIT_CODE, "open");
+        assert_message_names(&answer, &[&missing]);
+        assert_eq!(refs(), before);
+        assert_board_stage(&fixture, &id, "outstanding");
+    }
+
+    #[test]
     fn first_release_reports_a_missing_holder_checkpoint_commit() {
         let fixture = Repository::new();
         let root = fixture.trunk();
@@ -13199,14 +13219,30 @@ mod merge_extent {
     }
 
     #[test]
-    fn a_stale_checkpoint_waits_after_a_merge_to_main_until_the_uncovered_target_is_renamed() {
+    fn a_stale_checkpoint_waits_for_main_without_a_cover_even_after_a_holder_reset() {
+        for reset in [false, true] {
+            let fixture = Repository::new();
+            let id = land_stale_checkpoint(&fixture);
+            if reset {
+                reset_claim_branch(&fixture.holder);
+            }
+            assert_board_stage(&fixture, &id, "outstanding");
+            GIT.run(
+                fixture.trunk(),
+                ["merge", "--quiet", "--ff-only", "integration"],
+            );
+            assert_board_stage(&fixture, &id, "released");
+        }
+    }
+
+    #[test]
+    fn a_renamed_target_uses_main_for_the_stale_checkpoint() {
         let fixture = Repository::new();
         let id = land_stale_checkpoint(&fixture);
         let trunk = fixture.trunk();
-        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "integration"]);
-        assert_board_stage(&fixture, &id, "outstanding");
-
         GIT.run(trunk, ["branch", "-m", "integration", "renamed"]);
+        assert_board_stage(&fixture, &id, "outstanding");
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "renamed"]);
         assert_board_stage(&fixture, &id, "released");
     }
 

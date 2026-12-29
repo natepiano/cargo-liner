@@ -59,11 +59,13 @@ The `target_missing` alert stays in `alerts`.
 - An open reservation keeps the checkpoint payload and exit 8. “The checkpoint is saved.” precedes the comparison below.
 - A failed comparison with a known open reservation keeps the checkpoint payload and exit 8. “cargo-berth could not find out if the integration target has the work of the checkpoint.” precedes the cause and the next command.
 
-The answer includes each distinct notice about kept work from both passes.
-The last complete reconciliation supplies target notices, alerts and the maintenance result.
+The answer includes each distinct notice about kept work and local releases from both passes.
+The last complete reconciliation supplies failed remote reads, alerts and the maintenance result.
+When the target has the work but lacks a cover, the answer explains the missing cover.
 If the second pass fails without a reservation state, `release` reads the journal without the mutation lock.
-If the journal shows that the reservation ended after the checkpoint, the answer gives `ended_now` and exit 0.
-The message starts with “Reservation <id> ended while this release ran.” It then gives the disposition.
+A successful end after the checkpoint gives `ended_now` and exit 0.
+Lost integration evidence keeps exit 2 and the recovery instructions.
+The success message starts with “Reservation <id> ended while this release ran.” It then gives the disposition.
 If the read fails, the answer gives `unknown` and the exit code of the failure.
 A busy ledger gives “The ledger lock is busy.” and the command to repeat.
 

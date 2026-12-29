@@ -1619,7 +1619,7 @@ fn assert_release_from_successor_keeps(
 }
 
 #[test]
-fn release_names_the_missing_checkpoint_and_keeps_the_reservation_and_refs() {
+fn release_names_the_missing_checkpoint_and_keeps_the_reservation_open() {
     let repository = HISTORY_READINESS_MISSING_OBJECT.instantiate();
     let root = repository.path();
     let CheckpointReadinessHistory { predecessor_id, .. } = recorded_history::read(root);
