@@ -4,9 +4,10 @@ use std::error::Error;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
+
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::spawn_hook_verb;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

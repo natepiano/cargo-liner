@@ -5,21 +5,17 @@
 
 //! Behavior tests for gate.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;
 
 #[path = "support/gate_fixtures.rs"]
 mod gate_fixtures;
 
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::PENDING_PREFIX;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::fixture_tempdir;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::remove_loose_object;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
 use gate_fixtures::AssertReferenceTransactionRejectsStaleMarkerHistory;
@@ -36,14 +32,11 @@ use gate_fixtures::BEFORE_UNINTERRUPTED_APPLY_REBASE_REANCHORS_ACTIVE_RESERVATIO
 use gate_fixtures::BERTH_EXECUTABLE;
 use gate_fixtures::BYPASS_ENVIRONMENT;
 use gate_fixtures::CONFIGURATION_PATH;
-use gate_fixtures::Command;
 use gate_fixtures::CommittedFeatureRebaseHookPhasesHistory;
 use gate_fixtures::DEFAULT_ANSWERED_SUCCESSOR_RETRY;
 use gate_fixtures::DeferredEndpointsHistory;
 use gate_fixtures::DeferredPair;
 use gate_fixtures::EMPTY_CHECKPOINT;
-use gate_fixtures::EXECUTABLE_ENVIRONMENT;
-use gate_fixtures::FIRST_RUN;
 use gate_fixtures::ForcedCheckpointConsumesItsPermitBeforeOrdinaryReconciliationSettlesItState;
 use gate_fixtures::ForcedIntegrationPhasesHistory;
 use gate_fixtures::GIT;
@@ -89,7 +82,6 @@ use gate_fixtures::HOOK_PATH;
 use gate_fixtures::HookedGit;
 use gate_fixtures::INITIALIZED_REPOSITORY;
 use gate_fixtures::IntegrateMovesThePresentTargetAndMissingTargetFallsBackToMainHistory;
-use gate_fixtures::IntegrationRepository;
 use gate_fixtures::JOURNAL_PATH;
 use gate_fixtures::ListedTargetHistory;
 use gate_fixtures::ListedTargetInRepositoryPathWithBackslashIsGatedState;
@@ -119,9 +111,7 @@ use gate_fixtures::RUN_ENVIRONMENT;
 use gate_fixtures::ReceivedCheckpointState;
 use gate_fixtures::ReleaseValve;
 use gate_fixtures::RenamedTrunkRefusalNamesItsBranchState;
-use gate_fixtures::RepositoryTemplate;
 use gate_fixtures::RetentionRefPass;
-use gate_fixtures::SECOND_RUN;
 use gate_fixtures::SESSION_MAPPING_PATH;
 use gate_fixtures::STAGED_CONFIGURATION_REPOSITORY;
 use gate_fixtures::SettledPredecessorGateHistory;
@@ -138,24 +128,20 @@ use gate_fixtures::add_worktree;
 use gate_fixtures::assert_denial_context;
 use gate_fixtures::assert_forced_permit_consumed;
 use gate_fixtures::assert_prepared_subject_pass;
-use gate_fixtures::assert_success;
 use gate_fixtures::berth_command;
 use gate_fixtures::build_initialized_repository;
 use gate_fixtures::build_scratch_repository;
 use gate_fixtures::claim;
-use gate_fixtures::claim_id;
 use gate_fixtures::commit_work;
 use gate_fixtures::commit_work_without_hooks;
 use gate_fixtures::deferred_pair;
 use gate_fixtures::dirty_source;
 use gate_fixtures::fs;
 use gate_fixtures::git;
-use gate_fixtures::git_command;
 use gate_fixtures::git_stdout;
 use gate_fixtures::initialized_repository;
 use gate_fixtures::install_repository_root_reference_transaction_sentinel;
 use gate_fixtures::journal_text;
-use gate_fixtures::json;
 use gate_fixtures::json_output;
 use gate_fixtures::propose_branch;
 use gate_fixtures::propose_trunk;
@@ -168,8 +154,29 @@ use gate_fixtures::set_gate_mode;
 use gate_fixtures::shell_single_quoted;
 use gate_fixtures::tempdir;
 use gate_fixtures::update_branch;
-use gate_fixtures::write_file;
 use gate_fixtures::write_private_hook;
+
+use crate::fixtures::CrossTargetPair;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::EXECUTABLE_ENVIRONMENT;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::claim_id;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::git_command;
+use crate::fixtures::journal_events;
+use crate::fixtures::json;
+use crate::fixtures::read_journal;
+use crate::fixtures::remove_loose_object;
+use crate::fixtures::write_file;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
@@ -197,7 +204,6 @@ mod timing;
 #[path = "support/split_rebase.rs"]
 mod split_rebase;
 
-pub use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use edges_templates::COVER_LANDING;
 pub use edges_templates::CROSS_TARGET_AFTER_PAIR;
 pub use edges_templates::CROSS_TARGET_PAIR;
@@ -221,6 +227,8 @@ pub use edges_templates::legacy_negative_state;
 pub use edges_templates::legacy_negative_template;
 pub use edges_templates::retain_release;
 pub use edges_templates::successor_history_state;
+
+pub use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
 
 #[path = "support/ordered_target_pair_template.rs"]
 mod ordered_target_pair_template;
@@ -1459,14 +1467,11 @@ fn run_command_with_raw_git_behavior(
     arguments: &[&str],
     raw_git_behavior: RawGitBehavior,
 ) -> (Output, Vec<RawGitInvocation>) {
-    let directory = cargo_berth_test_support::fixture_tempdir("raw-git-wrapper-");
+    let directory = fixture_tempdir("raw-git-wrapper-");
     let wrapper_path = directory.path().join(GIT_BINARY);
     let trace_path = directory.path().join("raw-trace");
     fs::create_dir(&trace_path).expect("raw git trace directory should exist");
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(
-        &wrapper_path,
-        RAW_TRACING_GIT_WRAPPER,
-    );
+    DirectorySnapshot::write_shared_shell_script(&wrapper_path, RAW_TRACING_GIT_WRAPPER);
     let original_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = match raw_git_behavior {
         RawGitBehavior::RemoveAfterTargetHistory => directory.path().as_os_str().to_owned(),
@@ -2115,7 +2120,7 @@ fn assert_enrollment_gate_decision(
 }
 
 /// Keep the external worktree layout used by the original hooked history.
-fn recorded_pending_pair(template: cargo_berth_test_support::LedgerTemplate) -> DeferredPair {
+fn recorded_pending_pair(template: LedgerTemplate) -> DeferredPair {
     let repository = template.instantiate();
     let root = fs::canonicalize(repository.path()).expect("main root should resolve");
     let embedded = root.join(".git/fixture-worktrees");
@@ -3312,7 +3317,7 @@ fn held_integrate_is_blocked_even_when_target_tip_is_unchanged() {
 
 #[test]
 fn trunk_gate_remembers_first_target_landing_after_target_revalidation() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository,
         predecessor_id,
         successor_id: _,
@@ -3363,7 +3368,7 @@ fn trunk_gate_remembers_first_target_landing_after_target_revalidation() {
 
 #[test]
 fn enforce_gate_rejects_cross_target_successor_before_integration_lands_on_main() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -3414,7 +3419,7 @@ fn enforce_gate_rejects_cross_target_successor_before_integration_lands_on_main(
 /// that this one replaced does.
 #[test]
 fn enforce_gate_judges_a_cross_target_order_at_the_tip_that_lands() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -3463,7 +3468,7 @@ fn enforce_gate_judges_a_cross_target_order_at_the_tip_that_lands() {
 /// the refusal says.
 #[test]
 fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_target() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -3533,7 +3538,7 @@ fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_targ
 /// commit is on `integration`. An update that brings it to `main` brings no work of the successor.
 #[test]
 fn enforce_gate_admits_an_update_that_brings_only_the_claim_start_of_a_successor() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         ..
@@ -6824,9 +6829,7 @@ macro_rules! prepared_subject_cases {
     };
 }
 
-fn prepared_subject_history(
-    template: cargo_berth_test_support::LedgerTemplate,
-) -> PreparedGateScopedComparisonFixture {
+fn prepared_subject_history(template: LedgerTemplate) -> PreparedGateScopedComparisonFixture {
     let worktrees = tempdir().expect("worktree parent should exist");
     let repository = template.instantiate_with_external_worktrees(worktrees.path());
     let PreparedGateComparisonState {

@@ -4,12 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::claim_id;
-
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
 use crate::recorded_history;
 
 const EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -62,8 +60,8 @@ fn build(destination: &Path, landing: WorkLanding) {
     let claim_head = repository.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let scope = format!("file:{HOLDER_WORK_PATH}");
     let claim = repository.claim(&holder, &scope, FIRST_RUN, Some("main"));
-    assert_success(&claim);
-    let reservation_id = claim_id(&claim);
+    fixtures::assert_success(&claim);
+    let reservation_id = fixtures::claim_id(&claim);
     let work_branch = if matches!(landing, WorkLanding::SwitchedBranch) {
         repository.git(&holder, &["checkout", "--quiet", "-b", "switched-holder"]);
         "switched-holder"
@@ -71,16 +69,16 @@ fn build(destination: &Path, landing: WorkLanding) {
         "absent-holder"
     };
     if matches!(landing, WorkLanding::MergedBeforeClaim) {
-        assert_success(&repository.run(repository.root(), &["board", "--json"]));
+        fixtures::assert_success(&repository.run(repository.root(), &["board", "--json"]));
     } else {
         commit_without_hooks(&repository, &holder, "first work\n");
-        assert_success(&repository.run(repository.root(), &["board", "--json"]));
+        fixtures::assert_success(&repository.run(repository.root(), &["board", "--json"]));
         merge_holder(&repository, work_branch);
     }
     let target = repository.git_stdout(repository.root(), &["rev-parse", "HEAD"]);
     if matches!(landing, WorkLanding::LaterUnmerged) {
         commit_without_hooks(&repository, &holder, "later work not merged\n");
-        assert_success(&repository.run(repository.root(), &["board", "--json"]));
+        fixtures::assert_success(&repository.run(repository.root(), &["board", "--json"]));
     }
     let work_head = repository.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let journal = fs::read_to_string(repository.root().join(".git/cargo-berth/journal.ndjson"))

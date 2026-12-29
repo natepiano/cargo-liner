@@ -3,9 +3,10 @@
 //! A test that runs the same scenario under several cases pays for the shared
 //! setup in every case when each builds its own repository. `DirectorySnapshot`
 //! captures what that setup left under one root and writes it back before each
-//! case, with no processes. Git records a linked worktree and its repository by
-//! absolute path, so a snapshot is restored at the root it was captured from,
-//! unless `DirectorySnapshot::replace_text` first rewrites each recorded path.
+//! case. Restoration starts no process, except to run each new cached hook one time.
+//! Git records a linked worktree and its repository by absolute path, so a
+//! snapshot is restored at the root it was captured from, unless
+//! `DirectorySnapshot::replace_text` first rewrites each recorded path.
 
 use std::fs;
 use std::fs::File;
@@ -19,9 +20,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use crate::CommandDeadlineExt as _;
-use crate::FixtureCommand as Command;
-use crate::fixture_cache_root;
+use super::fixture_cache;
+use super::fixture_command::FixtureCommand as Command;
+use crate::git::CommandDeadlineExt as _;
 
 /// The files and directories under one root, with each file's permissions.
 #[derive(Debug, Eq, PartialEq)]
@@ -157,16 +158,16 @@ impl DirectorySnapshot {
 
 /// An executable inode owned by the fixture cache and never rewritten by a copy.
 /// Callers replacing an installed hook must unlink its private name before writing.
-struct ImmutableShellExecutable {
+pub(super) struct ImmutableShellExecutable {
     source: PathBuf,
 }
 
 impl ImmutableShellExecutable {
-    fn prepare(contents: &[u8], permissions: Permissions) -> Self {
+    pub(super) fn prepare(contents: &[u8], permissions: Permissions) -> Self {
         let mut identity = DefaultHasher::new();
         contents.hash(&mut identity);
         permissions.mode().hash(&mut identity);
-        let cache = fixture_cache_root().join("executables");
+        let cache = fixture_cache::fixture_cache_root().join("executables");
         fs::create_dir_all(&cache).expect("executable cache should exist");
         let source = cache.join(format!("{:016x}", identity.finish()));
         let lock = File::create(source.with_extension("lock"))
@@ -200,7 +201,7 @@ impl ImmutableShellExecutable {
         Self { source }
     }
 
-    fn link(&self, destination: &Path) {
+    pub(super) fn link(&self, destination: &Path) {
         if destination.exists() {
             fs::remove_file(destination).expect("previous executable name should unlink");
         }
@@ -213,80 +214,5 @@ impl ImmutableShellExecutable {
                 }
             })
             .expect("fixture should link its executable or copy it across filesystems");
-    }
-}
-
-impl DirectorySnapshot {
-    /// Install a shared shell script whose first execution is paid once per body.
-    ///
-    /// The script body is immutable. Replacing this path unlinks the old name;
-    /// mutable arguments belong in environment variables or private data files.
-    ///
-    /// # Panics
-    /// Panics if the executable cannot be prepared, linked or copied.
-    pub fn write_shared_shell_script(path: &Path, script: &str) {
-        let body = script
-            .strip_prefix("#!/bin/sh\n")
-            .expect("a shared shell script should name /bin/sh");
-        let guarded = format!(
-            "#!/bin/sh\nif [ \"${{CARGO_BERTH_TEST_EXECUTABLE_WARMUP:-}}\" = 1 ]; then exit 0; fi\n{body}"
-        );
-        ImmutableShellExecutable::prepare(guarded.as_bytes(), Permissions::from_mode(0o755))
-            .link(path);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::unix::fs::MetadataExt;
-
-    use super::*;
-
-    #[test]
-    fn shared_script_replacement_keeps_its_other_copy_and_mutable_files_private() {
-        // The inode assertion requires both installed scripts on the cache filesystem.
-        let parent = fixture_cache_root().join("private");
-        fs::create_dir_all(&parent).expect("cache fixture parent should exist");
-        let root = tempfile::Builder::new()
-            .prefix("shared-script-")
-            .tempdir_in(parent)
-            .expect("script fixture should share the cache filesystem");
-        let first = root.path().join("first");
-        let second = root.path().join("second");
-        let script = "#!/bin/sh\nprintf '%s' original\n";
-        DirectorySnapshot::write_shared_shell_script(&first, script);
-        DirectorySnapshot::write_shared_shell_script(&second, script);
-        assert_eq!(
-            fs::metadata(&first).expect("first inode").ino(),
-            fs::metadata(&second).expect("second inode").ino()
-        );
-        DirectorySnapshot::write_shared_shell_script(
-            &first,
-            "#!/bin/sh\nprintf '%s' replacement\n",
-        );
-        assert_eq!(
-            Command::new(&first)
-                .bounded_output()
-                .expect("replacement should run")
-                .stdout,
-            b"replacement"
-        );
-        assert_eq!(
-            Command::new(&second)
-                .bounded_output()
-                .expect("original should run")
-                .stdout,
-            b"original"
-        );
-        let source = tempfile::tempdir().expect("snapshot source should exist");
-        fs::write(source.path().join("mutable"), "before").expect("mutable should write");
-        let snapshot = DirectorySnapshot::capture(source.path());
-        let copy = tempfile::tempdir().expect("snapshot copy should exist");
-        snapshot.restore(copy.path());
-        fs::write(copy.path().join("mutable"), "after").expect("copy should change");
-        assert_eq!(
-            fs::read_to_string(source.path().join("mutable")).expect("source should read"),
-            "before"
-        );
     }
 }

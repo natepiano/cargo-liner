@@ -6,11 +6,10 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::Child;
 use std::process::Command;
-use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
 
-use crate::ChildDeadlineExt as _;
+use crate::git;
 
 /// A fixture command whose launches share Git's pipe-creation lock.
 /// The standard command stays private so builder calls cannot escape that boundary.
@@ -56,26 +55,9 @@ impl FixtureCommand {
         self
     }
 
-    /// Set child environment variables.
-    pub fn envs<I, K, V>(&mut self, variables: I) -> &mut Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        self.command.envs(variables);
-        self
-    }
-
     /// Remove one child environment variable.
     pub fn env_remove(&mut self, name: impl AsRef<OsStr>) -> &mut Self {
         self.command.env_remove(name);
-        self
-    }
-
-    /// Remove the inherited environment.
-    pub fn env_clear(&mut self) -> &mut Self {
-        self.command.env_clear();
         self
     }
 
@@ -107,21 +89,13 @@ impl FixtureCommand {
     ///
     /// # Errors
     /// Returns a spawn error or a poisoned spawn-lock error.
-    pub fn spawn(&mut self) -> io::Result<Child> {
-        crate::with_spawn_lock(|| self.command.spawn())?
-    }
+    pub fn spawn(&mut self) -> io::Result<Child> { git::with_spawn_lock(|| self.command.spawn())? }
 
     /// Capture both output streams with the shared exit and cleanup deadlines.
     ///
     /// # Errors
     /// Returns a spawn, timeout, or pipe error.
-    pub fn output(&mut self) -> io::Result<Output> { crate::command_output(&mut self.command) }
-
-    /// Wait for a child using its configured streams and the fixture deadline.
-    ///
-    /// # Errors
-    /// Returns a spawn or wait error.
-    pub fn status(&mut self) -> io::Result<ExitStatus> { self.spawn()?.bounded_wait() }
+    pub fn output(&mut self) -> io::Result<Output> { git::command_output(&mut self.command) }
 
     pub(crate) const fn command_mut(&mut self) -> &mut Command { &mut self.command }
 }

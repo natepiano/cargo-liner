@@ -6,7 +6,7 @@ experimental = ["setup-scripts", "wrapper-scripts"]
 command = { command-line = "crates/cargo-berth/tests/check-test-scratch.sh", relative-to = "workspace-root" }
 
 [[profile.default.scripts]]
-filter      = 'package(cargo-berth) | package(cargo-berth-test-support)'
+filter      = 'package(cargo-berth)'
 run-wrapper = 'cargo-berth-scratch'
 
 [scripts.setup.cargo-berth-templates]
@@ -102,7 +102,7 @@ slow-timeout = { period = "20s", terminate-after = 2 }
 # Loaded natedev tests reached 2.3s. Allow the 30s child deadline and cleanup
 # to run before terminating a test that cannot report its own stalled wait.
 [[profile.default.overrides]]
-filter       = 'package(cargo-berth) | package(cargo-berth-test-support)'
+filter       = 'package(cargo-berth)'
 slow-timeout = { period = "5s", terminate-after = 8 }
 
 # Most cargo-berth tests run a chain of Git and hook processes (one board test

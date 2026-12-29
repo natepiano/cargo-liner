@@ -10,7 +10,7 @@ use serde_json::Value;
 /// The operation reconciliation writes for one holder's observed merge extent.
 pub const HOLDER_MERGE_EXTENT_OBSERVED: &str = "holder_merge_extent_observed";
 /// The single-reservation operation earlier binaries wrote for the same observation.
-pub const MERGE_EXTENT_OBSERVED: &str = "merge_extent_observed";
+const MERGE_EXTENT_OBSERVED: &str = "merge_extent_observed";
 
 /// Whether `event` records an automatic merge extent observation, in either form.
 #[must_use]
