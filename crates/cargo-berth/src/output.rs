@@ -4857,8 +4857,8 @@ impl OutputEnvelope {
         let alerts = take(&mut latest.payload.alerts);
         let maintenance = take(&mut latest.maintenance_notice);
         let first = self.release_marker_mut().cloned();
-        // The answer for a settled reservation always has `AlreadyAbsent`, without a check of the
-        // marker. Thus, `AlreadyAbsent` of the second pass does not replace the first result.
+        // A reconciliation settlement supplies `AlreadyAbsent` without checking the marker.
+        // Keep the first result when the second pass reports `AlreadyAbsent`.
         let later = second
             .release_marker_mut()
             .filter(|marker| !matches!(marker, CoordinationRunMarkerRetirement::AlreadyAbsent))
