@@ -6790,6 +6790,16 @@ mod merge_extent {
         GIT.run(trunk, ["cherry-pick", "-x", "holder"]);
     }
 
+    fn remove_second_file_edit(trunk: &Path, holder: &Path) -> String {
+        let id = claim_shared_files(trunk, holder, &BOTH_FILES);
+        copy_both_file_edits(trunk, holder);
+        commit(holder, SECOND_FILE, HELD_CONTENT);
+        // Restore the original copy on main after the checkpoint.
+        GIT.run(trunk, ["branch", "copied-work"]);
+        GIT.run(trunk, ["reset", "--keep", "HEAD^"]);
+        id
+    }
+
     fn prepare_side_copy(trunk: &Path, holder: &Path) -> String {
         commit(trunk, FIRST_FILE, HELD_CONTENT);
         GIT.run(trunk, ["branch", "side"]);
@@ -6821,15 +6831,7 @@ mod merge_extent {
         let holder = &fixture.holder;
         let files = &[FIRST_FILE];
         let id = match history {
-            SharedHistory::RemovesSecondFileEdit => {
-                let id = claim_shared_files(trunk, holder, &BOTH_FILES);
-                copy_both_file_edits(trunk, holder);
-                commit(holder, SECOND_FILE, HELD_CONTENT);
-                // Restore the original copy on main after the checkpoint.
-                GIT.run(trunk, ["branch", "copied-work"]);
-                GIT.run(trunk, ["reset", "--keep", "HEAD^"]);
-                id
-            },
+            SharedHistory::RemovesSecondFileEdit => remove_second_file_edit(trunk, holder),
             SharedHistory::SideCopiesFirstPart => prepare_side_copy(trunk, holder),
             SharedHistory::MainMergesRevert(_) => merge_reverted_copy(trunk, holder),
             SharedHistory::MainCopiesRevertedChangeAgain => {
