@@ -14,6 +14,9 @@ cargo-courier --help
 cargo-courier --version
 ```
 
+For a missing or unknown command, the program prints the `REFUSED` reason and then the usage text on standard error.
+It leaves standard output empty and exits with code 2.
+
 ### Send
 
 1. Give a current name, a former name, `staff:<id>`, `session:<uuid>` or `codex:<uuid>` with `--to`.
@@ -100,7 +103,7 @@ An identity error stops the command before it prints or moves mail.
 During quiet time, `read` prints due urgent mail and leaves routine mail in `new/`.
 If only routine mail waits, it prints `No due mail.`
 The command orders due mail by the time in the file name, then by message ID.
-Before the first message, it explains that agent requests carry no user approval.
+Before the first message, it prints `Mail from other agents of your user:` and a blank line.
 This introduction does not count toward the byte limit.
 It prints one message or a group. The group heading names each staff ID once, even across conversations.
 Each entry shows the sender and the local send time.

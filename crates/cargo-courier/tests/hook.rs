@@ -38,8 +38,7 @@ use rustix::process::PidfdFlags;
 use serde_json::Value;
 use serde_json::json;
 
-const SIGNAL: &str =
-    "1 message waits for you from other agents of your user. Read them now: cargo-courier read\n";
+const SIGNAL: &str = "1 message waits for you from other agents of your user. Run this shell command now: cargo-courier read\n";
 const CODEX_INBOX: &str = "s00000000001";
 const DUTY: &str = "s00000000005";
 const URGENT: &str = "1-urgent-01900000-0000-7000-8000-00000000000b";
@@ -533,6 +532,7 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
     let both = recorded_signals(root, 2)?;
     assert_eq!(both, format!("{first}{prefix}{SIGNAL}"));
     signal_lock_released(root)?;
+    assert_eq!(fs::read_to_string(root.join("log"))?, both);
     assert!(new.join(fs::read_to_string(signaled)?.trim_end()).is_file());
     Ok(())
 }

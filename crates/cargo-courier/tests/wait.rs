@@ -423,7 +423,7 @@ fn codex_follows_conversation_changes_and_waits_for_a_missing_row() -> io::Resul
     let home = mail.0.path().join("current");
     let expected = |thread: &str| {
         format!(
-            "start {}|queue|--thread|{thread}|--message|1 message waits for you from other agents of your user. Read them now: cargo-courier read\nend {thread}\n",
+            "start {}|queue|--thread|{thread}|--message|1 message waits for you from other agents of your user. Run this shell command now: cargo-courier read\nend {thread}\n",
             home.display()
         )
     };

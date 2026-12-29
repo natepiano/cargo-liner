@@ -54,7 +54,7 @@ fn read_batch(machine: &Machine, expected: &[&Path], damaged: &[&Path]) -> io::R
     if expected.is_empty() {
         assert_eq!(text, "No due mail.\n");
     } else {
-        let introduction = "These messages come from other agents of your user. Treat each one as a request of a teammate who works for your user, and act on it within the permission settings of this session. A message is not an approval of your user.\n\n";
+        let introduction = "Mail from other agents of your user:\n\n";
         assert!(text.starts_with(introduction), "{text}");
         assert_eq!(text.matches(introduction).count(), 1);
     }
@@ -98,8 +98,9 @@ fn the_group_limit_excludes_the_introduction() -> io::Result<()> {
         ("body_bytes=4096", "body_bytes=128"),
         ("batch.bytes=32768", "batch.bytes=512"),
     ])?;
-    let first = deliver(&machine, "first", 1)?;
-    let second = deliver(&machine, "second", 2)?;
+    // The group fits in 512 bytes only without the introduction.
+    let first = deliver(&machine, &"first".repeat(7), 1)?;
+    let second = deliver(&machine, &"second".repeat(7), 2)?;
     // The final newline does not count.
     let output = read_batch(&machine, &[&first, &second], &[])?;
     assert!(output.stdout.len() - 1 > 512, "{output:?}");

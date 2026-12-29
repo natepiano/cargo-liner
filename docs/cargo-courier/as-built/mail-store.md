@@ -152,6 +152,8 @@ A failed move leaves the file in `new/`.
 An error in one file does not stop the reader or change the exit code. A mailbox error stops the reader.
 The group heading uses the first name for each staff ID across all conversations.
 
+The reader prints `Mail from other agents of your user:` and a blank line before the first message.
+The byte limit excludes this introduction.
 The first readable message always fits.
 Each additional message must fit both the count and the byte limit of the group text.
 The reader stops before the first message that does not fit.

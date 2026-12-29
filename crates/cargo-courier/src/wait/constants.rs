@@ -19,7 +19,7 @@ pub(super) const EVENT_BYTES: usize = 4096;
 // signal output
 pub(super) const MAIL_DUE: u8 = 2;
 pub(crate) const SIGNAL_END: &str =
-    "for you from other agents of your user. Read them now: cargo-courier read";
+    "for you from other agents of your user. Run this shell command now: cargo-courier read";
 
 // signal records
 pub(super) const AGAIN: &str = "again";
