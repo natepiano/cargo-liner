@@ -28,7 +28,7 @@ list-wrapper = 'cargo-tile-reader-path'
 platform     = 'cfg(target_os = "macos")'
 setup        = 'cargo-tile-reader-load'
 
-# The runner stops stalled tests because the test clock can stand still.
+# Stop a test if it hangs.
 [[profile.default.overrides]]
 filter       = 'package(cargo-courier)'
 slow-timeout = { period = "60s", terminate-after = 10 }
