@@ -9,7 +9,6 @@ mod parity;
 mod support;
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
@@ -20,14 +19,43 @@ use rusqlite::Connection;
 use support::TestResult;
 use support::parity::test_process::private_directory;
 
+const STRUCTURE_ORACLE: &str = "sites/structure_oracle";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructureGroup {
+    ListingsAndChangedTip,
+    OtherRules,
+}
+
+impl SitesParityCase {
+    fn group(&self) -> StructureGroup {
+        if self.rule == "--all" || self.ledger == "structure changed.sqlite" {
+            StructureGroup::ListingsAndChangedTip
+        } else {
+            StructureGroup::OtherRules
+        }
+    }
+}
+
 #[test]
-fn structure_sites_match_the_python_ledger() -> TestResult<()> {
-    run_sites_parity("sites/structure_oracle", "cargo-style-structure-sites-")
+fn structure_listings_and_changed_tip_match_the_python_ledger() -> TestResult<()> {
+    check_group(StructureGroup::ListingsAndChangedTip)
+}
+
+#[test]
+fn other_structure_rules_match_the_python_ledger() -> TestResult<()> {
+    check_group(StructureGroup::OtherRules)
+}
+
+fn check_group(group: StructureGroup) -> TestResult<()> {
+    run_sites_parity(STRUCTURE_ORACLE, "cargo-style-structure-sites-", |case| {
+        case.group() == group
+    })
 }
 
 #[test]
 fn structure_sites_follow_a_changed_tip() -> TestResult<()> {
-    compare_changed_tip("sites/structure_oracle", "cargo-style-structure-tips-")
+    compare_changed_tip(STRUCTURE_ORACLE, "cargo-style-structure-tips-")
 }
 
 #[test]
@@ -41,17 +69,7 @@ fn compare_changed_tip(group: &str, directory_prefix: &str) -> TestResult<()> {
     let directory = private_directory(directory_prefix);
     let root = directory.path();
     let state = root.join("state");
-    let saved = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixed/{group}.json"));
-    let cases: Vec<SitesParityCase> = serde_json::from_slice(&std::fs::read(saved)?)?;
-    let names: Vec<_> = cases
-        .iter()
-        .filter(|case| case.rule == "--all")
-        .map(|case| case.name.as_str())
-        .collect();
-    if names.is_empty() {
-        return Err(format!("no saved listings for {group}").into());
-    }
-    let cases = parity::oracle_cases(root, group, &names)?;
+    let cases = parity::oracle_cases(root, group, |case| case.rule == "--all")?;
     let tips: BTreeSet<_> = cases
         .iter()
         .filter_map(|case| match &case.expected {

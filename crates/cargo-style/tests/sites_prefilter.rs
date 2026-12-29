@@ -27,5 +27,6 @@ fn compare_with_oracle(entrypoint: &str) -> TestResult<()> {
     run_sites_parity(
         &format!("sites/{entrypoint}"),
         "cargo-style-prefilter-sites-",
+        |_| true,
     )
 }
