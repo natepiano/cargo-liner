@@ -13701,6 +13701,7 @@ mod merge_extent {
         let output = capture_git_trace(
             berth_command(BERTH)
                 .args([verb, "--json"])
+                .env("CARGO_BERTH_RUN", THIRD_RUN)
                 .current_dir(fixture.trunk()),
             &trace,
         )
