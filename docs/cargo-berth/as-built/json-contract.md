@@ -1173,7 +1173,8 @@ Without that snapshot, the hook keeps `foreign_held_files` and omits `changed_fi
 The hook also omits the report if the snapshot lacks local history or the journal length check fails.
 The hook omits the report if it cannot read a holder in another worktree, even when the caller owns the claim.
 This rule also applies during a merge and after an incursion.
-If Git status shows no dirty paths, the hook returns an empty report even when it cannot read a holder.
+Outside a merge, if Git status shows no dirty paths, the hook returns an empty report even when it cannot read a holder.
+During an open merge, the hook omits the report also with no dirty path, so the script reads the board.
 Use the board when `changed_file_holders` is absent.
 
 After any Git status recheck, the hook saves one set of paths.
