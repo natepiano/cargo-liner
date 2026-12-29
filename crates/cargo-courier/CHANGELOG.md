@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Signal Codex directly on Linux only for urgent mail without a waiter. Require `size.short.seconds` in `waits.conf`.
+- On Linux, omit `, not live` for a waiter, an empty direct scan, or a successful Codex signal. Append it otherwise.
 - Schedule routine mail with the quiet period of the recipient.
 - Require both batch periods and the settings in `send_repeat_guard.conf`.
 - Hold repeated urgent mail with exit code 3. Permit a repeat with `--human`.

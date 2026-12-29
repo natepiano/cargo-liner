@@ -68,11 +68,18 @@ A full mailbox of the duty holder causes no notice. A notice never causes anothe
 A successful send prints one line.
 
 ```text
-SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>
+SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>[, not live]
 ```
 
 The name comes from the staff record, even when the address uses a former name.
 The due time uses the configured time zone.
+On Linux, a running waiter signals the recipient when mail is due.
+Without a waiter, only an urgent message makes `send` signal a Codex agent directly.
+Routine mail without a waiter always gives `, not live`.
+The staff row must supply the Codex home folder and current thread.
+On Linux, `send` omits `, not live` when it finds a waiter, finds no new due mail in the direct scan, or signals Codex.
+In all other cases, including on other systems, `send` adds the suffix.
+A signal error goes to standard error. The message stays saved and the command returns 0.
 `SAVED` means the message is complete in the mailbox. The program does not wait for the disk.
 In the first seconds after `SAVED`, a power failure or system crash can lose the message or leave an empty file in `new/`.
 `read` reports the path of an empty file on standard error and continues with the next message.
@@ -130,7 +137,7 @@ When mail is due, the waiter wakes a Claude session or queues a message for Code
 Quiet time and a pause delay routine signals. Urgent signals ignore both.
 For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
 
-### Exit codes for send and read
+### Exit codes for send, read and status
 
 | Code | Meaning |
 | --- | --- |
@@ -192,7 +199,10 @@ Only a service notice uses the `unavailable` identity. Its `reason` is `service_
 
 ## Settings
 
-Put the four UTF-8 files in `$CONF_DIR` or `~/.claude/config`.
+The commands `send`, `read` and `status` require the settings below.
+The `wait` command starts before the program loads settings and uses none of them.
+
+Put the five UTF-8 files in `$CONF_DIR` or `~/.claude/config`.
 Each file has a limit of 65,536 bytes. Each setting needs a line of the form `key=value`.
 The first occurrence of a key wins.
 A `key.host` line takes precedence over `key`.
@@ -216,6 +226,7 @@ Use whole numbers for counts and sizes. A positive integer can be at most 18,446
 | | `session_batch_minutes` | Same range as for producers |
 | `send_repeat_guard.conf` | `window_seconds` | Whole seconds, at least 1 |
 | | `repeat_count` | Whole number, at least 3 |
+| `waits.conf` | `size.short.seconds` | Whole seconds for a direct Codex signal, at least 1 |
 | `user_zone.conf` | `zone` | Name of an available zone file, such as `UTC` |
 | `machines.conf` | `aliases` | One or more machine aliases separated by spaces |
 | | `<alias>.hosts` | One or more host names for each alias, separated by spaces |
@@ -225,7 +236,7 @@ The two priorities have independent limits. Each file in `new/` counts at its fu
 
 ### Settings notice
 
-All mail commands stop at the first settings fault and report the file and cause.
+`send`, `read` and `status` stop at the first settings fault and report the file and cause.
 `send` or `status` writes the fault once on standard output in the `REFUSED` line.
 `read` writes the fault once on standard error.
 For a missing or invalid setting, the error names the key.

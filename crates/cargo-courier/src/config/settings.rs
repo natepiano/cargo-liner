@@ -24,6 +24,7 @@ pub(crate) struct Settings {
     pub(crate) zone:              Zone,
     pub(crate) producer_delay_ms: u64,
     pub(crate) session_delay_ms:  u64,
+    pub(crate) signal_seconds:    u64,
     pub(crate) window_seconds:    u64,
     pub(crate) repeat_count:      u64,
     pub(crate) duty:              String,
@@ -84,6 +85,8 @@ impl Settings {
             }
             Ok(n)
         })?;
+        let signal_seconds = SettingReader::open(&folder, "waits.conf", &host)?
+            .count("size.short.seconds", u64::MAX)?;
         let zone = SettingReader::open(&folder, "user_zone.conf", &host)?
             .parse("zone", |name| {
                 Zone::read(name, &constants::zone_folders()).map_err(|error| error.to_string())
@@ -102,6 +105,7 @@ impl Settings {
         Ok(Self {
             producer_delay_ms,
             session_delay_ms,
+            signal_seconds,
             window_seconds,
             repeat_count,
             duty,

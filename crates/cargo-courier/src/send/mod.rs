@@ -1,4 +1,5 @@
 mod body;
+mod live;
 
 use crate::cli::arguments::Arguments;
 use crate::cli::arguments::Flag;
@@ -59,10 +60,11 @@ pub(crate) fn run(
             Ok((
                 Outcome::Saved,
                 format!(
-                    "{} for {}, due {}",
+                    "{} for {}, due {}{}",
                     message.id,
                     recipient.name,
-                    settings.zone.due(due)
+                    settings.zone.due(due),
+                    live::suffix(recipient, priority, due, settings.signal_seconds)
                 ),
             ))
         },

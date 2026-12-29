@@ -5,7 +5,7 @@ A new conversation for the same member can read mail that arrived during the pre
 Only an agent can send mail. The command checks `CODEX_THREAD_ID` first.
 It uses `CLAUDE_CODE_SESSION_ID` only when `CODEX_THREAD_ID` is absent or empty.
 A missing or invalid ID stops the send before any file write, including a change to the settings notice.
-The program reads the schema 2 staff record once for a normal command.
+The sender reads the schema 2 staff record once to resolve the address and identify the sender.
 It uses the staff name for a known sender and the conversation address for a sender without a staff row.
 Only a service notice without a valid caller has the identity kind `unavailable` and the reason `service_notice`.
 It checks the address, sender and body before it creates a mailbox.
@@ -74,6 +74,47 @@ It returns 0.
 A caller can otherwise send the same message twice.
 Before publication, a refusal gives `REFUSED` and code 2. A system error gives `FAILED` and code 1.
 The `Outcome` enum in `src/outcome.rs` pairs each word with its exit code.
+
+## Direct signals
+
+After a successful store, `send` releases the mailbox lock and clears the notice mark for that priority.
+On Linux, it opens `waiter.lock` for reading without creating it or following a symbolic link.
+It asks `F_GETLK` about a write lock over the whole file. It never takes that lock.
+A holder means the waiter handles the mail. An absent file or a free lock means no waiter.
+
+Without a waiter, routine mail always gives `, not live`.
+Only urgent mail can trigger a direct signal.
+For urgent mail without a waiter, `send` uses the Codex home and current thread from the staff row.
+It uses the same family rule as the conversation lookup.
+
+1. Take the exclusive lock for all Codex signals under the state root.
+2. Check the waiter lock again. A waiter that started during the lock wait handles the mail.
+3. If the system clock shows a time before the message is due, return `, not live`.
+4. Scan the mailbox with a separate inotify descriptor and `Pause::Inactive`.
+5. Skip the signal if the scan finds no new due mail.
+6. Signal the thread with the count and the time limit from `waits.conf` (`size.short.seconds`).
+7. Record the names only after the signal succeeds.
+
+A waiter at the second check counts as live.
+A pause or quiet time cannot delay urgent mail.
+An empty scan counts as live. Usually another process already read the urgent message or sent its signal.
+
+A waiter records the names in a batch before it signals Codex.
+The signal can fail, or the waiter can stop before it signals Codex.
+If no waiter holds the lock at the check, the direct scan finds no new mail from that batch.
+Then `send` omits `, not live` if the scan finds no other new due mail.
+This can affect every message in the batch.
+Later scans do not signal those names again.
+The mail stays in `new/` until the recipient reads it.
+
+A failed direct signal leaves the mail in `new/` and records no names.
+If the command cannot record an accepted signal, it reports the error and still counts the recipient as live.
+A later waiter can then signal the same mail again.
+A waiter query or signal error produces one line on standard error.
+The command keeps `SAVED` and exit code 0.
+On Linux, `send` omits `, not live` when it finds a waiter, finds no new due mail in the direct scan, or signals Codex.
+In all other cases, including on other systems, `send` adds the suffix.
+Settings and full mailbox notices never request a direct signal.
 
 ## Names and reading
 

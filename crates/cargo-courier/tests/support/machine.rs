@@ -36,6 +36,7 @@ impl Machine {
                     "aliases=local remote\nlocal.hosts={host}\nremote.hosts=elsewhere.invalid\n"
                 ),
             ),
+            ("waits.conf", "size.short.seconds=30\n".to_owned()),
             ("user_zone.conf", "zone=UTC\n".to_owned()),
             (
                 "send_repeat_guard.conf",
@@ -121,9 +122,16 @@ session_batch_minutes=15
             "local",
         );
         fallback["duties"] = json!(["message-owner-notices"]);
+        let mut recipient = member(
+            "s00000000009",
+            "receiver",
+            "00000000-0000-4000-8000-000000000009",
+            "local",
+        );
+        recipient["home"] = json!(root.join("account/.codex"));
         let staff = json!({
             "schema": 2,
-            "rows": [sender, reader, worker, remote, removed, duty, fallback, test_worker]
+            "rows": [sender, reader, worker, remote, removed, duty, fallback, test_worker, recipient]
         });
         fs::write(root.join("staff.json"), staff.to_string())
     }
@@ -135,6 +143,7 @@ session_batch_minutes=15
             .env_clear()
             .current_dir(root)
             .env("HOME", root)
+            .env("PATH", root)
             .env("XDG_STATE_HOME", root.join("state"))
             .env("STAFF_FILE", root.join("staff.json"))
             .env("CONF_DIR", root.join("conf"))

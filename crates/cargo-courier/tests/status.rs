@@ -35,7 +35,8 @@ fn status_reports_each_delivery_state_without_writing() -> io::Result<()> {
     let line = String::from_utf8_lossy(&send.stdout);
     let (_, due) = line
         .trim_end()
-        .split_once(", due ")
+        .strip_suffix(", not live")
+        .and_then(|saved_line| saved_line.split_once(", due "))
         .ok_or_else(|| io::Error::other("missing due time"))?;
     let waits = format!("WAITS: {id}, due {due}");
     assert_eq!(check(&id, 0, &waits)?, waits);

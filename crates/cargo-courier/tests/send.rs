@@ -51,7 +51,7 @@ fn send_keeps_one_complete_private_file() -> Result<(), Box<dyn std::error::Erro
     let time = due.strftime("%Y-%m-%d %H:%M");
     assert_eq!(
         String::from_utf8(output.stdout)?,
-        format!("SAVED: {id} for reader, due {time} UTC\n")
+        format!("SAVED: {id} for reader, due {time} UTC, not live\n")
     );
     assert_eq!(
         mail,
@@ -559,7 +559,7 @@ fn routine_mail_uses_the_earliest_future_routine_due_time() -> io::Result<()> {
     let time = due.strftime("%Y-%m-%d %H:%M");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        format!("SAVED: {id} for reader, due {time} UTC\n")
+        format!("SAVED: {id} for reader, due {time} UTC, not live\n")
     );
     Ok(())
 }
