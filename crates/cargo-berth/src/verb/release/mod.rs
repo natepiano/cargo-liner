@@ -310,36 +310,33 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
         .ended()
         .chain([release_request.reservation_id])
         .collect::<Vec<_>>();
-    let (output, targets) = match (
+    let (output, targets) = if let (ReleaseSelection::IntegrationCheckpoint, Some(unread)) = (
         &release_request.selection,
         target_upstreams.unread_for(release_request.reservation_id),
     ) {
         // Only the remote can confirm this merge, so the reservation must stay open.
-        (ReleaseSelection::IntegrationCheckpoint, Some(unread)) => {
-            let id = release_request.reservation_id;
-            let output = OutputEnvelope::release_target_unread(id, unread.clone());
-            let objects = &reconciliation_report.object_reader;
-            let snapshot = &reconciliation_report.repository_snapshot;
-            let output = if observed.reservation(id).is_ok_and(|reservation| {
-                unconfirmed_merge::remote_can_confirm_saved_work(objects, snapshot, reservation)
-            }) && let Some(step) =
-                unconfirmed_merge::local_only_merge(objects, id, unread.target.short_name())
-            {
-                output.with_unconfirmed_work(step)
-            } else {
-                output
-            };
-            (output.with_alerts(reconciliation_report.alerts), Vec::new())
-        },
-        _ => {
-            let output = release_reconciled_request(
-                &invocation_directory,
-                release_request,
-                reconciliation_report,
-                &mut target_upstreams,
-            );
-            (output, target_upstreams.notices())
-        },
+        let id = release_request.reservation_id;
+        let output = OutputEnvelope::release_target_unread(id, unread.clone());
+        let objects = &reconciliation_report.object_reader;
+        let snapshot = &reconciliation_report.repository_snapshot;
+        let output = if observed.reservation(id).is_ok_and(|reservation| {
+            unconfirmed_merge::remote_can_confirm_saved_work(objects, snapshot, reservation)
+        }) && let Some(step) =
+            unconfirmed_merge::local_only_merge(objects, id, unread.target.short_name())
+        {
+            output.with_unconfirmed_work(step)
+        } else {
+            output
+        };
+        (output.with_alerts(reconciliation_report.alerts), Vec::new())
+    } else {
+        let output = release_reconciled_request(
+            &invocation_directory,
+            release_request,
+            reconciliation_report,
+            &mut target_upstreams,
+        );
+        (output, target_upstreams.notices())
     };
     let notices = ReleasePassNotices::Complete {
         targets,
@@ -1009,7 +1006,7 @@ fn validate_release_transaction(
         Ok(ReleasePlan::Append(append)) => *append,
         Ok(ReleasePlan::AlreadyEnded(payload_seed)) => {
             return CommittedActionValidation::AlreadySatisfied(ReleaseCommittedAction {
-                payload_seed,
+                payload_seed: *payload_seed,
                 retention_plan: ReleaseRetentionPlan::Preserve,
                 marker_plan,
                 retention_deletions: Vec::new(),
@@ -1477,14 +1474,16 @@ fn verified_without_checkpoint_plan(
     } else {
         ReleaseDiagnostic::Conclusive
     };
-    ReleasePlan::AlreadyEnded(ReleasePayloadSeed::AlreadySettled {
-        diagnostic,
-        target: target.clone(),
-        work_commit: integration.work_head,
-        reservation_id: reservation.id(),
-        disposition: ReleaseDisposition::RewrittenIntegration(integration.target),
-        evidence,
-    })
+    ReleasePlan::AlreadyEnded(Box::new(ReleasePayloadSeed::AlreadySettled(
+        SettledRelease {
+            diagnostic,
+            target: target.clone(),
+            work_commit: integration.work_head,
+            reservation_id: reservation.id(),
+            disposition: ReleaseDisposition::RewrittenIntegration(integration.target),
+            evidence,
+        },
+    )))
 }
 
 fn checkpoint_operation(
@@ -2454,14 +2453,14 @@ fn already_settled_operation(
             status: evidence.clone(),
             edit_blocking_status: reservation.edit_blocking_status(),
         },
-        payload_seed: ReleasePayloadSeed::AlreadySettled {
+        payload_seed: ReleasePayloadSeed::AlreadySettled(SettledRelease {
             diagnostic,
             target: reservation.target().or_trunk(repository_trunk).clone(),
             work_commit: protected_tip.as_ref().clone(),
             reservation_id,
             disposition: disposition.clone(),
             evidence,
-        },
+        }),
         retention_plan,
     }
 }
@@ -2604,19 +2603,19 @@ enum ReleasePlan {
     /// Record the result.
     Append(Box<ReleaseAppend>),
     /// The reservation ended before this release. The journal needs no record.
-    AlreadyEnded(ReleasePayloadSeed),
+    AlreadyEnded(Box<ReleasePayloadSeed>),
 }
 
 impl ReleasePlan {
     /// Report an earlier disposition that Git cannot verify.
-    const fn ended_without_evidence(
+    fn ended_without_evidence(
         reservation_id: ReservationId,
         disposition: ReleaseDisposition,
     ) -> Self {
-        Self::AlreadyEnded(ReleasePayloadSeed::EndedWithoutEvidence {
+        Self::AlreadyEnded(Box::new(ReleasePayloadSeed::EndedWithoutEvidence {
             reservation_id,
             disposition,
-        })
+        }))
     }
 }
 
@@ -2925,6 +2924,29 @@ enum UnlandedFileReport {
     AllFiles,
 }
 
+struct SettledRelease {
+    diagnostic:     ReleaseDiagnostic,
+    target:         IntegrationTarget,
+    /// The protected tip, or the holder's work head when no checkpoint exists.
+    work_commit:    GitObjectId,
+    reservation_id: ReservationId,
+    disposition:    ReleaseDisposition,
+    evidence:       IntegrationEvidenceStatus,
+}
+
+impl SettledRelease {
+    fn into_output(self) -> OutputEnvelope {
+        OutputEnvelope::release_already_settled(
+            self.reservation_id,
+            self.disposition,
+            self.evidence,
+            &self.target,
+            &self.work_commit,
+            &self.diagnostic,
+        )
+    }
+}
+
 enum ReleasePayloadSeed {
     Outstanding {
         reservation_id:     ReservationId,
@@ -2971,15 +2993,7 @@ enum ReleasePayloadSeed {
         reservation_id: ReservationId,
         evidence:       IntegrationEvidenceStatus,
     },
-    AlreadySettled {
-        diagnostic:     ReleaseDiagnostic,
-        target:         IntegrationTarget,
-        /// The protected tip, or the holder's work head when no checkpoint exists.
-        work_commit:    GitObjectId,
-        reservation_id: ReservationId,
-        disposition:    ReleaseDisposition,
-        evidence:       IntegrationEvidenceStatus,
-    },
+    AlreadySettled(SettledRelease),
     EndedWithoutEvidence {
         reservation_id: ReservationId,
         disposition:    ReleaseDisposition,
@@ -3006,7 +3020,7 @@ impl ReleasePayloadSeed {
             Self::WithNotice { outcome, .. } => outcome.unlanded_file_report(),
             Self::LaterWork { .. }
             | Self::Checkpointed { .. }
-            | Self::AlreadySettled { .. }
+            | Self::AlreadySettled(_)
             | Self::EndedWithoutEvidence { .. }
             | Self::Released { .. } => UnlandedFileReport::Nothing,
         }
@@ -3120,21 +3134,7 @@ impl ReleasePayloadSeed {
                 &diagnostic,
                 next_step,
             ),
-            Self::AlreadySettled {
-                diagnostic,
-                target,
-                work_commit,
-                reservation_id,
-                disposition,
-                evidence,
-            } => OutputEnvelope::release_already_settled(
-                reservation_id,
-                disposition,
-                evidence,
-                &target,
-                &work_commit,
-                &diagnostic,
-            ),
+            Self::AlreadySettled(settled) => settled.into_output(),
             Self::EndedWithoutEvidence {
                 reservation_id,
                 disposition,

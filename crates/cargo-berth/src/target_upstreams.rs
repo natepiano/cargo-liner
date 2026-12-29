@@ -172,6 +172,7 @@ impl Display for UnreadTargetUpstream {
 }
 
 /// What one pass knows about the upstreams that its merged reservations depend on.
+///
 /// Here, a pass is one call of `reconcile_with_open_ledger` and the `read_target` call that can
 /// follow it. `for_next_pass` keeps the reads and the deadline when that call reconciles again.
 #[derive(Clone, Default)]

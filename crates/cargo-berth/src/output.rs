@@ -4892,7 +4892,9 @@ impl OutputEnvelope {
     }
 
     /// Remove the [`ReleaseDiagnostic::retry_step`] from `cause` if `prior_message` has the
-    /// command. Also remove the sentence of [`release_after_landing`] if either text has the
+    /// command.
+    ///
+    /// Also remove the sentence of [`release_after_landing`] if either text has the
     /// command. [`ReleaseDiagnostic::RemovedHolderWithKeptWork`] has no retry step, so `cause` can
     /// keep that sentence.
     fn checkpoint_recovery(id: ReservationId, cause: &str, prior_message: &str) -> String {
@@ -8339,7 +8341,7 @@ mod tests {
                 vec!["docs/a.md".parse()?, "docs/b.md".parse()?, own.clone()],
                 |path| *path == own,
             ),
-            super::CoordinationRunMarkerRetirement::Removed,
+            CoordinationRunMarkerRetirement::Removed,
             &JudgedBranch::RecordedTarget {
                 target: IntegrationTarget::from_branch_argument("main")?,
                 commit: "b".repeat(40).parse()?,
@@ -8379,7 +8381,7 @@ mod tests {
     #[test]
     fn unlanded_files_name_each_way_out_one_time() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
-        let marker = super::CoordinationRunMarkerRetirement::AlreadyAbsent;
+        let marker = CoordinationRunMarkerRetirement::AlreadyAbsent;
         let files = super::UnlandedAcceptedFiles::Compared {
             missing:  vec!["missing.rs".parse()?],
             unproved: vec!["changed.rs".parse()?],
@@ -8391,8 +8393,8 @@ mod tests {
                 marker.clone(),
                 &IntegrationTarget::from_branch_argument("main")?,
                 &"2222222222222222222222222222222222222222".parse()?,
-                &super::ReleaseDiagnostic::Conclusive,
-                super::ReleaseNextStep::Outcome,
+                &ReleaseDiagnostic::Conclusive,
+                ReleaseNextStep::Outcome,
             ),
             OutputEnvelope::release_outstanding(
                 id,
@@ -8406,7 +8408,7 @@ mod tests {
             ),
         ] {
             let message = open
-                .with_unlanded_accepted_files(id, &files, super::ReleaseNextStep::Outcome)
+                .with_unlanded_accepted_files(id, &files, ReleaseNextStep::Outcome)
                 .message;
             for text in [
                 "missing.rs",
@@ -8655,9 +8657,7 @@ mod tests {
             IntegrationEvidenceStatus::ObjectUnknown,
             &target,
             &tip.parse()?,
-            &super::ReleaseDiagnostic::GitFailure(
-                "Git could not compare the scoped patches".to_owned(),
-            ),
+            &ReleaseDiagnostic::GitFailure("Git could not compare the scoped patches".to_owned()),
         );
         assert_release_answer(&output, BerthExit::Clear, "already_ended")?;
         assert_recovery(
@@ -8699,7 +8699,7 @@ mod tests {
             evidence,
             &target,
             &commit.parse()?,
-            &super::ReleaseDiagnostic::Conclusive,
+            &ReleaseDiagnostic::Conclusive,
         );
         assert_eq!(settled.status, status);
         assert_release_answer(&settled, BerthExit::BlockedByOrdering, "already_ended")?;
@@ -8732,7 +8732,7 @@ mod tests {
             evidence,
             &target,
             &commit,
-            &super::ReleaseDiagnostic::Conclusive,
+            &ReleaseDiagnostic::Conclusive,
         );
         assert_release_answer(&settled, BerthExit::Clear, "already_ended")?;
         assert_eq!(
@@ -8747,7 +8747,7 @@ mod tests {
             IntegrationEvidenceStatus::NotIntegrated,
             &target,
             &commit,
-            &super::ReleaseDiagnostic::Conclusive,
+            &ReleaseDiagnostic::Conclusive,
         );
         assert_eq!(
             settled.message,
@@ -8782,7 +8782,7 @@ mod tests {
             let released = OutputEnvelope::released(
                 id,
                 disposition.clone(),
-                super::CoordinationRunMarkerRetirement::Removed,
+                CoordinationRunMarkerRetirement::Removed,
                 SessionIdentityMappingPublication::Published,
             );
             assert_eq!(released.message, expected);
