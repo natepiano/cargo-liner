@@ -222,11 +222,10 @@ mod tests {
     use std::process::Command;
     use std::time::Duration;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-
     use super::MUTATING_VERB_CONTENTION_TOLERANCE;
     use super::MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
     use super::shortened_by_environment;
+    use crate::git::CommandDeadlineExt as _;
 
     const EXPECTED_MILLISECONDS: &str = "CARGO_BERTH_TEST_EXPECTED_DEADLINE_MS";
     const SHORTENED: Duration = Duration::from_millis(25);

@@ -897,11 +897,11 @@ fn apply_transaction_with_policy(
 mod tests {
     use std::fs;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-
     use super::PreparedRetentionRefTransaction;
     use super::ReservationRetentionRefRepair;
     use super::reservation_retention_ref_name;
+    use crate::fixtures::FixtureCommand;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::OperationObjectReader;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -927,7 +927,7 @@ mod tests {
         const TEST: &str = "git::refs::tests::retention_writer_starts_without_locking_refs_or_publishing_before_commit";
         if std::env::var_os(CHILD).is_none() {
             let trace = tempfile::tempdir()?;
-            let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+            let output = FixtureCommand::new(std::env::current_exe()?)
                 .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD, "1")
                 .env("GIT_TRACE2_EVENT", trace.path().join("git.json"))

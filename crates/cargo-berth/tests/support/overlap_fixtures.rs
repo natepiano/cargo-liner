@@ -1,16 +1,15 @@
 // Shared starting histories and fixture operations.
 
-pub(super) use cargo_berth_test_support::FIRST_RUN;
-pub(super) use cargo_berth_test_support::GitDriver;
-pub(super) use cargo_berth_test_support::IntegrationRepository;
-pub(super) use cargo_berth_test_support::OptionalLocks;
-pub(super) use cargo_berth_test_support::RepositoryTemplate;
-pub(super) use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-pub(super) use cargo_berth_test_support::assert_success;
-pub(super) use cargo_berth_test_support::berth_command;
-pub(super) use cargo_berth_test_support::json;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::berth_command;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -117,7 +116,7 @@ pub(super) fn json_output(output: &Output) -> serde_json::Value {
 
 /// Starting history before
 /// `check_uses_the_current_runs_target_when_an_older_run_is_still_outstanding`.
-pub(super) const BEFORE_CHECK_USES_THE_CURRENT_RUNS_TARGET_WHEN_AN_OLDER_RUN_IS_STILL_OUTSTANDING: cargo_berth_test_support::LedgerTemplate = recorded_history::template("overlap-check-uses-the-current-runs-target-when-an-older-run-is-still-outstanding", build_before_check_uses_the_current_runs_target_when_an_older_run_is_still_outstanding);
+pub(super) const BEFORE_CHECK_USES_THE_CURRENT_RUNS_TARGET_WHEN_AN_OLDER_RUN_IS_STILL_OUTSTANDING: LedgerTemplate = recorded_history::template("overlap-check-uses-the-current-runs-target-when-an-older-run-is-still-outstanding", build_before_check_uses_the_current_runs_target_when_an_older_run_is_still_outstanding);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CheckUsesTheCurrentRunsTargetWhenAnOlderRunIsStillOutstandingState {
@@ -132,8 +131,8 @@ fn build_before_check_uses_the_current_runs_target_when_an_older_run_is_still_ou
     let lane = repo.lane("two-run-lane", "integration");
     repo.git(&lane, &["reset", "--hard", "main"]);
     let older = repo.claim(&lane, "file:older.txt", FIRST_RUN, Some("main"));
-    assert_success(&older);
-    let older_id = json(&older)["payload"]["data"]["reservation_id"]
+    fixtures::assert_success(&older);
+    let older_id = fixtures::json(&older)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("older reservation ID")
         .to_owned();
@@ -145,9 +144,9 @@ fn build_before_check_uses_the_current_runs_target_when_an_older_run_is_still_ou
         "lane changes target path",
     );
     let checkpoint = repo.run(&lane, &["release", &older_id, "--json"]);
-    assert_reservation_open(&checkpoint);
+    fixtures::assert_reservation_open(&checkpoint);
     let current = repo.claim(&lane, "file:current.txt", SECOND_RUN, None);
-    assert_success(&current);
+    fixtures::assert_success(&current);
     let _ = repo.board();
     let cover_id = repo.cover_claims()[0]["reservation_id"]
         .as_str()
@@ -162,11 +161,11 @@ fn build_before_check_uses_the_current_runs_target_when_an_older_run_is_still_ou
 }
 
 /// Starting history before `a_first_touch_holder_block_names_the_verbs_that_clear_it`.
-pub(super) const BEFORE_A_FIRST_TOUCH_HOLDER_BLOCK_NAMES_THE_VERBS_THAT_CLEAR_IT:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "overlap-a-first-touch-holder-block-names-the-verbs-that-clear-it",
-    build_before_a_first_touch_holder_block_names_the_verbs_that_clear_it,
-);
+pub(super) const BEFORE_A_FIRST_TOUCH_HOLDER_BLOCK_NAMES_THE_VERBS_THAT_CLEAR_IT: LedgerTemplate =
+    recorded_history::template(
+        "overlap-a-first-touch-holder-block-names-the-verbs-that-clear-it",
+        build_before_a_first_touch_holder_block_names_the_verbs_that_clear_it,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct AFirstTouchHolderBlockNamesTheVerbsThatClearItState {
@@ -198,19 +197,19 @@ fn build_before_a_first_touch_holder_block_names_the_verbs_that_clear_it(destina
     );
 }
 
-pub(super) const HISTORY_SIBLING_LANDED_COVER: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_SIBLING_LANDED_COVER: LedgerTemplate =
     recorded_history::template("overlap-sibling-landed-cover", |destination| {
         let repo = IntegrationRepository::from_template(INTEGRATION_MAIN);
         let a = repo.lane("contained-a", "integration");
         let b = repo.lane("contained-b", "integration");
         let a_claim = repo.claim(&a, "file:shared.txt", FIRST_RUN, None);
-        assert_success(&a_claim);
+        fixtures::assert_success(&a_claim);
         let b_claim = repo.claim(&b, "file:b.txt", SECOND_RUN, None);
-        assert_success(&b_claim);
+        fixtures::assert_success(&b_claim);
         let _ = repo.board();
         repo.commit_file(&a, "shared.txt", "landed\n", "lane A work");
         repo.merge_by_commit("contained-a");
-        let a_id = json(&a_claim)["payload"]["data"]["reservation_id"]
+        let a_id = fixtures::json(&a_claim)["payload"]["data"]["reservation_id"]
             .as_str()
             .expect("lane A ID")
             .to_owned();

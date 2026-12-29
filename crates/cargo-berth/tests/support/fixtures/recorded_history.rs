@@ -5,23 +5,23 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::CommandDeadlineExt as _;
-use crate::DirectorySnapshot;
-use crate::git_command;
+use super::directory_snapshot::DirectorySnapshot;
+use super::git_driver;
+use crate::git::CommandDeadlineExt as _;
 
 /// Copy a repository and its linked checkouts, then return their path mapping.
 ///
 /// # Panics
 /// Panics when a repository, checkout, or saved record cannot be read or copied.
 #[must_use]
-pub fn copy_recorded_repository(
+pub(super) fn copy_recorded_repository(
     executable: &str,
     root: &Path,
     source: &Path,
 ) -> Vec<(String, String)> {
     let source_spelling = source.to_string_lossy().into_owned();
     let source = fs::canonicalize(source).expect("history source should resolve");
-    let listed = git_command(executable)
+    let listed = git_driver::git_command(executable)
         .current_dir(&source)
         .args(["worktree", "list", "--porcelain", "-z"])
         .bounded_output()
@@ -138,7 +138,7 @@ pub fn relocate_tree(root: &Path, relocations: &[(String, String)]) {
 ///
 /// # Panics
 /// Panics when the witnesses cannot be encoded or written.
-pub fn write_recorded_state(
+fn write_recorded_state(
     root: &Path,
     state_path: &str,
     mut state: Value,

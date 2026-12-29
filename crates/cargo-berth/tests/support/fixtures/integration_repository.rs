@@ -6,13 +6,8 @@
 //! to `IntegrationRepository::new`; the free functions here only read what those
 //! runs produced.
 
-use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::fs::File;
-use std::hash::DefaultHasher;
-use std::hash::Hash;
-use std::hash::Hasher;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
@@ -20,30 +15,27 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::CommandDeadlineExt as _;
-use crate::DirectorySnapshot;
-use crate::LedgerTemplate;
-use crate::RepositoryTemplate;
-use crate::berth_command;
-use crate::constants::CONFIGURATION_PATH;
-use crate::constants::FIRST_RUN;
-use crate::constants::JOURNAL_PATH;
-use crate::constants::PENDING_PREFIX;
-use crate::constants::RESERVATION_OPEN_EXIT_CODE;
-use crate::constants::SECOND_RUN;
-use crate::constants::SESSION_ENVIRONMENT;
-use crate::fixture_cache_root;
-use crate::fixture_tempdir;
-use crate::git_driver::GitDriver;
-use crate::git_driver::OptionalLocks;
-use crate::repository_template::IdentityRenewal;
+use super::berth_command;
+use super::constants::REPOSITORY_DIRECTORY_NAME;
+use super::constants::SESSION_ENVIRONMENT;
+use super::directory_snapshot::DirectorySnapshot;
+use super::exit_code;
+use super::fixture_directory;
+use super::git_driver::GitDriver;
+use super::git_driver::OptionalLocks;
+use super::integration_constants::CONFIGURATION_PATH;
+use super::integration_constants::FIRST_RUN;
+use super::integration_constants::JOURNAL_PATH;
+use super::integration_constants::PENDING_PREFIX;
+use super::integration_constants::RESERVATION_OPEN_EXIT_CODE;
+use super::integration_constants::SECOND_RUN;
+use super::recorded_history;
+use super::repository_seed;
+use super::repository_template::IdentityRenewal;
+use super::repository_template::LedgerTemplate;
+use super::repository_template::RepositoryTemplate;
+use crate::git::CommandDeadlineExt as _;
 
-/// The lock that gives one process ownership of a fixture build.
-const BUILD_LOCK_FILE_NAME: &str = "build.lock";
-/// The marker published only after every fixture directory is complete.
-const COMPLETE_FILE_NAME: &str = "complete";
-/// The main checkout within a completed fixture build.
-const REPOSITORY_DIRECTORY_NAME: &str = "repository";
 /// The linked checkouts within an integration pair build.
 const WORKTREES_DIRECTORY_NAME: &str = "worktrees";
 
@@ -177,7 +169,7 @@ impl IntegrationRepository {
         write_file(root, "README.md", "initial\n");
         git.run(root, ["add", "README.md"]);
         git.run(root, ["commit", "--quiet", "-m", "initial"]);
-        assert_success(&berth_output(executable, root, &["init", "--json"]));
+        exit_code::assert_success(&berth_output(executable, root, &["init", "--json"]));
         git.run(root, ["add", "--force", CONFIGURATION_PATH]);
         // The gate's unreserved-trunk test proves these hooks write no state.
         git.run_without_hooks(
@@ -213,7 +205,7 @@ impl IntegrationRepository {
             .env_remove("CARGO_BERTH_BYPASS")
             .bounded_output()
             .expect("fixture init should run");
-        assert_success(&initialized);
+        exit_code::assert_success(&initialized);
         let mut contents =
             fs::read_to_string(&configuration).expect("initialized git config should read");
         contents.push_str("\n[core]\n hooksPath = /dev/null\n");
@@ -315,7 +307,7 @@ impl IntegrationRepository {
         git.run(root, ["config", "branch.cross-x.cargoBerthTarget", "main"]);
         let run = |checkout: &Path, arguments: &[&str]| {
             let output = berth_output(executable, checkout, arguments);
-            assert_success(&output);
+            exit_code::assert_success(&output);
             output
         };
         let first_run = FIRST_RUN;
@@ -439,8 +431,9 @@ impl IntegrationRepository {
     /// # Panics
     /// Panics when a fixture path or its snapshot cannot be copied.
     pub fn write_recorded_template(&self, root: &Path) {
-        let relocations = crate::copy_recorded_repository(self.executable, root, self.root());
-        crate::relocate_tree(root, &relocations);
+        let relocations =
+            recorded_history::copy_recorded_repository(self.executable, root, self.root());
+        recorded_history::relocate_tree(root, &relocations);
     }
 
     /// Prepare the active cover and committed lane before testing either landing mode.
@@ -451,7 +444,7 @@ impl IntegrationRepository {
         let repository = Self::new(executable);
         let lane = repository.lane("landing-lane", "integration");
         let claimed = repository.claim(&lane, "file:lane.txt", FIRST_RUN, None);
-        assert_success(&claimed);
+        exit_code::assert_success(&claimed);
         let _ = repository.board();
         let lane_id = json(&claimed)["payload"]["data"]["reservation_id"].clone();
         let cover_id = repository.cover_claims()[0]["reservation_id"].clone();
@@ -487,7 +480,7 @@ impl IntegrationRepository {
     pub fn build_covered_branch_hook(root: &Path, executable: &'static str) {
         let repository = Self::new(executable);
         let lane = repository.lane("cover-hook-lane", "integration");
-        assert_success(&repository.claim(&lane, "file:lane.txt", SECOND_RUN, None));
+        exit_code::assert_success(&repository.claim(&lane, "file:lane.txt", SECOND_RUN, None));
         // Observe the cover before the merge: a later board could settle it.
         drop(repository.board());
         let cover = repository.cover_claims()[0]["reservation_id"].clone();
@@ -500,7 +493,7 @@ impl IntegrationRepository {
             .git_driver()
             .run(&repository.integration, ["add", "integration.txt"]);
         // Preserve the fixture's ordering without waiting for Git's timestamp resolution.
-        assert_success(&repository.git_driver().output_with_environment(
+        exit_code::assert_success(&repository.git_driver().output_with_environment(
             &repository.integration,
             &[
                 "-c",
@@ -752,7 +745,7 @@ impl IntegrationRepository {
     #[must_use]
     pub fn board(&self) -> Value {
         let output = self.run(self.root(), &["board", "--json"]);
-        assert_success(&output);
+        exit_code::assert_success(&output);
         json(&output)
     }
 
@@ -813,7 +806,7 @@ impl IntegrationRepository {
             own_claim.extend(["--target", target]);
         }
         own_claim.push("--json");
-        assert_success(&self.run(checkout, &own_claim));
+        exit_code::assert_success(&self.run(checkout, &own_claim));
         self.run(
             checkout,
             &[
@@ -891,15 +884,6 @@ impl IntegrationRepository {
     }
 }
 
-/// Assert `output` reports success, showing both of its streams when it does
-/// not.
-///
-/// # Panics
-///
-/// Panics when `output` reports failure.
-#[track_caller]
-pub fn assert_success(output: &Output) { assert_exit_code(output, 0); }
-
 /// Run `cargo-berth` in `checkout` without the `CARGO_BERTH_RUN` and `CARGO_BERTH_SESSION_ID` of
 /// this process.
 fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -> Output {
@@ -923,19 +907,7 @@ fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -
 /// Panics when `output` has a different exit code.
 #[track_caller]
 pub fn assert_reservation_open(output: &Output) {
-    assert_exit_code(output, RESERVATION_OPEN_EXIT_CODE);
-}
-
-/// Assert that `output` has `exit_code`, and show both of its streams when it does not.
-#[track_caller]
-fn assert_exit_code(output: &Output, exit_code: i32) {
-    assert_eq!(
-        output.status.code(),
-        Some(exit_code),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    exit_code::assert_exit_code(output, RESERVATION_OPEN_EXIT_CODE);
 }
 
 /// Each event of `operation` in the journal of the repository at `root`, in recorded order.
@@ -1068,7 +1040,7 @@ pub fn claim_id(output: &Output) -> String {
 }
 
 /// The reservation entries across every `board --json` reservation section.
-pub fn board_reservation_entries(board: &Value) -> impl Iterator<Item = &Value> {
+fn board_reservation_entries(board: &Value) -> impl Iterator<Item = &Value> {
     let data = &board["payload"]["data"];
     [
         "ready_now",
@@ -1162,80 +1134,14 @@ struct InitializedMainSeed {
 
 impl InitializedMainSeed {
     fn prepare(executable: &'static str) -> Self {
-        let builds = fixture_build_directory(executable, "initialized-main", "main");
+        let builds =
+            repository_seed::fixture_build_directory(executable, "initialized-main", "main");
         let root = builds.join(REPOSITORY_DIRECTORY_NAME);
-        prepare_fixture_build(&builds, &[&root], || {
+        repository_seed::prepare_fixture_build(&builds, &[&root], || {
             IntegrationRepository::build_main_seed(&root, executable);
         });
         Self { root }
     }
-}
-
-/// Use both executables to locate immutable fixtures in the cache.
-fn fixture_build_directory(executable: &str, category: &str, name: &str) -> PathBuf {
-    let mut identity = DefaultHasher::new();
-    name.hash(&mut identity);
-    for binary in [
-        env::current_exe().expect("test binary should resolve"),
-        PathBuf::from(executable),
-    ] {
-        let metadata = fs::metadata(binary).expect("fixture executable should exist");
-        metadata.len().hash(&mut identity);
-        metadata
-            .modified()
-            .expect("executable modification should read")
-            .hash(&mut identity);
-    }
-    let builds = fixture_cache_root()
-        .join(category)
-        .join(format!("{:016x}", identity.finish()));
-    fs::create_dir_all(&builds).expect("fixture build directory should exist");
-    fs::canonicalize(builds).expect("fixture build directory should resolve")
-}
-
-/// Publish one complete fixture, rebuilding any directories an interrupted build left.
-fn prepare_fixture_build(builds: &Path, directories: &[&Path], build: impl FnOnce()) {
-    let lock =
-        File::create(builds.join(BUILD_LOCK_FILE_NAME)).expect("fixture build lock should open");
-    lock.lock().expect("one fixture builder should run");
-    let ready = builds.join(COMPLETE_FILE_NAME);
-    if !ready.is_file() {
-        for directory in directories {
-            if directory.exists() {
-                fs::remove_dir_all(directory).expect("incomplete fixture should remove");
-            }
-            fs::create_dir(directory).expect("fixture directory should exist");
-        }
-        build();
-        File::create(ready).expect("fixture completion should record");
-    }
-}
-
-/// Copy a plain Git seed without repeating its setup commands in each test process.
-///
-/// The build owner publishes the immutable seed under the running binary's fixture
-/// cache. Each copy gets private working files, index and refs. Seeds with berth
-/// identities or journal records use `RepositoryTemplate` instead.
-///
-/// # Panics
-/// Panics when building, locking, reading or copying the seed fails.
-pub fn copy_git_repository_seed<E: std::fmt::Debug>(
-    name: &str,
-    build: impl FnOnce(&Path) -> Result<(), E>,
-) -> TempDir {
-    let binary = env::current_exe().expect("test executable should resolve");
-    let executable = binary.to_str().expect("test executable should be UTF-8");
-    let builds = fixture_build_directory(executable, "plain-git", name);
-    let source = builds.join(REPOSITORY_DIRECTORY_NAME);
-    prepare_fixture_build(&builds, &[&source], || {
-        build(&source).expect("plain Git seed should build");
-    });
-    let repository = fixture_tempdir("git-seed-");
-    let destination = fs::canonicalize(repository.path()).expect("seed destination should resolve");
-    let mut snapshot = DirectorySnapshot::capture(&source);
-    drop(snapshot.replace_text(&source.to_string_lossy(), &destination.to_string_lossy()));
-    snapshot.restore(&destination);
-    repository
 }
 
 /// A main checkout and integration target whose hooked setup runs once per fixture.
@@ -1253,8 +1159,8 @@ impl PreparedIntegrationPair {
         build_main: impl FnOnce(&Path),
     ) -> IntegrationRepository {
         let prepared = Self::prepare(executable, name, build_main);
-        let repository = fixture_tempdir(prefix);
-        let worktrees = fixture_tempdir("worktrees-");
+        let repository = fixture_directory::fixture_tempdir(prefix);
+        let worktrees = fixture_directory::fixture_tempdir("worktrees-");
         let repository_root =
             fs::canonicalize(repository.path()).expect("repository should resolve");
         let worktree_root = fs::canonicalize(worktrees.path()).expect("worktrees should resolve");
@@ -1289,10 +1195,10 @@ impl PreparedIntegrationPair {
     }
 
     fn prepare(executable: &'static str, name: &str, build_main: impl FnOnce(&Path)) -> Self {
-        let builds = fixture_build_directory(executable, "integration-pair", name);
+        let builds = repository_seed::fixture_build_directory(executable, "integration-pair", name);
         let root = builds.join(REPOSITORY_DIRECTORY_NAME);
         let worktrees = builds.join(WORKTREES_DIRECTORY_NAME);
-        prepare_fixture_build(&builds, &[&root, &worktrees], || {
+        repository_seed::prepare_fixture_build(&builds, &[&root, &worktrees], || {
             build_main(&root);
             let integration = worktrees.join("integration");
             let git = GitDriver {

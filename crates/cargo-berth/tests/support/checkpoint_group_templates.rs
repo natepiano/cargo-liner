@@ -8,25 +8,20 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::pending_markers;
 use serde_json::Value;
 
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::FixtureCommand;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
+use crate::git::CommandDeadlineExt as _;
 use crate::loose_refs;
 
 const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -130,7 +125,7 @@ pub(super) const CLAIMS_REBASED_TWICE: LedgerTemplate = template("claims-rebased
     for file in [THIRD_FILE, FOURTH_FILE] {
         rebase_after_target_commit(root, file);
     }
-    assert_eq!(pending_markers(root).len(), 2);
+    assert_eq!(fixtures::pending_markers(root).len(), 2);
 });
 
 /// One claim started above a commit of `THIRD_FILE` and released its own commit, then a rebase
@@ -223,8 +218,8 @@ fn rebase_with(root: &Path, file: &str, arguments: &[&str]) {
 /// The hooks can move the start of an active claim.
 #[track_caller]
 fn assert_rewrite_is_pending(root: &Path) {
-    assert_ne!(pending_markers(root), [] as [PathBuf; 0]);
-    let moved_checkpoints = journal_events(root, "resnapshot")
+    assert_ne!(fixtures::pending_markers(root), [] as [PathBuf; 0]);
+    let moved_checkpoints = fixtures::journal_events(root, "resnapshot")
         .into_iter()
         .filter(|event| event["snapshot"]["stage"] == "outstanding")
         .collect::<Vec<_>>();
@@ -233,7 +228,7 @@ fn assert_rewrite_is_pending(root: &Path) {
 
 /// Read the reservation IDs from the journal, in the order of the claims.
 pub(super) fn claimed_ids(root: &Path) -> Vec<String> {
-    journal_events(root, "claim")
+    fixtures::journal_events(root, "claim")
         .iter()
         .map(|event| {
             event["reservation_id"]
@@ -262,8 +257,8 @@ pub(super) fn assert_protected_tip(root: &Path, id: &str, session: &str, commit:
 #[track_caller]
 pub(super) fn open_release_response(root: &Path, id: &str, session: &str) -> Value {
     let release = berth(root, &["release", id, "--json"], session);
-    assert_reservation_open(&release);
-    json(&release)
+    fixtures::assert_reservation_open(&release);
+    fixtures::json(&release)
 }
 
 /// Release a reservation that stays open, and return `payload.data` of the answer.
@@ -289,8 +284,8 @@ pub(super) fn file_scope(file: &str) -> String { format!("file:{file}") }
 
 pub(super) fn claimed_reservation(claim_command: &mut FixtureCommand) -> String {
     let claim = claim_command.bounded_output().expect("run cargo-berth");
-    assert_success(&claim);
-    claim_id(&claim)
+    fixtures::assert_success(&claim);
+    fixtures::claim_id(&claim)
 }
 
 /// Read the commit of the checked-out branch without a Git process.

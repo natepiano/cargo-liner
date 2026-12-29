@@ -1,5 +1,10 @@
 //! Real-binary acceptance guard for executable engine instructions.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/engine_instruction_templates.rs"]
 mod engine_instruction_templates;
 
@@ -11,11 +16,6 @@ use std::path::Path;
 use std::process::Output;
 use std::process::Stdio;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::last_journal_event;
 use engine_instruction_templates::AMBIGUOUS_FIRST_TOUCH;
 use engine_instruction_templates::BERTH_EXECUTABLE;
 use engine_instruction_templates::INITIALIZED_REPOSITORY;
@@ -27,6 +27,12 @@ use engine_instruction_templates::REQUESTER_PATH;
 use engine_instruction_templates::STALE_HOLDER;
 use engine_instruction_templates::run_berth;
 use serde_json::Value;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::UNKNOWN_RESERVATION_ID;
+use crate::fixtures::berth_command;
+use crate::fixtures::last_journal_event;
 
 const CARGO_BERTH_RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
 const CHECK_LEDGER_UNREADABLE_SCENARIO: &str = "check ledger-unreadable";
