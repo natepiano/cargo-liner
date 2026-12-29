@@ -63,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - One `cargo-berth release` ends the reservation when the integration target has the work and the reserved files are clean (List 6851).
 
-- The Bash hook states each folder mismatch and each list of unclaimed files once per agent in 24 hours, even across session starts.
+- The Bash hook states each folder mismatch and each list of unclaimed files once in 24 hours for each session id and agent id, even across session starts.
   A changed line appears if the agent did not receive that exact line in the last 24 hours. The previous version reads the new record and ignores the extra field (List 7251).
 
 - The Bash hook names commits, changed files and their local claims in the folder warning (List 6158).

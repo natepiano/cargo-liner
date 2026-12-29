@@ -381,7 +381,7 @@ The local branch moves with each new commit.
 The first changed file or commit that needs protection brings the warning back to a reader who did not receive it.
 The hook names the check that failed when it cannot check the files or commits (List 6282).
 
-The hook states each mismatch warning and each list of files without a local claim once per reader in 24 hours (List 7251).
+The hook states each mismatch warning and each list of files without a local claim once in 24 hours for each session id and agent id (List 7251).
 The told record marks these lines in `mismatch_warnings`.
 Each line keeps its original time across session starts, including compaction and resume.
 The list names up to 20 files. A changed line is stated if the reader did not receive that exact line in the last 24 hours.
@@ -442,7 +442,7 @@ A later report of a stated incident can add its commits, and the hook does not s
 `SessionStart` keeps only the main agent's unexpired mismatch warnings and file lists for that session.
 It forgets all incursion facts and other lines, including notices about checks that failed.
 It removes the record if no marked line remains.
-The hook writes the record before it sends its answer. A hook that stops between these two steps can hide one marked line for up to 24 hours.
+The hook writes the record before it sends its answer. A hook that stops between these two steps can hide the marked lines of that answer for up to 24 hours: the mismatch, the file list, or both.
 It also removes told records and quiet notes older than 24 hours for all readers.
 
 **The quiet note**
