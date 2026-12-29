@@ -23,6 +23,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use catalog::CoverageCatalog;
 use catalog::CoverageRule;
@@ -41,6 +42,7 @@ use judgment::RepetitionTarget;
 use ledger::CoverageLedger;
 use ledger::StyleBranch;
 use lint::LintCoverage;
+use lint::LintInputs;
 use membership::CellMembership;
 use membership::CoverageComponent;
 use membership::CoveredPath;
@@ -197,7 +199,7 @@ pub(crate) enum CoverageError {
     GlobalLintConfig {
         path:   PathBuf,
         #[source]
-        source: io::Error,
+        source: Arc<io::Error>,
     },
     #[error("cannot encode coverage data")]
     Encode(#[from] serde_json::Error),
@@ -290,6 +292,7 @@ impl CoverageFilter {
     ) -> Result<Vec<u8>, CoverageError> {
         let synced_tip = ledger.sync.commit.clone();
         let membership = native.membership_key(source, &synced_tip)?;
+        let lint_inputs = LintInputs::default();
         let summary = CellSummary::new(
             &ledger,
             &SummaryRequest::coverage(self),
@@ -299,6 +302,7 @@ impl CoverageFilter {
                 rules:      &rules.digest,
                 synced_tip: &synced_tip,
             },
+            &lint_inputs,
         )?;
         if let Some(stored) = summary.cached(source)?
             && serde_json::from_slice::<IgnoredAny>(&stored).is_ok()
@@ -306,7 +310,7 @@ impl CoverageFilter {
             native.confirm_stored_tree(repo, source, &synced_tip)?;
             return Ok(stored);
         }
-        let reply = self.fresh_reply(repo, ledger, rules, native, source)?;
+        let reply = self.fresh_reply(repo, ledger, rules, native, source, &lint_inputs)?;
         summary.store(source, reply.clone());
         Ok(reply)
     }
@@ -318,6 +322,7 @@ impl CoverageFilter {
         rules: &RuleInputs,
         native: &Catalog,
         source: &mut FindingSource<'_>,
+        lint_inputs: &LintInputs,
     ) -> Result<Vec<u8>, CoverageError> {
         let synced_tip = ledger.sync.commit.clone();
         let tip = source.tip(&synced_tip)?;
@@ -335,7 +340,8 @@ impl CoverageFilter {
             pins: &rules.pins,
             sites: &sites,
         };
-        let coverage = CoverageAnswer::Available(self.report(ledger, source, inputs)?);
+        let coverage =
+            CoverageAnswer::Available(self.report(ledger, source, inputs, lint_inputs)?);
         Ok(stage_times::during!(Stage::Reply, || serde_json::to_vec(
             &CoverageReply {
                 schema: COVERAGE_REPLY_SCHEMA,
@@ -401,6 +407,7 @@ impl CoverageFilter {
         mut ledger: CoverageLedger<'_>,
         source: &mut FindingSource<'_>,
         inputs: CoverageInputs<'a>,
+        lint_inputs: &LintInputs,
     ) -> Result<CoverageReport<'a>, CoverageError> {
         let CoverageInputs {
             catalog,
@@ -430,7 +437,7 @@ impl CoverageFilter {
             ReplyDetail::CountsOnly => CellProjection::CountsOnly,
             ReplyDetail::WithCells => CellProjection::IncludeCells(Vec::new()),
         });
-        let mut lints = BTreeMap::new();
+        let mut lint_coverage = BTreeMap::new();
         let tree = if rules.iter().any(|(_, rule)| rule.policy.tier == Tier::A) {
             source.tree_id(synced_tip)?.to_owned()
         } else {
@@ -439,7 +446,8 @@ impl CoverageFilter {
         for (identity, rule) in rules {
             let mut tally = RuleTally::new(identity, rule);
             let cell_evidence = read_cell_evidence(
-                &mut lints,
+                &mut lint_coverage,
+                lint_inputs,
                 source,
                 ledger.connection,
                 &entries,
@@ -495,11 +503,6 @@ pub(crate) fn project_cells(
     sites: &SiteMembership,
 ) -> Result<Vec<Cell>, CoverageError> {
     let catalog = CoverageCatalog::from_native(native);
-    let filter = CoverageFilter {
-        rule_filter:  RuleFilter::All,
-        crate_filter: CrateFilter::WholeRepository,
-        detail:       ReplyDetail::WithCells,
-    };
     let inputs = CoverageInputs {
         catalog: &catalog,
         native,
@@ -507,18 +510,28 @@ pub(crate) fn project_cells(
         sites,
     };
     let ledger = CoverageLedger::read(connection, synced_tip)?;
+    project_with_lints(ledger, source, inputs, &LintInputs::default())
+}
+
+fn project_with_lints(
+    ledger: CoverageLedger<'_>,
+    source: &mut FindingSource<'_>,
+    inputs: CoverageInputs<'_>,
+    lint_inputs: &LintInputs,
+) -> Result<Vec<Cell>, CoverageError> {
     let summary = CellSummary::new(
         &ledger,
         &SummaryRequest::Cells,
         &SummaryInputs {
-            ledger: LedgerDependency::CellContent {
-                sites,
-                catalog: &catalog,
+            ledger:     LedgerDependency::CellContent {
+                sites:   inputs.sites,
+                catalog: inputs.catalog,
             },
-            membership: sites.summary_key(),
-            rules: &pins.digest()?,
-            synced_tip,
+            membership: inputs.sites.summary_key(),
+            rules:      &inputs.pins.digest()?,
+            synced_tip: &ledger.sync.commit,
         },
+        lint_inputs,
     )?;
     if let Some(stored) = summary.cached(source)? {
         if let Ok(cells) = serde_json::from_slice(&stored) {
@@ -527,7 +540,12 @@ pub(crate) fn project_cells(
         }
         Reuse::Cells.miss(Miss::InvalidData);
     }
-    let report = filter.report(ledger, source, inputs)?;
+    let filter = CoverageFilter {
+        rule_filter:  RuleFilter::All,
+        crate_filter: CrateFilter::WholeRepository,
+        detail:       ReplyDetail::WithCells,
+    };
+    let report = filter.report(ledger, source, inputs, lint_inputs)?;
     let cells = match report.cells {
         CellProjection::IncludeCells(cells) => cells,
         CellProjection::CountsOnly => Vec::new(),
@@ -622,7 +640,8 @@ fn read_text_argument(argument: Option<OsString>) -> Result<String, CoverageErro
 }
 
 fn read_cell_evidence<'a>(
-    lints: &'a mut BTreeMap<LintTool, LintCoverage>,
+    lint_coverage: &'a mut BTreeMap<LintTool, LintCoverage>,
+    lint_inputs: &LintInputs,
     source: &mut FindingSource<'_>,
     connection: &Connection,
     entries: &TreeEntries,
@@ -635,10 +654,10 @@ fn read_cell_evidence<'a>(
     let Mechanism::Lint(tool) = rule.mechanism else {
         return Err(CoverageError::MissingMechanism(identity.to_owned()));
     };
-    let lint = match lints.entry(tool) {
+    let lint = match lint_coverage.entry(tool) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
-            let digest = lint::config_digest(source, entries, tool)?;
+            let digest = lint::digest_with_inputs(source, entries, tool, lint_inputs)?;
             entry.insert(LintCoverage::read(connection, tool, tree, &digest)?)
         },
     };

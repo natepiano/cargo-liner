@@ -9,6 +9,7 @@ pub(super) const RULE_FLAG: &str = "--rule";
 
 // lint configuration
 pub(super) const MEND_GLOBAL_CONFIG: &str = "cargo-mend/config.toml";
+pub(super) const MEND_GLOBAL_CONFIG_KEY: &str = "global:cargo-mend/config.toml";
 pub(super) const MEND_REPO_CONFIG: &str = ".cargo/mend.toml";
 
 // protocol

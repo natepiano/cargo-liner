@@ -27,10 +27,10 @@ use super::constants::SELECTION_INPUTS_VERSION;
 use super::constants::TEXT;
 use super::ledger::CoverageLedger;
 use super::ledger::StyleBranch;
-use super::lint;
+use super::lint::LintInputs;
+use super::lint::MendConfig;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
-use crate::outside_reads;
 use crate::sites;
 use crate::sites::SiteMembership;
 use crate::sites::SummaryKey;
@@ -102,6 +102,7 @@ impl CellSummary {
         ledger: &CoverageLedger<'_>,
         request: &SummaryRequest<'_>,
         inputs: &SummaryInputs<'_>,
+        lint_inputs: &LintInputs,
     ) -> Result<Self, CoverageError> {
         let LedgerRevision::Revision(revision) = LedgerRevision::read(ledger.connection)? else {
             return Ok(Self::Unkeyed);
@@ -123,19 +124,17 @@ impl CellSummary {
             },
         }
         sites::update_part(&mut digest, inputs.synced_tip.as_bytes());
-        match lint::mend_global_config() {
-            None => sites::update_part(&mut digest, b""),
-            Some(path) => {
+        match lint_inputs.mend() {
+            MendConfig::Unset => sites::update_part(&mut digest, b""),
+            MendConfig::Unreadable(..) => return Ok(Self::Unkeyed),
+            MendConfig::Missing(path) => {
                 sites::update_part(&mut digest, path.as_os_str().as_encoded_bytes());
-                if outside_reads::is_file(&path) {
-                    let Ok(bytes) = outside_reads::read(&path) else {
-                        return Ok(Self::Unkeyed);
-                    };
-                    digest.update(CONFIG_PRESENT);
-                    sites::update_part(&mut digest, &bytes);
-                } else {
-                    digest.update(CONFIG_MISSING);
-                }
+                digest.update(CONFIG_MISSING);
+            },
+            MendConfig::Present(path, bytes) => {
+                sites::update_part(&mut digest, path.as_os_str().as_encoded_bytes());
+                digest.update(CONFIG_PRESENT);
+                sites::update_part(&mut digest, bytes);
             },
         }
         Ok(Self::Keyed {
@@ -243,8 +242,12 @@ fn hash_rows(digest: &mut Sha256, connection: &Connection, query: &str) -> rusql
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::env;
     use std::error::Error;
     use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::rc::Rc;
     use std::sync::mpsc;
     use std::sync::mpsc::Receiver;
 
@@ -252,9 +255,13 @@ mod tests {
     use rusqlite::hooks::AuthAction;
     use rusqlite::hooks::AuthContext;
     use rusqlite::hooks::Authorization;
+    use rusqlite::params;
     use sha2::Digest as _;
     use sha2::Sha256;
 
+    use crate::cache_constants::FACT_DATABASE_NAME;
+    use crate::coverage;
+    use crate::coverage::CellState;
     use crate::coverage::CoverageFilter;
     use crate::coverage::CoverageInputs;
     use crate::coverage::CrateFilter;
@@ -263,14 +270,19 @@ mod tests {
     use crate::coverage::catalog::CoverageCatalog;
     use crate::coverage::ledger::ACTIVE_JUDGMENTS;
     use crate::coverage::ledger::CoverageLedger;
+    use crate::coverage::lint;
+    use crate::coverage::lint::LintInputs;
+    use crate::coverage::lint::LintTool;
     use crate::coverage::reply::CellProjection;
     use crate::coverage::summary;
     use crate::finding_source::FindingSource;
+    use crate::finding_source::TreeBlobs;
     use crate::fixed;
     use crate::ledger_read;
     use crate::rule_snapshot::RuleSnapshot;
     use crate::sites::Catalog;
     use crate::sites::SiteProjection;
+    use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
 
     const JUDGMENTS: &str = "judgments";
@@ -297,24 +309,55 @@ mod tests {
 
     #[test]
     fn cell_key_covers_projection_reads() -> Result<(), Box<dyn Error>> {
+        const PROBE: &str = "CARGO_STYLE_TEST_CELL_INPUTS";
+        if let Some(root) = env::var_os(PROBE) {
+            return check_projection(Path::new(&root));
+        }
         let directory = test_process::private_directory("cargo-style-cell-inputs-");
         let root = directory.path();
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "coverage::summary::tests::cell_key_covers_projection_reads",
+                ])
+                .env(PROBE, root)
+                .env(STATE_DIRECTORY, root.join("state"))
+                .env("XDG_CONFIG_HOME", root.join("xdg")),
+        )?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        Ok(())
+    }
+
+    fn restore_catalog(root: &Path, repo: &Path) -> Result<Catalog, Box<dyn Error>> {
         let output = test_process::output(&mut fixed::command(root, "queue/ordering")?)?;
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        // The unique repository name selects an empty store.
-        let repo = root.join(root.file_name().ok_or("missing test directory name")?);
-        fs::rename(root.join("first-files/repo"), &repo)?;
         let global = root.join("global-rules");
         fs::create_dir_all(global.join("rust"))?;
         fs::write(
             global.join("rust/lint.md"),
             "---\ntier: A\nmechanism: clippy\n---\n# Lint\n",
         )?;
-        let native = Catalog::read_at(&global, Some(&repo))?;
+        fs::write(
+            global.join("rust/mend.md"),
+            "---\ntier: A\nmechanism: mend\n---\n# Mend\n",
+        )?;
+        Ok(Catalog::read_at(&global, Some(repo))?)
+    }
+
+    fn check_projection(root: &Path) -> Result<(), Box<dyn Error>> {
+        let repo = root.join("first-files/repo");
+        let native = restore_catalog(root, &repo)?;
         let mut source = FindingSource::open(&repo)?;
         let mut connection = Connection::open(root.join("first-files/ledger.sqlite"))?;
         let db = connection.transaction()?;
@@ -342,8 +385,16 @@ mod tests {
             pins:    &pins,
             sites:   &sites,
         };
+        let path = root.join("config.toml");
+        fs::write(&path, "enabled = true")?;
+        let lint_inputs = LintInputs::fixture(path);
         let projection = record_reads(&db)?;
-        let report = filter.report(CoverageLedger::read(&db, &synced)?, &mut source, inputs)?;
+        let report = filter.report(
+            CoverageLedger::read(&db, &synced)?,
+            &mut source,
+            inputs,
+            &lint_inputs,
+        )?;
         let CellProjection::IncludeCells(cells) = report.cells else {
             return Err("missing projection".into());
         };
@@ -369,6 +420,77 @@ mod tests {
             uncovered.is_empty(),
             "The key does not cover these ledger reads {uncovered:?}"
         );
+
+        drop(ledger);
+        let mend = inputs
+            .native
+            .rules()
+            .find(|rule| rule.mechanism == LintTool::Mend.name())
+            .ok_or("missing Mend rule")?;
+        let TreeBlobs::Listed(entries) = source.tree(&synced)? else {
+            return Err("missing fixture tree".into());
+        };
+        let entries = Rc::clone(entries);
+        let config = lint::digest_with_inputs(&mut source, &entries, LintTool::Mend, &lint_inputs)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ledger_revision(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+             INSERT OR REPLACE INTO ledger_revision VALUES(1,1);",
+        )?;
+        let _ = db.execute(
+            "INSERT INTO lint_runs(tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json)
+             VALUES(?1,?2,?3,'workspace',?4,1,'{}',json_object(?5,?6))",
+            params![
+                synced,
+                source.tree_id(&synced)?,
+                LintTool::Mend.name(),
+                config,
+                mend.id,
+                mend.pin,
+            ],
+        )?;
+        db.commit()?;
+        drop(connection);
+        check_mend_change(root, &synced, inputs, &mend.id)
+    }
+
+    fn check_mend_change(
+        root: &Path,
+        synced: &str,
+        inputs: CoverageInputs<'_>,
+        rule: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = root.join("first-files/repo");
+        let ledger = root.join("first-files/ledger.sqlite");
+        let path = root.join("config.toml");
+        let project = |lint_inputs: &LintInputs, expected| -> Result<String, Box<dyn Error>> {
+            let cells = FindingSource::open(&repo)?.read_ledger(&ledger, |source, db| {
+                coverage::project_with_lints(
+                    CoverageLedger::read(db, synced)?,
+                    source,
+                    inputs,
+                    lint_inputs,
+                )
+            })?;
+            let store = Connection::open(root.join("state/repo").join(FACT_DATABASE_NAME))?;
+            let (key, bytes): (String, Vec<u8>) = store.query_row(
+                "SELECT summary_key, summary FROM cell_summaries WHERE request=?1",
+                [serde_json::to_string(&summary::SummaryRequest::Cells)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(bytes, serde_json::to_vec(&cells)?);
+            let cell = cells
+                .iter()
+                .find(|cell| cell.rule == rule)
+                .ok_or("missing Mend cell")?;
+            assert!(cell.state == expected);
+            Ok(key)
+        };
+        let contents = fs::read(&path)?;
+        let original = project(&LintInputs::fixture(path.clone()), CellState::Current)?;
+        fs::write(&path, "enabled = false")?;
+        let changed = LintInputs::fixture(path.clone());
+        fs::write(&path, contents)?;
+        assert_ne!(original, project(&changed, CellState::Stale)?);
         Ok(())
     }
 }

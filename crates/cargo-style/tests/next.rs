@@ -2,8 +2,8 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
-#[path = "support/search.rs"]
-mod search;
+#[path = "support/next_command.rs"]
+mod next_command;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
 #[path = "support/parity.rs"]
@@ -2476,55 +2476,15 @@ fn next_command(
     unit: &str,
     staff_source: StaffSource,
 ) -> TestResult<Command> {
-    next_command_with_state(
-        root,
-        directory,
-        unit,
-        staff_source,
-        &directory.join("state.json"),
-    )
-}
-
-fn next_command_with_state(
-    root: &Path,
-    directory: &Path,
-    unit: &str,
-    staff_source: StaffSource,
-    state: &Path,
-) -> TestResult<Command> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
-    command
-        .current_dir(directory)
-        .env("PATH", search::path()?)
-        .env("HOME", root.join("home"))
-        .env("CONF_DIR", root.join("home/.claude/config"))
-        .env("TMPDIR", root.join("temp"))
-        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-        .env("SHOWRUNNER_STATE_DIR", directory.join("showrunners"))
-        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["next", "--repo"])
-        .arg(directory.join("repo"))
-        .arg("--ledger")
-        .arg(directory.join("ledger.sqlite"))
-        .args(["--unit", unit, "--state"])
-        .arg(state);
-    configure_staff(&mut command, root, directory, staff_source)?;
+    next_command::prepare(&mut command, root, directory, unit)?;
+    configure_staff(&mut command, directory, staff_source)?;
     Ok(command)
 }
 
-fn configure_staff(
-    command: &mut Command,
-    root: &Path,
-    directory: &Path,
-    source: StaffSource,
-) -> TestResult<()> {
+fn configure_staff(command: &mut Command, directory: &Path, source: StaffSource) -> TestResult<()> {
     let (home, config_directory) = match source {
-        StaffSource::Local => {
-            command.env("STAFF_FILE", root.join("staff.json"));
-            return Ok(());
-        },
+        StaffSource::Local => return Ok(()),
         StaffSource::CaseFile => {
             command.env("STAFF_FILE", directory.join("staff.json"));
             return Ok(());
