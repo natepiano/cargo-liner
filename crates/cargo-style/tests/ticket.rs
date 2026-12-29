@@ -45,6 +45,9 @@ use ticket_writer::call;
 use ticket_writer::fixture_ledger;
 use ticket_writer::successful;
 
+/// nextest sets this variable to the path of the checked ticket library.
+const TICKET_LIBRARY_ENV: &str = "CARGO_STYLE_TICKET_LIBRARY";
+
 const RESERVE_ID_ARGS: [&str; 5] = ["ticket", "reserve-id", "--repo", ".", "--ledger"];
 
 fn start_reserve_id(database: &Path) -> std::io::Result<TestProcessGroup> {
@@ -120,7 +123,45 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     Ok(())
 }
 
-fn extension_target() -> PathBuf { Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension") }
+#[derive(Clone, Copy)]
+enum InstallPart {
+    Empty,
+    Previous,
+    Success,
+}
+
+fn checked_extension() -> TestResult<PathBuf> {
+    let library =
+        PathBuf::from(std::env::var_os(TICKET_LIBRARY_ENV).ok_or_else(|| {
+            format!("setup-ticket-extension.sh did not set {TICKET_LIBRARY_ENV}")
+        })?);
+    let bytes = std::fs::read(&library).map_err(|error| {
+        format!(
+            "Cannot read {} from setup-ticket-extension.sh. {error}",
+            library.display()
+        )
+    })?;
+    let build = env!("CARGO_STYLE_PROGRAM_VERSION");
+    let pattern = regex::bytes::Regex::new(&regex::escape(build))?;
+    assert!(
+        pattern.is_match(&bytes),
+        "{} lacks the cargo-style build ID {build}",
+        library.display()
+    );
+    Ok(library)
+}
+
+#[test]
+fn ticket_install_faults_leave_no_files() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-empty-");
+    install_extension(root.path(), InstallPart::Empty)
+}
+
+#[test]
+fn ticket_install_faults_restore_previous_files() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-previous-");
+    install_extension(root.path(), InstallPart::Previous)
+}
 
 #[test]
 fn installed_extension_respects_host_transactions() -> TestResult<()> {
@@ -140,37 +181,33 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
                 FOREIGN KEY(rule,rule_blob,tip) REFERENCES listed_rules ON DELETE CASCADE);",
         )?;
     }
-    let mut build = FixtureCommand::new(env!("CARGO"));
-    build
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "build",
-            "--locked",
-            "--manifest-path",
-            "src/ticket/extension/Cargo.toml",
-            "--target-dir",
-        ])
-        .arg(extension_target());
-    let build_output = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
-    assert!(
-        build_output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build_output.stderr)
-    );
+    install_extension(root.path(), InstallPart::Success)?;
     let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
-    let library = extension_target().join("debug").join(&filename);
+    host::check(root.path())?;
+    let checks = ledger_checks(root.path(), &filename)?;
+    check_guards(&checks["guards"])?;
+    check_held_judgments(&checks["judgments"]);
+    Ok(())
+}
+
+fn install_extension(root: &Path, install_part: InstallPart) -> TestResult<()> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut install = FixtureCommand::new("python3");
     install
         .args(["-I", "-B", "-S"])
-        .env("HOME", root.path())
+        .env("HOME", root)
         // The build stages hard links here. A folder on another disk needs copies.
-        .env("TMPDIR", root.path())
+        .env("TMPDIR", root)
         .arg(manifest.join("tests/ticket_install.py"))
         .arg(manifest.join("../.."))
         .arg(env!("CARGO_BIN_EXE_cargo-style"))
-        .arg(&library)
-        .arg(&database)
+        .arg(checked_extension()?)
+        .arg(root)
+        .arg(match install_part {
+            InstallPart::Empty => "empty",
+            InstallPart::Previous => "previous",
+            InstallPart::Success => "success",
+        })
         .env("PYTHONDONTWRITEBYTECODE", "1");
     let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
     println!("{}", String::from_utf8_lossy(&installed.stdout));
@@ -179,10 +216,6 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
         "{}",
         String::from_utf8_lossy(&installed.stderr)
     );
-    host::check(root.path())?;
-    let checks = ledger_checks(root.path(), &filename)?;
-    check_guards(&checks["guards"])?;
-    check_held_judgments(&checks["judgments"]);
     Ok(())
 }
 
@@ -444,24 +477,8 @@ fn check_held_judgments(cells: &Value) {
 
 #[test]
 fn ticket_extension_clippy() -> TestResult<()> {
-    let mut lint = FixtureCommand::new(env!("CARGO"));
-    lint.current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "clippy",
-            "--locked",
-            "--message-format=short",
-            "--manifest-path",
-            "src/ticket/extension/Cargo.toml",
-            "--target-dir",
-        ])
-        .arg(extension_target())
-        .args(["--", "-D", "warnings"]);
-    let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
-    assert!(
-        checked.status.success(),
-        "{}",
-        String::from_utf8_lossy(&checked.stderr)
-    );
+    // setup-ticket-extension.sh publishes the library only after Clippy passes.
+    checked_extension()?;
     Ok(())
 }
 
