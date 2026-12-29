@@ -6,6 +6,7 @@ use crate::fixtures::LedgerTemplate;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::berth_command as fixture_berth_command;
+use crate::stale_session_index;
 const FIXTURE_USER_NAME: &str = "Test User";
 
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
@@ -2084,7 +2085,7 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
         "marker-gate",
     );
     let marker_seed_id = reservation_id(&marker_seed);
-    fixtures::assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         marker_repository.path(),
         &["release", &marker_seed_id, "--json"],
     ));
@@ -2134,10 +2135,12 @@ fn build_history_assert_reference_transaction_rejects_stale_session_mapping(dest
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    fixtures::assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         session_repository.path(),
         &["release", &mapped_reservation_id, "--json"],
     ));
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
     let session_input = format!("{session_previous} {session_proposed} refs/heads/main\n");
 

@@ -1,4 +1,4 @@
-//! Fixture commands that cannot bypass the shared pipe-creation and spawn boundary.
+//! `FixtureCommand::spawn` and `FixtureCommand::output` use the shared spawn lock.
 
 use std::ffi::OsStr;
 use std::io;
@@ -12,7 +12,9 @@ use std::process::Stdio;
 use crate::git;
 
 /// A fixture command whose launches share Git's pipe-creation lock.
-/// The standard command stays private so builder calls cannot escape that boundary.
+///
+/// The builder calls do not give out the standard command. `command_mut` gives it to the helpers
+/// that take the lock themselves. A test must not use it to start a process.
 #[derive(Debug)]
 pub struct FixtureCommand {
     command: Command,

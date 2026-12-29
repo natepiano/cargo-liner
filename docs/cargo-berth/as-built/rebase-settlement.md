@@ -52,15 +52,15 @@ The local copy of an upstream can be old. `TargetUpstreams` (`src/target_upstrea
 | --- | --- |
 | No upstream (`LocalOnly`) | `Confirmed`. The branch goes into `local_only`. A remote branch without a fetch refspec is an upstream (`BranchUpstream::Unmapped`). |
 | Upstream is a local branch | `Confirmed`. |
-| Remote upstream that this command fetched | `Confirmed`. |
-| Remote upstream that this command did not fetch | `Withheld`. The branch and the reservation go into `awaiting`. |
+| Remote upstream that this call of `reconcile_with_open_ledger` fetched | `Confirmed`. |
+| Remote upstream that this call of `reconcile_with_open_ledger` did not fetch | `Withheld`. The branch and the reservation go into `awaiting`. |
 | No resolved branch judges the reservation | `Withheld`. |
 
 `reconcile_with_open_ledger` fetches after its pass, without the journal lock. Under `TargetUpstreamReads::Allowed`, `read_awaited` calls `git::fetch_upstream` (`src/git/remote.rs`) once for each branch in `awaiting`, each on its own thread. If at least one fetch succeeds, one more pass runs with a fresh repository snapshot. That pass judges each reservation against the fetched commit. If no reservation waits, no fetch occurs.
 
 `Allowed` applies to `claim`, a bare `release` and a `board` under `EngineAnswerOccasion::DirectInvocation`. All other callers use `Deferred`: `check`, `drift`, `sequence`, `retarget`, `renew`, `resolve`, a hook-run `board`, the terminal board refresh and `reconcile_for_claim_capacity`. The gate uses an empty `TargetUpstreams` and never fetches. These callers leave the reservation open when its target has a remote upstream.
 
-`fetch_upstream` updates only the tracking ref of the branch. `RemoteReadDeadline` gives all remote reads of one command one limit, `REMOTE_READ_DEADLINE` (5 seconds, `src/git/constants.rs`). It starts at the first read. At the limit, `ChildProcess::wait` sends `SIGTERM` so that Git removes its lock files, then `SIGCONT` for a stopped Git, and `SIGKILL` 250 ms later. If the tracking ref is locked, `fetch_upstream` tries once more inside the same limit. `refuse_prompts` makes Git and `ssh` fail instead of a wait for a password: it adds `-oBatchMode=yes` to the `ssh` command that Git would use.
+`fetch_upstream` updates only the tracking ref of the branch. All remote reads in a pass share one limit of 5 seconds (`REMOTE_READ_DEADLINE` in `src/git/constants.rs`). A `release` can make two passes. Here, a pass is one call of `reconcile_with_open_ledger`. Each call starts its own `RemoteReadDeadline` at the first remote read. At the limit, `ChildProcess::wait` sends `SIGTERM` so that Git removes its lock files, then `SIGCONT` for a stopped Git, and `SIGKILL` 250 ms later. If the tracking ref is locked, `fetch_upstream` tries once more inside the same limit. `refuse_prompts` makes Git and `ssh` fail instead of a wait for a password: it adds `-oBatchMode=yes` to the `ssh` command that Git would use.
 
 With `CARGO_BERTH_NO_REMOTE_READ=1`, `read_upstream` makes no fetch and returns `UnreadTargetReason::ReadsDisabled`. If the remote no longer has the branch, it returns `BranchMissing`; each other failure is `RemoteFailed`.
 
@@ -74,7 +74,7 @@ A failed fetch goes into `unread`, and the reservation stays open. `notices` giv
 
 ### Release verb
 
-`release` reconciles first. An `IntegrationCheckpoint` uses `TargetUpstreamReads::Allowed`; the two explicit selections use `Deferred`, because they claim no merge. If this command does not confirm the merge of the requested reservation, `IntegrationCheckpoint` returns `OutputEnvelope::release_target_unread` (exit 8, `reservation_state` `open`, payload `TargetUnread { target, reason }`) and the reservation stays open. A bare `release` can also prove a merge that the reconcile pass did not prove, for example for an absent holder. `release_operation_for_request` then rejects the append with `UnreadTargetUpstream` if `TargetUpstreams::awaits_read` names the judged branch. `release` drops the journal lock, calls `read_target` and tries once more; a failed read returns the same exit 8 answer. A reservation the reconcile pass settled answers `Released` with that disposition whatever the request. `ReleaseRequest.selection` is a `ReleaseSelection`: `IntegrationCheckpoint` for a bare `release`, `KeepWork(KeptWorkReason)` for `--keep-work --why`, or `Abandon(AbandonmentReason)` for `--abandon --why`. The two explicit selections skip every integration judgment below. `release_operation_for_request` appends `Release` with `KeptOnBranch(reason)` or `Abandoned(reason)`, source `Command`, and `ReleaseRetentionPlan::Preserve`, for an active or outstanding reservation; a released one is `AlreadyReleased`. For `IntegrationCheckpoint`: when the reservation's evidence is `Integrated` but `cover_is_missing` holds for it, `release` returns envelope status `outstanding` with payload `TargetUncovered { reservation_id, target }` and releases nothing. Otherwise it judges the checkpoint at the branch `IntegrationTarget::judging_branch` returns: the recorded target, or the repository trunk when that ref is missing. If the reconcile pass settled the requested reservation, the verb returns `Released { disposition, marker: AlreadyAbsent, session_mapping_publication }` with that reservation's alerts removed. Otherwise an outstanding reservation goes through `outstanding_operation`, which calls `judge_integration` against the share the leading reconcile just recorded. An `Integrated` judgment appends `EvidenceRevalidated` and then `Release` in one locked transaction (`CommittedActionValidation::AppendWithPrerequisites`), so a release after the merge answers `released` in one call. An `Outstanding` judgment answers `outstanding` (or `resnapshotted` when the holder's HEAD moved past the protected tip) and names the pending paths. A later bare call on a reservation that ended reports `AlreadySettled`. For an integration disposition, `released_evidence_plan` appends `EvidenceRevalidated`. For `Abandoned`, `RetiredOrphan`, `KeptOnBranch` and `UnchangedScopes` (`ReleaseRevalidationSubject::None`), the plan is `ReleasePlan::AlreadyEnded`: it appends nothing, and the answer has no evidence. A verified integration without a checkpoint also appends nothing. Its answer has the evidence that reconciliation recorded. If the target lost the integrated commit, the exit code is 2. A second explicit selection is refused as `AlreadyReleased`.
+`release` reconciles first. An `IntegrationCheckpoint` uses `TargetUpstreamReads::Allowed`; the two explicit selections use `Deferred`, because they claim no merge. If the upstream read fails, the pass returns `OutputEnvelope::release_target_unread` with `TargetUnread { target, reason }`. The reservation stays open (`reservation_state` is `open`), and `release` returns exit code 8. If the command saved no checkpoint, the status is `target_unread`. Otherwise, the answer keeps the status of the saved checkpoint. A bare `release` can also prove a merge that the reconcile pass did not prove, for example for an absent holder. `release_operation_for_request` then rejects the append with `UnreadTargetUpstream` if `TargetUpstreams::awaits_read` names the judged branch. `release` drops the journal lock, calls `read_target` and tries once more. The same rules for status and exit code apply if this read fails. A reservation the reconcile pass settled answers `Released` with that disposition whatever the request. `ReleaseRequest.selection` is a `ReleaseSelection`: `IntegrationCheckpoint` for a bare `release`, `KeepWork(KeptWorkReason)` for `--keep-work --why`, or `Abandon(AbandonmentReason)` for `--abandon --why`. The two explicit selections skip every integration judgment below. `release_operation_for_request` appends `Release` with `KeptOnBranch(reason)` or `Abandoned(reason)`, source `Command`, and `ReleaseRetentionPlan::Preserve`, for an active or outstanding reservation; a released one is `AlreadyReleased`. For `IntegrationCheckpoint`: when the reservation's evidence is `Integrated` but `cover_is_missing` holds for it, `release` returns envelope status `outstanding` with payload `TargetUncovered { reservation_id, target }` and releases nothing. Otherwise it judges the checkpoint at the branch `IntegrationTarget::judging_branch` returns: the recorded target, or the repository trunk when that ref is missing. If the reconcile pass settled the requested reservation, the verb returns `Released { disposition, marker: AlreadyAbsent, session_mapping_publication }` with that reservation's alerts removed. Otherwise an outstanding reservation goes through `outstanding_operation`, which calls `judge_integration` against the share the leading reconcile just recorded. An `Integrated` judgment appends `EvidenceRevalidated` and then `Release` in one locked transaction (`CommittedActionValidation::AppendWithPrerequisites`), so a release after the merge answers `released` in one call. An `Outstanding` judgment answers `outstanding` (or `resnapshotted` when the holder's HEAD moved past the protected tip) and names the pending paths. A later bare call on a reservation that ended reports `AlreadySettled`. For an integration disposition, `released_evidence_plan` appends `EvidenceRevalidated`. For `Abandoned`, `RetiredOrphan`, `KeptOnBranch` and `UnchangedScopes` (`ReleaseRevalidationSubject::None`), the plan is `ReleasePlan::AlreadyEnded`: it appends nothing, and the answer has no evidence. A verified integration without a checkpoint also appends nothing. Its answer has the evidence that reconciliation recorded. If the target lost the integrated commit, the exit code is 2. A second explicit selection is refused as `AlreadyReleased`.
 
 `ReleaseRetentionPlan` (`src/verb/release/mod.rs`) picks the ref action that runs after the append:
 
@@ -185,7 +185,7 @@ A file name that is not valid makes the move wait in each later pass. A claim of
 If neither HEAD nor the protected tip contains the other, `release <id>` names the cause and the next command (`waiting_rewrite_notice`):
 
 - For a wait that a later pass can end, it says to run `release <id>` again. It does not tell the user to move commits. If the next release gives the same message with the same protected tip, Git cannot compare the commits, so the message also names `release <id> --keep-work --why <why>`.
-- For a file name, it names the file and the ref that keeps the new commit. The user first keeps a branch on HEAD. Then the user puts the commits directly on the protected tip with a different file name and runs `release <id>` again. As an alternative, `release <id> --keep-work --why <why>` ends the reservation and keeps the work on its branch.
+- For a file name, it names the file and the ref that keeps the new commit. The user first keeps a branch on HEAD. Then the user puts the commits directly on the protected tip with a different file name and runs `release <id>` again. As an alternative, `release <id> --keep-work --why <why>` ends the reservation and keeps the work.
 - If Git cannot read the history of the rewrite, there is no such notice. `separate_head_notice` names HEAD, the protected tip and the next command. It first says to keep a branch on HEAD. The same is true for a rewrite that does not have all the protected work.
 
 Under the lock, `RewriteReconciliationPreflight::project` checks each `RewriteSubjectValidation { reservation_id, subject }` against the locked replay and then applies accepted resnapshots with `with_pending_resnapshots`, before repository observation. A changed subject rejects the transaction without appending, and `retry_rewrite_reconciliation` retries the whole attempt up to three times. Retention refs move to the accepted tips, and markers are rewritten (`update_branch_rewrite_markers`, temp file plus rename) or deleted (`delete_branch_rewrite_markers`), only in the committed action after the append succeeds.
@@ -262,6 +262,9 @@ Both steps below require coverage without a change or conflict.
    cargo-berth checks for lost restorations only if this step gives `Contiguous`.
    A shared main commit and a phase commit outside the first-parent line of main must both change the reserved file.
    A phase merge changes a file if the result differs from any parent.
+   When the holder merges main, Git can list an additional file against the second parent.
+   The same can happen when the holder merges two holder branches.
+   The extra check can only cause a refusal.
    The file must match at the phase start and the protected tip.
    cargo-berth replays the protected tip from each shared first-parent commit that changed a restored file.
    If the check finds a missing restoration or an unresolved conflict, it returns `Separated` and skips the check of separate files.
@@ -274,7 +277,7 @@ Otherwise, a failed replay gives `Unavailable` before any position can give a ve
 Comparisons print nothing. Only `release` names `git merge-tree` or `git diff` when that command fails and prevents a verdict.
 Run `cargo-berth release <id>` again.
 If the same command fails again, run `cargo-berth release <id> --keep-work --why 'Keep the saved work'`.
-This ends the open reservation and keeps the work on its branch.
+This ends the reservation and keeps the work.
 
 Main can merge the first phase commit and include the text of the second phase commit in a commit with a different patch.
 If main has another unmatched commit in the same file, the check cannot identify the commit with that text.
@@ -307,8 +310,11 @@ These four histories can avoid the restoration check.
 1. A later unrelated merge edits `g`. Git omits the merge from the patch list, so the first check counts it as a copy.
    The new target can therefore pass after the previous target failed.
 2. The shared main commit that changed `f` also edited `g`. That commit alone can prove the position.
-3. Main made no independent edit of `g` before the merge. The merge matches the holder in `g`, so Git can omit it.
-   The first check counts it as a copy.
+3. Main changes `f`. The holder edits `g`, merges main and restores the old text of `f` by hand.
+   The holder then commits a change outside the reservation.
+   Main merges the holder's merge commit and puts its own text back in `f`. Main makes no independent edit of `g`.
+   Only `g` has a net change. Git can omit the main merge because it matches the holder in `g`.
+   The first check counts the merge as a copy. The comparison returns `Equivalent` despite the loss in `f`.
 4. Two unmatched phase merges bring changes to different files. A direct edit between them prevents a single interval.
    The position stays `Unproven`, but separate files can prove the phase.
 
@@ -396,6 +402,7 @@ It retries a refusal for the same subject and target if the evaluator version or
 Proof in parts has no separate rules value.
 For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.
 The refusal stays until the target moves or you run `release` explicitly.
+Reconciliation checks that Git still has the protected tip before it uses a saved refusal. A positive verdict keeps its witness.
 For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
 It reuses the refusal until that `HEAD` moves, even if main moves.
 The new verdict takes precedence in either journal order.

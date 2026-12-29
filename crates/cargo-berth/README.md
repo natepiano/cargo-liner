@@ -64,19 +64,20 @@ other eligible worktrees are still enrolled. See
 [enrollment operations](https://github.com/natepiano/cargo-liner/blob/main/docs/cargo-berth/as-built/operations.md#worktree-enrollment)
 for recovery steps.
 
-An active reservation's first `release` checkpoints its current commit and
-leaves it outstanding. After its work is committed and merged and its own paths
-are clean, one more `release` records the terminal disposition. That call
-revalidates integration evidence and settles the reservation in one transaction;
-no separate evidence-refresh call is needed. With parallel phases in one
-worktree, each reservation is judged on its own paths, while unclaimed dirty
-or unmerged paths keep every phase outstanding. Repeating `release` is safe.
+One `release` ends the reservation when the target has the work and the
+reserved files are clean. If the command saves a checkpoint, it reads the
+ledger again and checks that checkpoint once. If the reservation stays open,
+the message gives the comparison or explains why the comparison failed.
+For parallel phases in one worktree, Berth checks each reservation on its
+own paths. Unclaimed dirty or unmerged paths keep every phase open.
+You can safely repeat `release`.
 
-`release` exits with 0 only when the reservation ended. It exits with 8 when the
-reservation is still open, for example after a checkpoint. It exits with 9 when
-Berth cannot judge the open reservation, and the message gives the reason.
+`release` exits with 0 only when the reservation ended. If Berth saves a new
+checkpoint and the reservation stays open, it exits with 8 even if the comparison fails.
+If Berth cannot judge an open reservation, it exits with 9 only when it saved no new checkpoint.
+The message gives the reason.
 
-When a second `release` finds differing files, its message names the branch and
+When `release` finds differing files, its message names the branch and
 the commit that judge the reservation. It lists the pending paths of the
 reservation, and it gives other files only as a count. Then it gives the reason
 and the next step. For example, the trunk can have the work while the recorded
@@ -85,9 +86,11 @@ The alternative, `cargo-berth retarget` to the trunk followed by release, ends
 file protection for units that merge into the recorded target.
 
 If only the local target branch has the saved commit, `release` can read the
-remote. The read takes at most 5 seconds. If it fails, the reservation stays open
-with exit code 8 and the status `target_unread`. The message gives the cause and
-the next command. With `CARGO_BERTH_NO_REMOTE_READ=1`, `release` reads no remote,
+remote. One command makes at most two passes. The remote reads in each pass
+share a limit of 5 seconds. If a read fails, the reservation stays open
+with exit code 8. If the command saved no checkpoint, the status is
+`target_unread`. Otherwise, the answer keeps the status of the saved checkpoint.
+The message gives the cause and the next command. With `CARGO_BERTH_NO_REMOTE_READ=1`, `release` reads no remote,
 and such a reservation stays `outstanding`.
 
 `integrate` never checkpoints and `release` never moves trunk. Keeping them
@@ -106,7 +109,8 @@ Claimed 2 reservation scope(s) as 01a0371f-ff36-75a3-ad13-b1dee3820f97.
 $ cargo berth board
 The reservation board was read. Use `cargo-berth board --json` to inspect it.
 $ cargo berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97
-Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip 292471ef2254a985665228c46355571f54e4148a, judged at main (5d1c0a7e); pending paths: crates/parser/src/lib.rs, src/main.rs. The checkpoint still needs integration. Run `cargo-berth integrate 01a0371f-ff36-75a3-ad13-b1dee3820f97`.
+Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip 292471ef2254a985665228c46355571f54e4148a, judged at main (5d1c0a7e); pending paths: crates/parser/src/lib.rs, src/main.rs. The checkpoint is saved.
+Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 remains outstanding: its recorded target is main, judged at main (5d1c0a7e). Pending paths: crates/parser/src/lib.rs, src/main.rs. Merge the work into main. Then run `cargo-berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97`.
 $ cargo berth integrate 01a0371f-ff36-75a3-ad13-b1dee3820f97
 Integrated reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97; the ordering gate was clear.
 $ cargo berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97
@@ -141,9 +145,8 @@ The full verb set is:
 - `integrate`: update configured trunk to the current worktree `HEAD`;
   `--force --why <text>` records an explicit permit when ordering or deferral
   holds remain.
-- `release`: checkpoint an active reservation, or revalidate an outstanding
-  reservation and record its terminal disposition in one call when its own
-  paths are clean and its work has reached the integration target.
+- `release` saves the checkpoint if necessary. It ends the reservation when
+  the target has the work and the reserved files are clean.
 - `resolve`: answer an incursion or record an explicit recovery disposition.
 - `renew`: refresh reservation activity without changing scopes or edges.
 
@@ -528,8 +531,8 @@ The meanings in this table are the executable's public contract:
 | 5 | The command line is invalid. |
 | 6 | Another mutation holds the ledger lock, or the first read of the earlier claims after an update is not complete, or a worktree with a reservation could not be read; if the message names a cause, repair it first, then retry the command. |
 | 7 | The board was handed a terminal and the terminal failed. |
-| 8 | `release` finished, and the reservation stays open until its work is integrated, or until a read of the remote confirms the merge. |
-| 9 | `release` cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |
+| 8 | `release` finished, and the reservation stays open until its work is integrated, or until a read of the remote confirms the merge. This includes a failed comparison after a new checkpoint. |
+| 9 | `release` saved no new checkpoint and cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |
 
 `hook post-tool-use` and `hook session-start` always exit 0. They report on work
 that is already finished and block nothing, so their whole answer is in the

@@ -17,7 +17,7 @@ The unit tests mount `unit.rs`. The 19 integration roots mount `fixtures/mod.rs`
   - `fixture_git_command` creates a Git command and disables automatic maintenance.
   - `git_command` sets `CARGO_BERTH_EXECUTABLE` and clears `CLAUDE_CODE_SESSION_ID`. `GitDriver::prepare` uses this constructor.
 - `integration_driver/output.rs` adds `GitDriver::stdout`. It reads loose or packed references for `rev-parse` of `HEAD`, `main` and `integration`. It accepts short and full branch names. Git handles other expressions and unreadable references.
-- `fixture_command.rs` keeps the standard command private. `spawn` and `output` use the shared spawn lock. The integration method `status` in `integration_command.rs` calls `spawn` and bounds the wait.
+- In `fixture_command.rs`, `spawn` and `output` use the shared spawn lock. `command_mut` gives the standard command to the helpers that take the lock themselves. It is visible in the full test program, so a test can pass the lock with it. No test does this. The integration method `status` in `integration_command.rs` calls `spawn` and bounds the wait.
 - In `berth_command.rs`, `berth_command` applies `disable_git_auto_maintenance` to the `cargo-berth` under test.
 - `repository_template.rs`: the `RepositoryTemplate::build` field doc requires the build to return with no process it started still running in the root, and names `git_command`, `GitDriver` and `berth_command` as the way to start them.
 

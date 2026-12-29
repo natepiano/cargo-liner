@@ -279,7 +279,7 @@ A reservation scope is a set of repo-relative paths. `scope/` validates them pur
 | `drift` | Compares recorded scope against what the worktree actually touched. |
 | `sequence` | Records an ordering edge between two overlapping reservations. |
 | `integrate` | Moves the reservation's judging branch to this worktree's head, gated on predecessor evidence. |
-| `release` | Retires a reservation with a disposition. `--keep-work --why` keeps unintegrated work on its branch; `--abandon --why` discards it. |
+| `release` | Ends a reservation with a disposition. With `--keep-work --why`, the work stays saved. With `--abandon --why`, the user discards it. |
 | `resolve` | Acts on an alert — an orphaned reservation, an incursion. |
 | `renew` | Refreshes a reservation's activity timestamp. |
 | `retarget` | Replaces an unreleased reservation's recorded target and resets its integration evidence. |
@@ -848,7 +848,7 @@ These limits apply during an outage or after it.
 
 These commands can end protection earlier.
 
-- `release <id> --keep-work --why <reason>` keeps the work on its branch.
+- `release <id> --keep-work --why <reason>` ends the reservation and keeps the work.
 - `release <id> --abandon --why <reason>` records a decision to discard the work.
 - `resolve <id> --retire-orphan --why <reason>` retires a confirmed orphan.
 - Run `resolve <id> --recovered` from a replacement worktree that contains this work.
@@ -962,11 +962,27 @@ Named permissive overlap answers widen only the selected reservation with paths 
 
 `reservation/lifecycle.rs` keeps four orthogonal types rather than one fused stage enum: `ReservationLifecycle`, `IntegrationEvidenceStatus`, `EditBlockingStatus`, and `ReleaseDisposition`. Neither `lifecycle.rs` nor `evidence.rs` uses `Option` in these types — every state that could be "not known yet" is a named variant instead.
 
-`ReservationLifecycle` has exactly three variants: `Active`, `Outstanding { protected_tip }`, and `Released { disposition }`. The `release` verb on an active reservation produces `Outstanding`, not `Released`.
+`ReservationLifecycle` has exactly three variants: `Active`, `Outstanding { protected_tip }`, and `Released { disposition }`. A checkpoint changes `Active` to `Outstanding`. The same `release` command can then change `Outstanding` to `Released`.
 
 `Released` is terminal. `resnapshot` accepts only `Outstanding` and `apply_widen` rejects a released reservation; a journal that resnapshots a released reservation fails replay.
 
-Four dispositions rest on a decision or an observation rather than on a checkpoint's protected tip, so `release_without_checkpoint` admits `KeptOnBranch`, `Abandoned`, `RetiredOrphan`, and `UnchangedScopes` from `Active` as well as from `Outstanding`. `KeptOnBranch` (`release --keep-work --why`) records that unintegrated work stays on its branch for later work; `UnchangedScopes` records the target commit at which reconciliation found no change in the reservation's scopes. All four cancel the reservation's ordering edges rather than fulfil them, and none claims integration. `RetiredOrphan` has a second source besides the `resolve --retire-orphan` verb: `reconcile::append_orphan_retirements` writes it for an `Active` holder that `WorktreeRegistry::classify` answers `Orphaned` for, and whose merge extent carries a completed observation of emptiness — `MergeExtent::proved_empty_key` — taken under a key whose head was trunk with no tracked and no untracked path. Without it such a reservation has no ending available at all: `Reservation::is_terminal` requires `!is_active()`, `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, and a deleted worktree can never observe again, so the row stays an `active_constraint` with `edit_blocking_status: blocking` until a user runs `resolve`. The guard is a strict conjunction and every other liveness retains the reservation, including the prunable `OrphanCandidate` and the locked `Unavailable`: a retained dead row costs a reader one puzzled look, while retiring a live holder stops protecting its work in every session at once. An `Outstanding` orphan is retained too — it checkpointed a commit, and `alert::for_orphaned_outstanding` reports it with a `RecoverabilityVerdict` so the work can be recovered.
+`release_without_checkpoint` accepts four dispositions from both `Active` and `Outstanding`.
+Each disposition cancels the ordering edges of the reservation. None claims integration or requires a protected tip.
+
+- `KeptOnBranch` (`release --keep-work --why`) records that the work stays saved. A retention ref can keep a commit after the holder deletes the branch.
+- `Abandoned` records the decision to discard the work.
+- `RetiredOrphan` records retirement by `resolve --retire-orphan` or `reconcile::append_orphan_retirements`.
+- `UnchangedScopes` records the target commit where reconciliation found no change in the reserved scopes.
+
+`append_orphan_retirements` retires an `Active` reservation only when `WorktreeRegistry::classify` returns `Orphaned` and `MergeExtent::proved_empty_key` proves an empty extent.
+The recorded HEAD must match the trunk. The observation must show no tracked changes or untracked files. The claim branch must also have no unmerged work.
+A deleted worktree cannot supply another observation.
+Without that proof, the reservation stays an `active_constraint` with `edit_blocking_status: blocking` until the user runs `resolve`.
+`Reservation::is_terminal` requires `!is_active()`. Only a checkpoint or a disposition can change `ReservationLifecycle` from `Active`.
+`append_orphan_retirements` retains all other holders, including a prunable `OrphanCandidate` and a locked `Unavailable`.
+A row of a deleted worktree can confuse a reader, but it does not remove protection.
+Retiring a live holder immediately stops protection for its work in every session.
+`append_orphan_retirements` also retains an `Outstanding` orphan. `alert::for_orphaned_outstanding` reports a `RecoverabilityVerdict` for its saved commit.
 
 For a checkpoint, automatic release and `resolve --integrated-as` use the same
 test for a rewritten change. `scoped_patch_equivalence` in `git/patch.rs`
@@ -1087,7 +1103,7 @@ The coverage check therefore refuses to count K as a phase merge.
 The restoration check does not run.
 Verify that K contains the work.
 Use `resolve <id> --integrated-as <commit>` with the full commit ID of K.
-To keep the work on its branch for later, use `release <id> --keep-work --why <reason>`.
+Run `release <id> --keep-work --why <reason>` to end the reservation. The work stays saved.
 
 Seven limits remain.
 
@@ -1355,6 +1371,7 @@ Ordinary revalidation keeps it.
 Each entry records its witness, evaluator version and position rules.
 Lookup reuses an `Integrated` verdict.
 It reuses `NotIntegrated` or `TrunkRewritten` only if both the evaluator version and the position rules are current.
+A saved negative verdict gives `ObjectUnknown` when Git cannot resolve the protected commit. This check starts no new comparison.
 The journal records a verdict as `ScopedPatchEquivalenceChecked`.
 For `ObjectUnknown` or `HistoricalEvidenceUnavailable`, it records only `ScopedPatchComparisonAttempted`.
 These results can come from a temporary fault, and a stored verdict would keep that fault after a restart.
@@ -2002,7 +2019,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `maximum_ordering_edges` | 512 |
 | Cheap drift comparison | 2 git calls |
 | Full drift comparison | 3 git calls, batched: one `diff-tree` over every phase start and the target, one ancestry walk, one working-tree status |
-| Target upstream read | one `git fetch` for each target branch with a remote upstream and a locally merged reservation, in a `claim`, a `release` or a hand-run `board`; outside the journal lock; one retry if the tracking ref is locked; 5 seconds for all reads of one command; none with `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` or `--abandon` |
+| Target upstream read | In each pass, `claim`, `release` and a manual `board` fetch each target branch with a remote upstream and a locally merged reservation. Each pass shares a 5-second limit across all remote reads. A `release` can make two passes. Git runs outside the journal lock. If the tracking ref is locked, cargo-berth retries once. `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` and `--abandon` each prevent the fetch. |
 | Incursion attribution | Before the lock, a committed file with a present foreign holder requires a path log with `%ct`. Each target adds an origin walk and a local upstream lookup. Drift reads the range graph and one claim reference per holder in process in ordinary repositories. It reads missing holder intervals in process and accepts only a first-parent line to the phase start. If history requires Git, each missing interval uses one `rev-list --first-parent --parents` process. The merge checks above can add a merge comparison and a second-parent diff. |
 | `DELETE_CONTROL_BYTE` | `0x7f`, rejected in ref names |
 | `SCOPED_PATCH_TARGET_RETENTION_LIMIT` | 2 trunk targets |

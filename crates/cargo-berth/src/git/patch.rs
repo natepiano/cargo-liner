@@ -36,6 +36,7 @@ use super::constants::GIT_MARKED_COMMIT_PARENTS_FORMAT_ARG;
 use super::constants::GIT_MAX_COUNT_ARG_PREFIX;
 use super::constants::GIT_MERGE_BASE_ARG_PREFIX;
 use super::constants::GIT_MERGE_BASE_COMMAND;
+use super::constants::GIT_MERGE_DIFF_PER_PARENT_ARG;
 use super::constants::GIT_MERGE_TREE_CLEAN_EXIT_CODE;
 use super::constants::GIT_MERGE_TREE_COMMAND;
 use super::constants::GIT_MERGE_TREE_CONFLICT_EXIT_CODE;
@@ -52,7 +53,6 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_RIGHT_COMMIT_MARK;
 use super::constants::GIT_ROOT_ARG;
-use super::constants::GIT_SEPARATE_MERGE_DIFF_ARG;
 use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_STRATEGY_OPTION_NO_RENAMES_ARG;
 use super::constants::GIT_STRATEGY_OPTION_OURS_ARG;
@@ -1401,7 +1401,7 @@ fn phase_path_log(
     arguments.extend([
         GIT_STDIN_ARG.to_owned(),
         GIT_NO_WALK_UNSORTED_ARG.to_owned(),
-        GIT_SEPARATE_MERGE_DIFF_ARG.to_owned(),
+        GIT_MERGE_DIFF_PER_PARENT_ARG.to_owned(),
         GIT_ROOT_ARG.to_owned(),
         GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
     ]);
@@ -4634,6 +4634,7 @@ mod tests {
         Kept,
         HolderMergeKept,
         HolderMergeUndone,
+        HolderMergeDroppedWithoutMainEdit,
         ThirdText,
         DroppedInMerge,
         UndoneDirectly,
@@ -4645,7 +4646,9 @@ mod tests {
         let fixture = PatchEquivalenceFixture::numbered_phase()?;
         let (original, work) = if matches!(
             case,
-            Restoration::HolderMergeKept | Restoration::HolderMergeUndone
+            Restoration::HolderMergeKept
+                | Restoration::HolderMergeUndone
+                | Restoration::HolderMergeDroppedWithoutMainEdit
         ) {
             let original = fixture.commit_main_edit()?;
             fixture.first_phase_edit()?;
@@ -4661,8 +4664,15 @@ mod tests {
             (original, fixture.first_phase_edit()?)
         };
         let protected_tip = fixture.finish_phase_in(PRIMARY_BACKUP_PATH)?;
-        fixture.earlier_main_edit()?;
-        if matches!(case, Restoration::DroppedInMerge) {
+        if matches!(case, Restoration::HolderMergeDroppedWithoutMainEdit) {
+            fixture.git(&["switch", "main"])?;
+        } else {
+            fixture.earlier_main_edit()?;
+        }
+        if matches!(
+            case,
+            Restoration::DroppedInMerge | Restoration::HolderMergeDroppedWithoutMainEdit
+        ) {
             fixture.git(&["merge", "--no-ff", "--no-commit", &work.to_string()])?;
             fixture.restore_secondary_file(&original)?;
             fixture.commit("K")?;
@@ -4670,7 +4680,10 @@ mod tests {
             fixture.merge_phase_work(&work)?;
         }
         match case {
-            Restoration::Kept | Restoration::HolderMergeKept | Restoration::DroppedInMerge => {},
+            Restoration::Kept
+            | Restoration::HolderMergeKept
+            | Restoration::DroppedInMerge
+            | Restoration::HolderMergeDroppedWithoutMainEdit => {},
             Restoration::ThirdText => {
                 fixture.write(SECONDARY_PATH, "third text\n")?;
                 fixture.commit("replace the restored line")?;
@@ -4696,6 +4709,16 @@ mod tests {
             },
         }
         let target = refs::head_object_id(fixture.root())?;
+        if matches!(case, Restoration::HolderMergeDroppedWithoutMainEdit) {
+            let secondary = |commit: &GitObjectId| {
+                object::object_id(fixture.root(), &format!("{commit}:{SECONDARY_PATH}"))
+            };
+            let start = secondary(&fixture.phase_start_head)?;
+            let replacement = secondary(&original)?;
+            assert_ne!(start, replacement);
+            assert_eq!(secondary(&protected_tip)?, start);
+            assert_eq!(secondary(&target)?, replacement);
+        }
         let scopes = fixture::file_scopes(&[PRIMARY_PATH, SECONDARY_PATH])?;
         assert_eq!(
             fixture.equivalence(&scopes, &protected_tip, &target)?,
@@ -4717,6 +4740,17 @@ mod tests {
         check_restoration(
             Restoration::HolderMergeUndone,
             ScopedPatchComparison::Different,
+        )
+    }
+
+    // Accepted limit. Without a separate main edit to the other file, Git can omit the merge.
+    // The comparison then skips the restoration check and returns Equivalent.
+    #[test]
+    fn limit_main_can_drop_a_holder_merge_restoration_when_the_other_file_matches() -> FixtureResult
+    {
+        check_restoration(
+            Restoration::HolderMergeDroppedWithoutMainEdit,
+            ScopedPatchComparison::Equivalent,
         )
     }
 

@@ -216,6 +216,9 @@ pub use reanchoring_templates::SplitWorkflow;
 #[path = "support/split_rebase.rs"]
 mod split_rebase;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/gate_fixtures.rs"]
 mod gate_fixtures;
 

@@ -130,6 +130,7 @@ pub(crate) use journal::read_session_journal_after;
 pub(crate) use lock::FileLock;
 pub(crate) use lock::lock_file_within;
 pub(crate) use lock::notify_mutation_lock_waits;
+pub(crate) use lock::without_mutation_lock_wait;
 pub(crate) use ordering_repair::OrderingClaimOrigin;
 pub(crate) use ordering_repair::OrderingCycleRepair;
 pub(crate) use path::AncestorCanonicalizationError;

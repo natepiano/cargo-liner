@@ -10,6 +10,9 @@ mod support;
 use support::fixtures;
 use support::git;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/absent_holder_templates.rs"]
 mod absent_holder_templates;
 #[path = "support/liveness_fixtures.rs"]
@@ -321,7 +324,7 @@ fn assert_marker_claim_revalidation(repository: &TempDir) {
         PAUSE_MODE_HEAD,
     );
     pending_claim.wait_until_paused();
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         repository.path(),
         &["release", &raced_reservation_id, "--json"],
     ));
@@ -362,6 +365,7 @@ fn assert_stale_marker_check_and_new_claim(repository: &TempDir) {
         json_output(&second_claim)["payload"]["data"]["coordination_run_id"],
         FIRST_RUN
     );
+    commit_file(repository.path(), "b", "second work\n", "second work");
     assert_reservation_open(&run_berth(
         repository.path(),
         &["release", &reservation_id(&second_claim), "--json"],
@@ -653,13 +657,6 @@ fn direct_release_accepts_a_clean_integration_checkout_without_a_cover_claim() {
         .as_str()
         .expect("lane reservation ID");
 
-    let checkpoint = repo.run(&lane, &["release", id, "--json"]);
-    assert_reservation_open(&checkpoint);
-    assert_eq!(
-        json(&checkpoint)["payload"]["data"]["status"],
-        "checkpointed"
-    );
-
     let released = repo.run(&lane, &["release", id, "--json"]);
     assert_success(&released);
     let response = json(&released);
@@ -687,13 +684,18 @@ fn direct_release_waits_when_the_integration_checkout_switches_branch() {
     assert_success(&claim);
     let id = reservation_id(&claim);
 
+    repo.commit_file(&lane, "lane.txt", "lane work\n", "lane work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
     assert_reservation_open(&checkpoint);
     assert_eq!(
         json(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
     );
-    repo.git(
+    repo.git_without_hooks(
+        &repo.integration,
+        &["merge", "--ff-only", "switched-cover-release-lane"],
+    );
+    repo.git_without_hooks(
         &repo.integration,
         &["switch", "--quiet", "-c", "other-integration"],
     );
@@ -1487,7 +1489,7 @@ fn assert_recovered_holder(
     let checked = run_berth_with_session(holder, &["check", "file:surviving", "--json"], session);
     assert_success(&checked);
     let released = run_berth_with_session(holder, &["release", reservation, "--json"], session);
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
     let board = run_berth(repository, &["board", "--json"]);
     assert_eq!(
         reservation_row(&json_output(&board), reservation)["lifecycle"]["stage"],
@@ -2385,17 +2387,26 @@ fn active_checkpoint_release_reconciles_outstanding_retention_refs() {
         repository.path(),
         &["release", &first_reservation_id, "--json"],
     ));
-    let first_retention_ref = format!("refs/cargo-berth/reservations/{first_reservation_id}");
-    git(
-        repository.path(),
-        &["update-ref", "-d", &first_retention_ref],
-    );
-
     let active_claim = run_berth(
         repository.path(),
         &["claim", "file:active", "--run", SECOND_RUN, "--json"],
     );
     let active_reservation_id = reservation_id(&active_claim);
+    fs::write(repository.path().join("active"), "active work\n").expect("write the active file");
+    GIT.run_without_hooks(repository.path(), ["add", "active"]);
+    GIT.run_without_hooks(
+        repository.path(),
+        ["commit", "--quiet", "-m", "active work"],
+    );
+    let first_retention_ref = format!("refs/cargo-berth/reservations/{first_reservation_id}");
+    GIT.run_without_hooks(
+        repository.path(),
+        ["update-ref", "-d", &first_retention_ref],
+    );
+    assert!(!GIT.succeeds(
+        repository.path(),
+        &["show-ref", "--verify", "--quiet", &first_retention_ref],
+    ));
     let active_release = run_berth(
         repository.path(),
         &["release", &active_reservation_id, "--json"],

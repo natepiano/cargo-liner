@@ -10,6 +10,9 @@ mod support;
 use support::fixtures;
 use support::git;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/edges_fixtures.rs"]
 mod edges_fixtures;
 use edges_fixtures::BEFORE_RELEASED_PREDECESSOR_REF_RETIRES_ONLY_AFTER_EVERY_SUCCESSOR_IS_TERMINAL;
@@ -1827,16 +1830,17 @@ fn sequence_rejects_each_invalid_identity_and_carries_alerts() {
     assert_eq!(resolve_defer_count(repository.path()), 0);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         &third_root,
         &["release", &mapped_reservation_id, "--json"],
     ));
-    // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(
         run_berth(repository.path(), &["board", "--json"])
             .status
             .success()
     );
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
 
     let rejected = run_berth_with_session(

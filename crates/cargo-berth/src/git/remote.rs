@@ -38,12 +38,12 @@ use super::error::GitOutputSource;
 use super::object::BranchUpstream;
 use super::object::RemoteBranch;
 
-/// The moment at which every remote read of one command must be complete.
+/// All remote reads in one pass share this deadline.
 #[derive(Clone, Copy)]
 pub(crate) struct RemoteReadDeadline(Instant);
 
 impl RemoteReadDeadline {
-    /// Start the time of one command at its first remote read.
+    /// Start the deadline at the first remote read of the pass.
     pub(crate) fn start() -> Self { Self::after(REMOTE_READ_DEADLINE) }
 
     pub(crate) fn after(duration: Duration) -> Self { Self(Instant::now() + duration) }

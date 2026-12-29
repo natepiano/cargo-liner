@@ -75,6 +75,11 @@ pub(crate) const REVIEW_JOURNAL: &str = "Review the journal. If the retained ord
 pub(crate) const REVIEW_ORDER: &str =
     "Run `cargo-berth board --json` to inspect the reservations and their order.";
 
+// release passes
+/// Test-only signal for each completed release pass.
+#[cfg(debug_assertions)]
+pub(crate) const RELEASE_PASSES_ENVIRONMENT: &str = "CARGO_BERTH_TEST_RELEASE_PASSES";
+
 // remote reads
 /// With the value `1`, a command judges merges only by the local copy of the remote branch.
 pub(crate) const NO_REMOTE_READ_ENVIRONMENT: &str = "CARGO_BERTH_NO_REMOTE_READ";

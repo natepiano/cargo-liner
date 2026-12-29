@@ -4037,9 +4037,15 @@ fn failed_managed_hook_refresh_leaves_the_previous_hook_unchanged() {
     );
 }
 
+fn commit_phase_work(root: &Path, path: &str) {
+    GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
+    commit_work_without_hooks(root, path, "phase work\n", "phase work");
+}
+
 #[test]
 fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
     let repository = initialized_repository();
+    commit_phase_work(repository.path(), "src/lib.rs");
     let session_id = "session-live-claim";
     let claimed = run_berth_with_session(
         repository.path(),
@@ -4232,6 +4238,7 @@ fn mapping_publication_failures_are_reported_by_claim_and_checkpoint() {
     );
 
     let checkpoint_repository = initialized_repository();
+    commit_phase_work(checkpoint_repository.path(), "checkpoint.txt");
     let checkpoint_claim = run_berth_with_session(
         checkpoint_repository.path(),
         &[
@@ -4326,7 +4333,7 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         )
     );
 
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         repository.path(),
         &["release", &mapped_id, "--json"],
     ));
@@ -4659,6 +4666,7 @@ fn retention_ref_writes_and_deletions_suppress_the_repository_root_hook() {
         "/repository-root-hooks/\n/reference-transaction-sentinel.log\n",
     )
     .expect("sentinel artifacts should be excluded from merge protection");
+    commit_phase_work(repository.path(), "src/lib.rs");
     let sentinel_log = install_repository_root_reference_transaction_sentinel(repository.path());
     let control_ref = "refs/hook-sentinel/control";
     git(repository.path(), &["update-ref", control_ref, "HEAD"]);
@@ -4690,6 +4698,11 @@ fn retention_ref_writes_and_deletions_suppress_the_repository_root_hook() {
     );
     assert!(reference_exists(repository.path(), &retention_ref));
 
+    GIT.run_without_hooks(repository.path(), ["switch", "--quiet", "main"]);
+    GIT.run_without_hooks(
+        repository.path(),
+        ["merge", "--quiet", "--ff-only", "phase"],
+    );
     let evidence = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
     assert!(evidence.status.success());
     assert_eq!(
