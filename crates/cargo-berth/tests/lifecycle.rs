@@ -8509,12 +8509,13 @@ mod merge_extent {
         use crate::fixtures::RESERVATION_OPEN_EXIT_CODE;
         use crate::git::TestProcessGroup;
         use crate::hold_ledger;
-        use crate::integration_templates::berth_for_run;
+        use crate::integration_templates;
 
         const RELEASE_PASSES_ENVIRONMENT: &str = "CARGO_BERTH_TEST_RELEASE_PASSES";
 
         fn traced_release(holder: &Path, id: &str) -> FixtureCommand {
-            let mut command = berth_for_run(holder, &["release", id, "--json"], FIRST_RUN);
+            let mut command =
+                integration_templates::berth_for_run(holder, &["release", id, "--json"], FIRST_RUN);
             command.env(RELEASE_PASSES_ENVIRONMENT, "1");
             command
         }

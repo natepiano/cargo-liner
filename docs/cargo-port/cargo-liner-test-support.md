@@ -169,7 +169,7 @@
 - `Cargo.lock` — package removed
 - `Cargo.toml` — workspace dependency removed
 - `crates/cargo-berth-test-support/Cargo.toml` — deleted
-- `crates/cargo-berth/Cargo.toml` — dev-dependencies of the fixtures
+- `crates/cargo-berth/Cargo.toml` — one dev-dependency removed
 - `crates/cargo-berth/src/board/test_support.rs` — uses the local fixtures
 - `crates/cargo-berth/src/gate/install.rs` — uses the local fixtures
 - `crates/cargo-berth/src/gate/permit.rs` — uses the local fixtures

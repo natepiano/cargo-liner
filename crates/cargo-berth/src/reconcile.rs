@@ -213,7 +213,7 @@ pub(crate) struct ReconciliationReport {
     pub(crate) settlements:                   Vec<ReconciledSettlement>,
     /// Stale reservations that this pass kept, because their released work has no proof.
     pub(crate) stale_unlanded:                Vec<StaleUnlandedReservation>,
-    /// Target branches that this command read, could not read, or compared locally.
+    /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
     /// Present integration branches whose checkout carried a fresh cover extent this pass.
     covered_targets:                          HashSet<IntegrationTarget>,

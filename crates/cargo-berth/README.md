@@ -87,8 +87,8 @@ file protection for units that merge into the recorded target.
 If only the local target branch has the saved commit, `release` can read the
 remote. One command makes at most two passes. The remote reads in each pass
 share a limit of 5 seconds. If a read fails, the reservation stays open
-with exit code 8. The status stays `checkpointed` or `resnapshotted` if this
-command saved the checkpoint. Otherwise the status is `target_unread`.
+with exit code 8. If the command saved no checkpoint, the status is
+`target_unread`. Otherwise, the answer keeps the status of the saved checkpoint.
 The message gives the cause and the next command. With `CARGO_BERTH_NO_REMOTE_READ=1`, `release` reads no remote,
 and such a reservation stays `outstanding`.
 

@@ -439,7 +439,7 @@ pub(super) const RETENTION_MAINTENANCE_CONFIG: &[(&str, &str)] = &[
 pub(super) const RETENTION_REF_CONFIG: &[(&str, &str)] = &[("core.hooksPath", "/dev/null")];
 
 // remote reads
-/// All remote reads of one command share this limit.
+/// All remote reads in one pass share this limit.
 pub(super) const REMOTE_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 // saved merges

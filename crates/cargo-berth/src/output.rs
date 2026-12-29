@@ -1993,7 +1993,7 @@ impl ReleaseDiagnostic {
     }
 
     /// Name the cause of an inconclusive comparison and the next command.
-    pub(crate) fn message(&self, id: ReservationId, state: &str) -> String {
+    fn message(&self, id: ReservationId, state: &str) -> String {
         let recovery = self.recovery(id);
         format!("Reservation {id} {state}. {recovery}")
     }

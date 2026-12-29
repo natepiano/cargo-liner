@@ -4743,6 +4743,8 @@ mod tests {
         )
     }
 
+    // Accepted limit. Without a separate main edit to the other file, Git can omit the merge.
+    // The comparison then skips the restoration check and returns Equivalent.
     #[test]
     fn limit_main_can_drop_a_holder_merge_restoration_when_the_other_file_matches() -> FixtureResult
     {

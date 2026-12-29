@@ -962,7 +962,7 @@ Named permissive overlap answers widen only the selected reservation with paths 
 
 `reservation/lifecycle.rs` keeps four orthogonal types rather than one fused stage enum: `ReservationLifecycle`, `IntegrationEvidenceStatus`, `EditBlockingStatus`, and `ReleaseDisposition`. Neither `lifecycle.rs` nor `evidence.rs` uses `Option` in these types — every state that could be "not known yet" is a named variant instead.
 
-`ReservationLifecycle` has exactly three variants: `Active`, `Outstanding { protected_tip }`, and `Released { disposition }`. The `release` verb on an active reservation produces `Outstanding`, not `Released`.
+`ReservationLifecycle` has exactly three variants: `Active`, `Outstanding { protected_tip }`, and `Released { disposition }`. A checkpoint changes `Active` to `Outstanding`. The same `release` command can then change `Outstanding` to `Released`.
 
 `Released` is terminal. `resnapshot` accepts only `Outstanding` and `apply_widen` rejects a released reservation; a journal that resnapshots a released reservation fails replay.
 
@@ -2018,7 +2018,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `maximum_ordering_edges` | 512 |
 | Cheap drift comparison | 2 git calls |
 | Full drift comparison | 3 git calls, batched: one `diff-tree` over every phase start and the target, one ancestry walk, one working-tree status |
-| Target upstream read | one `git fetch` for each target branch with a remote upstream and a locally merged reservation, in a `claim`, a `release` or a hand-run `board`; outside the journal lock; one retry if the tracking ref is locked; 5 seconds for all reads of one command; none with `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` or `--abandon` |
+| Target upstream read | In each pass, `claim`, `release` and a manual `board` fetch each target branch with a remote upstream and a locally merged reservation. Each pass shares a 5-second limit across all remote reads. A `release` can make two passes. Git runs outside the journal lock. If the tracking ref is locked, cargo-berth retries once. `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` and `--abandon` each prevent the fetch. |
 | Incursion attribution | Before the lock, a committed file with a present foreign holder requires a path log with `%ct`. Each target adds an origin walk and a local upstream lookup. Drift reads the range graph and one claim reference per holder in process in ordinary repositories. It reads missing holder intervals in process and accepts only a first-parent line to the phase start. If history requires Git, each missing interval uses one `rev-list --first-parent --parents` process. The merge checks above can add a merge comparison and a second-parent diff. |
 | `DELETE_CONTROL_BYTE` | `0x7f`, rejected in ref names |
 | `SCOPED_PATCH_TARGET_RETENTION_LIMIT` | 2 trunk targets |

@@ -143,8 +143,8 @@ only when the fetched upstream contains the work.
 - That `release` does not fetch when the holder has an uncommitted change of a
   file of the reservation. It also does not fetch when the `HEAD` of the holder
   is not the saved commit, because a new checkpoint must not need a network.
-- Each command reads each such branch once. A `release` that saves a checkpoint
-  makes two passes, and each pass reads the branch once.
+- Each pass reads each branch that needs confirmation once. A `release` that
+  saves a checkpoint makes two passes.
   Reads of different branches run at the same time. The command tries once more
   if another command holds the lock of the same tracking ref.
 - The fetch does not hold the journal lock. Other agents do not wait for it.
