@@ -7,6 +7,7 @@ use std::io::BufReader;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -18,13 +19,15 @@ use rustix::fs::inotify;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::constants::NEW;
+use super::constants::PRIVATE_FILE_MODE;
 use super::constants::QUIET_UNTIL;
 use super::constants::SIGNALED;
 use super::constants::TEMPORARY;
 use super::waiter;
 use crate::constants;
+use crate::constants::NEW;
 use crate::identity::Priority;
+use crate::mailbox::MailName;
 
 #[derive(Deserialize)]
 struct Staff {
@@ -82,7 +85,12 @@ pub(super) struct Batch {
 impl Batch {
     pub(super) fn record(&self, folder: &Path) -> Result<()> {
         let temporary = folder.join(TEMPORARY);
-        File::create(&temporary)
+        File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&temporary)
             .and_then(|mut file| file.write_all(self.names.as_bytes()))
             .and_then(|()| fs::rename(temporary, folder.join(SIGNALED)))
             .context("save signaled names")
@@ -117,14 +125,6 @@ pub(super) fn now() -> Duration {
         .unwrap_or_default()
 }
 
-fn milliseconds(text: &str) -> Option<Duration> {
-    // Ignore malformed names and quiet times.
-    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok().map(Duration::from_millis)
-}
-
 pub(super) fn scan(folder: &Path, id: &str, events: &OwnedFd, pause: &mut Pause) -> Result<Batch> {
     let previous = match fs::read_to_string(folder.join(SIGNALED)) {
         Ok(names) => names,
@@ -133,14 +133,23 @@ pub(super) fn scan(folder: &Path, id: &str, events: &OwnedFd, pause: &mut Pause)
     };
     let known: HashSet<_> = previous.lines().collect();
     // The hook writes the quiet time before the sender publishes later mail.
-    let entries = fs::read_dir(folder.join(NEW))?
-        .map(|entry| entry.map(|file| file.file_name()))
-        .collect::<Result<Vec<_>, _>>()?;
-    // An absent or unreadable quiet time imposes no delay.
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(folder.join(NEW))? {
+        let entry = entry?;
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => entries.push(entry.file_name()),
+            Ok(_) => {},
+            // The reader can move mail between the list and the type check.
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(error) => return Err(error).context("inspect mailbox entry"),
+        }
+    }
+    // An absent, unreadable or damaged quiet time imposes no delay.
     let quiet = fs::read_to_string(folder.join(QUIET_UNTIL))
         .ok()
-        .and_then(|text| milliseconds(text.trim()))
-        .unwrap_or_default();
+        .filter(|text| !text.trim().starts_with('+'))
+        .and_then(|text| text.trim().parse().ok())
+        .map_or_default(Duration::from_millis);
     let mut batch = Batch {
         names:    String::new(),
         count:    0,
@@ -153,27 +162,20 @@ pub(super) fn scan(folder: &Path, id: &str, events: &OwnedFd, pause: &mut Pause)
         let Ok(name) = entry.into_string() else {
             continue;
         };
-        let mut parts = name.splitn(3, '-');
-        let Some(due) = parts.next().and_then(milliseconds) else {
+        let Ok(mail) = MailName::try_from(name.as_str()) else {
             continue;
         };
-        let Ok(priority) = Priority::try_from(parts.next().unwrap_or_default()) else {
-            continue;
-        };
-        if parts.next().is_none_or(str::is_empty) || name.contains(['\n', '\r']) {
-            continue;
-        }
-        let due = if priority == Priority::Routine {
-            due.max(quiet)
-        } else {
-            due
+        let due = Duration::from_millis(mail.due);
+        let due = match mail.priority {
+            Priority::Routine => due.max(quiet),
+            Priority::Urgent => due,
         };
         if known.contains(name.as_str()) {
             batch.keep(&name);
         } else if due > current {
             batch.deadline = batch.deadline.min(Deadline::At(due));
         } else {
-            match priority {
+            match mail.priority {
                 Priority::Routine => routine.push(name),
                 Priority::Urgent => {
                     batch.keep(&name);

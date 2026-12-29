@@ -18,8 +18,8 @@ The waiter creates missing folders with mode `0700` under the state folder. Each
 
 | Mailbox path | Use |
 | --- | --- |
-| `waiter.lock` | One exclusive lock without a wait. The file stays in place. |
-| `new/<time>-<priority>-<ID>` | Time in milliseconds since 1970. The ID can contain hyphens. The waiter ignores invalid names. |
+| `waiter.lock` | The waiter uses `F_SETLK` for an exclusive POSIX lock on the whole file without waiting. The file stays in place. |
+| `new/<time>-<priority>-<ID>` | Time in milliseconds since 1970. The message ID is a version 7 UUID. The waiter ignores names that `read` rejects. |
 | `quiet-until` | One decimal time in milliseconds. A missing or damaged file gives no delay. |
 | `signaled` | One name per line. Before each signal, the waiter writes `.signaled` and renames it to `signaled`. |
 
@@ -30,12 +30,12 @@ The waiter watches renames into the mailbox and `new/` before it scans. It lists
 - Only due routine mail without a signal needs the staff record. A matching row with a non-null `paused` value holds this mail.
 - A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The staff folder watch ends with the hold.
 
-The waiter polls inotify and the Codex process descriptor until the next due time. Without a deadline, it waits for an event.
+The waiter polls inotify until the next due time. For Codex, it also polls the process descriptor. Without a deadline, it waits for an event.
 After an interruption, it resumes the wait. Before a wait, it releases clean private pages of read-only program and library files.
 
 ### Signals
 
-The count includes only new signals for this batch. For example, two messages give this line.
+The count includes only messages in this signal. For example, two messages give this line.
 
 ```text
 2 messages wait for you from other agents of your user. Read them now: cargo-courier read
@@ -61,7 +61,8 @@ It uses `CODEX_HOME` or, for an empty or absent value, `$HOME/.codex` from that 
 
 - The waiter never reads, moves or removes message bodies. It keeps earlier signaled names still in `new/`.
 - A pause check error leaves routine mail pending. It cannot block due urgent mail.
-- The Codex child inherits neither lock. It has no input or output. The kernel sends it SIGKILL if the waiter ends.
+- Another program can query `waiter.lock` with `F_GETLK` without taking the lock. Do not use `flock` on this file.
+- No child inherits the waiter lock. The Codex child does not inherit the signal lock. It has no input or output. The kernel sends it SIGKILL if the waiter ends.
 
 ## Limits and gotchas
 

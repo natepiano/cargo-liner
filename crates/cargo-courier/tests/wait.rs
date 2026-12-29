@@ -27,13 +27,17 @@ use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::fs::CWD;
 use rustix::process;
+use rustix::process::Flock;
+use rustix::process::FlockType;
 use rustix::process::Pid;
 use rustix::process::PidfdFlags;
 use tempfile::TempDir;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
-const ROUTINE: &str = "1-routine-first";
-const URGENT: &str = "2-urgent-an-id";
+const ROUTINE: &str = "1-routine-01900000-0000-7000-8000-00000000000a";
+const URGENT: &str = "2-urgent-01900000-0000-7000-8000-00000000000b";
+const OTHER: &str = "1-urgent-01900000-0000-7000-8000-00000000000c";
+const PENDING: &str = "3-urgent-01900000-0000-7000-8000-00000000000d";
 const LIMIT: Duration = Duration::from_secs(5);
 
 struct Mail(TempDir);
@@ -232,7 +236,8 @@ impl Running {
 fn existing_mail_counts_only_new_names_and_prunes_old_names() -> io::Result<()> {
     let mail = Mail::new()?;
     mail.deliver("box", URGENT)?;
-    mail.deliver("box", "1-urgent-other")?;
+    mail.deliver("box", OTHER)?;
+    fs::create_dir(mail.mailbox("box").join("new").join(PENDING))?;
     mail.claude()?.signal(2)?;
     let folder = mail.mailbox("box");
     fs::remove_file(folder.join("new").join(URGENT))?;
@@ -249,9 +254,18 @@ fn only_the_first_waiter_receives_the_rename() -> io::Result<()> {
     let mail = Mail::new()?;
     let first = mail.claude()?;
     watches(first.0.id(), 2)?;
+    let lock = fs::File::open(mail.mailbox("box").join("waiter.lock"))?;
+    let query = Flock::from(FlockType::WriteLock);
+    let holder = process::fcntl_getlk(&lock, &query)?;
+    assert_eq!(
+        holder.and_then(|held| held.pid),
+        Some(Pid::from_child(&first.0))
+    );
     assert_eq!(mail.claude()?.finish(0)?, "");
     mail.deliver("box", URGENT)?;
-    first.signal(1)
+    first.signal(1)?;
+    assert!(process::fcntl_getlk(&lock, &query)?.is_none());
+    Ok(())
 }
 
 #[test]
@@ -325,8 +339,7 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
 
     let lock = fs::File::open(mail.0.path().join("cargo-courier/codex-signal.lock"))?;
     lock.lock()?;
-    let pending = "3-urgent-pending";
-    mail.deliver("box", pending)?;
+    mail.deliver("box", PENDING)?;
     let owner = mail.owner()?;
     let blocked = mail.codex("box", &owner)?;
     blocked_on_lock(blocked.0.id())?;
@@ -334,7 +347,7 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     drop(lock);
     assert_eq!(blocked.finish(0)?, "");
     let names = fs::read_to_string(mail.mailbox("box").join("signaled"))?;
-    assert!(!names.lines().any(|name| name == pending));
+    assert!(!names.lines().any(|name| name == PENDING));
     assert_eq!(mail.log(4)?, log);
 
     let owner = mail.owner()?;

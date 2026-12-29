@@ -4,11 +4,11 @@ use std::ffi::OsString;
 use std::fmt::Arguments;
 use std::fs::DirBuilder;
 use std::fs::File;
-use std::fs::TryLockError;
 use std::io;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -20,6 +20,8 @@ use rustix::event;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
+use rustix::fs;
+use rustix::fs::FlockOperation;
 use rustix::fs::inotify;
 use rustix::fs::inotify::CreateFlags;
 use rustix::fs::inotify::WatchFlags;
@@ -33,7 +35,7 @@ use super::codex::Owner;
 use super::codex::Session;
 use super::constants::EVENT_BYTES;
 use super::constants::MAIL_DUE;
-use super::constants::NEW;
+use super::constants::PRIVATE_FILE_MODE;
 use super::constants::SIGNAL_END;
 use super::constants::WAITER_LOCK;
 use super::mail;
@@ -42,6 +44,7 @@ use super::mail::Pause;
 use super::pages;
 use crate::constants;
 use crate::constants::FAILURE_STATUS;
+use crate::constants::NEW;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::constants::PROGRAM;
 use crate::mailbox::MAILBOXES_FOLDER;
@@ -117,11 +120,12 @@ fn listen(agent: &Agent<'_>, id: &str) -> Result<ExitCode> {
         .mode(PRIVATE_FOLDER_MODE)
         .create(&new)
         .context("create mailbox")?;
+    // Keep one descriptor open until exit. Closing any descriptor for this file releases the lock.
     let lock = lock_file(&folder.join(WAITER_LOCK))?;
-    match lock.try_lock() {
+    match fs::fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {},
-        Err(TryLockError::WouldBlock) => return Ok(ExitCode::SUCCESS),
-        Err(TryLockError::Error(error)) => return Err(error).context("lock mailbox waiter"),
+        Err(Errno::AGAIN | Errno::ACCESS) => return Ok(ExitCode::SUCCESS),
+        Err(error) => return Err(error).context("lock mailbox waiter"),
     }
 
     let events = inotify::init(CreateFlags::CLOEXEC).context("start inotify")?;
@@ -172,6 +176,7 @@ pub(super) fn lock_file(path: &Path) -> Result<File> {
     File::options()
         .append(true)
         .create(true)
+        .mode(PRIVATE_FILE_MODE)
         .open(path)
         .context("open lock file")
 }

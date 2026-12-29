@@ -5,14 +5,8 @@ use std::borrow::Cow;
 use super::RecipientRole;
 use super::constants::DIRECTOR_URGENT_PREFIXES;
 use super::constants::URGENT_PREFIX;
+use crate::cli::arguments::Flag as UrgentFlag;
 use crate::identity::Priority;
-
-/// Whether the sender asked for urgent delivery with an option.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UrgentFlag {
-    Present,
-    Absent,
-}
 
 /// A message is urgent by the option or by the first word of its body. A director has more such
 /// words, in upper or lower case.
