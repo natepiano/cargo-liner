@@ -1174,11 +1174,7 @@ mod tests {
             Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         };
         let tip = git(&["rev-parse", "HEAD"])?;
-        #[expect(
-            clippy::literal_string_with_formatting_args,
-            reason = "Git uses braces to select the tree of HEAD."
-        )]
-        let tree = git(&["rev-parse", "HEAD^{tree}"])?;
+        let tree = git(&["show", "-s", "--format=%T", "HEAD"])?;
         let check = |expected: usize| -> Result<(), Box<dyn Error>> {
             let mut source = FindingSource::open(repo)?;
             assert_eq!(source.tree_id(&tip)?, tree);
