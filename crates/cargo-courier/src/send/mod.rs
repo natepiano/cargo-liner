@@ -28,13 +28,13 @@ use crate::routing::Staff;
 pub(crate) fn run(
     options: &ReadArguments,
     settings: &Settings,
-    caller: Caller,
+    caller: &Caller,
 ) -> Result<(Outcome, String), Problem> {
     let to = options.required(TO)?;
     let urgent = options.flag(URGENT);
     let staff = Staff::load()?;
     let from = caller.sender(&staff, AmbiguousAgent::Refuse)?;
-    let recipient = staff.recipient(to, settings)?;
+    let recipient = staff.recipient(to, settings, caller)?;
     let body = body::read(options.value(TEXT)?, settings.body_bytes)?;
     let priority = message::priority(urgent, &body, recipient.role());
     let message = StoredMessage {
@@ -47,6 +47,7 @@ pub(crate) fn run(
         body,
     };
     let delivery = match priority {
+        Priority::Routine if recipient.is_worker() => Delivery::Immediate,
         Priority::Routine => Delivery::Routine(recipient.delay_ms(settings)),
         Priority::Urgent if options.flag(HUMAN) == Flag::Present => Delivery::Immediate,
         Priority::Urgent => Delivery::Guarded(settings),
@@ -55,14 +56,18 @@ pub(crate) fn run(
     match mailbox.store(&message, delivery, settings.limits(priority))? {
         StoreResult::Saved(due) => {
             notice::clear_full(&mailbox, priority);
+            let suffix = if recipient.is_worker() {
+                live::worker_suffix(&mailbox, &staff, recipient, settings, &message)
+            } else {
+                live::suffix(recipient, priority, due, settings.signal_seconds)
+            };
             Ok((
                 Outcome::Saved,
                 format!(
-                    "{} for {}, due {}{}",
+                    "{} for {}, due {}{suffix}",
                     message.id,
                     recipient.name,
-                    settings.zone.due(due),
-                    live::suffix(recipient, priority, due, settings.signal_seconds)
+                    settings.zone.due(due)
                 ),
             ))
         },

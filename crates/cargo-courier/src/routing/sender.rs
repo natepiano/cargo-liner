@@ -105,21 +105,21 @@ impl Caller {
     }
 
     pub(crate) fn sender(
-        self,
+        &self,
         staff: &Staff,
         ambiguity: AmbiguousAgent,
     ) -> Result<Sender, Problem> {
-        let agent = |id: NativeId| match ambiguity {
-            AmbiguousAgent::Refuse => staff.sender(id),
+        let agent = |id: &NativeId| match ambiguity {
+            AmbiguousAgent::Refuse => staff.sender(id.clone()),
             AmbiguousAgent::UseAddress => Ok(staff
                 .sender(id.clone())
-                .unwrap_or_else(|_| Sender::from(id))),
+                .unwrap_or_else(|_| Sender::from(id.clone()))),
         };
         match self {
             Self::Agent(id) => agent(id),
             Self::Program(name) => {
                 name.check_staff(staff)?;
-                Ok(Sender::program(name.0))
+                Ok(Sender::program(name.0.clone()))
             },
             Self::StartedProgram(name, id) => {
                 name.check_staff(staff)?;

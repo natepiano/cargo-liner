@@ -6,6 +6,7 @@ mod name;
 mod quiet;
 mod repeat_guard;
 mod store;
+mod turn;
 
 use std::fs::File;
 use std::io;
@@ -50,6 +51,30 @@ pub(crate) struct Mailbox {
 }
 
 impl Mailbox {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn owner(&self) -> &StaffId { &self.owner }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_mail(owner: &StaffId) -> Result<bool, Problem> {
+        let path = state_root()
+            .map_err(Problem::refuse)?
+            .join(MAILBOXES_FOLDER)
+            .join(owner.to_string())
+            .join(NEW);
+        for item in files(&path)? {
+            let (_, entry) = item?;
+            if entry.file_type()?.is_file() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn archive_path(&self, date: &str, name: &MailName) -> PathBuf {
+        self.root.join(READ).join(date).join(name.to_string())
+    }
+
     pub(crate) fn full_mark(&self, priority: Priority) -> PathBuf {
         self.root.join(format!("full-notice-{priority}"))
     }

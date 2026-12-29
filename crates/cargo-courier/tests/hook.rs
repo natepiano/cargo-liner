@@ -2,13 +2,18 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/until.rs"]
+mod condition;
 #[path = "support/machine.rs"]
 mod machine;
 
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
@@ -16,11 +21,10 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
-use std::process::Command;
 use std::process::Stdio;
-use std::thread;
-use std::time::Duration;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
 use machine::INBOX;
 use machine::Machine;
@@ -29,12 +33,16 @@ use machine::SENDER;
 use rustix::event;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
-use rustix::event::Timespec;
+use rustix::io::Errno;
 use rustix::process;
 use rustix::process::Flock;
 use rustix::process::FlockType;
 use rustix::process::Pid;
 use rustix::process::PidfdFlags;
+use rustix::process::Signal;
+use rustix::process::WaitId;
+use rustix::process::WaitIdOptions;
+use rustix::process::WaitOptions;
 use serde_json::Value;
 use serde_json::json;
 
@@ -43,10 +51,20 @@ const CODEX_INBOX: &str = "s00000000001";
 const DUTY: &str = "s00000000005";
 const URGENT: &str = "1-urgent-01900000-0000-7000-8000-00000000000b";
 const OTHER: &str = "2-urgent-01900000-0000-7000-8000-00000000000c";
-const LIMIT: Duration = Duration::from_secs(5);
-const RECORDER_LIMIT: (&str, &str) = ("size.short.seconds=30", "size.short.seconds=3600");
+
+// The subreaper belongs to the whole test process. Only one test can own its children.
+fn own_children() -> MutexGuard<'static, ()> {
+    static CHILDREN: Mutex<()> = Mutex::new(());
+    CHILDREN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+enum Hook {
+    Starting,
+    Running(OwnedFd),
+}
 
 struct Agent<'a> {
+    hook:  Hook,
     child: Child,
     root:  &'a Path,
 }
@@ -60,44 +78,64 @@ impl<'a> Agent<'a> {
         symlink("/bin/sh", &shell)?;
         symlink("/bin/sh", root.join("codex-code-mode"))?;
         fs::write(root.join("input"), input.to_string())?;
-        let mut hook = machine.command(&[]);
+        let mut hook = machine.program(&shell);
         // Claude has no ID in the environment. Codex inherits the Claude ID.
         if name == "claude" {
             hook.env_remove("CLAUDE_CODE_SESSION_ID");
         }
-        let child = Command::new(shell)
-            .current_dir(root)
-            .env_clear()
+        let child = hook
             .env("CODEX_HOME", root.join("account"))
-            .envs(
-                hook.get_envs()
-                    .filter_map(|(key, value)| Some((key, value?))),
-            )
             .env("PATH", root.join("bin"))
             .args([
                 "-c",
                 r#"
 while :; do
-./codex-code-mode -c '
-"$0" hook <input >out 2>err &
-echo $! >pid
-wait "$!"
-' "$0"
+./codex-code-mode -c '/bin/sh -c "$1" "$0"; exit $?' "$0" '
+echo $$ >pid
+echo $$
+read -r ready || exit 1
+exec "$0" hook <input >out 2>err
+' 2>/dev/null
 echo $? >status
 read -r next || break
 done
 "#,
             ])
-            .arg(hook.get_program())
+            .arg(env!("CARGO_BIN_EXE_cargo-courier"))
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()?;
-        let agent = Self { child, root };
+        let mut agent = Self {
+            hook: Hook::Starting,
+            child,
+            root,
+        };
+        agent.release_hook()?;
         let status = fs::read_to_string(format!("/proc/{}/status", agent.child.id()))?;
         assert_eq!(
             status.lines().next(),
             Some(format!("Name:\t{name}").as_str())
         );
         Ok(agent)
+    }
+
+    // The child waits for input before exec. Its descriptor stays valid across exec.
+    fn release_hook(&mut self) -> io::Result<()> {
+        let output = self
+            .child
+            .stdout
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing hook PID"))?;
+        let mut line = String::new();
+        BufReader::new(output).read_line(&mut line)?;
+        let raw = line.trim().parse::<i32>().map_err(io::Error::other)?;
+        let pid = Pid::from_raw(raw).ok_or_else(|| io::Error::other("invalid hook PID"))?;
+        self.hook = Hook::Running(process::pidfd_open(pid, PidfdFlags::empty())?);
+        self.child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing agent input"))?
+            .write_all(b"ready\n")
     }
 
     fn holder(&self, id: &str) -> Option<Pid> {
@@ -113,18 +151,14 @@ done
             .pid
     }
 
-    fn waiter(&self, id: &str) -> io::Result<Pid> { until(|| self.holder(id)) }
+    fn waiter(&self, id: &str) -> Pid { condition::until(|| self.holder(id)) }
 
     fn verify_claude(&self) -> io::Result<()> {
-        let pid = self.waiter(INBOX)?.as_raw_nonzero();
-        // The shell and its child can publish the PID and the lock in either order.
-        let hook = until(|| {
-            fs::read_to_string(self.root.join("pid"))
-                .ok()?
-                .trim()
-                .parse::<i32>()
-                .ok()
-        })?;
+        let pid = self.waiter(INBOX).as_raw_nonzero();
+        let hook = fs::read_to_string(self.root.join("pid"))?
+            .trim()
+            .parse::<i32>()
+            .map_err(io::Error::other)?;
         assert_eq!(hook, pid.get());
         let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
         let parent = status
@@ -144,18 +178,19 @@ done
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::other("missing agent input"))?
-            .write_all(b"again\n")
+            .write_all(b"again\n")?;
+        self.release_hook()
     }
 
     fn result(&self, expected: u8) -> io::Result<String> {
         // The shell writes the status only after it collects the hook.
-        let code = until(|| {
+        let code = condition::until(|| {
             fs::read_to_string(self.root.join("status"))
                 .ok()?
                 .trim()
                 .parse::<u8>()
                 .ok()
-        })?;
+        });
         let error = fs::read_to_string(self.root.join("err"))?;
         assert_eq!(code, expected, "{error}");
         assert_eq!(fs::read(self.root.join("out"))?, [] as [u8; 0]);
@@ -165,40 +200,31 @@ done
 
 impl Drop for Agent<'_> {
     fn drop(&mut self) {
-        let waiter = self.holder(INBOX).or_else(|| self.holder(CODEX_INBOX));
-        if let Some(pid) = waiter {
-            // The waiter can exit between the lock check and the signal.
-            let _ = process::kill_process(pid, process::Signal::KILL);
+        // The hook can become the Claude waiter. A descriptor cannot signal a reused PID.
+        if let Hook::Running(fd) = &self.hook {
+            let _ = process::pidfd_send_signal(fd, Signal::KILL);
+            // The kernel transfers any detached waiter to us when the hook exits.
+            let mut hook = [PollFd::new(fd, PollFlags::IN)];
+            while matches!(event::poll(&mut hook, None), Err(Errno::INTR)) {}
         }
-        // EOF lets the shell collect the wrapper. The wrapper collects the Claude waiter.
+        // Only an adopted Codex waiter can still be our live child here.
+        if let Some(pid) = self.holder(CODEX_INBOX)
+            && matches!(process::waitpid(Some(pid), WaitOptions::NOHANG), Ok(None))
+        {
+            let _ = process::kill_process(pid, Signal::KILL);
+        }
         drop(self.child.stdin.take());
-        if !matches!(until(|| self.child.try_wait().transpose()), Ok(Ok(_))) {
-            // A failed hook can keep the shell alive. It can also exit during cleanup.
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        if let Some(pid) = waiter {
-            // Only a detached waiter remains a child of this test.
-            let _ = process::waitpid(Some(pid), process::WaitOptions::empty());
-        }
+        let _ = self.child.wait();
+        // Collect short-lived duplicate waiters and any recorder that lost its parent.
+        while matches!(
+            process::waitid(WaitId::All, WaitIdOptions::EXITED),
+            Ok(Some(_)) | Err(Errno::INTR)
+        ) {}
     }
 }
 
 fn prompt(session: &str) -> Value {
     json!({"hook_event_name":"UserPromptSubmit", "session_id":session, "prompt":"continue"})
-}
-
-fn until<T>(mut check: impl FnMut() -> Option<T>) -> io::Result<T> {
-    let start = Instant::now();
-    loop {
-        if let Some(value) = check() {
-            return Ok(value);
-        }
-        if start.elapsed() > LIMIT {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        thread::yield_now();
-    }
 }
 
 fn mailbox(machine: &Machine, id: &str) -> PathBuf {
@@ -211,6 +237,7 @@ fn mailbox(machine: &Machine, id: &str) -> PathBuf {
 
 #[test]
 fn real_prompts_reset_signals_and_delay_routine_mail_by_role() -> io::Result<()> {
+    let _children = own_children();
     for (kind, minutes) in [("producer", 15), ("unit", 2)] {
         let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=2")])?;
         let staff = machine.0.path().join("staff.json");
@@ -241,6 +268,7 @@ fn real_prompts_reset_signals_and_delay_routine_mail_by_role() -> io::Result<()>
 
 #[test]
 fn hook_events_control_quiet_time_and_signal_resets() -> io::Result<()> {
+    let _children = own_children();
     let submit = |text: &str| {
         let mut input = prompt(READER);
         input["prompt"] = json!(text);
@@ -278,6 +306,7 @@ fn hook_events_control_quiet_time_and_signal_resets() -> io::Result<()> {
 
 #[test]
 fn stop_signals_unread_mail_only_once_more() -> io::Result<()> {
+    let _children = own_children();
     let input = json!({"hook_event_name":"Stop","session_id":READER});
     for unread in [true, false] {
         let machine = Machine::new(&[])?;
@@ -295,7 +324,7 @@ fn stop_signals_unread_mail_only_once_more() -> io::Result<()> {
             assert_eq!(fs::read_to_string(&path)?, format!("{URGENT} twice\n"));
             agent.repeat()?;
         }
-        agent.waiter(INBOX)?;
+        agent.waiter(INBOX);
         if unread {
             assert_eq!(fs::read_to_string(&path)?, format!("{URGENT} twice\n"));
         } else {
@@ -316,6 +345,7 @@ fn stop_signals_unread_mail_only_once_more() -> io::Result<()> {
 
 #[test]
 fn one_read_per_signal_drains_all_urgent_batches() -> io::Result<()> {
+    let _children = own_children();
     let machine = Machine::new(&[
         ("body_bytes=4096", "body_bytes=16384"),
         ("batch.bytes=32768", "batch.bytes=40000"),
@@ -348,7 +378,7 @@ fn one_read_per_signal_drains_all_urgent_batches() -> io::Result<()> {
         assert_eq!(printed.matches(body.as_str()).count(), 1);
     }
     assert_eq!(fs::read_dir(&new)?.count(), 0);
-    agent.waiter(INBOX)?;
+    agent.waiter(INBOX);
     let pending = folder.join("pending");
     fs::write(&pending, "")?;
     fs::rename(pending, new.join(URGENT))?;
@@ -358,6 +388,7 @@ fn one_read_per_signal_drains_all_urgent_batches() -> io::Result<()> {
 
 #[test]
 fn session_start_signals_unread_urgent_mail_again() -> io::Result<()> {
+    let _children = own_children();
     let machine = Machine::new(&[])?;
     let folder = mailbox(&machine, INBOX);
     fs::create_dir_all(folder.join("new"))?;
@@ -384,13 +415,14 @@ printf '%s|%s|%s|%s|%s|%s\n' "$PPID" "$1" "$2" "$3" "$4" "$5" >> "$HOME/log"
 
 #[test]
 fn codex_defers_startup_resume_and_clear_to_the_first_prompt() -> io::Result<()> {
+    let _children = own_children();
     for (source, text) in [
         ("startup", "continue"),
         ("resume", "continue"),
         ("clear", "continue"),
         ("startup", SIGNAL),
     ] {
-        let machine = Machine::new(&[RECORDER_LIMIT])?;
+        let machine = Machine::new(&[])?;
         let root = machine.0.path();
         install_recorder(root)?;
         let folder = mailbox(&machine, CODEX_INBOX);
@@ -412,14 +444,14 @@ fn codex_defers_startup_resume_and_clear_to_the_first_prompt() -> io::Result<()>
         fs::write(root.join("input"), next.to_string())?;
         agent.repeat()?;
         assert_eq!(agent.result(0)?, "");
-        let pid = agent.waiter(CODEX_INBOX)?.as_raw_nonzero();
+        let pid = agent.waiter(CODEX_INBOX).as_raw_nonzero();
         if text == SIGNAL {
             assert_eq!(fs::metadata(&path)?.ino(), original);
         } else {
-            let log = until(|| {
+            let log = condition::until(|| {
                 let log = fs::read_to_string(root.join("log")).ok()?;
                 log.ends_with('\n').then_some(log)
-            })?;
+            });
             let expected = format!("{pid}|queue|--thread|{SENDER}|--message|{SIGNAL}");
             assert_eq!(log, expected);
             signal_lock_released(root)?;
@@ -431,6 +463,7 @@ fn codex_defers_startup_resume_and_clear_to_the_first_prompt() -> io::Result<()>
 
 #[test]
 fn codex_stop_starts_a_missing_waiter_and_preserves_signals() -> io::Result<()> {
+    let _children = own_children();
     let machine = Machine::new(&[])?;
     let folder = mailbox(&machine, CODEX_INBOX);
     fs::create_dir_all(folder.join("new"))?;
@@ -442,15 +475,15 @@ fn codex_stop_starts_a_missing_waiter_and_preserves_signals() -> io::Result<()> 
     let input = json!({"hook_event_name":"Stop","session_id":SENDER});
     let agent = Agent::start(&machine, "codex", &input)?;
     assert_eq!(agent.result(0)?, "");
-    agent.waiter(CODEX_INBOX)?;
+    agent.waiter(CODEX_INBOX);
     assert_eq!(path.metadata()?.ino(), original);
     assert_eq!(fs::read_to_string(path)?, names);
     Ok(())
 }
 
-fn recorded_signals(root: &Path, count: usize) -> io::Result<String> {
+fn recorded_signals(root: &Path, count: usize) -> String {
     // The recorder creates the log during the first signal. Wait for a complete line.
-    until(|| {
+    condition::until(|| {
         let text = fs::read_to_string(root.join("log")).ok()?;
         (text.ends_with('\n') && text.lines().count() >= count).then_some(text)
     })
@@ -459,18 +492,19 @@ fn recorded_signals(root: &Path, count: usize) -> io::Result<String> {
 fn signal_lock_released(root: &Path) -> io::Result<()> {
     // The waiter releases this lock after it collects the recorder.
     let lock = File::open(root.join("state/cargo-courier/codex-signal.lock"))?;
-    until(|| match lock.try_lock() {
+    condition::until(|| match lock.try_lock() {
         Ok(()) => Some(Ok(())),
         Err(fs::TryLockError::WouldBlock) => None,
         Err(fs::TryLockError::Error(error)) => Some(Err(error)),
-    })??;
+    })?;
     drop(lock);
     Ok(())
 }
 
 #[test]
 fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Result<()> {
-    let machine = Machine::new(&[RECORDER_LIMIT, ("batch.messages=8", "batch.messages=1")])?;
+    let _children = own_children();
+    let machine = Machine::new(&[("batch.messages=8", "batch.messages=1")])?;
     let root = machine.0.path();
     let folder = mailbox(&machine, CODEX_INBOX);
     let new = folder.join("new");
@@ -495,11 +529,11 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
     let input = json!({"hook_event_name":"SessionStart","session_id":SENDER});
     let agent = Agent::start(&machine, "codex", &input)?;
     assert_eq!(agent.result(0)?, "");
-    let pid = agent.waiter(CODEX_INBOX)?.as_raw_nonzero();
+    let pid = agent.waiter(CODEX_INBOX).as_raw_nonzero();
     let prefix = format!("{pid}|queue|--thread|{SENDER}|--message|");
     let two = SIGNAL.replace("1 message waits", "2 messages wait");
     let first = format!("{prefix}{two}");
-    assert_eq!(recorded_signals(root, 1)?, first);
+    assert_eq!(recorded_signals(root, 1), first);
     signal_lock_released(root)?;
 
     let staff = root.join("staff.json");
@@ -518,20 +552,20 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
     assert!(read.stderr.is_empty(), "{read:?}");
     assert_eq!(fs::read_dir(&new)?.count(), 1);
     // The third watch proves the waiter saw the pause after the reset.
-    until(|| {
+    condition::until(|| {
         let files = fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()?;
         files.flatten().find_map(|file| {
             let info = fs::read_to_string(file.path()).ok()?;
             (info.matches("inotify wd:").count() == 3).then_some(())
         })
-    })?;
+    });
     let signaled = folder.join("signaled");
     assert_eq!(fs::read_to_string(&signaled)?, "");
     assert_eq!(fs::read_to_string(root.join("log"))?, first);
 
     fs::write(&pending, original)?;
     fs::rename(pending, staff)?;
-    let both = recorded_signals(root, 2)?;
+    let both = recorded_signals(root, 2);
     assert_eq!(both, format!("{first}{prefix}{SIGNAL}"));
     signal_lock_released(root)?;
     assert_eq!(fs::read_to_string(root.join("log"))?, both);
@@ -541,7 +575,8 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
 
 #[test]
 fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
-    let machine = Machine::new(&[RECORDER_LIMIT])?;
+    let _children = own_children();
+    let machine = Machine::new(&[])?;
     let root = machine.0.path();
     let folder = mailbox(&machine, CODEX_INBOX);
     fs::create_dir_all(folder.join("new"))?;
@@ -550,7 +585,7 @@ fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
     let input = json!({"hook_event_name":"SessionStart","session_id":SENDER});
     let mut agent = Agent::start(&machine, "codex", &input)?;
     assert_eq!(agent.result(0)?, "");
-    let waiter = agent.waiter(CODEX_INBOX)?;
+    let waiter = agent.waiter(CODEX_INBOX);
     let pid = waiter.as_raw_nonzero();
     let line = format!("{pid}|queue|--thread|{SENDER}|--message|{SIGNAL}");
     for count in 1..=2 {
@@ -558,7 +593,7 @@ fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
             agent.repeat()?;
             assert_eq!(agent.result(0)?, "");
         }
-        recorded_signals(root, count)?;
+        recorded_signals(root, count);
         signal_lock_released(root)?;
         assert_eq!(
             fs::read_to_string(folder.join("signaled"))?,
@@ -566,11 +601,11 @@ fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
         );
         // The waiter must consume its own rename before the next SessionStart.
         let stat = format!("/proc/{pid}/stat");
-        until(|| {
+        condition::until(|| {
             // Retry if the process changes state during the read.
             let state = fs::read_to_string(&stat).ok()?;
             state.rsplit_once(')')?.1.starts_with(" S ").then_some(())
-        })?;
+        });
         assert_eq!(fs::read_to_string(root.join("log"))?, line.repeat(count));
         assert_eq!(agent.holder(CODEX_INBOX), Some(waiter));
     }
@@ -580,17 +615,18 @@ fn session_start_wakes_the_live_codex_waiter() -> io::Result<()> {
 
 #[test]
 fn codex_waiter_follows_the_agent_after_the_hook_exits() -> io::Result<()> {
+    let _children = own_children();
     let machine = Machine::new(&[])?;
     let mut agent = Agent::start(&machine, "codex", &prompt(SENDER))?;
     assert_eq!(agent.result(0)?, "");
-    let waiter = agent.waiter(CODEX_INBOX)?;
+    let waiter = agent.waiter(CODEX_INBOX);
     let end = process::pidfd_open(waiter, PidfdFlags::empty())?;
     let args = fs::read_to_string(format!("/proc/{}/cmdline", waiter.as_raw_nonzero()))?;
     assert!(args.ends_with(&format!(
         "\0wait\0codex\0s00000000001\0{}\0{}\0{}\0",
         agent.child.id(),
-        30_000,
-        60_000
+        3_600_000,
+        7_200_000
     )));
     assert_eq!(process::getpgid(Some(waiter))?, waiter);
     let folder = PathBuf::from(format!("/proc/{}", waiter.as_raw_nonzero()));
@@ -607,35 +643,48 @@ fn codex_waiter_follows_the_agent_after_the_hook_exits() -> io::Result<()> {
     }));
     agent.child.kill()?;
     agent.child.wait()?;
-    let timeout = Timespec::try_from(LIMIT).map_err(io::Error::other)?;
-    let exits = event::poll(&mut [PollFd::new(&end, PollFlags::IN)], Some(&timeout))?;
-    if exits == 0 {
-        process::kill_process(waiter, process::Signal::KILL)?;
-    }
-    process::waitpid(Some(waiter), process::WaitOptions::empty())?;
+    let exits = event::poll(&mut [PollFd::new(&end, PollFlags::IN)], None)?;
+    process::waitpid(Some(waiter), WaitOptions::empty())?;
     assert_eq!(exits, 1);
     Ok(())
 }
 
 #[test]
-fn workers_and_unknown_conversations_have_no_mailbox() -> io::Result<()> {
+fn only_worker_prompts_mark_a_live_turn() -> io::Result<()> {
+    let _children = own_children();
     for session in ["00000000-0000-4000-8000-000000000003", "unknown"] {
         let machine = Machine::new(&[])?;
         let agent = Agent::start(&machine, "claude", &prompt(session))?;
         assert_eq!(agent.result(0)?, "");
-        assert!(
-            !machine
-                .0
-                .path()
-                .join("state/cargo-courier/mailboxes")
-                .try_exists()?
-        );
+        if session == "unknown" {
+            assert!(
+                !machine
+                    .0
+                    .path()
+                    .join("state/cargo-courier/mailboxes")
+                    .try_exists()?
+            );
+        } else {
+            let folder = mailbox(&machine, "s00000000003");
+            assert_eq!(
+                fs::read_to_string(folder.join("turn"))?.trim(),
+                agent.child.id().to_string()
+            );
+            let output = machine
+                .command(&["send", "--to", "worker:reader/helper", "--text", "draft"])
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(!output.stdout.ends_with(b", not in a turn\n"));
+            assert!(!folder.join("waiter.lock").try_exists()?);
+            assert!(!mailbox(&machine, INBOX).try_exists()?);
+        }
     }
     Ok(())
 }
 
 #[test]
 fn invalid_json_and_extra_arguments_report_the_cause_once() -> io::Result<()> {
+    let _children = own_children();
     let machine = Machine::new(&[])?;
     let path = machine.0.path().join("input");
     let valid = prompt("unknown").to_string();
@@ -656,11 +705,12 @@ fn invalid_json_and_extra_arguments_report_the_cause_once() -> io::Result<()> {
 
 #[test]
 fn only_claude_can_wait_without_settings() -> io::Result<()> {
+    let _children = own_children();
     for (name, session, id, family, caller) in [
         ("claude", READER, INBOX, "session", "reader"),
         ("codex", SENDER, CODEX_INBOX, "codex", "writer"),
     ] {
-        let machine = Machine::new(&[("size.short.seconds=30\n", "")])?;
+        let machine = Machine::new(&[("size.short.seconds=3600\n", "")])?;
         let folder = mailbox(&machine, id);
         fs::create_dir_all(&folder)?;
         fs::write(folder.join("signaled"), "old\n")?;
@@ -696,6 +746,7 @@ fn only_claude_can_wait_without_settings() -> io::Result<()> {
 
 #[test]
 fn prompt_files_never_follow_links() -> io::Result<()> {
+    let _children = own_children();
     for name in ["quiet-until", ".quiet-until", "signaled"] {
         let machine = Machine::new(&[])?;
         let folder = mailbox(&machine, INBOX);

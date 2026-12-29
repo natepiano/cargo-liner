@@ -27,8 +27,11 @@ Names ignore letter case. Use a lower-case UUID with hyphens for a conversation.
 A conversation address selects the mailbox of its current staff member.
 An unknown address stops the command. An ambiguous address lists the candidates.
 For a current or former name, the command considers members who are not workers first.
-If only workers match, the command directs you to `send.py`.
-Use `send.py` for a worker or a member on another machine.
+If only workers match, a name selects your worker or a worker with the same director as you.
+A program has no unit, even when an agent starts it. A bare name cannot select a worker for a program.
+Use `worker:<unit>/<worker>` to select a worker by director name and worker name.
+You can also use a worker's staff ID or conversation address.
+The program checks the machine of the director. Use `send.py` for another machine.
 
 Without `--text`, use a pipe or redirect a file. The command refuses a terminal as standard input.
 With `--text`, the command checks once for data on standard input.
@@ -74,8 +77,9 @@ For program mail, `read` prints `Reply to: unavailable` in single messages and g
 `--urgent` or the exact prefix `URGENT:` makes the message urgent.
 For a director, the prefixes are `URGENT:`, `FAULT:`, `OUTAGE:` and `BLOCKED:` in any letter case.
 The prefix must start at the first character. All other messages have routine priority.
-Urgent mail is due immediately. Routine mail waits for the quiet period of the recipient.
-A producer or test producer uses `producer_batch_minutes`. Other recipients use `session_batch_minutes`.
+Urgent mail and all worker mail are due immediately.
+Routine mail for other recipients waits for their quiet period.
+A producer or test producer uses `producer_batch_minutes`. Other members with a quiet period use `session_batch_minutes`.
 If routine mail already waits for a future time, the new message uses the earliest such time.
 
 The repeat guard counts urgent copies from the same sender with the same body in the configured window.
@@ -94,11 +98,16 @@ A successful send prints one line.
 
 ```text
 SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>[, not live]
+SAVED: <message ID> for <worker name>, due <YYYY-MM-DD HH:MM zone label>[, not in a turn]
 ```
 
 The name comes from the staff record, even when the address uses a former name.
 The due time uses the configured time zone.
-On Linux, a running waiter signals the recipient when mail is due.
+For a worker, `send` adds `, not in a turn` if the mailbox lacks a live agent process ID in `turn`.
+It then sends a notice to the director unless the director sent the mail.
+Workers receive no signals.
+
+For other members on Linux, a running waiter signals the recipient when mail is due.
 Without a waiter, only an urgent message makes `send` signal a Codex agent directly.
 Routine mail without a waiter always gives `, not live`.
 The staff row must supply the Codex home folder and current thread.
@@ -166,14 +175,28 @@ A malformed ID gives `REFUSED`.
 ### Hook
 
 Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from standard input.
-Only a user prompt starts quiet time. The hook then resets mail signals.
+
+| Agent | Events |
+| --- | --- |
+| Claude Code worker or Codex worker | UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop |
+| Other Claude Code members | SessionStart, UserPromptSubmit, Stop |
+| Other Codex members | SessionStart, UserPromptSubmit |
+
+The hook ignores events with a non-null `agent_id`.
+For a worker, a prompt records the agent process ID in `turn`.
+Prompts and tool events return mail in `hookSpecificOutput.additionalContext` or print nothing if no mail waits.
+The JSON output fits in 10,000 bytes. A single large message gives its header and archive path.
+`Stop` removes `turn` and sends one notice per unread message to the director.
+The worker hook starts no waiter and never holds the turn.
+
+For other members, only a user prompt starts quiet time. The hook then resets mail signals.
 Generated prompts and `SessionStart` reset signals and preserve quiet time.
 A waiter signal preserves both.
 For Codex `SessionStart` with source `startup`, `resume` or `clear`, the next prompt handles signals and starts the waiter.
 A Claude agent that did not read its mail during its turn gets one more signal after the turn.
 For Codex, `Stop` only starts a missing waiter. It preserves the signal record.
 The hook uses the agent family and the event session ID for settings notices.
-The hook starts the waiter for the current staff member.
+The hook starts the waiter for these members.
 
 ### Wait
 
@@ -218,6 +241,7 @@ It must contain JSON with `schema` equal to 2 and a `rows` array.
 The maximum size is 16,777,216 bytes. The program reads the record directly.
 
 Each row has an `id`, a `name` and a `kind`.
+A worker row gives the staff ID of the director in `parent`.
 The program also uses `former_names`, `current_session`, `family`, `home` and `duties`.
 It checks `launch_folder.machine`, `worktree.machine` and `doc.machine` in that order.
 The first machine must match a local alias or host for a normal send.
@@ -234,6 +258,8 @@ mailboxes/<staff ID>/
     full-notice-routine
     full-notice-urgent
     signal-notice
+    turn
+    unread-notices
     damaged/<due>-<priority>-<message ID>
     tmp/<unique ID>
     new/<due>-<priority>-<message ID>
@@ -266,7 +292,7 @@ Program mail uses `session` for a known conversation. Otherwise it uses `unavail
 ## Settings
 
 The commands `send`, `read` and `status` require the settings below.
-`hook` reports a settings fault. It still starts the waiter of Claude, but not the waiter of Codex.
+`hook` reports a settings fault. Only a Claude member with waiter support can start a waiter without settings.
 The `wait` command starts before the program loads settings and uses none of them.
 
 Put the five UTF-8 files in `$CONF_DIR` or `~/.claude/config`.
@@ -307,7 +333,7 @@ The two priorities have independent limits. Each file in `new/` counts at its fu
 `send` or `status` writes the fault once on standard output in the `REFUSED` line.
 `read` writes the fault once on standard error.
 For a missing or invalid setting, the error names the key.
-For `send`, `read` and `hook`, the program also sends one urgent notice to the holder of `courier.alert.duty`.
+For `send`, `read` and main prompt, start or stop hooks, the program sends one urgent notice to the holder of `courier.alert.duty`.
 Duty selection skips rows with `worktree.state` equal to `removed` or `doc.state` equal to `wrapped`.
 Other state values and missing states do not exclude a row.
 If it cannot read that duty, it uses `message-owner-notices`.
@@ -315,10 +341,15 @@ Only this notice uses built-in limits of 8 urgent messages and 262,144 bytes.
 
 The program writes `settings-notice` after it stores the notice.
 A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
-The next `send`, `read` or `hook` tries again. `status` never sends a settings notice. A command with valid settings empties the mark under its lock.
-The program never removes a file.
+The next `send`, `read` or hook for a main prompt, start or stop tries again.
+`status` never sends a settings notice.
+A command that loads valid settings empties the mark under its lock. Helper and tool events skip this step.
+The program removes only the worker file `turn`.
+
 Settings and full mailbox notices use `cargo-courier, started by <sender>`.
+An agent uses the staff name or the conversation address.
 For a program, `<sender>` includes the name of the starting agent when available.
 The notice keeps the conversation ID if available. It has no reply address.
 If several rows claim the conversation, the settings notice uses the conversation address for the agent.
-If the staff record rejects the program name, the settings notice uses `cargo-courier, started by an unknown caller`.
+For an agent without a valid ID, the settings notice uses `cargo-courier, started by an unknown caller`.
+The same rule applies if the staff record rejects the program name. In both cases the identity stays unavailable.

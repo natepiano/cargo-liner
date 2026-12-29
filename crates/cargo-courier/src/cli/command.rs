@@ -58,7 +58,7 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
         Some(SEND) => return report(send_mail(&Arguments::new(words))),
         Some(STATUS) => Command::Status,
         #[cfg(target_os = "linux")]
-        Some(HOOK) => return hook::run(&Arguments::new(words), load_settings()),
+        Some(HOOK) => return hook::run(&Arguments::new(words), load_settings),
         #[cfg(not(target_os = "linux"))]
         Some(HOOK) => {
             output::error(format_args!("{PROGRAM} hook needs Linux"));
@@ -113,7 +113,7 @@ fn send_mail(args: &Arguments) -> Result<(Outcome, String), Problem> {
             return Err(Problem::refuse(fault));
         },
     };
-    send::run(&options, &settings, caller)
+    send::run(&options, &settings, &caller)
 }
 
 fn load_settings() -> Result<Settings, SettingFault> {

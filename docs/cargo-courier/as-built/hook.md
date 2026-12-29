@@ -6,14 +6,38 @@ Use `cargo-courier hook` for these Linux hook entries.
 
 | Agent | Events |
 | --- | --- |
-| Claude Code | SessionStart, UserPromptSubmit, Stop |
-| Codex | SessionStart, UserPromptSubmit |
+| Claude Code and Codex workers | UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop |
+| Other Claude Code members | SessionStart, UserPromptSubmit, Stop |
+| Other Codex members | SessionStart, UserPromptSubmit |
 
-## How it works
+## Workers
+
+The hook reads the event fields directly and skips unused values, including tool results.
+An event with a non-null `agent_id` belongs to a helper. The hook ignores it before it reads settings or changes state.
+Tool events for other members also have no effect.
+
+1. At `UserPromptSubmit`, write the agent process ID to `turn` under the mailbox lock.
+2. For this prompt, `PostToolUse` or `PostToolUseFailure`, collect mail in the order of `read`.
+3. Write and flush one JSON object with `hookSpecificOutput.hookEventName` and `hookSpecificOutput.additionalContext`.
+4. Move the messages to `read/<date>/` under the same reader lock.
+5. At `Stop`, remove `turn` before the check for unread mail.
+6. Send one notice per unread message to the director. Use `unread-notices` to exclude earlier notices.
+
+The hook prints nothing without mail. An empty tool event takes no lock and creates no files or folders.
+The context starts with the introduction from `read`.
+The 10,000-byte limit includes JSON escapes and the final line feed.
+Later messages stay in `new/` if they exceed the limit.
+For one large message, the hook gives its header and the path for the same archive date.
+An output failure leaves the batch in `new/`.
+If the move fails after output, the hook reports the error and leaves the message in `new/` for repeat delivery to the worker.
+Workers have no quiet period, signal or waiter. Their `Stop` prints nothing and never holds the turn.
+A notice failure gives one error line and preserves status 0. Other hook failures give status 1.
+
+## How it works for other members
 
 1. The hook reads one JSON object from standard input. It needs `hook_event_name`, `session_id` and, for UserPromptSubmit, `prompt`.
 2. It reads each ancestor's `/proc/<pid>/status` until the full name equals `claude` or `codex`. It skips `codex-code-mode`.
-3. It matches the family and session ID against the staff record. A worker or an unknown conversation needs no waiter.
+3. It matches the family and session ID against the staff record. An unknown conversation needs no waiter.
 4. For SessionStart, a generated prompt or a user prompt, the hook takes the mailbox lock.
 5. For a user prompt only, it writes the new deadline to `.quiet-until` and renames it to `quiet-until`.
 6. It creates an empty `.hook-signaled` and renames it to `signaled`. This rename wakes a live waiter.
@@ -39,7 +63,7 @@ The Codex waiter reads the account folder and conversation from the staff row be
 Without a usable row, it records nothing and waits for a staff or mailbox rename.
 It uses `/dev/null` for standard input, output and error.
 
-## Stop
+## Stop for other members
 
 At Claude Stop, the hook permits one more signal for each unread message that received one signal.
 
@@ -55,7 +79,7 @@ At Claude Stop, the hook permits one more signal for each unread message that re
 10. Start the waiter.
 
 Stop leaves quiet time and the pause unchanged. The waiter records `NAME twice` when it sends the second signal.
-A later Stop cannot renew that signal. Codex has no Stop entry yet.
+A later Stop cannot renew that signal. Only Codex workers have a Stop entry.
 A Codex Stop event only starts a missing waiter because the queue can still hold the first signal.
 After archiving mail, `read` resets signals if a batch limit leaves names on the due list.
 
@@ -65,7 +89,7 @@ After archiving mail, `read` resets signals if a batch limit leaves names on the
 - The hook uses mode `0600` and `O_NOFOLLOW` for both temporary files.
 - A rename replaces a symbolic link at the destination and leaves its target alone.
 - The waiter uses its own temporary file, `.signaled`.
-- The hook writes no standard output. Only the Claude waiter can return status 2.
+- Only worker prompts and tool events can write standard output. Only the Claude waiter can return status 2.
 
 ## Limits and gotchas
 
@@ -76,7 +100,7 @@ If it writes between the second read and the rename at Stop, a message can recei
 A scan that spans Stop can erase `again` until the next Stop, but its signal wakes the agent to read another batch.
 If the reader moves mail between the check and the rename, the waiter drops the stale line on its next write.
 If the waiter saves `signaled` during a reset, unread mail can miss a second signal until the next reset.
-The hook still resets signals if the settings or the deadline write fail.
+For members with waiters, the hook still resets signals if the settings or the deadline write fail.
 The hook reports file errors on standard error, including errors at Stop. The hook still starts the waiter.
 For a settings fault, the hook identifies the caller by the agent family and the session ID in the event.
 It sends the notice even if the conversation has no mailbox.

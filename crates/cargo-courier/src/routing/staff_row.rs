@@ -26,20 +26,41 @@ struct MemberFolder {
 
 #[derive(Deserialize)]
 pub(crate) struct StaffRow {
-    pub(crate) id:   StaffId,
-    pub(crate) name: String,
-    kind:            String,
+    pub(crate) id:     StaffId,
+    pub(crate) name:   String,
+    kind:              String,
     #[serde(default)]
-    former_names:    Vec<String>,
+    former_names:      Vec<String>,
     #[serde(default)]
-    current_session: String,
+    current_session:   String,
     #[serde(default)]
-    duties:          Vec<String>,
-    family:          Option<Family>,
-    home:            Option<String>,
-    launch_folder:   Option<LaunchFolder>,
-    worktree:        Option<MemberFolder>,
-    doc:             Option<MemberFolder>,
+    duties:            Vec<String>,
+    #[serde(default)]
+    pub(super) parent: Parent,
+    family:            Option<Family>,
+    home:              Option<String>,
+    launch_folder:     Option<LaunchFolder>,
+    worktree:          Option<MemberFolder>,
+    doc:               Option<MemberFolder>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(from = "Value")]
+pub(super) enum Parent {
+    Director(StaffId),
+    #[default]
+    Missing,
+}
+
+impl From<Value> for Parent {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::String(id) => {
+                StaffId::try_from(id.as_str()).map_or(Self::Missing, Self::Director)
+            },
+            _ => Self::Missing,
+        }
+    }
 }
 
 enum AgentFamily {
@@ -117,7 +138,7 @@ impl StaffRow {
 
     fn base_kind(&self) -> &str { self.kind.strip_prefix("test_").unwrap_or(&self.kind) }
 
-    pub(super) fn is_worker(&self) -> bool { self.base_kind() == "worker" }
+    pub(crate) fn is_worker(&self) -> bool { self.base_kind() == "worker" }
 
     pub(crate) fn delay_ms(&self, settings: &Settings) -> u64 {
         if self.base_kind() == "producer" {

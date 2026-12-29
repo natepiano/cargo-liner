@@ -20,12 +20,32 @@ A program without a conversation uses its own name and the identity kind `unavai
 A program that an agent starts uses `<program>, started by <agent>` and the `session` identity with the conversation ID.
 The stored fields stay the same. Programs never store a staff ID in the sender identity.
 It checks the address, sender and body before it creates a mailbox.
-For a current or former name, only members who are not workers enter the candidate list.
-If only workers match, the command refuses the send and recommends `send.py`.
+Current and former names of members other than workers take precedence over worker names.
 With `--text`, the program checks for a second body without waiting.
 It compares the size and position of a regular file.
 For pipes and sockets, `FIONREAD` gives the number of bytes available now.
 The check consumes no bytes. Data that arrives later cannot affect the decision.
+
+## Workers
+
+A worker has kind `worker` or `test_worker`. Its `parent` gives the staff ID of its director.
+A director can use a bare name for its own worker. A worker can use one for a worker with the same director.
+A program has no unit, even when an agent starts it. A bare worker name causes a refusal with the address hint.
+Use `worker:<unit>/<worker>` for another unit. Staff and conversation addresses also select workers.
+A worker must still have a staff row. The machine check uses the director row.
+All worker mail is due immediately. Mailbox limits and the urgent repeat guard still apply.
+Workers use hook output without a waiter or a direct signal.
+
+After publication, `send` checks the process ID in `turn`.
+Without a live process, it appends `, not in a turn` to the result.
+It then sends a notice to the director unless the director sent the original message.
+At `Stop`, the hook removes `turn` and checks all unread messages.
+The notice uses the original priority and identifies the worker, message ID and sender.
+For program mail, the notice names the program even when the director started it.
+The service identity uses the original sender for `send` and the worker for `Stop`.
+Both paths lock `unread-notices` during the check and update.
+The record keeps only IDs of messages that still wait.
+A missing director or a full director mailbox gives one error line. The original mail stays saved.
 
 ## Publication
 
@@ -41,8 +61,8 @@ The check consumes no bytes. Data that arrives later cannot affect the decision.
 
 The same lock protects the due time, repeat check, count and rename.
 Urgent mail uses the send time.
-Routine mail adds the quiet period from `send.conf` to the send time in milliseconds.
-Producers and test producers use `producer_batch_minutes`. Other members use `session_batch_minutes`.
+For other recipients, routine mail adds the quiet period from `send.conf` to the send time in milliseconds.
+Producers and test producers use `producer_batch_minutes`. Other members with a quiet period use `session_batch_minutes`.
 Both values must be at least 0.001 minutes. The delay in milliseconds cannot exceed `jiff::Timestamp::MAX.as_millisecond() / 2`.
 The capacity scan also finds the earliest future routine time. That time takes precedence.
 
@@ -63,7 +83,7 @@ The mailbox and `new/` can exist before the first send.
 The priority selects a separate count and byte limit.
 Routine mail cannot consume urgent capacity.
 Future messages count because they already occupy space.
-The program never removes a file.
+The program removes only the worker file `turn`.
 A capacity refusal releases the mailbox lock before the program sends an urgent notice.
 The notice names the mailbox, priority and limit. It uses the configured urgent limits.
 The program never sends this notice for the duty holder or in response to another notice.
@@ -87,7 +107,7 @@ A caller can otherwise send the same message twice.
 Before publication, a refusal gives `REFUSED` and code 2. A system error gives `FAILED` and code 1.
 The `Outcome` enum in `src/outcome.rs` pairs each word with its exit code.
 
-## Direct signals
+## Direct signals for members other than workers
 
 After a successful store, `send` releases the mailbox lock and clears the notice mark for that priority.
 On Linux, it opens `waiter.lock` for reading without creating it or following a symbolic link.
@@ -158,7 +178,9 @@ The reader uses `CLAUDE_CODE_SESSION_ID` for selection only when `CODEX_THREAD_I
 When both variables have a value, the reader checks for a conflict before it opens a mailbox.
 Different staff IDs stop the command.
 The reader locks the archive directory to exclude a second reader during output.
-It takes the mailbox lock to list due files, move damaged files, archive the batch and reset signals. A slow output stream cannot delay senders.
+It takes the mailbox lock to list due files, move damaged files, archive the batch and reset signals.
+The reader releases the mailbox lock before output.
+When a worker is outside a turn, `send` waits for the reader lock while the hook writes its output.
 The reader sorts due names by numeric due time, then message ID.
 It reads the JSON and checks the ID, priority and recipient against the file and mailbox.
 For each file error, the reader reports the operation, path and cause on one line of standard error.
@@ -201,7 +223,7 @@ The damaged result names the damage. A malformed ID gives `REFUSED`.
 
 The first settings error stops `send`, `read` and `status`.
 `send` and `status` report the fault once on standard output. `read` reports it once on standard error.
-`send`, `read` and `hook` send fault notices. The hook uses the agent family and the session ID in the event.
+`send`, `read` and hooks for a main prompt, start or stop send fault notices. The hook uses the agent family and the session ID in the event.
 The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
 All marks keep their original files.
@@ -221,7 +243,7 @@ The notice has independent limits because the mailbox settings can contain the f
 The program writes the message ID to the mark after publication.
 A failure before publication leaves the mark empty for the next attempt.
 A stop between publication and the mark write can cause a duplicate notice.
-The next command with valid settings empties an existing mark under its lock.
+The next command with valid settings empties an existing mark under its lock. Tool and helper events skip this step.
 
 ## Checks
 
@@ -238,6 +260,8 @@ Paths in this table start at `crates/cargo-courier/`.
 | Full mailbox after program mail | `tests/notices.rs` · `a_full_mailbox_notice_names_the_program` |
 | Settings faults and name conflicts | `tests/settings.rs` · `settings_notices_name_only_valid_programs` |
 | Canonical names and numeric order | `src/mailbox/name.rs` tests |
+| Program mail to a worker and bare name refusal | `tests/send.rs` · `conversation_and_staff_addresses_use_the_staff_mailbox` |
+| Worker mail, turns and notices | `tests/worker.rs` and `tests/hook.rs` |
 | Address forms and former names | `src/address.rs` and `src/routing/staff.rs` tests |
 | Result code after a failed output write | `src/cli/output.rs` and `tests/send.rs` |
 | Empty pipes and conflicting bodies | `tests/send.rs` |

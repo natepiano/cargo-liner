@@ -1,5 +1,8 @@
-//! One notice for each continuous fault.
+//! Service notices for faults and unread worker mail.
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
 
@@ -19,6 +22,7 @@ use crate::mailbox::LockMode;
 use crate::mailbox::Mailbox;
 use crate::mailbox::StoreResult;
 use crate::message::Sender;
+use crate::message::SenderIdentity;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome;
@@ -27,6 +31,8 @@ use crate::outcome::Problem;
 use crate::routing::AmbiguousAgent;
 use crate::routing::Caller;
 use crate::routing::Staff;
+use crate::routing::StaffMatch;
+use crate::routing::StaffRow;
 
 #[cfg(target_os = "linux")]
 const SIGNAL_MARK: &str = "signal-notice";
@@ -188,5 +194,116 @@ fn clear(path: &Path) -> Result<(), Problem> {
         Err(error) if error.kind() == ErrorKind::NotFound => {},
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UnreadMail<'a> {
+    Saved(&'a StoredMessage),
+    #[cfg(target_os = "linux")]
+    AtStop(&'a Sender),
+}
+
+pub(crate) fn unread(
+    mailbox: &Mailbox,
+    staff: &Staff,
+    worker: &StaffRow,
+    settings: &Settings,
+    mail: UnreadMail<'_>,
+) -> Result<(), Problem> {
+    let _reader = mailbox.lock_reader()?;
+    let names = mailbox.due(u64::MAX)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let StaffMatch::Unique(director) = staff.director(worker)? else {
+        return Err(Problem::Refused(format!("no director for {}", worker.name)));
+    };
+    let sender = match mail {
+        UnreadMail::Saved(message) => {
+            if matches!(&message.from.identity, SenderIdentity::Staff { staff_id, .. } if *staff_id == director.id)
+            {
+                return Ok(());
+            }
+            &message.from
+        },
+        #[cfg(target_os = "linux")]
+        UnreadMail::AtStop(agent) => agent,
+    };
+    let path = mailbox.unread_notices();
+    let mut record = mailbox::lock(&path, LockMode::Create)?;
+    let mut text = String::new();
+    outcome::at("read", &path, record.read_to_string(&mut text))?;
+    let mut reported = text
+        .lines()
+        .filter_map(|id| MessageId::try_from(id).ok())
+        .collect::<BTreeSet<_>>();
+    reported.retain(|id| names.iter().any(|name| name.id == *id));
+    let mut result = Ok(());
+    for name in &names {
+        if reported.contains(&name.id) {
+            continue;
+        }
+        let sent = match mail {
+            UnreadMail::Saved(message) => {
+                if name.id != message.id {
+                    continue;
+                }
+                report_unread(worker, director, settings, message, sender)
+            },
+            #[cfg(target_os = "linux")]
+            UnreadMail::AtStop(_) => mailbox
+                .read(name)
+                .map_err(Problem::from)
+                .and_then(|original| report_unread(worker, director, settings, &original, sender)),
+        };
+        if sent.is_ok() {
+            reported.insert(name.id);
+        } else {
+            result = result.and(sent);
+        }
+    }
+    let mut bytes = Vec::new();
+    for id in reported {
+        writeln!(bytes, "{id}")?;
+    }
+    if bytes != text.as_bytes() {
+        outcome::at("rewind", &path, record.rewind())?;
+        outcome::at("write", &path, record.write_all(&bytes))?;
+        outcome::at("truncate", &path, record.set_len(bytes.len() as u64))?;
+    }
+    result
+}
+
+fn report_unread(
+    worker: &StaffRow,
+    director: &StaffRow,
+    settings: &Settings,
+    original: &StoredMessage,
+    caller: &Sender,
+) -> Result<(), Problem> {
+    let message = StoredMessage {
+        id:        MessageId::new(),
+        from:      Sender::started_by(PROGRAM, caller.clone()),
+        to:        format!("{}{}", constants::STAFF_PREFIX, director.id),
+        recipient: director.id.clone(),
+        priority:  original.priority,
+        body:      format!(
+            "{} is not in a turn. It did not read {} from {}. It gets this mail at the start of its next turn.",
+            worker.name, original.id, original.from.name
+        ),
+        sent_at:   Timestamp::now(),
+    };
+    let mailbox = Mailbox::open(&director.id)?;
+    let priority = original.priority;
+    if let StoreResult::Full(limit) =
+        mailbox.store(&message, Delivery::Immediate, settings.limits(priority))?
+    {
+        return Err(Problem::Refused(format!(
+            "the {priority} mailbox for {} is full ({limit})",
+            director.id
+        )));
+    }
+    clear_full(&mailbox, priority);
     Ok(())
 }

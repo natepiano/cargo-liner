@@ -1,12 +1,16 @@
 use serde::Deserialize;
 
+use super::Caller;
+use super::staff_row::Parent;
 use super::staff_row::StaffRow;
 use crate::address::Address;
+use crate::address::Destination;
 use crate::config::Settings;
 use crate::constants;
-use crate::constants::SEND_HINT;
 use crate::constants::STAFF_PREFIX;
+use crate::constants::WORKER_HINT;
 use crate::identity::NativeId;
+use crate::identity::StaffId;
 use crate::outcome::Problem;
 use crate::support::limited_read;
 use crate::support::limited_read::ReadError;
@@ -23,6 +27,13 @@ pub(crate) enum StaffMatch<'a> {
 pub(crate) struct Staff {
     schema: u64,
     rows:   Vec<StaffRow>,
+}
+
+fn worker_hint(error: Problem) -> Problem {
+    match error {
+        Problem::Refused(detail) => Problem::Refused(format!("{detail}. {WORKER_HINT}")),
+        failure @ Problem::Failed(_) => failure,
+    }
 }
 
 impl Staff {
@@ -72,16 +83,8 @@ impl Staff {
         }
     }
 
-    pub(super) fn conversation(&self, id: &NativeId) -> Result<StaffMatch<'_>, Problem> {
+    pub(crate) fn conversation(&self, id: &NativeId) -> Result<StaffMatch<'_>, Problem> {
         self.unique(&id.to_string(), |row| row.owns(id))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn member(&self, id: &NativeId) -> Result<StaffMatch<'_>, Problem> {
-        match self.conversation(id)? {
-            StaffMatch::Unique(row) if row.is_worker() => Ok(StaffMatch::NoMatch),
-            member => Ok(member),
-        }
     }
 
     pub(crate) fn duty(&self, duty: &str) -> Result<&StaffRow, Problem> {
@@ -95,38 +98,87 @@ impl Staff {
         self.rows.iter().any(|row| row.named(name))
     }
 
-    fn by_name(&self, name: &str) -> Result<StaffMatch<'_>, Problem> {
+    pub(crate) fn director(&self, worker: &StaffRow) -> Result<StaffMatch<'_>, Problem> {
+        match &worker.parent {
+            Parent::Director(id) => {
+                self.unique(&id.to_string(), |row| !row.is_worker() && row.id == *id)
+            },
+            Parent::Missing => Ok(StaffMatch::NoMatch),
+        }
+    }
+
+    fn worker(&self, name: &str, director: &StaffId) -> Result<StaffMatch<'_>, Problem> {
+        self.unique(name, |row| {
+            row.is_worker()
+                && matches!(&row.parent, Parent::Director(id) if id == director)
+                && row.named(name)
+        })
+        .map_err(worker_hint)
+    }
+
+    fn by_name(&self, name: &str, caller: &Caller) -> Result<StaffMatch<'_>, Problem> {
         let member = self.unique(name, |row| !row.is_worker() && row.named(name))?;
-        if matches!(member, StaffMatch::NoMatch)
-            && self
+        if matches!(member, StaffMatch::Unique(_))
+            || !self
                 .rows
                 .iter()
                 .any(|row| row.is_worker() && row.named(name))
         {
-            return Err(worker_error(name));
+            return Ok(member);
         }
-        Ok(member)
+        if let Caller::Agent(id) = caller
+            && let StaffMatch::Unique(row) = self.conversation(id)?
+        {
+            let director = match &row.parent {
+                Parent::Director(id) if row.is_worker() => id,
+                _ => &row.id,
+            };
+            if let worker @ StaffMatch::Unique(_) = self.worker(name, director)? {
+                return Ok(worker);
+            }
+        }
+        Err(Problem::Refused(format!(
+            "{name} is a worker. {WORKER_HINT}"
+        )))
     }
 
-    pub(crate) fn recipient(&self, text: &str, settings: &Settings) -> Result<&StaffRow, Problem> {
-        let member = match Address::try_from(text).map_err(Problem::refuse)? {
-            Address::Name(name) => self.by_name(&name),
-            Address::Staff(id) => self.unique(text, |row| row.id == id),
-            Address::Conversation(id) => self.conversation(&id),
-        }?;
+    pub(crate) fn recipient(
+        &self,
+        text: &str,
+        settings: &Settings,
+        caller: &Caller,
+    ) -> Result<&StaffRow, Problem> {
+        let member = match Destination::try_from(text).map_err(Problem::refuse)? {
+            Destination::Individual(Address::Name(name)) => self.by_name(&name, caller)?,
+            Destination::Individual(Address::Staff(id)) => self.unique(text, |row| row.id == id)?,
+            Destination::Individual(Address::Conversation(id)) => self.conversation(&id)?,
+            Destination::Worker { unit, name } => {
+                let director = self
+                    .unique(unit, |row| !row.is_worker() && row.named(unit))
+                    .map_err(worker_hint)?;
+                let unknown = || Problem::Refused(format!("unknown address {text}. {WORKER_HINT}"));
+                let StaffMatch::Unique(row) = director else {
+                    return Err(unknown());
+                };
+                let worker = self.worker(name, &row.id)?;
+                if matches!(worker, StaffMatch::NoMatch) {
+                    return Err(unknown());
+                }
+                worker
+            },
+        };
         let StaffMatch::Unique(row) = member else {
             return Err(Problem::Refused(format!("unknown address {text}")));
         };
         if row.is_worker() {
-            return Err(worker_error(&row.name));
+            if let StaffMatch::Unique(director) = self.director(row)? {
+                director.check_local(settings)?;
+            }
+        } else {
+            row.check_local(settings)?;
         }
-        row.check_local(settings)?;
         Ok(row)
     }
-}
-
-fn worker_error(name: &str) -> Problem {
-    Problem::Refused(format!("{name} is a worker. {SEND_HINT}"))
 }
 
 #[cfg(test)]
@@ -135,6 +187,8 @@ fn worker_error(name: &str) -> Problem {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use super::Caller;
+    use super::Parent;
     use super::Staff;
     use super::StaffMatch;
     use crate::identity::NativeId;
@@ -149,18 +203,21 @@ mod tests {
             {"id":"s00000000003","name":"past","kind":"session","duties":["owner"],"worktree":{"state":"removed"}},
             {"id":"s00000000004","name":"active","kind":"session","duties":["backup"],
              "launch_folder":{"state":42},"worktree":{"state":null},"doc":{"state":{"other":true}}},
-            {"id":"s00000000005","name":"writer","kind":"worker","former_names":["former","helper"]}
+            {"id":"s00000000005","name":"writer","kind":"worker","former_names":["former","helper"]},
+            {"id":"s00000000006","name":"orphan","kind":"worker","parent":"invalid"}
         ]}"#).unwrap();
+        assert!(matches!(staff.rows.last().unwrap().parent, Parent::Missing));
+        let sender = Caller::Agent(NativeId::try_from("codex:a-1").unwrap());
         assert_eq!(staff.duty("owner").unwrap().name, "writer");
         assert_eq!(staff.duty("backup").unwrap().name, "active");
         assert!(matches!(
-            staff.by_name("WRITER").unwrap(),
+            staff.by_name("WRITER", &sender).unwrap(),
             StaffMatch::Unique(row) if row.id == staff.rows.first().unwrap().id
         ));
-        assert!(staff.by_name("Former").is_err());
-        assert!(staff.by_name("helper").is_err());
+        assert!(staff.by_name("Former", &sender).is_err());
+        assert!(staff.by_name("helper", &sender).is_err());
         assert!(matches!(
-            staff.by_name("missing").unwrap(),
+            staff.by_name("missing", &sender).unwrap(),
             StaffMatch::NoMatch
         ));
     }

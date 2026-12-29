@@ -69,7 +69,7 @@ fn both_commands_name_each_missing_or_invalid_setting() -> io::Result<()> {
         ("send_repeat_guard.conf", "window_seconds", "1800", "0"),
         ("send_repeat_guard.conf", "repeat_count", "3", "2"),
         ("send.conf", "courier.batch.bytes", "32768", "4095"),
-        ("waits.conf", "size.short.seconds", "30", "0"),
+        ("waits.conf", "size.short.seconds", "3600", "0"),
         ("user_zone.conf", "zone", "UTC", "Invalid/Zone"),
         ("machines.conf", "remote.hosts", "elsewhere.invalid", ""),
     ] {

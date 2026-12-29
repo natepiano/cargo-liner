@@ -95,16 +95,23 @@ fn refused_addresses_leave_the_mailbox_tree_absent() -> io::Result<()> {
     let tree = machine.state().join("mailboxes");
     let before = machine.snapshot()?;
     assert!(!tree.try_exists()?);
-    let worker = &["is a worker", "send.py"][..];
+    let path = machine.0.path().join("staff.json");
+    let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for index in [2, 7] {
+        staff["rows"][index]["parent"] = json!("s00000000004");
+    }
+    fs::write(path, staff.to_string())?;
+    let worker = &["is a worker", "worker:<unit>/<worker>"][..];
+    let remote = &["remote", "not on this machine", "send.py"][..];
     for (address, details) in [
         ("unknown", &[][..]),
         ("shared", &["writer", "reader"]),
         ("helper", worker),
-        ("staff:s00000000003", worker),
-        ("session:00000000-0000-4000-8000-000000000003", worker),
+        ("staff:s00000000003", remote),
+        ("session:00000000-0000-4000-8000-000000000003", remote),
         ("assistant", worker),
-        ("staff:s00000000008", worker),
-        ("session:00000000-0000-4000-8000-000000000008", worker),
+        ("staff:s00000000008", remote),
+        ("session:00000000-0000-4000-8000-000000000008", remote),
         ("away", &["remote", "not on this machine", "send.py"]),
     ] {
         let output = machine.send(address, "draft").output()?;
@@ -244,12 +251,64 @@ fn only_message(machine: &Machine) -> io::Result<Value> {
     Ok(serde_json::from_slice(&fs::read(&paths[0])?)?)
 }
 
+fn check_program_address(address: &str, body: &str) -> io::Result<()> {
+    let worker = "s00000000003";
+    for (session, sender) in [
+        ("", "night-check"),
+        (READER, "night-check, started by reader"),
+    ] {
+        let machine = Machine::new(&[])?;
+        let before = machine.snapshot()?;
+        let output = machine
+            .send(address, body)
+            .arg("--program=night-check")
+            .env_remove("CODEX_THREAD_ID")
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .output()?;
+        if address == "helper" {
+            refused(&output);
+            let reason = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                reason.contains("helper is a worker. Use worker:<unit>/<worker>."),
+                "{reason}"
+            );
+            assert_eq!(machine.snapshot()?, before);
+            continue;
+        }
+        let id = saved(&output)?;
+        assert!(output.stdout.ends_with(b", not in a turn\n"));
+        let files = entries(&machine.mailbox(worker).join("new"))?;
+        assert_eq!(files.len(), 1);
+        let mail: Value = serde_json::from_slice(&fs::read(&files[0])?)?;
+        assert_eq!(mail["id"], id);
+        assert_eq!(mail["recipient"], worker);
+        assert_eq!(mail["from"]["name"], sender);
+        assert_eq!(mail["body"], body);
+        let notice = only_message(&machine)?;
+        assert_eq!(
+            notice["from"]["name"],
+            format!("cargo-courier, started by {sender}")
+        );
+        let detail = notice["body"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing notice body"))?;
+        assert!(detail.contains(&id) && detail.contains(sender), "{detail}");
+    }
+    Ok(())
+}
+
 #[test]
 fn conversation_and_staff_addresses_use_the_staff_mailbox() -> io::Result<()> {
-    for (address, body) in [
-        (format!("session:{READER}"), "from the pipe"),
-        (format!("staff:{INBOX}"), "from the pipe\n"),
+    for (address, body, program) in [
+        (format!("session:{READER}"), "from the pipe", false),
+        (format!("staff:{INBOX}"), "from the pipe\n", false),
+        ("worker:reader/helper".to_owned(), "report", true),
+        ("helper".to_owned(), "report", true),
     ] {
+        if program {
+            check_program_address(&address, body)?;
+            continue;
+        }
         let machine = Machine::new(&[])?;
         let id = saved(
             &machine
