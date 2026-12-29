@@ -14,6 +14,7 @@ use crate::ids::ReservationScopePath;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::ResolvedEditAuthorization;
 use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
@@ -68,10 +69,13 @@ impl HolderReport {
 
     pub(super) fn collect(
         reservations: &RetainedReservationSet,
-        worktree: WorktreeId,
+        authorization: ResolvedEditAuthorization,
         paths: &HolderPaths,
     ) -> Self {
-        if !reservations.has_settled_history(worktree) {
+        let worktree = authorization.worktree_id;
+        if !reservations.has_settled_history(worktree)
+            || reservations.has_failed_foreign_holder_read(authorization)
+        {
             return Self::Unknown;
         }
         Self::Known(ChangedFileHolders::collect(

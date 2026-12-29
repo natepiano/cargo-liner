@@ -2231,6 +2231,8 @@ enum FailedRead {
     Status,
     /// Fail every holder status read with the Git configuration override.
     AllStatus,
+    /// Fail the holder status read only after drift records the incursion.
+    AfterIncursion,
     /// Fail the first holder status read and restore in-process reads.
     TransientStatus,
     /// Fail every holder status read but keep the in-process reflog read.
@@ -2253,6 +2255,7 @@ impl FailedRead {
             Self::CatFile => "cat-file",
             Self::RecordedCommit => "recorded-commit",
             Self::Status => "status",
+            Self::AfterIncursion => "after-incursion",
             Self::AllStatus | Self::SplitIndexStatus => "all-status",
             Self::TransientStatus => "transient-status",
             Self::FirstWorktreeList => "first-worktree",
@@ -2299,6 +2302,12 @@ selected() {
             done
             exit 0 ;;
         first-worktree) [ "$2" = worktree ] && [ "$3" = list ]; return ;;
+        after-incursion)
+            [ "$2" = status ] && [ "${PWD##*/}" = other ] || return 1
+            grep -q '"op":"incursion"' "$FAIL_JOURNAL" || return 1
+            : > "$FAIL_DIR/after-incursion"
+            echo "fatal: injected holder failure after incursion" >&2
+            exit 128 ;;
         all-status|transient-status) [ "$2" = status ] && [ "${PWD##*/}" = other ]; return ;;
     esac
     [ "$2" = "$FAIL_READ" ] || return 1
@@ -2341,6 +2350,7 @@ exec "$REAL_GIT" "$@"
         .env("PATH", path_with_first(directory.path())?)
         .env("REAL_GIT", git_binary()?)
         .env("FAIL_READ", call.wrapper_selector())
+        .env("FAIL_JOURNAL", root.join(JOURNAL_PATH))
         .env("FAIL_DIR", directory.path())
         .env_remove("CARGO_BERTH_RUN")
         .env(SESSION_ENVIRONMENT, WIDENING_SESSION)
@@ -2353,6 +2363,9 @@ exec "$REAL_GIT" "$@"
         serde_json::to_vec(payload)?
     };
     let output = TestProcessGroup::spawn(&mut command)?.output_with_input(&input)?;
+    if call == FailedRead::AfterIncursion {
+        assert!(directory.path().join("after-incursion").is_file());
+    }
     if call == FailedRead::TransientStatus {
         assert_eq!(
             fs::read_to_string(directory.path().join("failed-command"))?,
@@ -6620,6 +6633,7 @@ fn a_dirty_file_skips_the_clean_merge_comparison() -> TestResult {
     let head = git_revision(&workless.issuing, "HEAD")?;
     fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
     GIT.run_without_hooks(&workless.issuing, ["add", "local.rs"]);
+    fs::write(workless.issuing.join("untracked.rs"), "// untracked\n")?;
     let trace = root.join(".git/dirty-merge-trace");
     let output = capture_git_trace(&mut workless.hook()?, &trace)?;
     assert_no_file_holders(&output)?;
@@ -11350,6 +11364,43 @@ fn post_tool_use_separates_target_files_until_a_local_edit() -> TestResult {
     check_edit()?;
     GIT.run_without_hooks(&acting, ["add", "main.rs"]);
     check_edit()
+}
+
+#[test]
+fn an_open_merge_omits_the_report_when_a_holder_read_fails() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "other")?;
+    claim_path(&holder, "seed.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "hidden.rs")?;
+    commit_fixture_file(root, "incoming.rs")?;
+    GIT.run_without_hooks(root, ["switch", "-qc", "acting", "HEAD^"]);
+    assert!(merge_main(root, "--no-commit")?);
+    dirty_source(root, "hidden.rs")?;
+    fs::write(root.join(".git/worktrees/other/index"), "broken index")?;
+    let output = run_post_tool_use(root, &bash_payload(root, WIDENING_SESSION))?;
+    require_success(&output, "read holders during the merge")?;
+    assert_foreign_files_unavailable(&output)
+}
+
+#[test]
+fn a_failed_holder_read_after_an_incursion_removes_the_report() -> TestResult {
+    let fixture = CommitFixture::new()?;
+    let root = fixture.repository.path();
+    dirty_source(&fixture.other, "taken.rs")?;
+    claim_path(&fixture.other, "taken.rs", HOLDER_SESSION)?;
+    claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::write(root.join("taken.rs"), "// local edit\n")?;
+    let output = fail_holder_read(
+        root,
+        FailedRead::AfterIncursion,
+        &["hook", "post-tool-use"],
+        &payload,
+    )?;
+    assert_states_an_incursion(&output)?;
+    assert_foreign_files(&output, &["taken.rs"])?;
+    assert_holder_report_absent(&output)
 }
 
 #[test]

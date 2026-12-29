@@ -2032,6 +2032,9 @@ fn an_incomplete_or_unknown_journal_record_preserves_the_ordinary_check() {
 #[derive(Clone, Copy, Debug)]
 enum OrdinaryCheck {
     NewSession,
+    MissingMarker,
+    DamagedIndex,
+    PartlyDeclared,
     Undeclared,
     TreeHolder,
     TreeRequest,
@@ -2103,6 +2106,16 @@ fn ordinary_check_result(
             arguments.extend(["--reservation", id.as_str()]);
         }
     }
+    match case {
+        OrdinaryCheck::MissingMarker => {
+            fs::remove_file(root.join(MARKER_PATH)).expect("remove the run marker")
+        },
+        OrdinaryCheck::DamagedIndex => {
+            fs::write(root.join(SESSION_MAPPING_PATH), b"{").expect("damage the session index")
+        },
+        OrdinaryCheck::PartlyDeclared => arguments.push("file:other"),
+        _ => {},
+    }
     arguments.push(if matches!(case, OrdinaryCheck::TreeRequest) {
         "tree:held"
     } else {
@@ -2132,6 +2145,9 @@ fn ordinary_check_result(
 fn accepting_held_files_preserves_other_checks() {
     for case in [
         OrdinaryCheck::NewSession,
+        OrdinaryCheck::MissingMarker,
+        OrdinaryCheck::DamagedIndex,
+        OrdinaryCheck::PartlyDeclared,
         OrdinaryCheck::Undeclared,
         OrdinaryCheck::TreeHolder,
         OrdinaryCheck::TreeRequest,
@@ -7992,10 +8008,7 @@ mod merge_extent {
         );
     }
 
-    /// A plan hold ends when its holder has a committed change of the plan. The change of another
-    /// person must not count for the work that the holder left on its claim branch.
-    #[test]
-    fn a_plan_hold_waits_for_the_work_on_a_claim_branch_that_the_holder_left() {
+    fn checkpoint_gap_plan_hold() -> (Repository, String) {
         let fixture = Repository::new();
         let trunk = fixture.trunk();
         commit(trunk, "plan.md", "# Plan\n");
@@ -8024,6 +8037,36 @@ mod merge_extent {
             .and_then(|event| event["reservation_id"].as_str())
             .expect("the edit should create a plan hold")
             .to_owned();
+        (fixture, id)
+    }
+
+    #[test]
+    fn accepting_held_files_transfers_a_plan_hold_to_the_next_phase() {
+        let (fixture, hold) = checkpoint_gap_plan_hold();
+        let session = "director.phase-2";
+        let run = |args: &[&str]| super::run_berth_with_session(&fixture.holder, args, session);
+        let phase = run(&["claim", "file:plan.md", "--json"]);
+        succeed(&phase);
+        let before = fixtures::read_journal(fixture.trunk());
+        let releases_hold =
+            |event: &Value| event["op"] == "release" && event["reservation_id"] == hold;
+        assert!(!before.iter().any(releases_hold));
+        let checked = run(&["check", "--accept-held", "file:plan.md", "--json"]);
+        succeed(&checked);
+        assert_eq!(
+            json(&checked)["payload"]["data"]["acquisition"]["reservation_id"],
+            json(&phase)["payload"]["data"]["reservation_id"]
+        );
+        let after = fixtures::read_journal(fixture.trunk());
+        assert!(after[before.len()..].iter().any(releases_hold), "{after:?}");
+    }
+
+    /// A plan hold ends when its holder has a committed change of the plan. The change of another
+    /// person must not count for the work that the holder left on its claim branch.
+    #[test]
+    fn a_plan_hold_waits_for_the_work_on_a_claim_branch_that_the_holder_left() {
+        let (fixture, id) = checkpoint_gap_plan_hold();
+        let trunk = fixture.trunk();
         commit(&fixture.holder, "plan.md", "# Plan as built\n");
         commit(trunk, "plan.md", "# Plan of another person\n");
         GIT.run(

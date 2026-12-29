@@ -721,6 +721,7 @@ An explicit `--reservation` must match both selections.
 The reservation must be active with `race_extent.status` equal to `editing`.
 Each requested path must have a file scope in that reservation. A file that drift added qualifies.
 Neither a tree request nor a tree scope qualifies.
+If a local plan hold covers a requested path, the ordinary check runs to transfer the hold.
 
 When these conditions hold, the command returns `clear` and exits with code 0 before reconciliation or conflict checks.
 This applies even if another worktree protects a file or the repository has a default answer.
@@ -736,7 +737,27 @@ The ordinary check runs if the read fails or a record has an unknown format or a
 An inactive explicit reservation still causes a refusal.
 
 The reservation can end immediately after the read.
-The edit hook checks each write again. The early answer never replaces that check.
+The edit hook makes the ordinary check for each write by `Edit`, `Write` or `NotebookEdit`.
+A Bash write gets only the drift check after the call.
+When the caller's reservation declares the file, that drift check records no incursion and sends no message to the other holder.
+An early answer followed by a Bash write leaves the ledger without a new answer for the overlap.
+
+Use `--accept-held` in scripts only before these three tools write or after an ordinary check of the same files.
+
+The early answer keeps the identity check and skips these actions.
+
+- Check for conflicts.
+- Refuse the check if cargo-berth cannot read a holder.
+- Record a refusal.
+- Record the default answer.
+- Widen the selected reservation explicitly.
+- Widen a sibling reservation for a file that drift added.
+- Update the session index.
+- Write the run marker.
+- Mark the paths in the Bash baseline.
+- Write reconciliation results.
+- Recover reservation capacity.
+- Report automatic releases and alerts.
 
 A clear first-touch `check` that the repository's `default_answer = "first_ready"` permitted carries `payload.data.answered`: the reservation ids of every holder the recorded answer authorized the edit against, with no integration order recorded. The field is absent when no foreign holder overlapped. A `claim` that the default answered reports status `answered` with the same payload shape as an explicit answer claim.
 
@@ -1148,6 +1169,7 @@ The hook usually includes `hookSpecificOutput.berth.changed_file_holders` with `
 First-touch acquisition discards the replay. A later incursion check in the same call can supply a new snapshot.
 Without that snapshot, the hook keeps `foreign_held_files` and omits `changed_file_holders`.
 The hook also omits the report if the snapshot lacks local history or the journal length check fails.
+A failed foreign holder read also suppresses the report, including during a merge or the second check after an incursion.
 Use the board when `changed_file_holders` is absent.
 
 After any Git status recheck, the hook saves one set of paths.

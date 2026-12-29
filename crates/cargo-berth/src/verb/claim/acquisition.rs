@@ -563,7 +563,8 @@ impl CheckAcquisitionDecision {
         path_case: PathCase,
         context: &WorktreeContext,
     ) -> Option<HeldCheckAcquisition> {
-        let reservation = selected_active_reservation(reservations, selection, identity)?;
+        let reservation =
+            selected_active_reservation(reservations, selection, identity, scopes, path_case)?;
         if reservation.run_status() != ReservationRunStatus::Editing
             || !scopes.as_slice().iter().all(|asked| {
                 asked.kind == ScopeKind::File
@@ -648,11 +649,22 @@ impl HeldCheckAcquisition {
     }
 }
 
-fn selected_active_reservation(
-    reservations: &ReservationFacts,
+fn selected_active_reservation<'facts>(
+    reservations: &'facts ReservationFacts,
     selection: CheckReservationSelection,
     identity: ResolvedEditAuthorization,
-) -> Option<&Reservation> {
+    scopes: &ReservationScopeSet,
+    path_case: PathCase,
+) -> Option<&'facts Reservation> {
+    // A phase check must transfer local holds under the lock, even if it has a session mapping.
+    if local_plan_holds(reservations, identity.worktree_id).any(|hold| {
+        scopes
+            .as_slice()
+            .iter()
+            .any(|scope| hold_covers(hold, scope, path_case))
+    }) {
+        return None;
+    }
     // An explicit switch must publish the session's new selection under the lock.
     let reservation_id = match (selection, identity.edit_authorization()) {
         (
@@ -706,16 +718,9 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
     identity: ResolvedEditAuthorization,
     path_case: PathCase,
 ) -> CheckAcquisitionDecision {
-    // A phase check must transfer local holds under the lock, even if it has a session mapping.
-    if local_plan_holds(reservations, identity.worktree_id).any(|hold| {
-        scopes
-            .as_slice()
-            .iter()
-            .any(|scope| hold_covers(hold, scope, path_case))
-    }) {
-        return CheckAcquisitionDecision::NeedsLockedDecision;
-    }
-    let Some(reservation) = selected_active_reservation(reservations, selection, identity) else {
+    let Some(reservation) =
+        selected_active_reservation(reservations, selection, identity, &scopes, path_case)
+    else {
         return CheckAcquisitionDecision::NeedsLockedDecision;
     };
     let reservation_id = reservation.id();
