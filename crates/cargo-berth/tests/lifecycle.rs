@@ -2044,8 +2044,8 @@ fn normalized_check_answer(root: &Path, answer: &Value) -> Value {
     let canonical = root.canonicalize().expect("resolve the worktree");
     let mut text = answer
         .to_string()
-        .replace(canonical.to_str().expect("canonical path"), "{root}")
-        .replace(root.to_str().expect("worktree path"), "{root}");
+        .replace(canonical.to_str().expect("canonical path"), "<root>")
+        .replace(root.to_str().expect("worktree path"), "<root>");
     for (index, event) in read_journal(root).iter().enumerate() {
         for field in [
             "/reservation_id",

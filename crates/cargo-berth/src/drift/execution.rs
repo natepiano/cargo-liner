@@ -2351,6 +2351,7 @@ mod tests {
     use super::PostWriteClaimRejection;
     use super::PreparedDriftExecution;
     use super::PriorBaseline;
+    use super::ReservationScopePath;
     use super::RetainedReservationSet;
     use super::WorktreeId;
     use super::changed_files;
@@ -2744,7 +2745,7 @@ mod tests {
             panic!("the fixture must have dirty paths");
         };
         let expected = paths.clone();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [ReservationScopePath; 0]);
         let mut result = ForeignHeldFiles::Checked(CheckedBashFiles {
             foreign_held_files: ForeignFileCheck::Checked(expected.clone()),
             ..CheckedBashFiles::default()
