@@ -1,28 +1,18 @@
-use std::collections::HashMap;
-use std::path::Path;
-
 use serde::Serialize;
 
-use crate::project::git::constants::GIT_CONFIG_COMMAND;
-use crate::project::git::constants::GIT_CONFIG_REMOTE_PREFIX;
-use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_PATTERN;
-use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_SUFFIX;
-use crate::project::git::constants::GIT_GET_REGEXP_ARG;
-use crate::project::git::support;
-use crate::project::git::support::GitAnswer;
-use crate::project::git::support::GitReadError;
+use super::remote_info::RemoteFetchUrlRef;
 
 /// A well-known push-disable sentinel that users put in `remote.<name>.pushurl`
 /// to lock out accidental pushes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum KnownSentinel {
+pub(crate) enum PushDisableSentinel {
     Disabled,
     NoPush,
     DoNotPush,
 }
 
-impl KnownSentinel {
+impl PushDisableSentinel {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Disabled => "DISABLED",
@@ -44,7 +34,7 @@ impl KnownSentinel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case", tag = "kind")]
 pub(crate) enum PushDisabledReason {
-    KnownSentinel(KnownSentinel),
+    KnownSentinel(PushDisableSentinel),
     NoPushUrl,
 }
 
@@ -58,6 +48,12 @@ pub(crate) enum PushState {
     Disabled { reason: PushDisabledReason },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PushUrlSetting<'a> {
+    InheritFetchUrl,
+    Explicit(&'a str),
+}
+
 /// Map `pushurl` (or its absence) and the remote's fetch URL into a
 /// `PushState`. Rules:
 ///
@@ -66,12 +62,17 @@ pub(crate) enum PushState {
 /// - `pushurl` matches a known sentinel (case-insensitive) → `Disabled { KnownSentinel(_) }`.
 /// - Any other `pushurl` → `Enabled` with that URL. Anything that looks intentionally non-routable
 ///   is not heuristically demoted to disabled in this stage — explicit sentinels only.
-pub(super) fn resolve_push_state(fetch_url: Option<&str>, pushurl: Option<&str>) -> PushState {
-    let push_url_for_fetch = || PushState::Enabled {
-        push_url: fetch_url.unwrap_or_default().to_string(),
-    };
-    let Some(value) = pushurl else {
-        return push_url_for_fetch();
+pub(super) fn resolve_push_state(
+    fetch_url: RemoteFetchUrlRef<'_>,
+    pushurl: PushUrlSetting<'_>,
+) -> PushState {
+    let PushUrlSetting::Explicit(value) = pushurl else {
+        return PushState::Enabled {
+            push_url: match fetch_url {
+                RemoteFetchUrlRef::Normalized(url) => url.to_string(),
+                RemoteFetchUrlRef::Unrecognized => String::new(),
+            },
+        };
     };
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -79,7 +80,7 @@ pub(super) fn resolve_push_state(fetch_url: Option<&str>, pushurl: Option<&str>)
             reason: PushDisabledReason::NoPushUrl,
         };
     }
-    if let Some(sentinel) = KnownSentinel::from_pushurl(trimmed) {
+    if let Some(sentinel) = PushDisableSentinel::from_pushurl(trimmed) {
         return PushState::Disabled {
             reason: PushDisabledReason::KnownSentinel(sentinel),
         };
@@ -87,41 +88,6 @@ pub(super) fn resolve_push_state(fetch_url: Option<&str>, pushurl: Option<&str>)
     PushState::Enabled {
         push_url: trimmed.to_string(),
     }
-}
-
-/// Batch-read every `remote.<name>.pushurl` value with a single
-/// `git config --get-regexp` shell-out. Returns a map keyed by remote
-/// name (with `remote.` and `.pushurl` stripped).
-pub(super) fn list_remote_pushurls(
-    repo_root: &Path,
-) -> Result<HashMap<String, String>, GitReadError> {
-    let mut map = HashMap::new();
-    let output = support::git_answer_logged(
-        repo_root,
-        "config_get_regexp_pushurl",
-        &[
-            GIT_CONFIG_COMMAND,
-            GIT_GET_REGEXP_ARG,
-            GIT_CONFIG_REMOTE_PUSHURL_PATTERN,
-        ],
-    )?;
-    let stdout = match output {
-        GitAnswer::No => return Ok(map),
-        GitAnswer::Yes(output) => output,
-    };
-    for line in stdout.lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        let Some(rest) = key.strip_prefix(GIT_CONFIG_REMOTE_PREFIX) else {
-            continue;
-        };
-        let Some(name) = rest.strip_suffix(GIT_CONFIG_REMOTE_PUSHURL_SUFFIX) else {
-            continue;
-        };
-        map.insert(name.to_string(), value.to_string());
-    }
-    Ok(map)
 }
 
 #[cfg(test)]
@@ -136,7 +102,10 @@ mod tests {
 
     #[test]
     fn push_state_unset_uses_fetch_url() {
-        let push = resolve_push_state(Some("https://github.com/a/b.git"), None);
+        let push = resolve_push_state(
+            RemoteFetchUrlRef::Normalized("https://github.com/a/b.git"),
+            PushUrlSetting::InheritFetchUrl,
+        );
         assert_eq!(
             push,
             PushState::Enabled {
@@ -147,7 +116,10 @@ mod tests {
 
     #[test]
     fn push_state_empty_is_no_push_url() {
-        let push = resolve_push_state(Some("https://github.com/a/b.git"), Some(""));
+        let push = resolve_push_state(
+            RemoteFetchUrlRef::Normalized("https://github.com/a/b.git"),
+            PushUrlSetting::Explicit(""),
+        );
         assert_eq!(
             push,
             PushState::Disabled {
@@ -159,11 +131,14 @@ mod tests {
     #[test]
     fn push_state_disabled_sentinel_case_insensitive() {
         for value in ["DISABLED", "disabled", "Disabled"] {
-            let push = resolve_push_state(Some("ignored"), Some(value));
+            let push = resolve_push_state(
+                RemoteFetchUrlRef::Normalized("ignored"),
+                PushUrlSetting::Explicit(value),
+            );
             assert_eq!(
                 push,
                 PushState::Disabled {
-                    reason: PushDisabledReason::KnownSentinel(KnownSentinel::Disabled),
+                    reason: PushDisabledReason::KnownSentinel(PushDisableSentinel::Disabled),
                 }
             );
         }
@@ -171,7 +146,10 @@ mod tests {
 
     #[test]
     fn push_state_unknown_pushurl_stays_enabled() {
-        let push = resolve_push_state(Some("https://github.com/a/b.git"), Some("ssh://other/repo"));
+        let push = resolve_push_state(
+            RemoteFetchUrlRef::Normalized("https://github.com/a/b.git"),
+            PushUrlSetting::Explicit("ssh://other/repo"),
+        );
         assert_eq!(
             push,
             PushState::Enabled {
@@ -190,7 +168,7 @@ mod tests {
                 reason: PushDisabledReason::NoPushUrl,
             },
             PushState::Disabled {
-                reason: PushDisabledReason::KnownSentinel(KnownSentinel::Disabled),
+                reason: PushDisabledReason::KnownSentinel(PushDisableSentinel::Disabled),
             },
         ] {
             let json = serde_json::to_string(&state).expect("serialize");

@@ -91,10 +91,15 @@ pub(crate) use git::PrimaryRemoteUrl;
 pub(crate) use git::PrimaryWorktreeIdentity;
 pub(crate) use git::PushDisabledReason;
 pub(crate) use git::PushState;
+pub(crate) use git::RemoteFetchUrl;
 #[cfg(test)]
 pub(crate) use git::RemoteInfo;
 pub(crate) use git::RemoteKind;
 pub(crate) use git::RemoteList;
+#[cfg(test)]
+pub(crate) use git::RemoteOwnerName;
+#[cfg(test)]
+pub(crate) use git::RemoteRepositoryName;
 pub(crate) use git::RepoInfo;
 pub(crate) use git::ResolvedBranch;
 // `TrackedRef` and the following `git` exports describe checkout state and discovery.
