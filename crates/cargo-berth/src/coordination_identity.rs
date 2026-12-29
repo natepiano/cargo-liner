@@ -674,7 +674,12 @@ impl SessionWorktreeMismatchRejection {
             },
             IssuingWorktreeWork::ChangedFiles {
                 unclaimed_files, ..
-            } => self.fmt_unclaimed_files(unclaimed_files, formatter),
+            } => {
+                if !unclaimed_files.is_empty() {
+                    formatter.write_str("\n")?;
+                }
+                self.fmt_unclaimed_files(unclaimed_files, formatter)
+            },
         }
     }
 
@@ -715,7 +720,7 @@ impl SessionWorktreeMismatchRejection {
         };
         write!(
             formatter,
-            "\nNo active claim in {} covers {noun}",
+            "No active claim in {} covers {noun}",
             self.issuing_root
         )?;
         formatter.write_str(&named_list(
@@ -927,8 +932,25 @@ impl Display for CoordinationIdentityRejection {
     }
 }
 
-impl Display for SessionWorktreeMismatchRejection {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+impl SessionWorktreeMismatchRejection {
+    /// Keep embedded line breaks in a folder or a recovery command with their warning.
+    pub(crate) fn mismatch_warning(&self) -> String {
+        fmt::from_fn(|formatter| self.fmt_mismatch(formatter)).to_string()
+    }
+
+    /// Only a known list of files survives a session start.
+    pub(crate) fn unclaimed_files_warning(&self) -> String {
+        if let IssuingWorktreeWork::ChangedFiles {
+            unclaimed_files, ..
+        } = &self.issuing_work
+        {
+            return fmt::from_fn(|formatter| self.fmt_unclaimed_files(unclaimed_files, formatter))
+                .to_string();
+        }
+        String::new()
+    }
+
+    fn fmt_mismatch(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
             "Reservation {} for coordination run {} is active in {} ({}). This command ran in {} ({}). ",
@@ -1006,7 +1028,13 @@ impl Display for SessionWorktreeMismatchRejection {
                 )
             },
         }?;
-        formatter.write_str("No state changed.")?;
+        formatter.write_str("No state changed.")
+    }
+}
+
+impl Display for SessionWorktreeMismatchRejection {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_mismatch(formatter)?;
         self.fmt_issuing_work(formatter)
     }
 }
