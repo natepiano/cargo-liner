@@ -5,6 +5,11 @@
 
 //! A director can coordinate parallel phases without combining their reservations.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/reader_compat_hooks.rs"]
 #[expect(dead_code, reason = "This test uses only the Bash helpers.")]
 mod reader_compat_hooks;
@@ -18,20 +23,21 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::reservation_row;
-use cargo_berth_test_support::spawn_hook_verb;
 use parallel_templates::Phase16InitialCoverage;
 use parallel_templates::SiblingPhases;
 use serde_json::Value;
 use tempfile::TempDir;
+
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::GitDriver;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
+use crate::fixtures::read_journal;
+use crate::fixtures::reservation_row;
+use crate::fixtures::spawn_hook_verb;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const DIRECTOR_SESSION: &str = "dir-sid";
@@ -369,9 +375,23 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
     ) = recorded_sibling_phases();
     let root = unit.as_path();
 
-    for (id, session, path) in [
-        (&first, "dir-sid.phase-1", "a.rs"),
-        (&second, "dir-sid.phase-2", "b.rs"),
+    let judged = GIT.stdout(root, ["rev-parse", "main"]);
+    let tip = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    for (id, session, path, step) in [
+        (
+            &first,
+            "dir-sid.phase-1",
+            "a.rs",
+            "Merge the work into main.".to_owned(),
+        ),
+        (
+            &second,
+            "dir-sid.phase-2",
+            "b.rs",
+            format!(
+                "main has the saved commit {tip:.8}, but not the later work. Commit and merge the later work into main."
+            ),
+        ),
     ] {
         let checkpoint = run_berth_with_session(root, &["release", id, "--json"], session);
         assert_reservation_open(&checkpoint);
@@ -386,7 +406,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
             checkpoint["message"]
                 .as_str()
                 .expect("checkpoint message")
-                .ends_with(&format!("; pending paths: {path}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`.")),
+                .ends_with(&format!("; pending paths: {path}. The checkpoint is saved.\nReservation {id} remains outstanding: its recorded target is main, judged at main ({judged:.8}). Pending paths: {path}. {step} Then run `cargo-berth release {id}`.")),
             "{checkpoint}"
         );
     }
@@ -605,7 +625,7 @@ fn assert_departed_sibling_paths_remain_protected(retarget: bool) {
 
 #[test]
 fn parallel_phases_release_in_one_call_after_their_own_work_is_clean_and_merged() {
-    #[path = "../../cargo-berth-test-support/fixtures/active_phase_claim.rs"]
+    #[path = "fixtures/active_phase_claim.rs"]
     mod active_phase_claim;
 
     let (
@@ -721,11 +741,8 @@ fn a_phase_checkpoint_does_not_adopt_a_released_siblings_committed_paths() {
     GIT.run(root, ["add", "a.rs"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "phase 15 checkpoint"]);
     let r16 = open_phase(root, "file:b.rs", "dir-sid.phase-16");
-    assert_success(&run_berth_with_session(
-        root,
-        &["release", &r15, "--json"],
-        "dir-sid.phase-15",
-    ));
+    let released = run_berth_with_session(root, &["release", &r15, "--json"], "dir-sid.phase-15");
+    fixtures::assert_integrated(&released);
     fs::write(
         root.join("phase16-extra.rs"),
         "// phase 16 unclaimed work\n",
@@ -964,7 +981,7 @@ fn releasing_one_phase_retires_only_its_session_mapping() {
     );
 
     let released = run_berth_with_session(root, &["release", &r15, "--json"], "dir-sid.phase-15");
-    assert_reservation_open(&released);
+    fixtures::assert_integrated(&released);
     let after = session_mappings(root);
     assert!(
         after["identities"].get("dir-sid.phase-15").is_none(),
@@ -1224,13 +1241,9 @@ fn named_claim_inactive_selection_is_mutation_free() {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
     let ended = open_phase(root, "file:ended.rs", "ended-phase");
-    assert_reservation_open(&run_berth_with_session(
-        root,
-        &["release", &ended, "--json"],
-        "ended-phase",
-    ));
-    // Settle the ended phase first. The assertion helper's board read then refreshes
-    // the remaining sibling group before measuring the refused claim.
+    let released = run_berth_with_session(root, &["release", &ended, "--json"], "ended-phase");
+    fixtures::assert_integrated(&released);
+    // Check the ended phase before the helper measures the refused claim.
     let board = phase_board(root);
     assert_eq!(
         reservation_row(&board, &ended)["lifecycle"]["stage"],

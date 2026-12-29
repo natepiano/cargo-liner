@@ -38,12 +38,12 @@ use super::error::GitOutputSource;
 use super::object::BranchUpstream;
 use super::object::RemoteBranch;
 
-/// The moment at which every remote read of one command must be complete.
+/// All remote reads in one pass share this deadline.
 #[derive(Clone, Copy)]
 pub(crate) struct RemoteReadDeadline(Instant);
 
 impl RemoteReadDeadline {
-    /// Start the time of one command at its first remote read.
+    /// Start the deadline at the first remote read of the pass.
     pub(crate) fn start() -> Self { Self::after(REMOTE_READ_DEADLINE) }
 
     pub(crate) fn after(duration: Duration) -> Self { Self(Instant::now() + duration) }
@@ -235,8 +235,6 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::fixture_git_command;
     use tempfile::TempDir;
     use tempfile::tempdir;
 
@@ -245,9 +243,11 @@ mod tests {
     use super::SSH_BATCH_MODE_ARG;
     use super::UpstreamFetchError;
     use super::fetch_upstream;
+    use crate::fixtures;
+    use crate::git::CommandDeadlineExt as _;
 
     fn git(root: &Path, arguments: &[&str]) {
-        let output = fixture_git_command()
+        let output = fixtures::fixture_git_command()
             .current_dir(root)
             .args(arguments)
             .bounded_output()

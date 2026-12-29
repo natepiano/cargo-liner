@@ -25,6 +25,9 @@ use serde_json::Error as JsonError;
 
 use crate::blob_reader::BlobReader;
 use crate::commit_ancestry::Ancestry;
+use crate::constants::DECLARATION_INDEX_BYTE_LIMIT;
+use crate::constants::DIFF_DESTINATION_PREFIX;
+use crate::constants::DIFF_SOURCE_PREFIX;
 use crate::constants::PROOF_SOURCE_BYTES;
 use crate::constants::RAW_BLOB_BYTES;
 use crate::constants::TREE_BYTES;
@@ -49,6 +52,9 @@ use crate::facts::StoredSyntax;
 use crate::git_objects;
 use crate::git_objects::ReplacementRefs;
 use crate::history_reader::HistoryReader;
+use crate::ledger_read::AnchorEvidence;
+use crate::ledger_read::FindingLookup;
+use crate::ledger_read::HeldSite;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerSnapshot;
 use crate::outside_reads;
@@ -71,13 +77,9 @@ use crate::tokenizer;
 use crate::tokenizer::Token;
 use crate::tree_changes::TreeChanges;
 
-enum FollowWords {
+enum DeclarationWords {
     Git,
-    Pending(String),
-    Indexed {
-        tip:   String,
-        paths: HashMap<String, Rc<Vec<String>>>,
-    },
+    Indexed(HashMap<Vec<u8>, Rc<Vec<String>>>),
 }
 
 struct ReadTree {
@@ -88,26 +90,27 @@ struct ReadTree {
 
 /// Git reads shared by the finding proofs in one request.
 pub(crate) struct FindingSource<'a> {
-    repo:          &'a Path,
-    blob_reader:   BlobReader,
-    fact_cache:    FactCache,
-    commits:       HashMap<String, CommitResolution>,
-    trees:         RetainedReads<String, ReadTree>,
-    sources:       RetainedReads<String, SourceText>,
-    syntax:        Option<Rc<DeclarationSyntax>>,
-    tips:          RetainedReads<String, Rc<RepositoryTip>>,
-    raw_blobs:     RetainedReads<String, Vec<u8>>,
-    history:       HistoryReader,
-    ancestors:     HashMap<(String, String), bool>,
-    patches:       HashMap<(String, String, String), MyersPatch>,
-    changes:       HashMap<(String, String), Rc<HashSet<String>>>,
-    follow_words:  FollowWords,
-    names:         HashMap<(String, String, SearchFiles), NamingMatches>,
+    repo:              &'a Path,
+    blob_reader:       BlobReader,
+    fact_cache:        FactCache,
+    commits:           HashMap<String, CommitResolution>,
+    trees:             RetainedReads<String, ReadTree>,
+    sources:           RetainedReads<String, SourceText>,
+    syntax:            Option<Rc<DeclarationSyntax>>,
+    tips:              RetainedReads<String, Rc<RepositoryTip>>,
+    raw_blobs:         RetainedReads<String, Vec<u8>>,
+    history:           HistoryReader,
+    ancestors:         HashMap<(String, String), bool>,
+    patches:           HashMap<(String, String, String), MyersPatch>,
+    changes:           HashMap<(String, String), Rc<HashSet<String>>>,
+    declaration_words: HashMap<String, DeclarationWords>,
+    pending_diffs:     HashMap<(String, String), BTreeSet<String>>,
+    names:             HashMap<(String, String, SearchFiles), NamingMatches>,
     /// Cell summaries to store after the ledger snapshot proves consistent.
-    pending_cells: Vec<PendingCells>,
-    pending_code:  HashMap<String, BlobCodeIdentity>,
-    follow_memos:  FollowMemoWrites,
-    cell_reads:    CellReadRecord,
+    pending_cells:     Vec<PendingCells>,
+    pending_code:      HashMap<String, BlobCodeIdentity>,
+    follow_memos:      FollowMemoWrites,
+    cell_reads:        CellReadRecord,
 }
 
 /// The Git reads that a fresh cell calculation must confirm on a later hit.
@@ -316,7 +319,8 @@ impl<'a> FindingSource<'a> {
             ancestors: HashMap::new(),
             patches: HashMap::new(),
             changes: HashMap::new(),
-            follow_words: FollowWords::Git,
+            declaration_words: HashMap::new(),
+            pending_diffs: HashMap::new(),
             names: HashMap::new(),
             pending_cells: Vec::new(),
             pending_code: HashMap::new(),
@@ -475,48 +479,64 @@ impl<'a> FindingSource<'a> {
         .ok_or_else(missing_path)
     }
 
-    pub(crate) fn index_follow_tip(&mut self, tip: &str) {
-        self.follow_words = FollowWords::Pending(tip.to_owned());
-    }
-
-    // Read small ASCII trees once for all declaration names in a locked proof.
-    // Leave larger trees, unusual paths and missing objects to Git.
-    fn follow_words(&mut self, tip: &str) -> Option<HashMap<String, Rc<Vec<String>>>> {
-        if !self.blob_reader.is_commit_id(tip) {
-            return None;
+    // Check all sizes first. A large commit needs no blob contents or word allocations.
+    fn declaration_words(&mut self, commit: &str) -> DeclarationWords {
+        if !self.blob_reader.is_commit_id(commit) {
+            return DeclarationWords::Git;
         }
-        let TreeBlobs::Listed(entries) = &self.read_tree(tip).ok()?.blobs else {
-            return None;
+        let Ok(ReadTree {
+            blobs: TreeBlobs::Listed(entries),
+            ..
+        }) = self.read_tree(commit)
+        else {
+            return DeclarationWords::Git;
         };
         let entries = Rc::clone(entries);
-        let mut paths = HashMap::<String, Rc<Vec<String>>>::new();
-        let mut remaining = 256 * 1024_usize;
-        for (path, entry) in entries
-            .iter()
-            .filter(|(path, entry)| entry.is_regular_file() && tip_view::is_rust_path(path))
-        {
-            if path.contains('\r') {
-                return None;
+        let files = || {
+            entries
+                .iter()
+                .filter(|(path, entry)| entry.is_regular_file() && tip_view::is_rust_path(path))
+        };
+        let reopened;
+        let repository = match &self.history {
+            HistoryReader::InProcess { repository, .. } => repository.as_ref(),
+            HistoryReader::Git => {
+                let Ok(repo) = gix::open(self.repo) else {
+                    return DeclarationWords::Git;
+                };
+                reopened = repo;
+                &reopened
+            },
+        };
+        let mut remaining = DECLARATION_INDEX_BYTE_LIMIT;
+        for (path, entry) in files() {
+            let Ok(id) = gix::ObjectId::from_hex(entry.object.as_bytes()) else {
+                return DeclarationWords::Git;
+            };
+            let Ok(header) = repository.find_header(id) else {
+                return DeclarationWords::Git;
+            };
+            if path.contains('\r') || header.size() > remaining {
+                return DeclarationWords::Git;
             }
-            let text = self.text(&entry.object).ok()?;
-            remaining = remaining.checked_sub(text.len())?;
-            if !text.is_ascii() || text.contains('\0') {
-                return None;
-            }
-            for word in text
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .filter(|word| !word.is_empty())
-            {
+            remaining -= header.size();
+        }
+        let mut paths = HashMap::<Vec<u8>, Rc<Vec<String>>>::new();
+        for (path, entry) in files() {
+            let Ok(Some(bytes)) = self.blob_reader.raw_bytes(&entry.object) else {
+                return DeclarationWords::Git;
+            };
+            for word in facts::ascii_words(&bytes) {
                 if let Some(files) = paths.get_mut(word) {
                     if files.last() != Some(path) {
                         Rc::make_mut(files).push(path.clone());
                     }
                 } else {
-                    let _ = paths.insert(word.to_owned(), Rc::new(vec![path.clone()]));
+                    let _ = paths.insert(word.to_vec(), Rc::new(vec![path.clone()]));
                 }
             }
         }
-        Some(paths)
+        DeclarationWords::Indexed(paths)
     }
 
     pub(crate) fn paths_naming(
@@ -534,18 +554,12 @@ impl<'a> FindingSource<'a> {
             && !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            if matches!(&self.follow_words,FollowWords::Pending(tip) if tip==commit) {
-                self.follow_words = self.follow_words(commit).map_or(FollowWords::Git, |paths| {
-                    FollowWords::Indexed {
-                        tip: commit.to_owned(),
-                        paths,
-                    }
-                });
+            if !self.declaration_words.contains_key(commit) {
+                let words = self.declaration_words(commit);
+                let _ = self.declaration_words.insert(commit.to_owned(), words);
             }
-            if let FollowWords::Indexed { tip, paths } = &self.follow_words
-                && tip == commit
-            {
-                return Ok(paths.get(name).cloned().unwrap_or_default());
+            if let Some(DeclarationWords::Indexed(paths)) = self.declaration_words.get(commit) {
+                return Ok(paths.get(name.as_bytes()).cloned().unwrap_or_default());
             }
         }
         let matches = match self
@@ -1353,6 +1367,132 @@ impl<'a> FindingSource<'a> {
         Ok(&self.myers_patch(base, tip, path)?.text)
     }
 
+    /// Collect candidate paths without resolving revisions or recording proof reads.
+    pub(crate) fn plan_diffs(&mut self, tip: &str, findings: &[FindingLookup<HeldSite>]) {
+        for lookup in findings {
+            let FindingLookup::Held(site) = lookup else {
+                continue;
+            };
+            let anchor = &site.finding.anchor;
+            let bases = match &anchor.evidence {
+                AnchorEvidence::Followed(base) | AnchorEvidence::Recorded(base) => {
+                    std::slice::from_ref(base)
+                },
+                AnchorEvidence::Judging(revisions) => revisions.candidates(),
+                AnchorEvidence::NoJudgingTicket => continue,
+            };
+            for base in bases {
+                let _ = self
+                    .pending_diffs
+                    .entry((base.clone(), tip.to_owned()))
+                    .or_default()
+                    .insert(anchor.path.clone());
+            }
+        }
+    }
+
+    fn regular_paths(&mut self, commit: &str, paths: &mut BTreeSet<String>) {
+        if let Ok(ReadTree {
+            blobs: TreeBlobs::Listed(entries),
+            ..
+        }) = self.read_tree(commit)
+        {
+            paths.retain(|path| entries.get(path).is_some_and(TreeEntry::is_regular_file));
+        } else {
+            paths.clear();
+        }
+    }
+
+    fn combined_diff(&mut self, pair: &(String, String)) {
+        let Some(mut paths) = self.pending_diffs.remove(pair) else {
+            return;
+        };
+        let (base, tip) = (pair.0.as_str(), pair.1.as_str());
+        paths.retain(|path| !path.starts_with(':') && !path.contains(['*', '?', '[', ']', '\\']));
+        for commit in [base, tip] {
+            if paths.len() < 2 {
+                return;
+            }
+            self.regular_paths(commit, &mut paths);
+        }
+        if paths.len() < 2 {
+            return;
+        }
+        let path_names: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let Ok(diff) = Self::diff_bytes(self.repo, base, tip, &path_names) else {
+            return;
+        };
+        // diff_bytes fixes both prefixes. Require an exact header and leave quoted paths to Git.
+        let mut sections: HashMap<_, _> = paths
+            .into_iter()
+            .map(|path| {
+                (
+                    format!(
+                        "diff --git {DIFF_SOURCE_PREFIX}{path} {DIFF_DESTINATION_PREFIX}{path}\n"
+                    )
+                    .into_bytes(),
+                    (path, Vec::new()),
+                )
+            })
+            .collect();
+        let mut lines = diff.split_inclusive(|&byte| byte == b'\n').peekable();
+        while let Some(header) = lines.next() {
+            let Some((_, bytes)) = sections.get_mut(header) else {
+                return;
+            };
+            bytes.extend_from_slice(header);
+            while let Some(line) = lines.next_if(|line| !line.starts_with(b"diff --git ")) {
+                bytes.extend_from_slice(line);
+            }
+        }
+        // Leave an invalid patch for the single call to preserve the original error.
+        for (path, bytes) in sections.into_values() {
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let _ = self.patches.insert(
+                (base.to_owned(), tip.to_owned(), path),
+                MyersPatch::from(text),
+            );
+        }
+    }
+
+    fn diff_bytes(
+        repo: &Path,
+        base: &str,
+        tip: &str,
+        paths: &[&str],
+    ) -> Result<Vec<u8>, FindingSourceFailure> {
+        let source_prefix = format!("--src-prefix={DIFF_SOURCE_PREFIX}");
+        let destination_prefix = format!("--dst-prefix={DIFF_DESTINATION_PREFIX}");
+        let mut arguments = vec![
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            &source_prefix,
+            &destination_prefix,
+            "--diff-algorithm=myers",
+            "--no-indent-heuristic",
+            "--unified=0",
+            base,
+            tip,
+            "--",
+        ];
+        arguments.extend(paths);
+        successful("diff", git(repo, "diff", &arguments)?)
+    }
+
+    fn single_diff(
+        repo: &Path,
+        base: &str,
+        tip: &str,
+        path: &str,
+    ) -> Result<String, FindingSourceFailure> {
+        let bytes = Self::diff_bytes(repo, base, tip, &[path])?;
+        Ok(git_text("diff", &bytes)?.to_owned())
+    }
+
     fn myers_patch(
         &mut self,
         base: &str,
@@ -1361,33 +1501,23 @@ impl<'a> FindingSource<'a> {
     ) -> Result<&MyersPatch, FindingSourceFailure> {
         tip_reads::path(base, path);
         tip_reads::path(tip, path);
-        let key = (base.to_owned(), tip.to_owned(), path.to_owned());
+        let pair = (base.to_owned(), tip.to_owned());
+        self.combined_diff(&pair);
+        let key = (pair.0, pair.1, path.to_owned());
         Ok(match self.patches.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let diff = git(
-                    self.repo,
-                    "diff",
-                    &[
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-color",
-                        "--no-renames",
-                        "--diff-algorithm=myers",
-                        "--no-indent-heuristic",
-                        "--unified=0",
-                        base,
-                        tip,
-                        "--",
-                        path,
-                    ],
-                )?;
-                let diff = successful("diff", diff)?;
-                let text = git_text("diff", &diff)?.to_owned();
-                let line_map = PatchLineMap::from(text.as_str());
-                entry.insert(MyersPatch { text, line_map })
+                let text = Self::single_diff(self.repo, base, tip, path)?;
+                entry.insert(MyersPatch::from(text))
             },
         })
+    }
+}
+
+impl From<String> for MyersPatch {
+    fn from(text: String) -> Self {
+        let line_map = PatchLineMap::from(text.as_str());
+        Self { text, line_map }
     }
 }
 
@@ -1645,11 +1775,324 @@ mod tests {
     use std::env;
     use std::error::Error;
     use std::fs;
+    use std::ops::Range;
 
     use super::*;
+    use crate::constants::LEDGER_SCHEMA_VERSIONS;
+    use crate::fact_store::FollowSpoolFailure;
+    use crate::fixed;
+    use crate::ledger_read;
     use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
     use crate::test_process::TestProcess;
+
+    const INVALID_PATCH: &str = "crates/alpha/src/replacement_source.rs";
+    const SINGLE_DIFF_PATHS: [&str; 3] = [
+        "crates/out_of_range/src/a[0].rs", // The brackets form a Git pathspec pattern.
+        "crates/deleted_source/src/a.rs",  // The tip lacks this file.
+        INVALID_PATCH,                     // The patch contains invalid UTF-8.
+    ];
+
+    #[test]
+    fn outside_words_and_first_diffs_match_git() -> Result<(), Box<dyn Error>> {
+        compare_proofs("outside", 0..28)
+    }
+
+    #[test]
+    fn remaining_outside_diffs_match_git() -> Result<(), Box<dyn Error>> {
+        compare_proofs("outside", 28..usize::MAX)
+    }
+
+    #[test]
+    fn relocation_words_and_first_diffs_match_git() -> Result<(), Box<dyn Error>> {
+        compare_proofs("relocation", 0..16)
+    }
+
+    #[test]
+    fn remaining_relocation_diffs_match_git() -> Result<(), Box<dyn Error>> {
+        compare_proofs("relocation", 16..usize::MAX)
+    }
+
+    #[test]
+    fn rename_words_and_diffs_match_git() -> Result<(), Box<dyn Error>> {
+        compare_proofs("renames", 0..usize::MAX)
+    }
+
+    fn compare_proofs(fixture: &str, range: Range<usize>) -> Result<(), Box<dyn Error>> {
+        let directory = test_process::private_directory("cargo-style-declaration-proofs-");
+        let output =
+            test_process::output(&mut fixed::command(directory.path(), "oracle/declaration")?)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let root = directory.path().join(fixture);
+        let repo = root.join("repo");
+        let db = Connection::open(root.join("ledger.sqlite"))?;
+        let tip: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+        let ids = db
+            .prepare("SELECT finding_id FROM held_findings")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        let sites = LedgerSnapshot::read_site_rows_in(&db, &tip, &ids)?;
+        let mut source = FindingSource::open(&repo)?;
+        source.plan_diffs(&tip, &sites);
+        let mut names = BTreeSet::new();
+        let mut commits = BTreeSet::from([tip.as_str()]);
+        let mut comparisons = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for site in &sites {
+            let FindingLookup::Held(site) = site else {
+                return Err("missing finding".into());
+            };
+            let finding = &site.finding;
+            for text in [
+                &finding.anchor.text,
+                &finding.edit.before,
+                &finding.edit.after,
+            ] {
+                // Ask Git about words even if a defect in facts::ascii_words omits them.
+                names.extend(
+                    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .filter(|word| !word.is_empty()),
+                );
+            }
+            let base = finding.history.anchor_commit();
+            let _ = comparisons
+                .entry(base)
+                .or_default()
+                .insert(&finding.anchor.path);
+            let _ = commits.insert(base);
+            if let AnchorEvidence::Followed(commit) = &finding.anchor.evidence {
+                let _ = comparisons
+                    .entry(commit)
+                    .or_default()
+                    .insert(&finding.anchor.path);
+                let _ = commits.insert(commit.as_str());
+            }
+            let previous = finding.history.previous_site_commit();
+            if !previous.is_empty() {
+                let _ = commits.insert(previous);
+            }
+            commits.extend(finding.history.judging_commits());
+        }
+        if range.start == 0 {
+            for commit in commits {
+                if source.blob_reader.is_commit_id(commit) {
+                    compare_words(&mut source, commit, &names)?;
+                } else {
+                    assert!(matches!(
+                        source.declaration_words(commit),
+                        DeclarationWords::Git
+                    ));
+                }
+            }
+        }
+        let mut compared = 0;
+        let mut cached_paths = 0;
+        for (base, paths) in comparisons {
+            if !source.blob_reader.is_commit_id(base) {
+                continue;
+            }
+            for (index, &path) in paths.iter().enumerate() {
+                if range.contains(&index) {
+                    if index == range.start {
+                        cached_paths += check_combined_paths(&mut source, base, &tip, &paths);
+                    }
+                    compare_patch(&mut source, base, &tip, path)?;
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 0);
+        assert!(
+            cached_paths > 0,
+            "{fixture} did not reuse the combined diff"
+        );
+        Ok(())
+    }
+
+    fn check_combined_paths(
+        source: &mut FindingSource<'_>,
+        base: &str,
+        tip: &str,
+        paths: &BTreeSet<&str>,
+    ) -> usize {
+        // Check the first combined read before a single diff can fill a missing entry.
+        source.combined_diff(&(base.to_owned(), tip.to_owned()));
+        let mut expected = paths.clone();
+        expected.retain(|path| !SINGLE_DIFF_PATHS.contains(path));
+        if expected.len() < 2 {
+            expected.clear();
+        }
+        let cached: BTreeSet<_> = source
+            .patches
+            .keys()
+            .filter(|(from, to, _)| from == base && to == tip)
+            .map(|(_, _, path)| path.as_str())
+            .collect();
+        assert_eq!(cached, expected, "{base} {tip}");
+        cached.len()
+    }
+
+    fn compare_words(
+        source: &mut FindingSource<'_>,
+        commit: &str,
+        names: &BTreeSet<&str>,
+    ) -> Result<(), Box<dyn Error>> {
+        // Ask Git for the matching words, including those in binary files.
+        let mut command = test_process::git_command();
+        command.current_dir(source.repo).args([
+            "grep",
+            "--threads=1",
+            "-a",
+            "-o",
+            "-z",
+            "-w",
+            "-F",
+        ]);
+        for name in names {
+            command.args(["-e", name]);
+        }
+        let output = test_process::output(command.args([commit, "--", "*.rs"]))?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let matches = String::from_utf8(output.stdout)?;
+        let mut expected = BTreeMap::<_, BTreeSet<_>>::new();
+        for line in matches.lines() {
+            let (path, name) = line.split_once('\0').ok_or("missing grep path")?;
+            let path = path
+                .strip_prefix(commit)
+                .and_then(|p| p.strip_prefix(':'))
+                .ok_or("missing grep revision")?;
+            let _ = expected.entry(name).or_default().insert(path);
+        }
+        for &name in names {
+            let paths = source.paths_naming(commit, name, NamingSearch::DeclarationProof)?;
+            let files = expected.remove(name).unwrap_or_default();
+            assert_eq!(
+                paths.as_slice(),
+                files.into_iter().collect::<Vec<_>>(),
+                "{commit} {name}"
+            );
+        }
+        assert!(matches!(
+            source.declaration_words.get(commit),
+            Some(DeclarationWords::Indexed(_))
+        ));
+        Ok(())
+    }
+
+    fn compare_patch(
+        source: &mut FindingSource<'_>,
+        base: &str,
+        tip: &str,
+        path: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let expected = FindingSource::single_diff(source.repo, base, tip, path);
+        let actual = source.myers_diff(base, tip, path);
+        if path == INVALID_PATCH {
+            let Err(error @ FindingSourceFailure::GitText { .. }) = expected else {
+                return Err("expected a single diff with invalid UTF-8".into());
+            };
+            assert_eq!(
+                actual.err().ok_or("missing diff error")?.to_string(),
+                error.to_string()
+            );
+        } else {
+            assert_eq!(actual?, expected?, "{base} {tip} {path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pathspec_and_type_change_keep_single_diffs() -> Result<(), Box<dyn Error>> {
+        let directory = test_process::private_directory("cargo-style-single-diff-");
+        let repo = directory.path();
+        let paths = ["a[0].rs", "link.rs", "a0.rs", "plain.rs"];
+        for path in paths {
+            fs::write(repo.join(path), "old\n")?;
+        }
+        let base = initialize_history(repo)?;
+        for path in paths {
+            fs::write(repo.join(path), "new\n")?;
+        }
+        fs::remove_file(repo.join("link.rs"))?;
+        std::os::unix::fs::symlink("plain.rs", repo.join("link.rs"))?;
+        let tip = commit_history(repo)?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))?
+            .write_all(b"\n[diff]\n\tsrcPrefix = a/custom/\n\tdstPrefix = b/custom/\n")?;
+        let mut source = FindingSource::open(repo)?;
+        let _ = source
+            .pending_diffs
+            .insert((base.clone(), tip.clone()), paths.map(String::from).into());
+        compare_patch(&mut source, &base, &tip, "plain.rs")?;
+        assert_eq!(source.patches.len(), 2);
+        for path in ["a[0].rs", "link.rs"] {
+            compare_patch(&mut source, &base, &tip, path)?;
+            assert_eq!(
+                source
+                    .myers_diff(&base, &tip, path)?
+                    .matches("diff --git ")
+                    .count(),
+                2
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_spool_append_stops_collection_and_preserves_the_reply() -> Result<(), Box<dyn Error>>
+    {
+        let directory = test_process::private_directory("cargo-style-memo-failure-");
+        let repository = gix::init(directory.path())?;
+        let tip = repository.write_blob(b"follow result")?.to_string();
+        let ledger = directory.path().join("ledger.sqlite");
+        let database = Connection::open(&ledger)?;
+        database.execute_batch(
+            "CREATE TABLE schema_version(version INTEGER);
+             CREATE TABLE sync(id INTEGER, tip TEXT, style_branch TEXT);",
+        )?;
+        database.execute(
+            "INSERT INTO schema_version VALUES(?1)",
+            [LEDGER_SCHEMA_VERSIONS[0]],
+        )?;
+        database.execute("INSERT INTO sync VALUES(1,?1,'main')", [&tip])?;
+        drop(database);
+
+        let source = FindingSource::open(directory.path())?;
+        let reply = source.read_ledger(&ledger, |source, db| -> Result<_, Box<dyn Error>> {
+            let memo = || {
+                MemoUpdate::Store(FollowMemo {
+                    finding_id: "first".to_owned(),
+                    key:        tip.clone(),
+                    tip:        tip.clone(),
+                    reads:      "[]".to_owned(),
+                    result:     tip.as_bytes().to_vec(),
+                })
+            };
+            let file = tempfile::NamedTempFile::new_in(directory.path())?;
+            let mut rows = PendingMemos::from(fs::File::open(file.path())?);
+            assert!(matches!(
+                rows.keep(memo()),
+                Err(FollowSpoolFailure::Append(_))
+            ));
+            source.follow_memos = FollowMemoWrites::Collecting {
+                unit: "names".to_owned(),
+                rows,
+            };
+            source.keep_follow_memo(memo());
+            assert!(matches!(source.follow_memos, FollowMemoWrites::Inactive));
+            Ok(ledger_read::read_synced_tip(db)?)
+        })?;
+        assert_eq!(reply, tip);
+        Ok(())
+    }
 
     #[test]
     fn reuses_parsed_syntax_after_source_eviction() -> Result<(), Box<dyn Error>> {

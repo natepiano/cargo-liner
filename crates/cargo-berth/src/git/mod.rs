@@ -10,6 +10,7 @@
 mod accepted_files;
 mod ancestor_set;
 mod checkpoint_evidence;
+#[cfg_attr(test, path = "child_tests.rs")]
 mod child;
 mod command;
 mod conflict;
@@ -33,7 +34,6 @@ mod refs;
 mod remote;
 mod saved_merge;
 mod snapshot;
-#[cfg(not(test))]
 mod spawn_lock;
 mod target_introductions;
 mod trunk_merge_index;
@@ -43,6 +43,15 @@ mod worktree_operation;
 
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+#[path = "../../tests/support/fixtures/command_deadline.rs"]
+mod fixture_commands;
+#[cfg(test)]
+#[path = "../../tests/support/fixtures/spawn_observation.rs"]
+mod spawn_observation;
+#[cfg(test)]
+#[path = "../../tests/support/fixtures/test_process_group.rs"]
+mod test_process_group;
 
 pub(crate) use accepted_files::PathDifferences;
 pub(crate) use accepted_files::ReplayedChange;
@@ -79,6 +88,12 @@ pub(crate) use fixture::import_commits;
 pub(crate) use fixture::import_line;
 #[cfg(test)]
 pub(crate) use fixture::path_log;
+#[cfg(test)]
+pub(crate) use fixture_commands::ChildDeadlineExt;
+#[cfg(test)]
+pub(crate) use fixture_commands::CommandDeadlineExt;
+#[cfg(test)]
+pub(crate) use fixture_commands::command_output;
 pub(crate) use history::HolderTipPaths;
 pub(crate) use history::RewritePhaseRange;
 pub(crate) use history::kept_holder_paths;
@@ -87,8 +102,10 @@ pub(crate) use history::merge_details;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;
+pub(crate) use patch::ScopedPatchComparisonError;
 pub(crate) use patch::ScopedPatchTargetHistory;
 pub(crate) use patch::UnprovenPhasePart;
+pub(crate) use patch::compare_scoped_patch;
 pub(crate) use patch::discover_historical_integration_candidate;
 pub(crate) use patch::first_unproven_part;
 pub(crate) use patch::rewritten_phase_anchor;
@@ -207,6 +224,12 @@ pub(crate) use snapshot::RepositorySnapshot;
 pub(crate) use snapshot::STATUS_MICROSECONDS;
 pub(crate) use snapshot::STATUS_PROCESSOR_MICROSECONDS;
 pub(crate) use snapshot::STATUS_READS;
+#[cfg(test)]
+use spawn_observation::SpawnContention;
+#[cfg(test)]
+use spawn_observation::observe_spawn_contention;
+#[cfg(test)]
+pub(crate) use test_process_group::TestProcessGroup;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
 pub(crate) use worktree::ObservedWorktreeHead;
 pub(crate) use worktree::WorktreeHeadComparison;

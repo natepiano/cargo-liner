@@ -5,22 +5,18 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::write_file;
-
 use super::edges_templates;
 use super::edges_templates::RECORDED_PROJECTION;
 use super::linked_checkout;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::berth_command;
+use crate::git::CommandDeadlineExt as _;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
@@ -83,15 +79,15 @@ fn write_successor_scopes(root: &Path, successor_count: usize) {
 
 fn build_successor_population(root: &Path, successor_count: usize) {
     IntegrationRepository::build_main_template(root, BERTH_EXECUTABLE);
-    write_file(root, "src/lib.rs", "pub fn value() {}\n");
-    write_file(root, "tests/base.rs", "// test\n");
+    fixtures::write_file(root, "src/lib.rs", "pub fn value() {}\n");
+    fixtures::write_file(root, "tests/base.rs", "// test\n");
     GIT.run_without_hooks(root, ["add", "src", "tests"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "source and test paths"]);
     write_successor_scopes(root, successor_count);
     let worktrees = root.join(".git/fixture-worktrees");
     let predecessor_root = add_worktree(root, &worktrees, "predecessor");
     for index in 0..successor_count {
-        write_file(
+        fixtures::write_file(
             &predecessor_root,
             &format!("successors/successor-{index}.rs"),
             "// uncommitted holder work\n",
@@ -109,8 +105,8 @@ fn build_successor_population(root: &Path, successor_count: usize) {
             "--json",
         ],
     );
-    let predecessor_id = claim_id(&predecessor);
-    let predecessor_claim = last_journal_event(root);
+    let predecessor_id = fixtures::claim_id(&predecessor);
+    let predecessor_claim = fixtures::last_journal_event(root);
     let protected_content = "pub fn protected_predecessor() {}\n";
     // The placeholder dirt establishes overlap during claims, then must not block integration.
     GIT.run(
@@ -129,7 +125,7 @@ fn build_successor_population(root: &Path, successor_count: usize) {
         &predecessor_root,
         ["commit", "--quiet", "-m", "protected predecessor"],
     );
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         &predecessor_root,
         &["release", &predecessor_id, "--json"],
     ));
@@ -177,7 +173,7 @@ fn record_scale_successor(
     head: &str,
     predecessor: &serde_json::Value,
 ) {
-    let previous = last_journal_event(root);
+    let previous = fixtures::last_journal_event(root);
     let mut event = predecessor.clone();
     let worktree_id = uuid::Uuid::now_v7().to_string();
     let administrative_directory = linked_checkout::administrative_directory(successor_root);

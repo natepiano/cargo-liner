@@ -8,31 +8,34 @@ use std::path::PathBuf;
 
 use jiff::Error;
 use jiff::Timestamp;
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-use crate::bounded;
-use crate::bounded::ReadError;
-use crate::budget::Budget;
 use crate::constants::ZONE_FILE_BYTES;
 use crate::constants::ZONE_RULE_LABELS;
-use crate::constants::ZONE_SECOND_FORMAT;
 use crate::constants::ZONE_TIME_FORMAT;
 use crate::constants::ZONE_TRANSITION_BYTES;
+use crate::support::limited_read;
+use crate::support::limited_read::ReadError;
 use crate::support::regular_file;
 
 /// A time zone with the rules of its zone file. Each label is a text that one line can show.
 #[derive(Debug)]
 pub(crate) struct Zone(TimeZone);
 
+fn instant(millis: u64) -> Timestamp {
+    i64::try_from(millis)
+        .ok()
+        .and_then(|n| Timestamp::from_millisecond(n).ok())
+        .unwrap_or(Timestamp::MAX)
+}
+
 impl Zone {
+    #[cfg(test)]
     pub(crate) const UTC: Self = Self(TimeZone::UTC);
 
     /// Reads the zone file `name` in the first of `folders` where it opens.
-    pub(crate) fn read(
-        name: &str,
-        folders: &[PathBuf],
-        budget: &mut Budget,
-    ) -> Result<Self, ZoneError> {
+    pub(crate) fn read(name: &str, folders: &[PathBuf]) -> Result<Self, ZoneError> {
         let inside_folder = Path::new(name)
             .components()
             .all(|component| matches!(component, Component::Normal(_)));
@@ -45,8 +48,9 @@ impl Zone {
         };
         let mut closed = None;
         for folder in folders {
-            match regular_file::open(&folder.join(name)) {
-                Ok(file) => return Self::from_file(name, file, budget).map_err(unusable),
+            let path = folder.join(name);
+            match regular_file::open(&path) {
+                Ok(file) => return Self::from_file(name, &path, file).map_err(unusable),
                 Err(error)
                     if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {},
                 Err(error) => closed = closed.or(Some(error)),
@@ -58,8 +62,8 @@ impl Zone {
         ))
     }
 
-    fn from_file(name: &str, file: File, budget: &mut Budget) -> Result<Self, ZoneFileError> {
-        let bytes = bounded::read_capped(file, ZONE_FILE_BYTES, budget)?;
+    fn from_file(name: &str, path: &Path, file: File) -> Result<Self, ZoneFileError> {
+        let bytes = limited_read::file(path, file, ZONE_FILE_BYTES)?;
         let zone = TimeZone::tzif(name, &bytes).map_err(ZoneFileError::Damaged)?;
         // This number of steps reaches each transition of the file and each label of its rule.
         let steps = bytes.len() / ZONE_TRANSITION_BYTES + ZONE_RULE_LABELS;
@@ -79,9 +83,18 @@ impl Zone {
     /// The text `YYYY-MM-DD HH:MM <zone label>` of `time` in this zone.
     pub(crate) fn minute(&self, time: Timestamp) -> String { self.text(time, ZONE_TIME_FORMAT) }
 
-    /// The text `YYYY-MM-DD HH:MM:SS <zone label>` of `time` in this zone.
-    pub(crate) fn second(&self, time: Timestamp) -> String { self.text(time, ZONE_SECOND_FORMAT) }
+    pub(crate) fn date(&self, millis: u64) -> Date {
+        instant(millis).to_zoned(self.0.clone()).date()
+    }
 
+    pub(crate) fn due(&self, millis: u64) -> String { self.minute(instant(millis)) }
+
+    pub(crate) fn today(&self) -> String {
+        jiff::Timestamp::now()
+            .to_zoned(self.0.clone())
+            .date()
+            .to_string()
+    }
     fn text(&self, time: Timestamp, format: &str) -> String {
         let offset_info = self.0.to_offset_info(time);
         let local = offset_info.offset().to_datetime(time);
@@ -132,7 +145,6 @@ pub(crate) mod tests {
     use super::Zone;
     use super::ZoneError;
     use super::ZoneFileError;
-    use crate::budget::tests;
     use crate::constants::ZONE_FILE_BYTES;
 
     const FEBRUARY: &str = "2026-02-01T00:00:00Z";
@@ -187,7 +199,7 @@ pub(crate) mod tests {
     fn minute(zone: &Zone, time: &str) -> String { zone.minute(time.parse().unwrap()) }
 
     fn read(folder: &TempDir, name: &str) -> Result<Zone, ZoneError> {
-        Zone::read(name, &[folder.path().to_owned()], &mut tests::ample())
+        Zone::read(name, &[folder.path().to_owned()])
     }
 
     #[test]
@@ -243,10 +255,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            minute(
-                &Zone::read("Zone", &folders, &mut tests::ample()).unwrap(),
-                time
-            ),
+            minute(&Zone::read("Zone", &folders).unwrap(), time),
             "2026-02-03 05:05 BBB"
         );
         fs::write(
@@ -255,10 +264,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            minute(
-                &Zone::read("Zone", &folders, &mut tests::ample()).unwrap(),
-                time
-            ),
+            minute(&Zone::read("Zone", &folders).unwrap(), time),
             "2026-02-03 06:05 AAA"
         );
     }
@@ -274,7 +280,7 @@ pub(crate) mod tests {
             let folders = [unusable, second.path().to_owned()];
             assert_eq!(
                 minute(
-                    &Zone::read("Zone", &folders, &mut tests::ample()).unwrap(),
+                    &Zone::read("Zone", &folders).unwrap(),
                     "2026-02-03T17:05:59Z"
                 ),
                 "2026-02-04 00:05 +07"
@@ -289,7 +295,12 @@ pub(crate) mod tests {
         let mut large = zone_file(&[(0, "UTC")], &[], "UTC0");
         large.resize(ZONE_FILE_BYTES + 1, 0);
         fs::write(folder.path().join("large"), large).unwrap();
-        fs::create_dir(folder.path().join("folder")).unwrap();
+        let path = folder.path().join("folder");
+        fs::create_dir(&path).unwrap();
+        let open_error = format!(
+            "the file of the zone `folder` cannot be used: cannot open {}: the path is not a regular file",
+            path.display()
+        );
         for (name, error) in [
             ("", "`` is not the name of a time zone"),
             (
@@ -306,10 +317,7 @@ pub(crate) mod tests {
                 "large",
                 "the file of the zone `large` cannot be used: the input is larger than its limit",
             ),
-            (
-                "folder",
-                "the file of the zone `folder` cannot be used: the path is not a regular file",
-            ),
+            ("folder", open_error.as_str()),
         ] {
             assert_eq!(read(&folder, name).unwrap_err().to_string(), error);
         }

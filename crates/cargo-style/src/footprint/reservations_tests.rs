@@ -1,8 +1,5 @@
 //! Compare the stored ticket and reservation with a recorded ledger.
 
-#[path = "../../tests/support/fixed.rs"]
-mod fixed;
-
 use std::error::Error;
 
 use rusqlite::Connection;
@@ -21,6 +18,7 @@ use super::ReservationRole::WidenedPath;
 use super::ReservedMove;
 use super::ReservedPath;
 use super::TicketReservation;
+use crate::fixed;
 use crate::ledger_read::tickets::StoredTicket;
 use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;

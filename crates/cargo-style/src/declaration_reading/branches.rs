@@ -128,11 +128,12 @@ enum OtherCrate {
     Follows,
 }
 
-/// Whether a filed finding's file remains at the tip, so the finding keeps its decision.
+/// Only a filed finding with a file at the tip can use that file for rename checks.
 #[derive(Clone, Copy)]
 enum FiledFile {
-    Kept,
-    NotKept,
+    Present,
+    Gone,
+    NotFiled,
 }
 
 impl Branches<'_, '_> {
@@ -190,14 +191,14 @@ impl Branches<'_, '_> {
             return Ok(outcome);
         }
         let path = self.finding.anchor.path.as_str();
-        let file = if matches!(self.state, RelocationFindingState::Filed { .. })
-            && self.tip.blob(path).is_some()
-        {
-            FiledFile::Kept
-        } else {
-            FiledFile::NotKept
+        let file = match self.state {
+            RelocationFindingState::Filed { .. } if self.tip.blob(path).is_some() => {
+                FiledFile::Present
+            },
+            RelocationFindingState::Filed { .. } => FiledFile::Gone,
+            RelocationFindingState::Unfiled | RelocationFindingState::Closed => FiledFile::NotFiled,
         };
-        if matches!(file, FiledFile::Kept) && !self.tip.has_rust_path(path) {
+        if matches!(file, FiledFile::Present) && !self.tip.has_rust_path(path) {
             return Ok(gone(declaration, OutsideEvidence::None));
         }
         // A refused subject question keeps the established transition, without a ledger-wide name
@@ -230,7 +231,7 @@ impl Branches<'_, '_> {
     ) -> Result<DeclarationOutcome, Stop> {
         match outside {
             RenameEvidence::Proven(rename) => {
-                if matches!(file, FiledFile::Kept)
+                if matches!(file, FiledFile::Present)
                     && (self.scoped_pair_names_target(declaration, &[rename.declaration()])?
                         || self.competing_pair(old, declaration, rename.declaration())?)
                 {
@@ -244,7 +245,7 @@ impl Branches<'_, '_> {
             },
             RenameEvidence::Refused(refusal) => {
                 let targets: Vec<_> = refusal.gained_declarations().collect();
-                if matches!(file, FiledFile::Kept)
+                if matches!(file, FiledFile::Present)
                     && self.scoped_pair_names_target(declaration, &targets)?
                 {
                     return Ok(gone(declaration, OutsideEvidence::None));
@@ -590,16 +591,15 @@ fn gone(declaration: &Declaration, evidence: OutsideEvidence) -> DeclarationOutc
     }
 }
 
-/// A filed finding whose file remains keeps its decision; any other finding's declaration is
-/// removed.
+/// A filed finding keeps its decision even if the file is gone.
 fn removed(
     declaration: &Declaration,
     file: FiledFile,
     evidence: OutsideEvidence,
 ) -> DeclarationOutcome {
     match file {
-        FiledFile::Kept => gone(declaration, evidence),
-        FiledFile::NotKept => DeclarationOutcome::Removed {
+        FiledFile::Present | FiledFile::Gone => gone(declaration, evidence),
+        FiledFile::NotFiled => DeclarationOutcome::Removed {
             declaration: RemovedDeclaration::Item(declaration.clone()),
             evidence,
         },

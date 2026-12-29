@@ -101,13 +101,11 @@ impl TicketFollow {
     pub(crate) fn read(&self, repo: &Path, ledger: &Path) -> Result<Value, Box<dyn Error>> {
         let mut source = FindingSource::open(repo)?;
         if let FollowSource::Transaction(rows) = &self.source {
-            source.index_follow_tip(&self.tip);
             let db = transaction_rows(rows)?;
             return self.plan(&mut source, &db);
         }
         if self.revalidate {
             // The write changes the memo key. Read the proof without collecting derived writes.
-            source.index_follow_tip(&self.tip);
             return LedgerSnapshot::read_projection(ledger, |db| self.plan(&mut source, db));
         }
         source.start_follow_memos("ticket-follow");
@@ -129,6 +127,7 @@ impl TicketFollow {
         }
         let revision = LedgerRevision::read(db)?;
         let (sites, built) = LedgerSnapshot::read_sites_in(db, &tip, &self.ids)?;
+        source.plan_diffs(&tip, &sites);
         let pins = RuleSnapshot::read(&self.rules)?;
         let approvals = match &self.approvals {
             Some(path) => ApprovalSnapshot::read(path)?,
@@ -160,7 +159,7 @@ impl TicketFollow {
                 let item = if self.revalidate {
                     reader.revalidate(source, &held, &tip)?
                 } else {
-                    reader.prove(source, id, &held, &tip, |_| Ok(()))?.0
+                    reader.prove(source, id, &held, &tip)?
                 };
                 let mut row = serde_json::to_value(Reading {
                     id,

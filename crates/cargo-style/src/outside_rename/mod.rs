@@ -80,11 +80,11 @@ impl ProvenRename {
 }
 
 impl OutsideRefusal {
-    pub(crate) fn evidence_line(&self) -> OutsideEvidenceLine<'_> {
+    pub(crate) fn evidence_line(&self) -> OutsideEvidenceLine {
         OutsideEvidenceLine {
-            mapped:     &self.mapped,
+            mapped:     self.mapped.clone(),
             candidates: self.candidates.counts(),
-            reasons:    &self.reasons,
+            reasons:    self.reasons.clone(),
         }
     }
 
@@ -112,13 +112,13 @@ impl OutsideRefusal {
 /// The evidence that Python needs to print the outside-rename line.
 #[derive(Serialize)]
 #[serde(tag = "status", rename = "not_proven")]
-pub(crate) struct OutsideEvidenceLine<'a> {
-    mapped:     &'a MappedSite,
+pub(crate) struct OutsideEvidenceLine {
+    mapped:     MappedSite,
     candidates: OutsideEvidenceCandidates,
-    reasons:    &'a OutsideReasons,
+    reasons:    OutsideReasons,
 }
 
-impl OutsideEvidenceLine<'_> {
+impl OutsideEvidenceLine {
     pub(crate) fn summary(&self) -> String {
         let reasons = self
             .reasons

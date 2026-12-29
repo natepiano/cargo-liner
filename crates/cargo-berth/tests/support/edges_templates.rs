@@ -4,16 +4,13 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::deferring_run_scope;
-use cargo_berth_test_support::write_file;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::git::CommandDeadlineExt as _;
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
     optional_locks:      OptionalLocks::Refused,
@@ -21,17 +18,13 @@ const GIT: GitDriver = GitDriver {
 };
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
-use cargo_berth_test_support::CrossTargetOrdering;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::read_journal;
+use crate::fixtures::CrossTargetOrdering;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::berth_command;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
@@ -85,7 +78,7 @@ fn build_recorded_projection(root: &Path) {
         root,
         &["claim", "file:README.md", "--run", FIRST_RUN, "--json"],
     );
-    assert_success(&claim);
+    fixtures::assert_success(&claim);
 }
 
 /// Commit one fixture file while suppressing managed hooks.
@@ -113,7 +106,7 @@ pub fn commit_successor_fixture_file(root: &Path, path: &str, content: &str, mes
 /// # Panics
 /// Panics when the existing journal cannot be decoded or updated.
 pub fn append_edge_fixture_event(root: &Path, mut event: serde_json::Value) {
-    let previous = last_journal_event(root);
+    let previous = fixtures::last_journal_event(root);
     for field in ["schema_version", "actor", "at"] {
         event[field] = previous[field].clone();
     }
@@ -178,7 +171,7 @@ pub fn build_rewritten_successor(
         &["commit", "--quiet", "-m", "protected predecessor"],
     );
     let protected_tip = git_stdout(&predecessor_root, &["rev-parse", "HEAD"]);
-    assert_reservation_open(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(
         &predecessor_root,
         &["release", &predecessor_id, "--json"],
     ));
@@ -306,7 +299,7 @@ fn build_legacy_negative(root: &Path, successor_gap: SuccessorGap) {
         "complete phase on trunk",
     );
     // Assemble the old checkpoint directly, before any evaluator sees the two-commit subject.
-    let journal = read_journal(root)
+    let journal = fixtures::read_journal(root)
         .into_iter()
         .map(|mut event| {
             if event["reservation_id"] == state.predecessor_id {
@@ -356,10 +349,10 @@ pub fn legacy_negative_state(root: &Path) -> RewrittenSuccessorState {
 /// Panics when the fixture journal cannot be read or rewritten.
 pub fn retain_release(root: &Path, predecessor_id: &str) {
     assert_eq!(
-        journal_events(root, "release"),
+        fixtures::journal_events(root, "release"),
         [] as [serde_json::Value; 0]
     );
-    let previous = last_journal_event(root);
+    let previous = fixtures::last_journal_event(root);
     let mut generation = previous["projection_generation"]
         .as_u64()
         .expect("generation should be numeric");
@@ -391,8 +384,8 @@ pub fn retain_release(root: &Path, predecessor_id: &str) {
 
 fn build_edge_main(root: &Path) {
     IntegrationRepository::build_main_template(root, BERTH_EXECUTABLE);
-    write_file(root, "src/lib.rs", "pub fn value() {}\n");
-    write_file(root, "tests/base.rs", "// test\n");
+    fixtures::write_file(root, "src/lib.rs", "pub fn value() {}\n");
+    fixtures::write_file(root, "tests/base.rs", "// test\n");
     GIT.run_without_hooks(root, ["add", "src", "tests"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "source and test paths"]);
 }
@@ -412,7 +405,9 @@ fn run_berth(root: &Path, args: &[&str]) -> Output {
         .bounded_output()
         .expect("fixture command should run")
 }
-fn dirty_source(root: &Path, path: &str) { write_file(root, path, "// uncommitted holder work\n"); }
+fn dirty_source(root: &Path, path: &str) {
+    fixtures::write_file(root, path, "// uncommitted holder work\n");
+}
 fn claim(root: &Path, scope: &str, run: &str) -> Output {
     run_berth(
         root,
@@ -427,9 +422,9 @@ fn claim(root: &Path, scope: &str, run: &str) -> Output {
         ],
     )
 }
-fn reservation_id(output: &Output) -> String { claim_id(output) }
+fn reservation_id(output: &Output) -> String { fixtures::claim_id(output) }
 fn defer_claim(root: &Path, scope: &str, run: &str, blocker: &str) -> Output {
-    assert_success(&claim(root, &deferring_run_scope(run), run));
+    fixtures::assert_success(&claim(root, &fixtures::deferring_run_scope(run), run));
     run_berth(
         root,
         &[
@@ -462,9 +457,9 @@ pub const LEFT_RIGHT_TREES: LedgerTemplate = LedgerTemplate {
 };
 fn build_left_right_trees(root: &Path) {
     build_edge_main(root);
-    write_file(root, "left/shared.rs", "// left\n");
+    fixtures::write_file(root, "left/shared.rs", "// left\n");
     for path in ["right/before.rs", "right/orphaned.rs", "right/recovered.rs"] {
-        write_file(root, path, "// right\n");
+        fixtures::write_file(root, path, "// right\n");
     }
     GIT.run_without_hooks(root, ["add", "left", "right"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "shared paths"]);
@@ -553,7 +548,7 @@ fn build_predecessor_history(root: &Path, predecessor_count: usize) {
     assert!(
         claim(
             &successor_root,
-            &deferring_run_scope(SECOND_RUN),
+            &fixtures::deferring_run_scope(SECOND_RUN),
             SECOND_RUN
         )
         .status
@@ -600,7 +595,7 @@ fn build_predecessor_history(root: &Path, predecessor_count: usize) {
                 &format!("protected predecessor {predecessor_index}"),
             ],
         );
-        assert_reservation_open(&run_berth(
+        fixtures::assert_reservation_open(&run_berth(
             predecessor_root,
             &["release", &predecessor_id, "--json"],
         ));

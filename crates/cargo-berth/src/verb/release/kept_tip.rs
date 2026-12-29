@@ -137,10 +137,10 @@ pub(super) fn waiting_rewrite_notice(
     )
 }
 
-/// The command that ends a reservation whose checkpoint cannot move.
-fn keep_work_step(reservation_id: ReservationId) -> String {
+/// Give the command that ends the reservation and keeps the work.
+pub(super) fn keep_work_step(reservation_id: ReservationId) -> String {
     format!(
-        "To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`."
+        "Alternatively, run `cargo-berth release {reservation_id} --keep-work --why <why>`. This ends the reservation and keeps the work."
     )
 }
 

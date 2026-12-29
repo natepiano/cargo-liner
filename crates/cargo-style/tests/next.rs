@@ -12,6 +12,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::fs::symlink;
@@ -19,6 +20,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
+use std::sync::OnceLock;
 
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
@@ -893,7 +895,7 @@ fn next_reports_each_owned_family_that_waits() -> TestResult<()> {
             ]),
         )
     })?;
-    // The follow withdraws the names member. Types work stays open at the old path of the member.
+    // The missing file keeps its names finding. Both paths wait for types.
     with_next_fixture("follow-withdrawals", |answers| {
         answers.add_types_rule("docs/style/types.md")?;
         let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
@@ -909,6 +911,8 @@ fn next_reports_each_owned_family_that_waits() -> TestResult<()> {
         answers.check_rank_waits(
             &["names", "types"],
             &json!([
+                {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/lib.rs",
+                    "higher_family": "types"},
                 {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/other.rs",
                     "higher_family": "types"},
             ]),
@@ -1122,6 +1126,7 @@ fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
         directory: &root.join(&case.name),
         unit: &case.unit,
         store: &root.join("store"),
+        sync_refs: OnceLock::new(),
     };
 
     let (first, second) = std::thread::scope(|scope| {
@@ -1158,6 +1163,36 @@ enum FollowMemoResult {
     Replaced,
     Bypassed,
     Deleted,
+}
+
+#[test]
+fn a_damaged_follow_memo_result_is_calculated_again() -> TestResult<()> {
+    check_damaged_follow_memo("UPDATE follow_memos SET result = CAST('invalid' AS BLOB)")
+}
+
+#[test]
+fn damaged_follow_memo_reads_are_calculated_again() -> TestResult<()> {
+    check_damaged_follow_memo("UPDATE follow_memos SET reads = 'invalid'")
+}
+
+fn check_damaged_follow_memo(damage: &str) -> TestResult<()> {
+    with_next_fixture("followed-rename-new-build-time", |answers| {
+        let fresh = answers.next(answers.unit)?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let original = answers.memo_contents()?;
+        let changed = answers.database()?.execute(damage, [])?;
+        assert_eq!(changed, 1);
+        let reply = answers.next(answers.unit)?;
+        assert_eq!(reply.status, fresh.status);
+        assert_eq!(reply.stdout, fresh.stdout);
+        assert_eq!(reply.stderr, fresh.stderr);
+        assert_eq!(answers.memo_contents()?, original);
+        Ok(())
+    })
 }
 
 #[test]
@@ -1319,55 +1354,76 @@ fn check_replayed_rename_reads(answers: &NextFixture<'_>) -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_rejects_unproved_tip_history() -> TestResult<()> {
+fn follow_memo_rejects_reverted_path_change() -> TestResult<()> {
     with_follow_memo(|answers| {
         let baseline = answers.memo_tip()?;
-        let repo = answers.directory.join("repo");
-        let tree = git(&repo, &["rev-parse", &format!("{baseline}^{{tree}}")])?;
         let path = answers.memo_path()?;
         let changed = answers.commit_after(
             &baseline,
             "Change a recorded path",
-            &[(
-                &path,
-                "// A transient change.
-",
-            )],
+            &[(&path, "// A transient change.\n")],
         )?;
-        let reverted = git(
-            &repo,
-            &["commit-tree", &tree, "-p", &changed, "-m", "Revert"],
-        )?;
-        let rewritten = git(
-            &repo,
-            &["commit-tree", &tree, "-m", "Rewrite without a parent"],
-        )?;
-        let pruned = git(
-            &repo,
-            &["commit-tree", &tree, "-p", &baseline, "-m", "Prune"],
-        )?;
-        let (prefix, suffix) = pruned.split_at(2);
-        fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
-
-        for (stored, tip) in [
-            (baseline.as_str(), reverted.as_str()),
-            (rewritten.as_str(), baseline.as_str()),
-            ("invalid commit", baseline.as_str()),
-            (pruned.as_str(), baseline.as_str()),
-        ] {
-            answers.sync_to(&baseline)?;
-            let _ = answers.next(answers.unit)?;
-            answers.mark_follow_memo()?;
-            answers.add_memo_read(json!({"read": "path", "path": path}))?;
-            let changed = answers
-                .database()?
-                .execute("UPDATE follow_memos SET tip = ?1", [stored])?;
-            assert_eq!(changed, 1);
-            answers.sync_to(tip)?;
-            answers.check_follow_memo(FollowMemoResult::Replaced)?;
-        }
-        Ok(())
+        let reverted =
+            answers.commit_baseline_tree(&baseline, &["-p", &changed, "-m", "Revert"])?;
+        answers.check_unproved_history(&baseline, &baseline, &reverted)
     })
+}
+
+#[test]
+fn follow_memo_rejects_rewritten_history() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let baseline = answers.memo_tip()?;
+        let rewritten =
+            answers.commit_baseline_tree(&baseline, &["-m", "Rewrite without a parent"])?;
+        answers.check_unproved_history(&baseline, &rewritten, &baseline)
+    })
+}
+
+#[test]
+fn follow_memo_rejects_invalid_commit() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let baseline = answers.memo_tip()?;
+        answers.check_unproved_history(&baseline, "invalid commit", &baseline)
+    })
+}
+
+#[test]
+fn follow_memo_rejects_pruned_commit() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let baseline = answers.memo_tip()?;
+        let pruned = answers.commit_baseline_tree(&baseline, &["-p", &baseline, "-m", "Prune"])?;
+        let (prefix, suffix) = pruned.split_at(2);
+        fs::remove_file(
+            answers
+                .directory
+                .join("repo/.git/objects")
+                .join(prefix)
+                .join(suffix),
+        )?;
+        answers.check_unproved_history(&baseline, &pruned, &baseline)
+    })
+}
+
+impl NextFixture<'_> {
+    fn commit_baseline_tree(&self, baseline: &str, arguments: &[&str]) -> TestResult<String> {
+        let tree = format!("{baseline}^{{tree}}");
+        let mut args = vec!["commit-tree", &tree];
+        args.extend_from_slice(arguments);
+        git(&self.directory.join("repo"), &args)
+    }
+
+    fn check_unproved_history(&self, baseline: &str, stored: &str, tip: &str) -> TestResult<()> {
+        self.sync_to(baseline)?;
+        let _ = self.next(self.unit)?;
+        self.mark_follow_memo()?;
+        self.add_memo_read(json!({"read": "path", "path": self.memo_path()?}))?;
+        let changed = self
+            .database()?
+            .execute("UPDATE follow_memos SET tip = ?1", [stored])?;
+        assert_eq!(changed, 1);
+        self.sync_to(tip)?;
+        self.check_follow_memo(FollowMemoResult::Replaced)
+    }
 }
 
 #[test]
@@ -1493,6 +1549,33 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
         assert_eq!(warm.status, fresh.status);
         assert_eq!(warm.stdout, fresh.stdout);
         assert_eq!(warm.stderr, fresh.stderr);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_damaged_document_history_is_calculated_again() -> TestResult<()> {
+    with_document_history(|answers| {
+        answers.record_former_store()?;
+        let fresh = answers.next_without_store()?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let changed = answers.database()?.execute(
+            "UPDATE document_histories SET folders = 'invalid' WHERE document = ?1",
+            [answers.root.join("production.md").to_string_lossy()],
+        )?;
+        assert_eq!(changed, 1);
+        let reply = answers.next(answers.unit)?;
+        assert_eq!(reply.status, fresh.status);
+        assert_eq!(reply.stdout, fresh.stdout);
+        assert_eq!(reply.stderr, fresh.stderr);
+        assert_eq!(
+            answers.document_history_paths()?,
+            BTreeSet::from(["~/historic".to_owned()])
+        );
         Ok(())
     })
 }
@@ -1852,6 +1935,7 @@ fn with_next_fixture(
         directory: &root.join(&case.name),
         unit: &case.unit,
         store: &root.join("store"),
+        sync_refs: OnceLock::new(),
     };
     Connection::open(answers.directory.join("ledger.sqlite"))?.execute_batch(
         "CREATE TABLE IF NOT EXISTS ledger_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
@@ -1919,6 +2003,14 @@ impl NextFixture<'_> {
         Ok(ledger.query_row("SELECT path FROM held_findings", [], |row| row.get(0))?)
     }
 
+    fn memo_contents(&self) -> TestResult<(Vec<u8>, String)> {
+        Ok(self
+            .database()?
+            .query_row("SELECT result, reads FROM follow_memos", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)
+    }
+
     fn memo_reads(&self) -> TestResult<Value> {
         let reads: String =
             self.database()?
@@ -1978,13 +2070,47 @@ impl NextFixture<'_> {
 
     fn sync_to(&self, tip: &str) -> TestResult<()> {
         let repo = self.directory.join("repo");
-        for name in ["HEAD", "refs/heads/main", "refs/heads/style/main"] {
-            let _ = git(&repo, &["update-ref", name, tip])?;
-        }
-        for name in ["refs/remotes/origin/main", "refs/remotes/origin/style/main"] {
-            if git(&repo, &["rev-parse", "--verify", name]).is_ok() {
-                let _ = git(&repo, &["update-ref", name, tip])?;
+
+        if self.sync_refs.get().is_none() {
+            let branches = ["refs/heads/main", "refs/heads/style/main"];
+            let remotes = ["refs/remotes/origin/main", "refs/remotes/origin/style/main"];
+            let listed = git(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(HEAD)%(refname)",
+                    "refs/heads",
+                    "refs/remotes/origin",
+                ],
+            )?;
+            let mut names = branches.map(String::from).to_vec();
+            // Git rejects two updates to the same branch through HEAD and its full name.
+            if !listed.lines().any(|line| {
+                line.strip_prefix('*')
+                    .is_some_and(|name| branches.contains(&name))
+            }) {
+                names.push("HEAD".to_owned());
             }
+            for name in remotes {
+                if listed.lines().any(|line| line.trim() == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            let _ = self.sync_refs.set(names);
+        }
+        let mut input = String::new();
+        for name in self.sync_refs.get().ok_or("missing sync refs")? {
+            writeln!(input, "update {name} {tip}")?;
+        }
+        let output = TestProcess::start(
+            test_process::git_command()
+                .arg("-C")
+                .arg(&repo)
+                .args(["update-ref", "--stdin"]),
+        )?
+        .output_with_input(input.as_bytes())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
         let _ = git(&repo, &["reset", "--hard", "-q", tip])?;
         let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
@@ -2019,6 +2145,7 @@ struct NextFixture<'a> {
     directory: &'a Path,
     unit:      &'a str,
     store:     &'a Path,
+    sync_refs: OnceLock<Vec<String>>,
 }
 
 impl NextFixture<'_> {

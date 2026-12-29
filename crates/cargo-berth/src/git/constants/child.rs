@@ -1,7 +1,8 @@
 // Each file that includes this file must import `std::time::Duration`. An import here would be a
 // second definition of the name in `git/constants.rs`.
+// `tests/support/mod.rs` also includes this file, because the integration tests compile
+// `git/child.rs`.
 
-// The fixture crate also includes this file and defines its own Git arguments.
 mod git_arguments {
     /// The Git executable.
     pub(crate) const GIT_BINARY: &str = "git";

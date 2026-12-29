@@ -22,6 +22,7 @@ The message adds “No Git object is known to be missing.”
 
 An `integrate` refusal and the trunk gate name the check that failed for an order (List 6282).
 For the predecessor, they record only that Berth cannot verify it, not why. That text names no missing object. It gives the command that reads the cause.
+When a saved predecessor commit is gone, the board tells the reader to repair it, also after an earlier negative check.
 
 ```text
 Berth cannot verify reservation <predecessor> against <target>. Run `cargo-berth release <predecessor>` to read the cause and its repair. After the repair, run `cargo-berth integrate <id>`.
@@ -48,7 +49,23 @@ Berth cannot read branch <branch>, which orders these reservations. Run `git log
 
 ## Open release (List 6298)
 
-A second `release` with `payload.data.status` `outstanding` and exit code 8 starts with the branch and the commit that judge the reservation. A reservation whose worktree is removed has [its own texts](#release-after-the-worktree-is-removed-list-6218).
+A command that saves or replaces a checkpoint checks it once in the same command.
+
+- A successful release gives the usual proof and exit 0.
+- An open reservation keeps the checkpoint payload and exit 8. “The checkpoint is saved.” precedes the comparison below.
+- A failed comparison with a known open reservation keeps the checkpoint payload and exit 8. “cargo-berth could not compare the checkpoint with the integration target.” precedes the cause and the next command.
+
+The answer includes each notice from both passes once.
+The last complete reconciliation supplies the alerts and the maintenance result.
+If the second pass fails without a reservation state, `release` reads the journal without the mutation lock.
+A recorded release gives `already_ended` and exit 0.
+If the read fails, the answer gives `unknown` and the exit code of the failure.
+A busy ledger gives “The ledger lock is busy.” and the command to repeat.
+
+If new commits move the checkpoint during the second pass, the message says “New commits arrived. cargo-berth did not compare the new checkpoint.”
+Run `cargo-berth release <id>` again.
+
+A `release` with `payload.data.status` `outstanding` and exit code 8 starts with the branch and the commit that judge the reservation. A reservation whose worktree is removed has [its own texts](#release-after-the-worktree-is-removed-list-6218).
 `<ref>` is the ref that supplies the proof, for example `origin/main`. A commit in these texts has 8 characters.
 
 ```text
@@ -80,7 +97,8 @@ It omits the commands for those files until the reservation moves to the rewritt
 | The trunk has the work, and it is the claim branch. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | Only the local trunk has the work, and it is the claim branch. | "The local trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | This repository has no copy of the remote branch of the target. | "Reservation <id>: a merge into <target> is not confirmed, because this repository has no copy of <copy>. Run `git fetch <remote>`, then try again." |
-| Git cannot prove or disprove the merge for a different reason. | "Integrate the pending changes. Run `cargo-berth release <id>`." |
+| Git cannot judge the saved commit and gives a cause. | The message gives the cause and the retry command. If replay fails, it also names the failed Git command and the `--keep-work` command. |
+| Git cannot judge the saved commit and gives no cause. | "Integrate the pending changes. Run `cargo-berth release <id>`." |
 
 If the setting of the claim branch names the recorded target, a text with the `retarget` command ends with this sentence:
 
@@ -104,7 +122,7 @@ The first applicable rule selects among the other steps.
 
 The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
 
-If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, `payload.data.status` is `target_unread`, and the exit code is 8:
+If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, the exit code is 8. If the command saved no checkpoint, `payload.data.status` is `target_unread`. The cause is:
 
 ```text
 Cannot read the branch <branch> from <remote>. Reservation <id> stays open. When Git can read the remote, run `cargo-berth release <id>` again. Cause: <detail>

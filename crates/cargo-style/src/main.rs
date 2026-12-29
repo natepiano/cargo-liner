@@ -23,6 +23,9 @@ mod facts;
 mod finding;
 mod finding_anchor;
 mod finding_source;
+#[cfg(test)]
+#[path = "../tests/support/fixed.rs"]
+mod fixed;
 mod footprint;
 mod git_objects;
 mod history_reader;

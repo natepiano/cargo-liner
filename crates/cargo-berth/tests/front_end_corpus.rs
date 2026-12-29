@@ -9,11 +9,16 @@
 //! identity over whatever the fixture carries, so a floor on the fixture's own size
 //! carries the rest of that promise: a deletion cannot balance itself out to green.
 
-use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::git_command;
+mod support;
+
+use support::fixtures;
+use support::git;
+
+use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::berth_command;
+use crate::fixtures::git_command;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");

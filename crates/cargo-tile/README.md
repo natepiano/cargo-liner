@@ -458,6 +458,11 @@ which runs the real binary under a pty and mirrors the output to
 `/tmp/cargo-tile/<uid>/run-<date>-<uuid>-<pid>.log`, under a directory the account
 owns. The grid reads the last counter out of the tail of that log.
 
+The PTY helper uses a private socket at
+`/tmp/cargo-tile/<uid>/tile-start-<random>/socket`. The shim removes the folder
+when the helper exits. A forced stop can leave the folder behind. The sweep
+for dead runs leaves it in place.
+
 Without the shim nothing breaks: the `state` column simply stays out and
 headings draw no rule. What a command is doing is the only thing it adds.
 

@@ -5,6 +5,11 @@
 
 //! Release tests for claims that share a checkpoint start.
 
+mod support;
+
+use support::fixtures;
+use support::git;
+
 #[path = "support/checkpoint_group_templates.rs"]
 mod checkpoint_group_templates;
 #[path = "support/loose_refs.rs"]
@@ -13,14 +18,6 @@ mod loose_refs;
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::read_journal;
 use checkpoint_group_templates::ACTIVE_SIBLING_COMMIT_BELOW_CLAIM;
 use checkpoint_group_templates::BUILDER_SESSION;
 use checkpoint_group_templates::CLAIM_SESSION;
@@ -55,6 +52,15 @@ use checkpoint_group_templates::open_release_response;
 use serde_json::Value;
 use tempfile::TempDir;
 use tempfile::tempdir;
+
+use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+use crate::fixtures::assert_success;
+use crate::fixtures::claim_id;
+use crate::fixtures::journal_events;
+use crate::fixtures::json;
+use crate::fixtures::read_journal;
 
 /// A later work name of the unit of `CLAIM_SESSION`.
 const LATER_CLAIM_SESSION: &str = "widget.2026-12-14.12:13:09";
@@ -1042,8 +1048,7 @@ fn checkpoint_moves(root: &Path, id: &str) -> Vec<Value> {
 fn assert_integrated(root: &Path, ids: &[&str], session: &str) {
     for id in ids {
         let release = berth(root, &["release", id, "--json"], session);
-        assert_success(&release);
-        assert_eq!(json(&release)["status"], "integrated");
+        fixtures::assert_integrated(&release);
     }
 }
 

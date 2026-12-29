@@ -29,6 +29,9 @@ mod drift;
 mod edge;
 mod exit;
 mod feedback_effect;
+#[cfg(test)]
+#[path = "../tests/support/fixtures/unit.rs"]
+mod fixtures;
 mod gate;
 mod gate_timing;
 mod git;

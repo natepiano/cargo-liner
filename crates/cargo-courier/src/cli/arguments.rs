@@ -1,16 +1,21 @@
 //! The reader for the words after a command.
 
 use std::ffi::OsString;
-use std::fmt::Display;
-use std::process::ExitCode;
 
-use crate::cli;
-use crate::constants::FAILURE_STATUS;
 use crate::constants::OPTION_PREFIX;
-use crate::constants::PROGRAM;
-use crate::constants::USAGE_STATUS;
-use crate::outcome::Outcome;
-use crate::outcome::Report;
+use crate::identity::MessageId;
+use crate::outcome::Problem;
+
+pub(crate) const TO: &str = "--to";
+pub(crate) const URGENT: &str = "--urgent";
+pub(crate) const TEXT: &str = "--text";
+pub(crate) const HUMAN: &str = "--human";
+pub(crate) const SEND_OPTIONS: [(&str, OptionForm); 4] = [
+    (HUMAN, OptionForm::Flag),
+    (TO, OptionForm::Value),
+    (URGENT, OptionForm::Flag),
+    (TEXT, OptionForm::Text),
+];
 
 /// What follows the name of an option.
 #[derive(Clone, Copy)]
@@ -18,7 +23,7 @@ pub(crate) enum OptionForm {
     /// `--name value` or `--name=value`. The word after the name cannot be an option of the
     /// command, because the value is then missing.
     Value,
-    /// The same for a text that can be any word.
+    /// The next word can also be an option name.
     Text,
     /// `--name` alone.
     Flag,
@@ -39,16 +44,12 @@ pub(crate) enum ArgumentError {
     Required(&'static str),
     #[error("`{0}` is empty")]
     Empty(&'static str),
-    #[error("`{0}` and `{1}` exclude each other")]
-    Exclusive(&'static str, &'static str),
     #[error("`{0}` needs a value")]
     MissingValue(&'static str),
     #[error("`{0}` takes no value")]
     UnexpectedValue(&'static str),
     #[error("`{0}` is present more than one time")]
     Repeated(&'static str),
-    #[error("the {0} is missing")]
-    MissingWord(&'static str),
     #[error("unexpected word `{0}`")]
     UnexpectedWord(String),
     #[error("`{}` is not UTF-8 text", .0.display())]
@@ -57,25 +58,15 @@ pub(crate) enum ArgumentError {
 
 /// The unread words after a command.
 pub(crate) struct Arguments {
-    command: &'static str,
-    words:   Vec<OsString>,
+    words: Vec<OsString>,
 }
 
 impl Arguments {
-    pub(crate) fn new(command: &'static str, words: impl Iterator<Item = OsString>) -> Self {
+    pub(super) fn new(words: impl Iterator<Item = OsString>) -> Self {
         Self {
-            command,
             words: words.collect(),
         }
     }
-
-    /// Takes the next word, which selects a part of the command.
-    pub(crate) fn take_word(&mut self) -> Option<OsString> {
-        (!self.words.is_empty()).then(|| self.words.remove(0))
-    }
-
-    /// Gives the command the longer name that its messages show.
-    pub(crate) fn renamed(self, command: &'static str) -> Self { Self { command, ..self } }
 
     /// Reads each word against `options`, the full list of option names with their dashes.
     pub(crate) fn read(
@@ -119,27 +110,6 @@ impl Arguments {
         }
         Ok(read)
     }
-
-    /// Prints a usage error of this command to stderr.
-    pub(crate) fn usage_error(self, message: impl Display) -> ExitCode {
-        cli::print_error(format_args!("{PROGRAM} {}: {message}", self.command));
-        ExitCode::from(USAGE_STATUS)
-    }
-
-    /// Prints the failure of this command to stderr.
-    pub(crate) fn failure(self, message: impl Display) -> ExitCode {
-        cli::print_error(format_args!("{PROGRAM} {}: {message}", self.command));
-        ExitCode::from(FAILURE_STATUS)
-    }
-
-    /// Refuses a command that has no function yet. Such a command has no options.
-    pub(crate) fn not_built(self) -> ExitCode {
-        if let Err(error) = self.read(&[]) {
-            return self.usage_error(error);
-        }
-        let detail = format!("{PROGRAM} {} is not built", self.command);
-        cli::print(&Report::new(Outcome::Refused, detail))
-    }
 }
 
 /// The options and words of a command after the check against its option list.
@@ -160,21 +130,17 @@ impl ReadArguments {
             .map_or(Ok(first), |_| Err(ArgumentError::Repeated(name)))
     }
 
-    /// The value of an option that needs some text.
-    pub(crate) fn filled(&self, name: &'static str) -> Result<Option<&str>, ArgumentError> {
+    /// The text of an option that must be present.
+    pub(crate) fn required(&self, name: &'static str) -> Result<&str, ArgumentError> {
         match self.value(name)? {
+            None => Err(ArgumentError::Required(name)),
             Some(value) if value.trim().is_empty() => Err(ArgumentError::Empty(name)),
-            value => Ok(value),
+            Some(value) => Ok(value),
         }
     }
 
-    /// The text of an option that must be present.
-    pub(crate) fn required(&self, name: &'static str) -> Result<&str, ArgumentError> {
-        self.filled(name)?.ok_or(ArgumentError::Required(name))
-    }
-
     /// Each value of an option, in the order of the words.
-    pub(crate) fn values(&self, name: &'static str) -> impl Iterator<Item = &str> {
+    fn values(&self, name: &'static str) -> impl Iterator<Item = &str> {
         self.values
             .iter()
             .filter(move |(option, _)| *option == name)
@@ -189,7 +155,12 @@ impl ReadArguments {
         }
     }
 
-    pub(crate) fn words(&self) -> &[String] { &self.words }
+    pub(crate) fn message_id(&self) -> Result<MessageId, Problem> {
+        let [id] = self.words.as_slice() else {
+            return Err(Problem::refuse("expected one message ID"));
+        };
+        MessageId::try_from(id.as_str()).map_err(Problem::refuse)
+    }
 
     /// Refuses the first word of a command that takes options only.
     pub(crate) fn no_words(&self) -> Result<(), ArgumentError> {
@@ -208,17 +179,11 @@ mod tests {
     use super::ArgumentError;
     use super::Arguments;
     use super::Flag;
-    use super::OptionForm;
     use super::ReadArguments;
-
-    const OPTIONS: [(&str, OptionForm); 3] = [
-        ("--summary", OptionForm::Value),
-        ("--text", OptionForm::Text),
-        ("--urgent", OptionForm::Flag),
-    ];
+    use super::SEND_OPTIONS;
 
     fn read(words: &[&str]) -> Result<ReadArguments, ArgumentError> {
-        Arguments::new("send", words.iter().map(Into::into)).read(&OPTIONS)
+        Arguments::new(words.iter().map(Into::into)).read(&SEND_OPTIONS)
     }
 
     #[test]
@@ -231,18 +196,18 @@ mod tests {
         );
         assert_eq!(read.value("--text"), Err(ArgumentError::Repeated("--text")));
         assert_eq!(read.flag("--urgent"), Flag::Present);
-        assert_eq!(read.words(), ["one", "two"]);
+        assert_eq!(read.words, ["one", "two"]);
     }
 
     #[test]
     fn a_value_can_look_like_an_option() {
         for (words, value) in [
-            (&["--summary=--urgent"][..], "--urgent"),
-            (&["--summary", "--other"], "--other"),
-            (&["--summary", "-"], "-"),
+            (&["--to=--urgent"][..], "--urgent"),
+            (&["--to", "--other"], "--other"),
+            (&["--to", "-"], "-"),
         ] {
             let read = read(words).unwrap();
-            assert_eq!(read.value("--summary"), Ok(Some(value)));
+            assert_eq!(read.value("--to"), Ok(Some(value)));
             assert_eq!(read.flag("--urgent"), Flag::Absent);
         }
     }
@@ -251,19 +216,17 @@ mod tests {
     fn an_option_that_does_not_fit_the_list_is_an_error() {
         for (words, error) in [
             (
-                &["--tex", "body"][..],
-                ArgumentError::UnknownOption("--tex".to_owned()),
+                &["--t", "body"][..],
+                ArgumentError::UnknownOption("--t".to_owned()),
             ),
             (&["-u"], ArgumentError::UnknownOption("-u".to_owned())),
+            (&["--to"], ArgumentError::MissingValue("--to")),
             (&["--text"], ArgumentError::MissingValue("--text")),
             (
-                &["--summary", "--urgent", "--text", "stop"],
-                ArgumentError::MissingValue("--summary"),
+                &["--to", "--urgent", "--to", "stop"],
+                ArgumentError::MissingValue("--to"),
             ),
-            (
-                &["--summary", "--summary"],
-                ArgumentError::MissingValue("--summary"),
-            ),
+            (&["--to", "--to"], ArgumentError::MissingValue("--to")),
             (
                 &["--urgent=yes"],
                 ArgumentError::UnexpectedValue("--urgent"),

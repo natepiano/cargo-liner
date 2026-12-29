@@ -96,7 +96,6 @@ use crate::constants::CAPTURE_SHIM_ARGUMENT;
 use crate::constants::CAPTURE_SHIM_EXECUTABLE;
 use crate::constants::CAPTURE_SHIM_PASSTHROUGH_ARGUMENT;
 use crate::constants::CAPTURE_SHIM_VERSION;
-use crate::constants::CAPTURE_STARTUP_SOCKET_BASE;
 use crate::constants::CAPTURE_STARTUP_SOCKET_DIRECTORY_MODE;
 use crate::constants::CAPTURE_STARTUP_SOCKET_DIRECTORY_PREFIX;
 use crate::constants::CAPTURE_STARTUP_SOCKET_NAME;
@@ -1059,11 +1058,17 @@ impl PtyCaptureHelper {
 
 /// script remains the only helper process; the native child execs cargo in its own pid.
 fn capture_pty(cargo: &Command, log: &Path) -> io::Result<PtyCaptureHelper> {
+    // The short capture root keeps the socket path below the Unix limit for any TMPDIR.
+    // The account can write to its own directory even when the shared parent restricts writes.
+    let account = log
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("capture log has no parent directory"))?;
     let directory_mode = fs::Permissions::from_mode(CAPTURE_STARTUP_SOCKET_DIRECTORY_MODE);
     let socket_directory = tempfile::Builder::new()
         .prefix(CAPTURE_STARTUP_SOCKET_DIRECTORY_PREFIX)
         .permissions(directory_mode.clone())
-        .tempdir_in(CAPTURE_STARTUP_SOCKET_BASE)?;
+        .tempdir_in(account)?;
     fs::set_permissions(socket_directory.path(), directory_mode)?;
     let socket_path = socket_directory.path().join(CAPTURE_STARTUP_SOCKET_NAME);
     let listener = UnixListener::bind(&socket_path)?;
@@ -1074,7 +1079,7 @@ fn capture_pty(cargo: &Command, log: &Path) -> io::Result<PtyCaptureHelper> {
     let runner = env::current_exe()?;
     #[cfg(test)]
     let runner = native_fixture::executable()?.to_owned();
-    let mut acknowledged = pty_cargo_command(cargo, log, &runner);
+    let mut acknowledged = pty_cargo_command(cargo, account, &runner);
     acknowledged.env("CARGO_TILE_PTY_START_SOCKET", &socket.0);
     #[cfg(target_os = "linux")]
     let implementation = CaptureScript::UtilLinux;
@@ -1090,12 +1095,12 @@ fn capture_pty(cargo: &Command, log: &Path) -> io::Result<PtyCaptureHelper> {
 }
 
 /// Reuse the native transport; its socket entry execs cargo without a second publication.
-fn pty_cargo_command(cargo: &Command, log: &Path, runner: &Path) -> Command {
+fn pty_cargo_command(cargo: &Command, account: &Path, runner: &Path) -> Command {
     let mut acknowledged = Command::new(runner);
     acknowledged
         .arg(CAPTURE_SHIM_ARGUMENT)
         .arg(Path::new(cargo.get_program()).with_file_name(CARGO_NAME))
-        .arg(log.parent().unwrap_or_else(|| Path::new(".")))
+        .arg(account)
         .args(cargo.get_args());
     copy_command_context(cargo, &mut acknowledged);
     acknowledged

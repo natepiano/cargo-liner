@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 use fancy_regex::Captures;
 use fancy_regex::Error;
@@ -40,20 +40,7 @@ pub(crate) struct FileRenamePlan {
 
 impl FileRenamePlan {
     pub(crate) fn read(path: &str, edit: &FindingEdit) -> FileMoveParse {
-        if !matches!(edit.kind, FindingKind::Rename) {
-            return FileMoveParse::NotFileMove;
-        }
-        // A file side contains a dot. An instruction verb requires a space.
-        if !edit.before.contains('.')
-            && !edit.after.contains('.')
-            && !edit.after.contains(tokenizer::python_space)
-        {
-            return FileMoveParse::NotFileMove;
-        }
-        let Ok(patterns) = INSTRUCTIONS.as_ref() else {
-            return FileMoveParse::Invalid;
-        };
-        patterns.read(path, edit).unwrap_or(FileMoveParse::Invalid)
+        read_instruction(path, edit).unwrap_or(FileMoveParse::Invalid)
     }
 
     pub(crate) fn missing_source(
@@ -61,14 +48,18 @@ impl FileRenamePlan {
         edit: &FindingEdit,
         mut exists: impl FnMut(&str) -> bool,
     ) -> Option<String> {
-        if let FileMoveParse::Parsed(plan) = Self::read(path, edit) {
+        let parsed = match read_instruction(path, edit) {
+            Ok(parsed) => parsed,
+            Err(InstructionFailure::Compile) => return None,
+            Err(InstructionFailure::Match) => FileMoveParse::Invalid,
+        };
+        if let FileMoveParse::Parsed(plan) = parsed {
             return std::iter::once(plan.first)
                 .chain(plan.companions)
                 .find_map(|moved| (!exists(&moved.old)).then_some(moved.old));
         }
         let before = edit.before.trim_matches(tokenizer::python_space);
-        let patterns = INSTRUCTIONS.as_ref().ok()?;
-        if !patterns.file_side.is_match(before).unwrap_or(false) {
+        if !FILE_SIDE.regex().ok()?.is_match(before).ok()? {
             return None;
         }
         let name = before.trim_matches('`');
@@ -177,79 +168,113 @@ impl<'a> NamedMove<'a> {
     }
 }
 
-struct InstructionPatterns {
-    first:       Regex,
-    companion:   Regex,
-    description: Regex,
-    reference:   Regex,
-    end:         Regex,
-    file_verb:   Regex,
-    file_side:   Regex,
+enum InstructionFailure {
+    Compile,
+    Match,
 }
 
-static INSTRUCTIONS: LazyLock<Result<InstructionPatterns, Error>> =
-    LazyLock::new(InstructionPatterns::compile);
+impl From<Error> for InstructionFailure {
+    fn from(_: Error) -> Self { Self::Match }
+}
 
-impl InstructionPatterns {
-    fn compile() -> Result<Self, Error> {
-        let pair = RENAME_FILE_PAIR.replace("{file}", CASE_INSENSITIVE_RUST_FILE);
-        let target = REFERENCE_TARGET
-            .replace("{file}", CASE_INSENSITIVE_RUST_FILE)
-            .replace("{name}", REFERENCE_NAME);
-        let regex = |pattern: &str| Regex::new(&pattern.replace(r"\s", PYTHON_SPACE));
-        Ok(Self {
-            first:       regex(&format!(r"(?i)\A{RENAME_VERB}{pair}"))?,
-            companion:   regex(&format!(
-                r"(?i)\A(?:{SENTENCE_SEPARATOR}{RENAME_VERB}|{PAIR_SEPARATOR}(?:{RENAME_VERB})?){pair}"
-            ))?,
-            description: regex(&format!("(?i){RENAME_DESCRIPTION}"))?,
-            reference:   regex(&format!(
-                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+[iİı]n\s+(?:\x60{CASE_INSENSITIVE_RUST_FILE}\x60|{CASE_INSENSITIVE_RUST_FILE}))?(?:\s+crate-w[iİı]de)?"
-            ))?,
-            end:         regex(&format!("(?i){END_OF_RENAME}"))?,
-            file_verb:   regex(&format!("(?i){FILE_INSTRUCTION_VERB}"))?,
-            file_side:   regex(&format!(r"\A(?:{RUST_FILE}|\x60{RUST_FILE}\x60)\z"))?,
-        })
+struct InstructionPattern {
+    expression: fn() -> String,
+    compiled:   OnceLock<Result<Regex, Error>>,
+}
+
+impl InstructionPattern {
+    const fn new(expression: fn() -> String) -> Self {
+        Self {
+            expression,
+            compiled: OnceLock::new(),
+        }
     }
 
-    fn read(&self, path: &str, edit: &FindingEdit) -> Result<FileMoveParse, Error> {
-        let instruction = edit.after.trim_matches(tokenizer::python_space);
-        let Some(first) = self.first.captures(instruction)? else {
-            return Ok(
-                if self.file_verb.is_match(instruction)?
-                    || self.file_side.is_match(instruction)?
-                    || self
-                        .file_side
-                        .is_match(edit.before.trim_matches(tokenizer::python_space))?
-                {
-                    FileMoveParse::Invalid
-                } else {
-                    FileMoveParse::NotFileMove
-                },
-            );
-        };
-        let Some((first, mut rest)) = NamedMove::capture(&first, instruction) else {
-            return Ok(FileMoveParse::Invalid);
-        };
-        if let Some(description) = self.description.find(rest)? {
-            rest = &rest[description.end()..];
-        }
-        let mut companions = Vec::new();
-        while !self.end.is_match(rest)? {
-            if let Some(pair) = self.companion.captures(rest)? {
-                let Some((pair, tail)) = NamedMove::capture(&pair, rest) else {
-                    return Ok(FileMoveParse::Invalid);
-                };
-                companions.push(pair);
-                rest = tail;
-            } else if let Some(update) = self.reference.find(rest)? {
-                rest = &rest[update.end()..];
+    fn compile(&self) -> Result<Regex, Error> {
+        Regex::new(&(self.expression)().replace(r"\s", PYTHON_SPACE))
+    }
+
+    fn regex(&self) -> Result<&Regex, InstructionFailure> {
+        self.compiled
+            .get_or_init(|| self.compile())
+            .as_ref()
+            .map_err(|_| InstructionFailure::Compile)
+    }
+}
+
+fn rename_pair() -> String { RENAME_FILE_PAIR.replace("{file}", CASE_INSENSITIVE_RUST_FILE) }
+
+static FIRST: InstructionPattern =
+    InstructionPattern::new(|| format!(r"(?i)\A{RENAME_VERB}{}", rename_pair()));
+static COMPANION: InstructionPattern = InstructionPattern::new(|| {
+    format!(
+        r"(?i)\A(?:{SENTENCE_SEPARATOR}{RENAME_VERB}|{PAIR_SEPARATOR}(?:{RENAME_VERB})?){}",
+        rename_pair()
+    )
+});
+static DESCRIPTION: InstructionPattern =
+    InstructionPattern::new(|| format!("(?i){RENAME_DESCRIPTION}"));
+static REFERENCE: InstructionPattern = InstructionPattern::new(|| {
+    let target = REFERENCE_TARGET
+        .replace("{file}", CASE_INSENSITIVE_RUST_FILE)
+        .replace("{name}", REFERENCE_NAME);
+    format!(
+        r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+[iİı]n\s+(?:\x60{CASE_INSENSITIVE_RUST_FILE}\x60|{CASE_INSENSITIVE_RUST_FILE}))?(?:\s+crate-w[iİı]de)?"
+    )
+});
+static END: InstructionPattern = InstructionPattern::new(|| format!("(?i){END_OF_RENAME}"));
+static FILE_VERB: InstructionPattern =
+    InstructionPattern::new(|| format!("(?i){FILE_INSTRUCTION_VERB}"));
+static FILE_SIDE: InstructionPattern =
+    InstructionPattern::new(|| format!(r"\A(?:{RUST_FILE}|\x60{RUST_FILE}\x60)\z"));
+
+fn read_instruction(path: &str, edit: &FindingEdit) -> Result<FileMoveParse, InstructionFailure> {
+    if !matches!(edit.kind, FindingKind::Rename) {
+        return Ok(FileMoveParse::NotFileMove);
+    }
+    // A file side contains a dot. An instruction verb requires a space.
+    if !edit.before.contains('.')
+        && !edit.after.contains('.')
+        && !edit.after.contains(tokenizer::python_space)
+    {
+        return Ok(FileMoveParse::NotFileMove);
+    }
+    let instruction = edit.after.trim_matches(tokenizer::python_space);
+    let Some(first) = FIRST.regex()?.captures(instruction)? else {
+        return Ok(
+            if FILE_VERB.regex()?.is_match(instruction)?
+                || FILE_SIDE.regex()?.is_match(instruction)?
+                || FILE_SIDE
+                    .regex()?
+                    .is_match(edit.before.trim_matches(tokenizer::python_space))?
+            {
+                FileMoveParse::Invalid
             } else {
-                return Ok(FileMoveParse::Invalid);
-            }
-        }
-        Ok(FileRenamePlan::resolve(path, first, &companions))
+                FileMoveParse::NotFileMove
+            },
+        );
+    };
+    let Some((first, mut rest)) = NamedMove::capture(&first, instruction) else {
+        return Ok(FileMoveParse::Invalid);
+    };
+    if let Some(description) = DESCRIPTION.regex()?.find(rest)? {
+        rest = &rest[description.end()..];
     }
+    let mut companions = Vec::new();
+    while !END.regex()?.is_match(rest)? {
+        if let Some(pair) = COMPANION.regex()?.captures(rest)? {
+            let Some((pair, tail)) = NamedMove::capture(&pair, rest) else {
+                return Ok(FileMoveParse::Invalid);
+            };
+            companions.push(pair);
+            rest = tail;
+        } else if let Some(update) = REFERENCE.regex()?.find(rest)? {
+            rest = &rest[update.end()..];
+        } else {
+            return Ok(FileMoveParse::Invalid);
+        }
+    }
+    Ok(FileRenamePlan::resolve(path, first, &companions))
 }
 
 pub(super) fn file_prefix<'a>(path: &'a str, named: &str) -> Option<&'a str> {

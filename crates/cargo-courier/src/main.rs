@@ -1,34 +1,46 @@
-//! Send, store and confirm messages between agent sessions.
+//! Send and read local staff mail.
+
+#[cfg(not(target_os = "linux"))]
+use std::io::Write;
+use std::process::ExitCode;
+
+#[cfg(not(target_os = "linux"))]
+use crate::constants::FAILURE_STATUS;
+#[cfg(not(target_os = "linux"))]
+use crate::constants::PROGRAM;
+use crate::constants::WAIT;
 
 mod address;
-mod bounded;
-mod budget;
 mod cli;
 mod config;
 mod constants;
 mod identity;
 mod mailbox;
-mod measure;
 mod message;
+mod notice;
 mod outcome;
-mod process;
-mod prompt;
-mod remote;
+mod read;
 mod routing;
 mod send;
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "tests should panic on unexpected values"
-)]
 mod shared_fixture;
 mod status;
-mod stream;
 mod support;
-mod transport;
-mod wake;
+#[cfg(target_os = "linux")]
+mod wait;
 mod zone;
 
-use std::process::ExitCode;
-
-fn main() -> ExitCode { cli::run(std::env::args_os()) }
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|command| command == WAIT).is_some() {
+        #[cfg(target_os = "linux")]
+        return wait::run(args);
+        #[cfg(not(target_os = "linux"))]
+        {
+            // The hook can close the error pipe before the command ends.
+            let _ = writeln!(std::io::stderr(), "{PROGRAM} wait needs Linux inotify");
+            return ExitCode::from(FAILURE_STATUS);
+        }
+    }
+    cli::run(args)
+}

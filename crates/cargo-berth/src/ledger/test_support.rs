@@ -3,20 +3,21 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
 use super::journal::JournalEvent;
 use super::journal::JournalOperation;
+use crate::fixtures;
 use crate::git;
+use crate::git::CommandDeadlineExt as _;
 use crate::ids::EventId;
 use crate::ids::GitObjectId;
 
 /// Initialize an empty git repository in a temporary directory.
 pub(super) fn scratch_repository() -> TempDir {
     let repository = tempdir().expect("temporary repository should exist");
-    let git_init = cargo_berth_test_support::fixture_git_command()
+    let git_init = fixtures::fixture_git_command()
         .args(["init", "--quiet"])
         .current_dir(repository.path())
         .bounded_status()
@@ -28,7 +29,7 @@ pub(super) fn scratch_repository() -> TempDir {
 /// Give a claim a commit that the repository can retain.
 pub(super) fn claim_base(root: &Path) -> GitObjectId {
     if git::head_object_id(root).is_err() {
-        let commit = cargo_berth_test_support::fixture_git_command()
+        let commit = fixtures::fixture_git_command()
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([

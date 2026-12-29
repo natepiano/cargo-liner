@@ -1395,8 +1395,8 @@ Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
 For a reservation that ended, `object_unknown` returns exit 0. For an open
-reservation, it returns exit 9 with `cause`. The `message` names the
-unavailable holder worktree or describes the failed check. Only a confirmed
+reservation, it returns exit 9 with `cause` if the command saved no new
+checkpoint. The `message` names the unavailable holder worktree or describes the failed check. Only a confirmed
 missing object ID warrants “Restore the missing Git objects.”
 The payload and journal keep the same fields.
 
@@ -1418,8 +1418,9 @@ call after the merge answers `released`. Messages and the judgment behind
 each outcome are in [parallel-phases.md](parallel-phases.md).
 
 If `release <id>` cannot fetch the upstream that must confirm the merge of that
-reservation, it returns `outstanding` with exit code `8` and the status
-`target_unread`. The reservation stays open, and `payload.reservation_state` is
+reservation, it returns `outstanding` with exit code `8`. The status is
+`target_unread` if the command saved no checkpoint. Otherwise, the answer keeps
+the status of the saved checkpoint. The reservation stays open, and `payload.reservation_state` is
 `open`. For `remote_failed`, the `message` is:
 
 ```text
@@ -1754,6 +1755,7 @@ These operation fields use the following tagged values:
   Proof in parts has no separate rules value.
   For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.
   The refusal stays until the target moves or you run `release` explicitly.
+  A saved `different` comparison gives `object_unknown` while Git does not have the protected tip. The saved comparison stays valid.
   For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
   It reuses the refusal until that `HEAD` moves, even if main moves.
   A definitive replacement takes precedence in either journal order.

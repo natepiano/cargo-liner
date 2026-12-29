@@ -10,9 +10,13 @@ use rustix::fs;
 use rustix::fs::Mode;
 use rustix::fs::OFlags;
 
+use crate::outcome;
+
 /// Opens the file at `path` to read it. A path that is not a regular file is an error at once. The
 /// usual open of a named pipe waits until a program writes to it.
-pub(crate) fn open(path: &Path) -> IoResult<File> {
+pub(crate) fn open(path: &Path) -> IoResult<File> { outcome::at("open", path, open_regular(path)) }
+
+fn open_regular(path: &Path) -> IoResult<File> {
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = File::from(fs::open(path, flags, Mode::empty())?);
     if file.metadata()?.is_file() {

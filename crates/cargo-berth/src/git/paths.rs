@@ -1459,7 +1459,8 @@ pub(crate) enum PathLogHistory {
     AllParents,
 }
 
-/// Read commits for the selected paths before the membership check for each anchor.
+/// Read commits for the selected paths. For attribution,
+/// `IncursionAnchorAttribution::range_commits` then selects the commits of each anchor.
 ///
 /// Each record gives the commit, its committer time in whole seconds, its subject and the selected
 /// paths it changed. [`super::PhaseStartTargetFirstParentHistories::path_log_boundary`] supplies

@@ -1,29 +1,24 @@
 pub(super) use std::os::unix::fs::PermissionsExt;
 
-pub(super) use cargo_berth_test_support::FIRST_RUN;
-pub(super) use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::read_journal;
+use crate::fixtures;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::berth_command as fixture_berth_command;
+use crate::stale_session_index;
 const FIXTURE_USER_NAME: &str = "Test User";
 
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
 
 // Shared starting histories and fixture operations.
 
-pub(super) use cargo_berth_test_support::EXECUTABLE_ENVIRONMENT;
-pub(super) use cargo_berth_test_support::GitDriver;
-pub(super) use cargo_berth_test_support::IntegrationRepository;
-pub(super) use cargo_berth_test_support::OptionalLocks;
-pub(super) use cargo_berth_test_support::RepositoryTemplate;
-pub(super) use cargo_berth_test_support::assert_success;
-pub(super) use cargo_berth_test_support::claim_id;
-pub(super) use cargo_berth_test_support::deferring_run_scope;
-pub(super) use cargo_berth_test_support::git_command;
-pub(super) use cargo_berth_test_support::json;
-pub(super) use cargo_berth_test_support::write_file;
-
 use crate::edges_templates::INITIAL_INTEGRATION_PAIR;
+use crate::fixtures::EXECUTABLE_ENVIRONMENT;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
 use crate::ordered_target_pair_template;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
@@ -59,10 +54,10 @@ pub(super) use std::path::PathBuf;
 pub(super) use std::process::Output;
 pub(super) use std::process::Stdio;
 
-pub(super) use cargo_berth_test_support::FixtureCommand as Command;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
 
+use crate::fixtures::FixtureCommand as Command;
 use crate::gate_templates;
 use crate::recorded_history;
 use crate::split_rebase;
@@ -267,7 +262,8 @@ pub(super) fn claim(
     )
 }
 
-/// Claim [`deferring_run_scope`] for `run`, then answer `blocker` on `scope` with `--defer`.
+/// Claim [`fixtures::deferring_run_scope`] for `run`, then answer `blocker` on `scope` with
+/// `--defer`.
 ///
 /// A deferral acquires no reservation, so the answer attaches to the one claimed first, and the
 /// ordering graph holds that reservation against `blocker`.
@@ -280,9 +276,15 @@ pub(super) fn defer_claim(
     blocker: &str,
 ) -> Output {
     assert!(
-        claim(repository_root, &deferring_run_scope(run), run, plan, phase)
-            .status
-            .success()
+        claim(
+            repository_root,
+            &fixtures::deferring_run_scope(run),
+            run,
+            plan,
+            phase
+        )
+        .status
+        .success()
     );
     run_berth(
         repository_root,
@@ -387,7 +389,7 @@ pub(super) fn commit_files_without_hooks(
             );
         }
     }
-    let mut child = git_command(BERTH_EXECUTABLE)
+    let mut child = fixtures::git_command(BERTH_EXECUTABLE)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -424,7 +426,7 @@ pub(super) fn commit_files_without_hooks(
 /// code the test was compiled from, so a developer machine with an installed
 /// copy and a continuous integration machine without one agree.
 pub(super) fn berth_command() -> Command {
-    let mut command = cargo_berth_test_support::berth_command(BERTH_EXECUTABLE);
+    let mut command = fixture_berth_command(BERTH_EXECUTABLE);
     command.env(EXECUTABLE_ENVIRONMENT, BERTH_EXECUTABLE);
     command
 }
@@ -521,7 +523,7 @@ pub(super) fn checkpointed_reservations(repository_root: &Path, count: usize) ->
         .collect::<Vec<_>>();
     for reservation_id in &reservation_ids {
         let checkpointed = run_berth(repository_root, &["release", reservation_id, "--json"]);
-        assert_reservation_open(&checkpointed);
+        fixtures::assert_reservation_open(&checkpointed);
         assert_eq!(
             json_output(&checkpointed)["payload"]["data"]["status"],
             "checkpointed"
@@ -537,7 +539,7 @@ pub(super) fn checkpointed_reservations(repository_root: &Path, count: usize) ->
 }
 
 pub(super) fn apply_test_ref_transaction(repository_root: &Path, input: &str) {
-    let mut child = git_command(BERTH_EXECUTABLE)
+    let mut child = fixtures::git_command(BERTH_EXECUTABLE)
         .arg("--no-optional-locks")
         .args(["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"])
         .current_dir(repository_root)
@@ -661,7 +663,7 @@ impl HookedGit {
         contents: &str,
         message: &str,
     ) {
-        write_file(repository_root, path, contents);
+        fixtures::write_file(repository_root, path, contents);
         git(repository_root, &["add", path]);
         self.run(repository_root, &["commit", "--quiet", "-m", message]);
     }
@@ -675,10 +677,10 @@ pub(super) fn resolve_branch_work(repository_root: &Path, branch: &str, disposit
         repository_root,
         &["claim", &scope, "--run", FIRST_RUN, "--json"],
     );
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
     let reservation_id = reservation_id(&claimed);
-    assert_reservation_open(&run_berth(repository_root, &["release", &reservation_id]));
-    assert_success(&run_berth(
+    fixtures::assert_reservation_open(&run_berth(repository_root, &["release", &reservation_id]));
+    fixtures::assert_success(&run_berth(
         repository_root,
         &[
             "resolve",
@@ -696,7 +698,7 @@ pub(super) fn shell_single_quoted(path: &Path) -> String {
 
 /// Starting history before `observe_enforce_and_one_use_force_apply_to_both_deferred_endpoints`.
 pub(super) const BEFORE_OBSERVE_ENFORCE_AND_ONE_USE_FORCE_APPLY_TO_BOTH_DEFERRED_ENDPOINTS:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-observe-enforce-and-one-use-force-apply-to-both-deferred-endpoints",
     build_before_observe_enforce_and_one_use_force_apply_to_both_deferred_endpoints,
 );
@@ -758,7 +760,7 @@ fn build_before_observe_enforce_and_one_use_force_apply_to_both_deferred_endpoin
 
 /// Starting history before `active_lower_reservation_keeps_both_split_commits_after_update_refs`.
 pub(super) const BEFORE_ACTIVE_LOWER_RESERVATION_KEEPS_BOTH_SPLIT_COMMITS_AFTER_UPDATE_REFS:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-active-lower-reservation-keeps-both-split-commits-after-update-refs",
     build_before_active_lower_reservation_keeps_both_split_commits_after_update_refs,
 );
@@ -816,7 +818,7 @@ fn build_before_active_lower_reservation_keeps_both_split_commits_after_update_r
 /// Starting history before
 /// `prepared_gate_settles_actual_trunk_evidence_but_never_a_proposed_witness`.
 pub(super) const BEFORE_PREPARED_GATE_SETTLES_ACTUAL_TRUNK_EVIDENCE_BUT_NEVER_A_PROPOSED_WITNESS:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-prepared-gate-settles-actual-trunk-evidence-but-never-a-proposed-witness",
     build_before_prepared_gate_settles_actual_trunk_evidence_but_never_a_proposed_witness,
 );
@@ -851,7 +853,7 @@ fn build_before_prepared_gate_settles_actual_trunk_evidence_but_never_a_proposed
         "protected checkpoint",
     );
     let released = run_berth(&holder, &["release", &id, "--json"]);
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -878,11 +880,11 @@ fn build_before_prepared_gate_settles_actual_trunk_evidence_but_never_a_proposed
 }
 
 /// Starting history before `listed_target_in_repository_path_with_backslash_is_gated`.
-pub(super) const BEFORE_LISTED_TARGET_IN_REPOSITORY_PATH_WITH_BACKSLASH_IS_GATED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-listed-target-in-repository-path-with-backslash-is-gated",
-    build_before_listed_target_in_repository_path_with_backslash_is_gated,
-);
+pub(super) const BEFORE_LISTED_TARGET_IN_REPOSITORY_PATH_WITH_BACKSLASH_IS_GATED: LedgerTemplate =
+    recorded_history::template(
+        "gate-listed-target-in-repository-path-with-backslash-is-gated",
+        build_before_listed_target_in_repository_path_with_backslash_is_gated,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ListedTargetInRepositoryPathWithBackslashIsGatedState {
@@ -895,15 +897,15 @@ fn build_before_listed_target_in_repository_path_with_backslash_is_gated(destina
     let repository = IntegrationRepository::with_repository_prefix(BERTH_EXECUTABLE, "repo\\tx");
     let predecessor = repository.lane("slash-a", "integration");
     let successor = repository.lane("slash-b", "integration");
-    write_file(&predecessor, "shared.txt", "A\n");
+    fixtures::write_file(&predecessor, "shared.txt", "A\n");
     let claimed = repository.claim(
         &predecessor,
         "file:shared.txt",
         FIRST_RUN,
         Some("integration"),
     );
-    assert_success(&claimed);
-    let predecessor_id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let predecessor_id = fixtures::claim_id(&claimed);
     let deferred = repository.defer_claim_to(
         &successor,
         "file:shared.txt",
@@ -911,9 +913,9 @@ fn build_before_listed_target_in_repository_path_with_backslash_is_gated(destina
         &predecessor_id,
         Some("integration"),
     );
-    assert_success(&deferred);
-    let successor_id = claim_id(&deferred);
-    assert_success(&repository.run(
+    fixtures::assert_success(&deferred);
+    let successor_id = fixtures::claim_id(&deferred);
+    fixtures::assert_success(&repository.run(
         repository.root(),
         &[
             "sequence",
@@ -943,7 +945,7 @@ fn build_before_listed_target_in_repository_path_with_backslash_is_gated(destina
 
 /// Starting history before `target_gate_holds_neither_lane_after_a_default_answered_overlap`.
 pub(super) const BEFORE_TARGET_GATE_HOLDS_NEITHER_LANE_AFTER_A_DEFAULT_ANSWERED_OVERLAP:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-target-gate-holds-neither-lane-after-a-default-answered-overlap",
     build_before_target_gate_holds_neither_lane_after_a_default_answered_overlap,
 );
@@ -964,17 +966,22 @@ fn build_before_target_gate_holds_neither_lane_after_a_default_answered_overlap(
     let requester = repository.lane("target-b", "integration");
     let integration_before =
         repository.git_stdout(repository.root(), &["rev-parse", "integration"]);
-    write_file(&holder, "shared.txt", "A\n");
-    assert_success(&repository.claim(&holder, "file:shared.txt", FIRST_RUN, Some("integration")));
+    fixtures::write_file(&holder, "shared.txt", "A\n");
+    fixtures::assert_success(&repository.claim(
+        &holder,
+        "file:shared.txt",
+        FIRST_RUN,
+        Some("integration"),
+    ));
     let mut configuration = OpenOptions::new()
         .append(true)
         .open(repository.root().join(CONFIGURATION_PATH))
         .expect("configuration should open");
     writeln!(configuration, "default_answer = \"first_ready\"")
         .expect("default answer should write");
-    assert_success(&repository.claim(
+    fixtures::assert_success(&repository.claim(
         &requester,
-        &deferring_run_scope(SECOND_RUN),
+        &fixtures::deferring_run_scope(SECOND_RUN),
         SECOND_RUN,
         Some("integration"),
     ));
@@ -984,8 +991,8 @@ fn build_before_target_gate_holds_neither_lane_after_a_default_answered_overlap(
         SECOND_RUN,
         Some("integration"),
     );
-    assert_success(&answered);
-    assert_eq!(json(&answered)["status"], "answered");
+    fixtures::assert_success(&answered);
+    assert_eq!(fixtures::json(&answered)["status"], "answered");
     repository.commit_file(&holder, "shared.txt", "A\n", "A work");
     repository.commit_file(&requester, "shared.txt", "B\n", "B work");
     let requester_tip = repository.git_stdout(&requester, &["rev-parse", "HEAD"]);
@@ -1004,11 +1011,11 @@ fn build_before_target_gate_holds_neither_lane_after_a_default_answered_overlap(
 }
 
 /// Starting history before `renamed_trunk_refusal_names_its_branch`.
-pub(super) const BEFORE_RENAMED_TRUNK_REFUSAL_NAMES_ITS_BRANCH:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-renamed-trunk-refusal-names-its-branch",
-    build_before_renamed_trunk_refusal_names_its_branch,
-);
+pub(super) const BEFORE_RENAMED_TRUNK_REFUSAL_NAMES_ITS_BRANCH: LedgerTemplate =
+    recorded_history::template(
+        "gate-renamed-trunk-refusal-names-its-branch",
+        build_before_renamed_trunk_refusal_names_its_branch,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct RenamedTrunkRefusalNamesItsBranchState {
@@ -1020,13 +1027,13 @@ fn build_before_renamed_trunk_refusal_names_its_branch(destination: &Path) {
     let repository = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     repository.git(repository.root(), &["branch", "develop", "main"]);
     repository.set_trunk("develop");
-    assert_success(&repository.run(repository.root(), &["init", "--json"]));
+    fixtures::assert_success(&repository.run(repository.root(), &["init", "--json"]));
     let predecessor = repository.lane("develop-a", "develop");
     let successor = repository.lane("develop-b", "develop");
-    write_file(&predecessor, "shared.txt", "A\n");
+    fixtures::write_file(&predecessor, "shared.txt", "A\n");
     let claimed = repository.claim(&predecessor, "file:shared.txt", FIRST_RUN, Some("develop"));
-    assert_success(&claimed);
-    let predecessor_id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let predecessor_id = fixtures::claim_id(&claimed);
     let deferred = repository.defer_claim_to(
         &successor,
         "file:shared.txt",
@@ -1034,13 +1041,13 @@ fn build_before_renamed_trunk_refusal_names_its_branch(destination: &Path) {
         &predecessor_id,
         Some("develop"),
     );
-    assert_success(&deferred);
-    assert_success(&repository.run(
+    fixtures::assert_success(&deferred);
+    fixtures::assert_success(&repository.run(
         repository.root(),
         &[
             "sequence",
             &predecessor_id,
-            &claim_id(&deferred),
+            &fixtures::claim_id(&deferred),
             "--why",
             "A before B",
             "--json",
@@ -1061,7 +1068,7 @@ fn build_before_renamed_trunk_refusal_names_its_branch(destination: &Path) {
 
 /// Starting history before
 /// `uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk_work`.
-pub(super) const BEFORE_UNINTERRUPTED_APPLY_REBASE_REANCHORS_ACTIVE_RESERVATION_ABOVE_UNRELATED_TRUNK_WORK: cargo_berth_test_support::LedgerTemplate = recorded_history::template("gate-uninterrupted-apply-rebase-reanchors-active-reservation-above-unrelated-trunk-work", build_before_uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk_work);
+pub(super) const BEFORE_UNINTERRUPTED_APPLY_REBASE_REANCHORS_ACTIVE_RESERVATION_ABOVE_UNRELATED_TRUNK_WORK: LedgerTemplate = recorded_history::template("gate-uninterrupted-apply-rebase-reanchors-active-reservation-above-unrelated-trunk-work", build_before_uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk_work);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct UninterruptedApplyRebaseReanchorsActiveReservationAboveUnrelatedTrunkWorkState {
@@ -1111,7 +1118,7 @@ fn build_before_uninterrupted_apply_rebase_reanchors_active_reservation_above_un
 }
 
 pub(super) const BEFORE_FORCED_CHECKPOINT_CONSUMES_ITS_PERMIT_BEFORE_ORDINARY_RECONCILIATION_SETTLES_IT:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-forced-checkpoint-consumes-its-permit-before-ordinary-reconciliation-settles-it",
     build_before_forced_checkpoint_consumes_its_permit_before_ordinary_reconciliation_settles_it,
 );
@@ -1153,7 +1160,7 @@ fn build_before_forced_checkpoint_consumes_its_permit_before_ordinary_reconcilia
         &fixture.blocked_root,
         &["release", &fixture.blocked_id, "--json"],
     );
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -1183,7 +1190,7 @@ fn build_before_forced_checkpoint_consumes_its_permit_before_ordinary_reconcilia
 }
 
 pub(super) const BEFORE_PERMIT_CONSUMPTION_WAITS_FOR_COMMITTED_AND_ABORTED_DOES_NOT_SPEND_IT:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-permit-consumption-waits-for-committed-and-aborted-does-not-spend-it",
     build_before_permit_consumption_waits_for_committed_and_aborted_does_not_spend_it,
 );
@@ -1249,13 +1256,13 @@ fn build_before_permit_consumption_waits_for_committed_and_aborted_does_not_spen
 }
 
 /// A lane that merged the first checkpoint of a peer. The order puts the holder before the peer.
-pub(super) const RECEIVED_CHECKPOINT: cargo_berth_test_support::LedgerTemplate =
+pub(super) const RECEIVED_CHECKPOINT: LedgerTemplate =
     recorded_history::template("gate-received-checkpoint", build_received_checkpoint);
 
 /// A peer that started at the commit of another lane and released its first checkpoint there,
 /// with no work of its own. The order puts the holder before the peer. After the claim, main
 /// changed a file in the scope of the peer, so the first checkpoint is not integrated.
-pub(super) const EMPTY_CHECKPOINT: cargo_berth_test_support::LedgerTemplate =
+pub(super) const EMPTY_CHECKPOINT: LedgerTemplate =
     recorded_history::template("gate-empty-checkpoint", build_empty_checkpoint);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1328,7 +1335,7 @@ impl OrderedPeer {
             peer_id,
         } = self;
         let received_tip = git_stdout(&peer, &["rev-parse", "HEAD"]);
-        assert_reservation_open(&run_berth(&peer, &["release", &peer_id, "--json"]));
+        fixtures::assert_reservation_open(&run_berth(&peer, &["release", &peer_id, "--json"]));
         recorded_history::save(
             destination,
             repository_root,
@@ -1378,7 +1385,7 @@ fn build_empty_checkpoint(destination: &Path) {
     let root = repository.path();
     let worktrees = tempdir().expect("worktree parent should exist");
     let lane = add_worktree(root, worktrees.path(), FOUNDATION_BRANCH);
-    assert_success(&claim(
+    fixtures::assert_success(&claim(
         &lane,
         &format!("file:{FOUNDATION_PATH}"),
         THIRD_RUN,
@@ -1399,7 +1406,7 @@ fn build_empty_checkpoint(destination: &Path) {
     drop(worktrees);
 }
 
-pub(super) const BEFORE_PREPARED_GATE_SCOPED_COMPARISON: cargo_berth_test_support::LedgerTemplate =
+pub(super) const BEFORE_PREPARED_GATE_SCOPED_COMPARISON: LedgerTemplate =
     recorded_history::template(
         "gate-prepared-scoped-comparison",
         build_before_prepared_gate_comparison,
@@ -1441,7 +1448,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
                     "--json",
                 ],
             );
-            assert_success(&claimed);
+            fixtures::assert_success(&claimed);
             let id = reservation_id(&claimed);
             fs::write(
                 repository.path().join(scope),
@@ -1450,7 +1457,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
             .expect("scoped target source should write");
             commit_scoped_files(repository.path(), "protected proposal subject");
             let released = run_berth(repository.path(), &["release", &id, "--json"]);
-            assert_reservation_open(&released);
+            fixtures::assert_reservation_open(&released);
             assert_eq!(
                 json_output(&released)["payload"]["data"]["status"],
                 "checkpointed"
@@ -1502,17 +1509,17 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_1:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-reservation-cardinality-trace-1",
-    |destination| build_history_post_commit_reservation_cardinality_trace(destination, 1),
-);
+pub(super) const HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_1: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-reservation-cardinality-trace-1",
+        |destination| build_history_post_commit_reservation_cardinality_trace(destination, 1),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_3:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-reservation-cardinality-trace-3",
-    |destination| build_history_post_commit_reservation_cardinality_trace(destination, 3),
-);
+pub(super) const HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_3: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-reservation-cardinality-trace-3",
+        |destination| build_history_post_commit_reservation_cardinality_trace(destination, 3),
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PostCommitReservationCardinalityTraceHistory {
@@ -1597,77 +1604,77 @@ fn build_history_post_commit_reservation_cardinality_trace(
     drop(fixture.worktrees);
 }
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C1:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p1c1",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 1, 1),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C1: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p1c1",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 1, 1),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C2:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p1c2",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 1, 2),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C2: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p1c2",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 1, 2),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P2C1:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p2c1",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 2, 1),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P2C1: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p2c1",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 2, 1),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P2C2:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p2c2",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 2, 2),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P2C2: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p2c2",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 2, 2),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C0:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p0c0",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 0),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C0: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p0c0",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 0),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C1:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p0c1",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 1),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C1: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p0c1",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 1),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C2:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p0c2",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 2),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C2: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p0c2",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 2),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C14:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p0c14",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 14),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C14: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p0c14",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 14),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C100:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p0c100",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 100),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P0C100: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p0c100",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 0, 100),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C0:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p1c0",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 1, 0),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C0: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p1c0",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 1, 0),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P2C0:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p2c0",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 2, 0),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P2C0: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p2c0",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 2, 0),
+    );
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P4C0:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p4c0",
-    |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 4, 0),
-);
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P4C0: LedgerTemplate =
+    recorded_history::template(
+        "gate-post-commit-path-commit-cardinality-trace-p4c0",
+        |destination| build_history_post_commit_path_commit_cardinality_trace(destination, 4, 0),
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PostCommitPathCommitCardinalityTraceHistory {
@@ -1763,53 +1770,53 @@ fn build_history_post_commit_path_commit_cardinality_trace(
     drop(fixture.worktrees);
 }
 
-pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_1:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-trace-retention-ref-reconciliation-repair-1",
-    |destination| {
-        build_history_trace_retention_ref_reconciliation(
-            destination,
-            1,
-            RetentionRefPass::RepairOnly,
-        );
-    },
-);
+pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_1: LedgerTemplate =
+    recorded_history::template(
+        "gate-trace-retention-ref-reconciliation-repair-1",
+        |destination| {
+            build_history_trace_retention_ref_reconciliation(
+                destination,
+                1,
+                RetentionRefPass::RepairOnly,
+            );
+        },
+    );
 
-pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_3:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-trace-retention-ref-reconciliation-repair-3",
-    |destination| {
-        build_history_trace_retention_ref_reconciliation(
-            destination,
-            3,
-            RetentionRefPass::RepairOnly,
-        );
-    },
-);
+pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_3: LedgerTemplate =
+    recorded_history::template(
+        "gate-trace-retention-ref-reconciliation-repair-3",
+        |destination| {
+            build_history_trace_retention_ref_reconciliation(
+                destination,
+                3,
+                RetentionRefPass::RepairOnly,
+            );
+        },
+    );
 
-pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_1:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-trace-retention-ref-reconciliation-delete-1",
-    |destination| {
-        build_history_trace_retention_ref_reconciliation(
-            destination,
-            1,
-            RetentionRefPass::DeletionOnly,
-        );
-    },
-);
+pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_1: LedgerTemplate =
+    recorded_history::template(
+        "gate-trace-retention-ref-reconciliation-delete-1",
+        |destination| {
+            build_history_trace_retention_ref_reconciliation(
+                destination,
+                1,
+                RetentionRefPass::DeletionOnly,
+            );
+        },
+    );
 
-pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_3:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-trace-retention-ref-reconciliation-delete-3",
-    |destination| {
-        build_history_trace_retention_ref_reconciliation(
-            destination,
-            3,
-            RetentionRefPass::DeletionOnly,
-        );
-    },
-);
+pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_3: LedgerTemplate =
+    recorded_history::template(
+        "gate-trace-retention-ref-reconciliation-delete-3",
+        |destination| {
+            build_history_trace_retention_ref_reconciliation(
+                destination,
+                3,
+                RetentionRefPass::DeletionOnly,
+            );
+        },
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct TraceRetentionRefReconciliationHistory {
@@ -1878,11 +1885,11 @@ fn build_history_trace_retention_ref_reconciliation(
     );
 }
 
-pub(super) const HISTORY_PREPARED_TRUNK_UPDATE_HOOK_PHASES_READY:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-prepared-trunk-update-hook-phases-ready",
-    build_history_prepared_trunk_update_hook_phases,
-);
+pub(super) const HISTORY_PREPARED_TRUNK_UPDATE_HOOK_PHASES_READY: LedgerTemplate =
+    recorded_history::template(
+        "gate-prepared-trunk-update-hook-phases-ready",
+        build_history_prepared_trunk_update_hook_phases,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PreparedTrunkUpdateHookPhasesHistory {
@@ -1928,11 +1935,11 @@ fn build_history_prepared_trunk_update_hook_phases(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_COMMITTED_FEATURE_REBASE_HOOK_PHASES_READY:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-committed-feature-rebase-hook-phases-ready",
-    build_history_committed_feature_rebase_hook_phases,
-);
+pub(super) const HISTORY_COMMITTED_FEATURE_REBASE_HOOK_PHASES_READY: LedgerTemplate =
+    recorded_history::template(
+        "gate-committed-feature-rebase-hook-phases-ready",
+        build_history_committed_feature_rebase_hook_phases,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CommittedFeatureRebaseHookPhasesHistory {}
@@ -2001,9 +2008,9 @@ pub(super) struct IntegrateMovesThePresentTargetAndMissingTargetFallsBackToMainH
     pub(super) integration_before: String,
 }
 
-pub(super) const HISTORY_INTEGRATE_MOVES_THE_PRESENT_TARGET_AND_MISSING_TARGET_FALLS_BACK_TO_MAIN_PRESENT: cargo_berth_test_support::LedgerTemplate = recorded_history::template("gate-integrate-moves-the-present-target-and-missing-target-falls-back-to-main-present", |destination| build_history_integrate_moves_the_present_target_and_missing_target_falls_back_to_main(destination, TargetPresence::Present));
+pub(super) const HISTORY_INTEGRATE_MOVES_THE_PRESENT_TARGET_AND_MISSING_TARGET_FALLS_BACK_TO_MAIN_PRESENT: LedgerTemplate = recorded_history::template("gate-integrate-moves-the-present-target-and-missing-target-falls-back-to-main-present", |destination| build_history_integrate_moves_the_present_target_and_missing_target_falls_back_to_main(destination, TargetPresence::Present));
 
-pub(super) const HISTORY_INTEGRATE_MOVES_THE_PRESENT_TARGET_AND_MISSING_TARGET_FALLS_BACK_TO_MAIN_MISSING: cargo_berth_test_support::LedgerTemplate = recorded_history::template("gate-integrate-moves-the-present-target-and-missing-target-falls-back-to-main-missing", |destination| build_history_integrate_moves_the_present_target_and_missing_target_falls_back_to_main(destination, TargetPresence::Missing));
+pub(super) const HISTORY_INTEGRATE_MOVES_THE_PRESENT_TARGET_AND_MISSING_TARGET_FALLS_BACK_TO_MAIN_MISSING: LedgerTemplate = recorded_history::template("gate-integrate-moves-the-present-target-and-missing-target-falls-back-to-main-missing", |destination| build_history_integrate_moves_the_present_target_and_missing_target_falls_back_to_main(destination, TargetPresence::Missing));
 
 #[derive(Clone, Copy)]
 pub(super) enum TargetPresence {
@@ -2023,10 +2030,10 @@ fn build_history_integrate_moves_the_present_target_and_missing_target_falls_bac
         },
         "integration",
     );
-    write_file(&lane, "work.txt", "work\n");
+    fixtures::write_file(&lane, "work.txt", "work\n");
     let claimed = repository.claim(&lane, "file:work.txt", FIRST_RUN, Some("integration"));
-    assert_success(&claimed);
-    let id = claim_id(&claimed);
+    fixtures::assert_success(&claimed);
+    let id = fixtures::claim_id(&claimed);
     repository.commit_file(&lane, "work.txt", "work\n", "lane work");
     let tip = repository.git_stdout(&lane, &["rev-parse", "HEAD"]);
     let main_before = repository.git_stdout(repository.root(), &["rev-parse", "main"]);
@@ -2050,7 +2057,7 @@ fn build_history_integrate_moves_the_present_target_and_missing_target_falls_bac
 }
 
 pub(super) const HISTORY_ASSERT_REFERENCE_TRANSACTION_REJECTS_STALE_MARKER_PREPARED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-assert-reference-transaction-rejects-stale-marker-prepared",
     build_history_assert_reference_transaction_rejects_stale_marker,
 );
@@ -2078,7 +2085,7 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
         "marker-gate",
     );
     let marker_seed_id = reservation_id(&marker_seed);
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         marker_repository.path(),
         &["release", &marker_seed_id, "--json"],
     ));
@@ -2097,7 +2104,7 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
 }
 
 pub(super) const HISTORY_ASSERT_REFERENCE_TRANSACTION_REJECTS_STALE_SESSION_MAPPING_PREPARED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-assert-reference-transaction-rejects-stale-session-mapping-prepared",
     |destination| {
         build_history_assert_reference_transaction_rejects_stale_session_mapping(destination);
@@ -2128,10 +2135,12 @@ fn build_history_assert_reference_transaction_rejects_stale_session_mapping(dest
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert_reservation_open(&run_berth(
+    fixtures::assert_integrated(&run_berth(
         session_repository.path(),
         &["release", &mapped_reservation_id, "--json"],
     ));
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
     let session_input = format!("{session_previous} {session_proposed} refs/heads/main\n");
 
@@ -2143,7 +2152,7 @@ fn build_history_assert_reference_transaction_rejects_stale_session_mapping(dest
 }
 
 pub(super) const HISTORY_ASSERT_REFERENCE_TRANSACTION_REJECTS_SESSION_WORKTREE_MISMATCH_PREPARED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "gate-assert-reference-transaction-rejects-session-worktree-mismatch-prepared",
     |destination| {
         build_history_assert_reference_transaction_rejects_session_worktree_mismatch(destination);
@@ -2199,11 +2208,10 @@ fn build_history_assert_reference_transaction_rejects_session_worktree_mismatch(
     );
 }
 
-pub(super) const HISTORY_FORCED_INTEGRATION_PHASES: cargo_berth_test_support::LedgerTemplate =
-    recorded_history::template(
-        "gate-forced-integration-phases",
-        build_history_forced_integration_phases,
-    );
+pub(super) const HISTORY_FORCED_INTEGRATION_PHASES: LedgerTemplate = recorded_history::template(
+    "gate-forced-integration-phases",
+    build_history_forced_integration_phases,
+);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ForcedIntegrationPhasesHistory {
@@ -2235,7 +2243,7 @@ fn build_history_forced_integration_phases(destination: &Path) {
     drop(deferred_pair.worktrees);
 }
 
-pub(super) const RECOVERY_BRANCH_HISTORIES: [(&str, cargo_berth_test_support::LedgerTemplate); 3] = [
+pub(super) const RECOVERY_BRANCH_HISTORIES: [(&str, LedgerTemplate); 3] = [
     (
         "abandoned",
         recorded_history::template("gate-recovery-branch-abandoned", |root| {
@@ -2281,7 +2289,7 @@ fn build_recovery_branch_history(
     recorded_history::save(destination, root, &());
 }
 
-pub(super) const HISTORY_LISTED_TARGET: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_LISTED_TARGET: LedgerTemplate =
     recorded_history::template("gate-listed-target", build_listed_target_history);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2293,11 +2301,11 @@ pub(super) struct ListedTargetHistory {
 fn build_listed_target_history(destination: &Path) {
     let repository = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let lane = repository.lane("target-list-lane", "integration");
-    write_file(&lane, "listed.txt", "listed\n");
+    fixtures::write_file(&lane, "listed.txt", "listed\n");
     let claimed = repository.claim(&lane, "file:listed.txt", FIRST_RUN, Some("integration"));
-    assert_success(&claimed);
+    fixtures::assert_success(&claimed);
 
-    let id = claim_id(&claimed);
+    let id = fixtures::claim_id(&claimed);
     recorded_history::save(
         destination,
         repository.root(),
@@ -2305,17 +2313,16 @@ fn build_listed_target_history(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P33C0:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "gate-post-commit-path-commit-cardinality-trace-p33c0",
-    |root| build_history_post_commit_path_commit_cardinality_trace(root, 33, 0),
-);
-
-pub(super) const HISTORY_SETTLED_PREDECESSOR_GATE: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P33C0: LedgerTemplate =
     recorded_history::template(
-        "gate-settled-predecessor",
-        build_history_settled_predecessor_gate,
+        "gate-post-commit-path-commit-cardinality-trace-p33c0",
+        |root| build_history_post_commit_path_commit_cardinality_trace(root, 33, 0),
     );
+
+pub(super) const HISTORY_SETTLED_PREDECESSOR_GATE: LedgerTemplate = recorded_history::template(
+    "gate-settled-predecessor",
+    build_history_settled_predecessor_gate,
+);
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SettledPredecessorGateHistory {
     pub(super) holder_id:  String,
@@ -2345,7 +2352,7 @@ fn build_history_settled_predecessor_gate(destination: &Path) {
         "protected predecessor",
     );
     let released = run_berth(&holder, &["release", &fixture.holder_id, "--json"]);
-    assert_reservation_open(&released);
+    fixtures::assert_reservation_open(&released);
     git(
         &fixture.blocked_root,
         &[
@@ -2384,11 +2391,10 @@ fn build_history_settled_predecessor_gate(destination: &Path) {
     drop(fixture.worktrees);
 }
 
-pub(super) const HISTORY_DEFERRED_ENDPOINT_REQUESTER: cargo_berth_test_support::LedgerTemplate =
-    recorded_history::template(
-        "gate-deferred-endpoint-requester",
-        build_deferred_endpoint_requester,
-    );
+pub(super) const HISTORY_DEFERRED_ENDPOINT_REQUESTER: LedgerTemplate = recorded_history::template(
+    "gate-deferred-endpoint-requester",
+    build_deferred_endpoint_requester,
+);
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct DeferredEndpointsHistory {
     pub(super) base:           String,
@@ -2436,11 +2442,10 @@ fn build_deferred_endpoint_requester(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_DEFERRED_ENDPOINT_FORCE: cargo_berth_test_support::LedgerTemplate =
-    recorded_history::template(
-        "gate-deferred-endpoint-force",
-        build_deferred_endpoint_force,
-    );
+pub(super) const HISTORY_DEFERRED_ENDPOINT_FORCE: LedgerTemplate = recorded_history::template(
+    "gate-deferred-endpoint-force",
+    build_deferred_endpoint_force,
+);
 
 fn build_deferred_endpoint_force(destination: &Path) {
     let repository = HISTORY_DEFERRED_ENDPOINT_REQUESTER.instantiate();
@@ -2472,11 +2477,10 @@ fn build_deferred_endpoint_force(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_DEFERRED_ENDPOINT_REPLAY: cargo_berth_test_support::LedgerTemplate =
-    recorded_history::template(
-        "gate-deferred-endpoint-replay",
-        build_deferred_endpoint_replay,
-    );
+pub(super) const HISTORY_DEFERRED_ENDPOINT_REPLAY: LedgerTemplate = recorded_history::template(
+    "gate-deferred-endpoint-replay",
+    build_deferred_endpoint_replay,
+);
 
 fn build_deferred_endpoint_replay(destination: &Path) {
     let repository = HISTORY_DEFERRED_ENDPOINT_FORCE.instantiate();
@@ -2610,7 +2614,7 @@ pub(super) fn update_branch(
     proposed: &str,
     release_valve: ReleaseValve,
 ) -> Output {
-    let mut command = git_command(BERTH_EXECUTABLE);
+    let mut command = fixtures::git_command(BERTH_EXECUTABLE);
     command
         .arg("--no-optional-locks")
         .args([
@@ -2628,17 +2632,15 @@ pub(super) fn update_branch(
     command.output().expect("git update-ref should run")
 }
 
-pub(super) const ORDERED_SUCCESSOR_RETRY: cargo_berth_test_support::LedgerTemplate =
-    recorded_history::template(
-        "gate-ordered-successor-retry",
-        record_ordered_successor_retry,
-    );
+pub(super) const ORDERED_SUCCESSOR_RETRY: LedgerTemplate = recorded_history::template(
+    "gate-ordered-successor-retry",
+    record_ordered_successor_retry,
+);
 
-pub(super) const DEFAULT_ANSWERED_SUCCESSOR_RETRY: cargo_berth_test_support::LedgerTemplate =
-    recorded_history::template(
-        "gate-default-answered-successor-retry",
-        record_default_answered_successor_retry,
-    );
+pub(super) const DEFAULT_ANSWERED_SUCCESSOR_RETRY: LedgerTemplate = recorded_history::template(
+    "gate-default-answered-successor-retry",
+    record_default_answered_successor_retry,
+);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct TargetGateRetry {
@@ -2718,7 +2720,7 @@ fn record_target_gate_retry(
     let retry = (!refusal.status.success() && integration_after_refusal == integration_before)
         .then(|| {
             let predecessor = repository.recorded_lane("target-a");
-            assert_reservation_open(
+            fixtures::assert_reservation_open(
                 &repository.run(&predecessor, &["release", predecessor_id, "--json"]),
             );
             repository.merge_fast_forward("target-a");
@@ -2739,7 +2741,7 @@ pub(super) fn journal_text(repository_root: &Path) -> String {
     fs::read_to_string(repository_root.join(JOURNAL_PATH)).expect("journal should read")
 }
 
-pub(super) const HISTORY_POST_COMMIT_CELL: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_POST_COMMIT_CELL: LedgerTemplate =
     recorded_history::template("gate-post-commit-cell", build_history_post_commit_cell);
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PostCommitCellHistory {
@@ -2763,7 +2765,7 @@ fn build_history_post_commit_cell(destination: &Path) {
 }
 
 /// The committed feature history before the gate waits on a held ledger lock.
-pub(super) const HISTORY_LOCK_DEADLINE: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_LOCK_DEADLINE: LedgerTemplate =
     recorded_history::template("gate-lock-deadline", build_history_lock_deadline);
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct LockDeadlineHistory {
@@ -2790,7 +2792,7 @@ fn build_history_lock_deadline(destination: &Path) {
     drop(worktrees);
 }
 
-pub(super) const HISTORY_LOWER_BEFORE_UPDATE_REFS: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_LOWER_BEFORE_UPDATE_REFS: LedgerTemplate =
     recorded_history::template("gate-lower-before-update-refs", |destination| {
         let repository = BEFORE_ACTIVE_LOWER_RESERVATION_KEEPS_BOTH_SPLIT_COMMITS_AFTER_UPDATE_REFS
             .instantiate();
@@ -2883,7 +2885,7 @@ pub(super) fn assert_prepared_subject_pass(fixture: &PreparedGateScopedCompariso
     let added = after
         .strip_prefix(&before)
         .expect("a prepared call must preserve prior records");
-    let mut previous = read_journal(fixture.repository.path());
+    let mut previous = fixtures::read_journal(fixture.repository.path());
     let mut comparisons = previous.split_off(before.lines().count());
     for records in [&mut previous, &mut comparisons] {
         records.retain(|record| record["op"] == "scoped_patch_equivalence_checked");
@@ -2966,28 +2968,28 @@ fn build_prepared_subject_pass(destination: &Path, prior_passes: usize) {
     );
 }
 
-pub(super) const HISTORY_PREPARED_SUBJECT_PASS_1: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_PREPARED_SUBJECT_PASS_1: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-1", |destination| {
         build_prepared_subject_pass(destination, 1);
     });
 
-pub(super) const HISTORY_PREPARED_SUBJECT_PASS_2: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_PREPARED_SUBJECT_PASS_2: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-2", |destination| {
         build_prepared_subject_pass(destination, 2);
     });
 
-pub(super) const HISTORY_PREPARED_SUBJECT_PASS_3: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_PREPARED_SUBJECT_PASS_3: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-3", |destination| {
         build_prepared_subject_pass(destination, 3);
     });
 
-pub(super) const HISTORY_PREPARED_SUBJECT_PASS_5: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_PREPARED_SUBJECT_PASS_5: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-5", |destination| {
         build_prepared_subject_pass(destination, 5);
     });
 
 /// The source and upstream commits before either live three-commit rebase.
-pub(super) const THREE_COMMIT_REBASE: cargo_berth_test_support::LedgerTemplate =
+pub(super) const THREE_COMMIT_REBASE: LedgerTemplate =
     recorded_history::template("gate-three-commit-rebase", build_three_commit_rebase);
 
 #[derive(serde::Serialize, serde::Deserialize)]
