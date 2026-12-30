@@ -55,7 +55,7 @@ use wal::read_wal;
 const CASE_WORKERS: usize = 4;
 const CARGO_STYLE_CASE_DEADLINE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CoverageFixture {
     Judgments,
     Membership,
@@ -111,70 +111,111 @@ enum ExpectedCoverage {
 enum CoverageGroup {
     Projections,
     RuleRequests,
+    LegacyRules,
     Refusals,
     WholeTierB,
     OtherMembership,
     AlphaCrate,
     PartialAndUnclassified,
     Generators,
+    UnsupportedGenerators,
     Components,
     OtherRefreshInputs,
+    RefreshFiles,
 }
 
 impl CoverageGroup {
     const fn fixture(self) -> CoverageFixture {
         match self {
-            Self::Projections | Self::RuleRequests | Self::Refusals => CoverageFixture::Judgments,
+            Self::Projections | Self::RuleRequests | Self::LegacyRules | Self::Refusals => {
+                CoverageFixture::Judgments
+            },
             Self::WholeTierB
             | Self::OtherMembership
             | Self::AlphaCrate
             | Self::PartialAndUnclassified => CoverageFixture::Membership,
-            Self::Generators | Self::Components | Self::OtherRefreshInputs => {
-                CoverageFixture::Refresh
-            },
+            Self::Generators
+            | Self::UnsupportedGenerators
+            | Self::RefreshFiles
+            | Self::Components
+            | Self::OtherRefreshInputs => CoverageFixture::Refresh,
         }
     }
 }
 
 impl CoverageCase {
-    fn group(&self, fixture: CoverageFixture) -> CoverageGroup {
-        let rule = self
-            .flags
-            .windows(2)
-            .find(|pair| pair[0] == "--rule")
-            .map(|pair| pair[1].as_str());
-        match fixture {
-            CoverageFixture::Judgments => match (&self.result, rule) {
-                (ExpectedCoverage::Refused { .. }, _) => CoverageGroup::Refusals,
-                (ExpectedCoverage::Reply { .. }, Some(_)) => CoverageGroup::RuleRequests,
-                (ExpectedCoverage::Reply { .. }, None) => CoverageGroup::Projections,
+    fn group(&self, fixture: CoverageFixture) -> TestResult<CoverageGroup> {
+        let group = match self.name.as_str() {
+            "repository coverage"
+            | "schema 47 coverage"
+            | "crate coverage"
+            | "counts without the cell projection" => CoverageGroup::Projections,
+            "tier A rule request" | "tier C rule request" => CoverageGroup::RuleRequests,
+            "complete empty legacy markers yield zero B cells"
+            | "legacy WAL supplies an ignored Rust path"
+            | "legacy D path that equals its crate uses crate scope"
+            | "stale marker pin refreshes membership"
+            | "candidate cache forces refresh" => CoverageGroup::LegacyRules,
+            "malformed judgment history"
+            | "failed Git read after a resolved commit"
+            | "removal row at a missing commit"
+            | "unknown rule" => CoverageGroup::Refusals,
+            "whole tier B deduplicates multiple sites in one file"
+            | "whole tier B has zero cells outside its membership"
+            | "whole tier B includes a site at the earlier tip"
+            | "fresh symlinked B rule repeats the listed rule key"
+            | "symlinked B rule repeats the cell and count row" => CoverageGroup::WholeTierB,
+            "tier D joins Rust and Markdown paths and compares their scopes"
+            | "tier D without candidates covers Rust paths"
+            | "manifest tier D includes the root and a crate without Rust files"
+            | "all five tiers with a nested crate filter"
+            | "old candidate cache without generators or markers does not read the missing blob" => {
+                CoverageGroup::OtherMembership
             },
-            CoverageFixture::Membership => match rule {
-                Some("local:docs/style/sites-b.md") => CoverageGroup::WholeTierB,
-                Some(
-                    "local:docs/style/partial.md"
-                    | "global:rust/guide.md"
-                    | "global:rust/affixes.md",
-                ) => CoverageGroup::PartialAndUnclassified,
-                Some(
-                    "local:docs/alpha/style/prefilter.md"
-                    | "local:docs/alpha/style/member-sites.md"
-                    | "local:docs/style/partial.md#uncovered",
-                ) => CoverageGroup::AlphaCrate,
-                _ => CoverageGroup::OtherMembership,
+            "member prefilter uses the non-Rust paths of sibling generators"
+            | "member generator excludes ignored and outside paths"
+            | "explicit uncovered projects and counts only C cells"
+            | "the separate checkout controls membership and pin" => CoverageGroup::AlphaCrate,
+            "partial B projects both components and folds counts"
+            | "known unclassified rule has no cells or count row"
+            | "unclassified field_affixes has empty coverage"
+            | "partial B counts without the cell projection" => {
+                CoverageGroup::PartialAndUnclassified
             },
-            CoverageFixture::Refresh => match rule {
-                Some(component) if component.ends_with("#uncovered") => CoverageGroup::Components,
-                _ if self
-                    .flags
-                    .iter()
-                    .any(|flag| flag.ends_with("generator") || flag.ends_with("prefilter")) =>
-                {
-                    CoverageGroup::Generators
-                },
-                _ => CoverageGroup::OtherRefreshInputs,
+            "unsupported generator refuses local:docs/style/names.md"
+            | "unsupported generator refuses whole coverage"
+            | "direct sites lists the requested generator despite an unsupported sibling"
+            | "direct sites keeps a typed unsupported generator" => {
+                CoverageGroup::UnsupportedGenerators
             },
+            "invalid regex generator refuses local:docs/style/names.md"
+            | "invalid regex generator refuses whole coverage"
+            | "invalid sibling prefilter refuses local:docs/style/names.md"
+            | "invalid sibling prefilter refuses whole coverage" => CoverageGroup::Generators,
+            "TOML 1.1 root manifest fails before selected coverage"
+            | "TOML 1.1 member manifest fails before selected coverage"
+            | "TOML 1.1 ignore file fails before selected coverage"
+            | "coverage refuses a non-UTF-8 comment in rustfmt.toml"
+            | "sites refuses a non-UTF-8 comment in rustfmt.toml"
+            | "unreadable source refuses local:docs/style/names.md"
+            | "unreadable source refuses whole coverage" => CoverageGroup::RefreshFiles,
+            "TOML 1.1 member manifest in the rule checkout fails with a valid synced manifest"
+            | "coverage ignore class matches a literal hyphen after a removed range"
+            | "sites follows a replace ref and removes the changed affix site"
+            | "coverage follows a replace ref and removes the changed affix cell"
+            | "coverage reports no synced tip when the sync row is missing" => {
+                CoverageGroup::OtherRefreshInputs
+            },
+            "invalid component sites-b#uncovered"
+            | "invalid component alpha/prefilter#uncovered"
+            | "invalid component sites-d#uncovered"
+            | "invalid component absent#uncovered" => CoverageGroup::Components,
+            _ => return Err(format!("ungrouped coverage case: {}", self.name).into()),
+        };
+        if group.fixture() != fixture {
+            return Err(format!("wrong fixture for coverage case: {}", self.name).into());
         }
+        Ok(group)
     }
 }
 
@@ -184,7 +225,12 @@ fn coverage_matches_python_for_judgment_projections() -> TestResult<()> {
 }
 
 #[test]
-fn coverage_matches_python_for_single_rule_judgments() -> TestResult<()> {
+fn coverage_matches_python_for_legacy_rule_judgments() -> TestResult<()> {
+    check_group(CoverageGroup::LegacyRules)
+}
+
+#[test]
+fn coverage_matches_python_for_tier_a_and_c_judgments() -> TestResult<()> {
     check_group(CoverageGroup::RuleRequests)
 }
 
@@ -214,6 +260,11 @@ fn coverage_partial_and_unclassified_membership_matches_python() -> TestResult<(
 }
 
 #[test]
+fn coverage_and_sites_match_python_for_unsupported_generators() -> TestResult<()> {
+    check_group(CoverageGroup::UnsupportedGenerators)
+}
+
+#[test]
 fn coverage_refresh_with_invalid_generators_matches_python() -> TestResult<()> {
     check_group(CoverageGroup::Generators)
 }
@@ -221,6 +272,11 @@ fn coverage_refresh_with_invalid_generators_matches_python() -> TestResult<()> {
 #[test]
 fn coverage_refresh_with_invalid_components_matches_python() -> TestResult<()> {
     check_group(CoverageGroup::Components)
+}
+
+#[test]
+fn coverage_and_sites_match_python_for_invalid_synced_files() -> TestResult<()> {
+    check_group(CoverageGroup::RefreshFiles)
 }
 
 #[test]
@@ -232,11 +288,12 @@ fn check_group(group: CoverageGroup) -> TestResult<()> {
     let directory = private_directory("cargo-style-coverage-");
     let fixture = group.fixture();
     let saved = fixture.saved_cases()?;
-    let names: Vec<_> = saved
-        .iter()
-        .filter(|case| case.group(fixture) == group)
-        .map(|case| case.name.as_str())
-        .collect();
+    let mut names = Vec::new();
+    for case in &saved {
+        if case.group(fixture)? == group {
+            names.push(case.name.as_str());
+        }
+    }
     if names.is_empty() {
         return Err(format!("no saved cases for {group:?}").into());
     }
@@ -543,12 +600,18 @@ fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
     fs::write(&path, format!("// At the judgment.\n{text}"))?;
     let _ = coverage_git(repo, &["add", "--", relative])?;
     let _ = coverage_git(repo, &["commit", "-qm", "Add the historical comment"])?;
-    let judged = coverage_git(repo, &["rev-parse", "HEAD"])?;
-    let blob = coverage_git(repo, &["rev-parse", &format!("HEAD:{relative}")])?;
     fs::write(path, format!("// At the synced tip.\n{text}"))?;
     let _ = coverage_git(repo, &["commit", "-qam", "Change only the comment"])?;
-    let tip = coverage_git(repo, &["rev-parse", "HEAD"])?;
-    Ok((judged, blob, tip))
+    // The second commit has one parent. Resolve all three objects in one Git process.
+    let objects = coverage_git(
+        repo,
+        &["rev-parse", "HEAD^", &format!("HEAD^:{relative}"), "HEAD"],
+    )?;
+    let ids: Vec<_> = objects.lines().collect();
+    let [judged, blob, tip] = ids.as_slice() else {
+        return Err(format!("unexpected rev-parse output: {objects}").into());
+    };
+    Ok(((*judged).to_owned(), (*blob).to_owned(), (*tip).to_owned()))
 }
 
 #[test]
