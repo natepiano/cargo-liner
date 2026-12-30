@@ -46,7 +46,7 @@ printf '%s\n' 'The build is ready.' | cargo-courier send --to reviewer
 ```
 
 The body must contain UTF-8 text with at least one nonblank character.
-The size check includes final line endings. The saved body omits final CR and LF characters.
+The size check includes final line endings. A successful inline send omits final CR and LF characters.
 
 Use `--program VALUE` once to send mail from a program.
 Give a name or a file path such as `"$0"` in a shell or `__file__` in Python.
@@ -62,7 +62,7 @@ Neither command opens the program file, follows links, saves the path or prints 
 The command removes the last extension once. It then changes a wrapper name such as `.tool-wrapped` to `tool`.
 It converts letters to lowercase. For example, `bin/Night-Check.py` gives `night-check`.
 The result must contain 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
-The command refuses `nate`, `user` and `cargo-courier`.
+The command reserves only `user` and `cargo-courier`.
 
 If the name matches a current or former staff name, the command adds `-program` once.
 The check ignores letter case and includes workers, removed members and members on other machines.
@@ -74,7 +74,8 @@ An invalid ID causes `REFUSED` even with `--program`. Without an ID, only a prog
 For a valid program with an invalid ID, the holder receives a failure notice without a conversation.
 The command refuses a missing, repeated or reserved program value before any write.
 After a successful settings load, it clears the settings mark before it reads the staff record.
-A second staff name conflict stops the send without a mailbox change.
+If the name with `-program` still matches a staff name, `send` cannot name the sender of a failure notice.
+Linux sends the reason and text to the system journal. The separate settings notice still applies.
 
 | Caller | Sender name | Sender native ID |
 | --- | --- | --- |
@@ -92,6 +93,23 @@ Urgent mail and all worker mail are due immediately.
 Routine mail for other recipients waits for their quiet period.
 A producer or test producer uses `producer_batch_minutes`. Other members with a quiet period use `session_batch_minutes`.
 If routine mail already waits for a future time, the new message uses the earliest such time.
+
+Agents can send up to `courier.message.body_bytes` bytes.
+The input limit for a program is the larger of the inline limit and the mailbox byte limit for the original priority.
+The mailbox checks the key before it checks capacity.
+For 128 KiB or more, use standard input. Linux limits the size of each command argument.
+
+Above `courier.message.body_bytes`, the command saves the exact program text in `text/<message ID>.txt` in the recipient's mailbox.
+The body shows up to 200 characters of the first line, a blank line and the file location.
+For example, the last line has this form.
+
+```text
+The full text has <n> bytes: <absolute path>
+```
+
+The command keeps the file after `read`. The file does not count toward mailbox capacity.
+The urgent repeat guard cannot match long texts because each body has a different path.
+Use a key to hold repeats of long texts.
 
 Use `--key KEY` with `--program VALUE` to identify a delivery.
 Use 1 to 256 Unicode characters without control characters.
@@ -123,18 +141,20 @@ A successful store empties only the mark for its priority in that mailbox.
 If a store and a refusal overlap, there can be one extra notice or no notice for that refusal.
 A full mailbox of the duty holder causes no notice. A notice never causes another notice.
 
-For a valid program send, `REFUSED` or `FAILED` sends the reason and text to the alert duty holder.
+On `REFUSED` or `FAILED`, `send` tries to send the reason and text to the alert duty holder for a valid program.
 Older versions with key support move failure notices with a key to `damaged/`.
 The notice keeps the priority, key and repeat time. It replaces the full mailbox notice.
 The separate settings notice still applies. Neither notice mark blocks the program failure notice.
-The command cuts oversized text at a complete character within the limit and adds a warning.
-The limit during a settings fault is 16,384 bytes.
+For long text, the notice gives the path to the complete file in the holder's mailbox.
+Only text above both limits gets a warning and an excerpt within the inline limit.
+During a settings fault, the inline limit is 16,384 bytes. The upper limit is 262,144 bytes.
 
 The answer keeps its exit code and adds `. The text is in the mail of <holder>: <ID>`.
-A repeat with the same program and key gives the first notice ID within the repeat window.
+Within the repeat window, the same program, key and `--to` address give the first notice ID.
+A different address gives a separate notice.
 Without a key, each failure gives a notice. A `HELD` send gives none.
 
-If the holder cannot receive the notice, Linux uses the system journal.
+If the command cannot create or deliver the notice, Linux uses the system journal.
 The answer adds `. The text is in the system journal`. Nobody receives an alert about a journal entry.
 Other systems and Linux journal errors send the reason and text to standard error.
 If this write fails, the answer adds `. The text is lost`.
@@ -329,6 +349,7 @@ mailboxes/<staff ID>/
     unread-notices
     damaged/<due>-<priority>-<message ID>[-<mark>]
     tmp/<unique ID>
+    text/<message ID>.txt
     new/<due>-<priority>-<message ID>[-<mark>]
     read/<YYYY-MM-DD>/<due>-<priority>-<message ID>[-<mark>]
 settings-notice
@@ -338,7 +359,10 @@ The due time counts milliseconds since the Unix epoch.
 The priority is `routine` or `urgent`. The message ID is a version 7 UUID with the RFC 4122 variant.
 Only messages with a key have a mark. It has 16 lowercase hexadecimal digits.
 The mark uses 64-bit FNV-1a over the UTF-8 program name, one zero byte and the UTF-8 key.
-For a failure notice, the program name includes `cargo-courier, started by ` before the original program name.
+For a failure notice, the mark uses the sender name without the final `, started by <agent>` suffix.
+The sender name starts with `cargo-courier, started by <program> for <address>`.
+The command shortens addresses over 200 characters and addresses with control characters or `, started by `.
+For these addresses, it uses `for: <prefix>…<hash>` with the FNV-1a hash of the complete address.
 Older versions ignore this file name and cannot read the message.
 The archive date uses the time zone of the reader at the time of the read.
 Files with other names in `new/` do not count as mail.
@@ -379,7 +403,7 @@ Use whole numbers for counts and sizes. A positive integer can be at most 18,446
 
 | File | Key | Required value |
 | --- | --- | --- |
-| `send.conf` | `courier.message.body_bytes` | 1 to 16,384 input bytes |
+| `send.conf` | `courier.message.body_bytes` | 1 to 16,384 inline bytes |
 | | `courier.batch.messages` | 1 to 32 messages |
 | | `courier.batch.bytes` | At least the body limit in bytes |
 | | `courier.mailbox.routine_messages` | 1 to 512 messages |

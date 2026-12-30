@@ -217,14 +217,8 @@ fn settings_notices_name_only_valid_programs() -> io::Result<()> {
         ("night-check", "night-check, started by writer", false),
         ("night-check", address.as_str(), true),
         ("bin/Helper.py", "helper-program, started by writer", false),
-        ("previous", "an unknown caller", false),
     ] {
         let machine = Machine::new(&[("zone=UTC", "zone=Invalid/Zone")])?;
-        if program == "previous" {
-            let path = machine.0.path().join("staff.json");
-            let record = fs::read_to_string(&path)?;
-            fs::write(path, record.replace("backup", "previous-program"))?;
-        }
         if ambiguous {
             let path = machine.0.path().join("staff.json");
             let record = fs::read_to_string(&path)?;
@@ -241,12 +235,19 @@ fn settings_notices_name_only_valid_programs() -> io::Result<()> {
             "user_zone.conf",
             ExpectedFault::Key("zone"),
         )?;
-        let count = if program == "previous" { 1 } else { 2 };
-        for path in notices(&machine, DUTY, count)? {
+        for path in notices(&machine, DUTY, 2)? {
             let mail: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            let expected = if mail["body"]
+                .as_str()
+                .is_some_and(|body| body.starts_with("Not delivered to "))
+            {
+                caller.replacen(", started by ", " for reader, started by ", 1)
+            } else {
+                caller.to_owned()
+            };
             assert_eq!(
                 mail["from"]["name"],
-                format!("cargo-courier, started by {caller}")
+                format!("cargo-courier, started by {expected}")
             );
         }
     }

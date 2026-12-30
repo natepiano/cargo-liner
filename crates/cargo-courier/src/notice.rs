@@ -20,6 +20,7 @@ use crate::mailbox;
 use crate::mailbox::ArchiveDates;
 use crate::mailbox::Delivery;
 use crate::mailbox::LockMode;
+use crate::mailbox::MailText;
 use crate::mailbox::Mailbox;
 use crate::mailbox::StoreResult;
 use crate::message::Sender;
@@ -41,7 +42,7 @@ use crate::send::RepeatPolicy;
 const SIGNAL_MARK: &str = "signal-notice";
 const DUTY: &str = "message-owner-notices";
 const MARK: &str = "settings-notice";
-const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     messages: 8,
     bytes:    262_144,
 };
@@ -84,9 +85,10 @@ fn fallback_duty() -> String { config::notice_duty().unwrap_or_else(|_| DUTY.to_
 pub(crate) fn undelivered(
     staff: &Staff,
     settings: Result<&Settings, &SettingFault>,
-    sender: Sender,
+    from: Sender,
     priority: Priority,
-    text: &str,
+    reason: &str,
+    text: &MailText,
     repeat: RepeatPolicy,
 ) -> Result<String, Problem> {
     let duty = settings.map_or_else(|_| fallback_duty(), |config| config.duty.clone());
@@ -96,13 +98,7 @@ pub(crate) fn undelivered(
     } else {
         settings.map_or_else(|_| holder.notice_delay(), |config| holder.delay_ms(config))
     };
-    let mut message = service_mail(
-        Sender::started_by(PROGRAM, sender),
-        duty,
-        holder.id.clone(),
-        priority,
-        text.to_owned(),
-    );
+    let mut message = service_mail(from, duty, holder.id.clone(), priority, reason.to_owned());
     let delivery = match repeat {
         RepeatPolicy::Standard if delay == 0 => Delivery::Immediate,
         RepeatPolicy::Standard => Delivery::Routine(delay),
@@ -120,7 +116,7 @@ pub(crate) fn undelivered(
     };
     let limits = settings.map_or(LIMITS, |config| config.limits(priority));
     let mailbox = Mailbox::open(&holder.id)?;
-    let id = match mailbox.store(&message, delivery, limits)? {
+    let id = match mailbox.store_text(&mut message, delivery, limits, text)? {
         StoreResult::Saved(_) => {
             clear_full(&mailbox, priority);
             message.id

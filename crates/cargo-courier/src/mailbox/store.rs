@@ -1,3 +1,4 @@
+use std::io;
 use std::io::Error;
 
 use super::ArchiveDates;
@@ -62,6 +63,16 @@ impl Mailbox {
         message: &StoredMessage,
         delivery: Delivery<'_>,
         limits: Limits,
+    ) -> Result<StoreResult, Problem> {
+        self.store_after(message, delivery, limits, || Ok(()))
+    }
+
+    pub(super) fn store_after(
+        &self,
+        message: &StoredMessage,
+        delivery: Delivery<'_>,
+        limits: Limits,
+        publish_text: impl FnOnce() -> io::Result<()>,
     ) -> Result<StoreResult, Problem> {
         if self.owner != message.recipient {
             return Err(Problem::refuse("wrong mailbox"));
@@ -130,7 +141,12 @@ impl Mailbox {
             id: message.id,
             priority: message.priority,
         };
-        durable::publish(&self.root, &name.to_string(), &bytes)?;
+        publish_text()?;
+        durable::publish(
+            &self.root,
+            &self.root.join(NEW).join(name.to_string()),
+            &bytes,
+        )?;
         Ok(StoreResult::Saved(due))
     }
 }

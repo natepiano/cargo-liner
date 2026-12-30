@@ -81,7 +81,7 @@ fn a_full_mailbox_notice_names_the_program() -> io::Result<()> {
     let notice: serde_json::Value = serde_json::from_slice(&fs::read(&notices[0])?)?;
     assert_eq!(
         notice["from"]["name"],
-        "cargo-courier, started by previous-program"
+        "cargo-courier, started by previous-program for reader"
     );
     assert_eq!(notice["from"]["identity"]["kind"], "unavailable");
     Ok(())

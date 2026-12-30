@@ -3,6 +3,7 @@
 mod support;
 
 use std::fs;
+use std::fs::File;
 use std::io;
 use std::process::Output;
 
@@ -173,7 +174,7 @@ fn the_holder_gets_the_reason_and_text_of_each_failure() -> io::Result<()> {
         );
         assert_eq!(
             notice["from"]["name"],
-            "cargo-courier, started by check, started by writer"
+            format!("cargo-courier, started by check for {to}, started by writer")
         );
         assert_eq!(notice["recipient"], HOLDER);
         assert_eq!(notice["priority"], priority);
@@ -237,6 +238,54 @@ fn the_notice_key_includes_the_program_and_excludes_the_conversation() -> io::Re
 }
 
 #[test]
+fn one_key_gives_one_failure_notice_per_address() -> io::Result<()> {
+    let long = "a".repeat(201);
+    let left_long = format!("{long}a");
+    let right_long = format!("{long}b");
+    for (left, right, fill) in [
+        ("reader", "receiver", true),
+        (left_long.as_str(), right_long.as_str(), false),
+        ("missing, started by one", "missing, started by two", false),
+        ("missing\none", "missing\ntwo", false),
+    ] {
+        let machine = Machine::new(&[("routine_messages=16", "routine_messages=2")])?;
+        if fill {
+            for to in [left, right] {
+                for text in ["first", "second"] {
+                    support::saved(&machine.send(to, text).output()?)?;
+                }
+            }
+        }
+        let send = |to: &str| {
+            let output = machine
+                .send(to, "report")
+                .args(["--program=check", "--key=batch", "--repeat-minutes=1440"])
+                .output()?;
+            failure(&output, 2).map(|(_, id)| id)
+        };
+        let first = send(left)?;
+        let second = send(right)?;
+        assert_ne!(first, second);
+        let mail = notices(&machine)?;
+        assert_eq!(mail.len(), 2);
+        if !fill {
+            for notice in &mail {
+                let name = notice["from"]["name"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("missing sender name"))?;
+                assert!(name.contains(" for: "), "{name}");
+                assert!(!name.contains(left) && !name.contains(right), "{name}");
+            }
+        }
+        let before = machine.snapshot()?;
+        assert_eq!(send(left)?, first);
+        assert_eq!(send(right)?, second);
+        assert_eq!(machine.snapshot()?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn the_notice_cuts_standard_input_at_a_character_boundary() -> io::Result<()> {
     for (input, expected, priority) in [
         ("abcédef".as_bytes(), "abc", "routine"),
@@ -244,13 +293,19 @@ fn the_notice_cuts_standard_input_at_a_character_boundary() -> io::Result<()> {
         (b"BLOCKED: check", "BLOC", "urgent"),
         (b"URGENT: check", "URGE", "urgent"),
     ] {
-        let machine = Machine::new(&[("body_bytes=4096", "body_bytes=4")])?;
+        let machine = Machine::new(&[
+            ("body_bytes=4096", "body_bytes=4"),
+            ("routine_bytes=131072", "routine_bytes=2048"),
+            ("urgent_bytes=65536", "urgent_bytes=2048"),
+        ])?;
+        let mut bytes = input.to_vec();
+        bytes.resize(2049, b'x');
         let output = machine
             .command(&["send", "--to", "reader", "--program=check"])
-            .stdin(support::body_pipe(input)?)
+            .stdin(support::body_pipe(&bytes)?)
             .output()?;
         let (reason, _) = failure(&output, 2)?;
-        assert_eq!(reason, "the message has more than 4 bytes");
+        assert_eq!(reason, "the message has more than 2048 bytes");
         let mail = notices(&machine)?;
         assert_eq!(mail.len(), 1);
         assert_eq!(mail[0]["priority"], priority);
@@ -264,6 +319,18 @@ fn the_notice_cuts_standard_input_at_a_character_boundary() -> io::Result<()> {
             .ok_or_else(|| io::Error::other(body.to_owned()))?;
         assert!(note.contains("4 bytes"), "{note}");
     }
+
+    let machine = Machine::new(&[])?;
+    let output = machine
+        .command(&["send", "--to", "reader", "--program=check"])
+        .stdin(support::body_pipe(b"a\xffb\r\n")?)
+        .output()?;
+    let (reason, _) = failure(&output, 2)?;
+    assert_eq!(reason, "the message is not UTF-8 text");
+    assert_eq!(
+        notices(&machine)?[0]["body"],
+        format!("Not delivered to reader: {reason}\n\na\u{fffd}b\r\n")
+    );
 
     let machine = Machine::new(&[("body_bytes=4096", "body_bytes=16384")])?;
     let text = "é".repeat(8192);
@@ -288,11 +355,12 @@ fn the_notice_cuts_standard_input_at_a_character_boundary() -> io::Result<()> {
 
     let broken = Machine::new(&[("zone=UTC", "zone=Invalid/Zone")])?;
     let prefix = "x".repeat(16_383);
-    let long = format!("{prefix}é");
+    let long = broken.0.path().join("input");
+    fs::write(&long, format!("{prefix}é{}", "x".repeat(245_760)))?;
     let send = || {
         broken
-            .send("reader", &long)
-            .args(["--program=check", "--key=batch"])
+            .command(&["send", "--to", "reader", "--program=check", "--key=batch"])
+            .stdin(File::open(&long)?)
             .output()
     };
     let (_, first) = failure(&send()?, 2)?;

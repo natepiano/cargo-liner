@@ -15,7 +15,7 @@ They do not open the program file, check its existence, follow links, store the 
 4. Remove the leading dot and the final `-wrapped` together from a wrapper name such as `.tool-wrapped`.
 5. Convert letters to lowercase.
 6. Require 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
-7. Refuse the reserved names `nate`, `user` and `cargo-courier`.
+7. Refuse the reserved names `user` and `cargo-courier`.
 
 For a valid program with an invalid ID, the notice names the program without a conversation.
 The command refuses a missing, repeated or reserved program value before any write.
@@ -23,7 +23,8 @@ After a successful settings load, it clears the settings mark before it reads th
 The command compares the name with current and former staff names without regard to letter case.
 This check includes workers, removed members and members on other machines.
 On a match, the command adds `-program` once. The suffix can extend the name beyond 48 characters.
-A second match stops the send without a mailbox change.
+A second match gives `REFUSED`. The command cannot create a failure notice with that name.
+Linux sends the reason and text to the system journal. The settings notice still applies.
 Mail, group headings, notices, the repeat guard and key marks use the final name.
 The sender uses the schema 2 staff record to resolve the address and identify the sender.
 It uses the staff name for a known sender and the conversation address for a sender without a staff row.
@@ -63,6 +64,21 @@ Both paths lock `unread-notices` during the check and update.
 The record keeps only IDs of messages that still wait.
 A missing director or a full director mailbox gives one error line. The original mail stays saved.
 
+## Long program text
+
+An agent can send up to `courier.message.body_bytes` bytes.
+The input limit for a program is the larger of the inline limit and the mailbox byte limit for the original priority.
+The mailbox checks the key before it checks capacity.
+The command checks `--urgent` and the original prefix before it shortens the text.
+For 128 KiB or more, use standard input. Linux limits the size of each command argument.
+
+At the inline limit, the body still contains the message itself.
+Above that limit, the command saves the complete text in `<mailbox>/text/<message ID>.txt`, including final line endings.
+The body contains up to 200 characters of the first line, a blank line and `The full text has <n> bytes: <absolute path>`.
+Both `read` and the worker hook show the short body.
+The program never removes the text file. Only the message counts toward mailbox capacity.
+The urgent repeat guard misses a repeated long text because each path differs. A key still holds repeats.
+
 ## Publication
 
 1. Create missing directories with mode 0700.
@@ -73,9 +89,14 @@ A missing director or a full director mailbox gives one error line. The original
 6. Add their byte sizes to the size of the complete JSON message.
 7. Check the urgent repeat guard when applicable.
 8. Check the limits.
-9. Create a unique file in `tmp/` with mode 0600.
-10. Write the complete message.
-11. Rename the file into `new/`.
+9. For long text, create `text/` with mode 0700.
+10. Write the long text to a unique file in `tmp/` with mode 0600.
+11. Rename the complete text file to `text/<message ID>.txt`.
+12. Create a unique message file in `tmp/` with mode 0600.
+13. Write the complete message.
+14. Rename the message file into `new/`.
+
+Short messages skip steps 9 through 11. A failure after step 11 can leave a text file without a message.
 
 The same lock protects the due time, repeat check, count and rename.
 Urgent mail uses the send time.
@@ -208,7 +229,12 @@ For a message with a key, it uses `<due>-<priority>-<id>-<mark>`.
 The mark contains exactly 16 lowercase hexadecimal digits.
 It uses 64-bit FNV-1a over the UTF-8 program name, one zero byte and the UTF-8 key.
 The name excludes the suffix `, started by <agent>`.
-For failure notices, the mark and key comparison use `cargo-courier, started by <program>`.
+For failure notices, the mark and key comparison use `cargo-courier, started by <program> for <address>`.
+The address comes from `--to`.
+The command shortens addresses over 200 characters and addresses with control characters or `, started by `.
+In this case, `for: <prefix>…<hash>` replaces `for <address>`.
+The prefix contains up to 32 characters. It stops before the first comma or control character.
+The hash uses 64-bit FNV-1a over all UTF-8 bytes of the address. It has 16 lowercase hexadecimal digits.
 The JSON record includes `key` only for messages with a key.
 The reader checks the key and program against the mark. A mismatch indicates damage.
 Older versions ignore the marked file name and cannot read the message.
@@ -279,26 +305,35 @@ The search ignores damaged mail. Without a match, it prints `UNKNOWN: no message
 ## Failed program sends
 
 A valid program send reads the body once before it looks for the recipient.
-The command uses the configured body limit or 16,384 bytes during a settings fault.
+The holder gets the same short body for long text after the failure reason.
+The notice ID names the full text file in the holder's mailbox.
+During a settings fault, the inline limit is 16,384 bytes. The upper limit is 262,144 bytes.
+Only text above both limits gets an excerpt within the inline limit.
 The command checks the priority before it cuts the text.
 It replaces invalid bytes and keeps readable characters within the limit.
-It omits an incomplete last character and adds a sentence about the cut.
+For inline notices, the command removes final CR and LF characters from valid standard input, including blank input.
+It keeps those characters after a read or UTF-8 error. It also keeps them for an invalid text argument.
+For an excerpt, it omits an incomplete last character and adds a sentence about the cut.
 For an unknown recipient, it uses the urgent prefixes for a director.
 
-On `REFUSED` or `FAILED`, the alert duty holder receives mail from `cargo-courier, started by <sender>`.
+On `REFUSED` or `FAILED`, the command tries to send a failure notice to the alert duty holder.
+The sender name starts with `cargo-courier, started by <program> for <address>`.
+The sender name uses the same address rules as the mark.
+If an agent started the program, the name ends with `, started by <agent>`.
 The body starts with `Not delivered to <address>: <reason>`, a blank line and the text.
 The notice keeps the original priority, key and repeat window. Routine notices use the delay of the holder.
 A settings fault selects the limits of 8 messages and 262,144 bytes for each priority.
 An invalid delay gives immediate delivery. With invalid settings, the key search checks all archive dates and still checks the ID time.
 Older versions with key support move failure notices with a key to `damaged/`.
-Each program has separate keys. Without a key, each failure gives one notice.
+Within the repeat window, each program, key and `--to` address gives one notice.
+Without a key, each failure gives one notice.
 The notice replaces the full mailbox notice. The settings notice still applies.
 Neither mark blocks the failure notice. A `HELD` send gives no failure notice.
 
 The answer keeps the reason and exit code. It adds `. The text is in the mail of <holder>: <ID>`.
 For a repeated notice, the ID identifies the first match.
 If the staff file is unreadable, the command cannot identify the holder.
-This fault, a full holder mailbox or any failure to save the notice selects the journal.
+The command uses the journal if it cannot identify the holder, name the sender or save the notice.
 Linux sends one native datagram to `/run/systemd/journal/socket` with binary `MESSAGE`, `PRIORITY=3` and `SYSLOG_IDENTIFIER=cargo-courier`.
 The answer adds `. The text is in the system journal`. Nobody receives an alert about the entry.
 On a socket error or another operating system, the command writes the reason and text to standard error.
@@ -341,9 +376,10 @@ Paths in this table start at `crates/cargo-courier/`.
 
 | Invariant | Check |
 | --- | --- |
+| Long program text, limits, notices and worker delivery | `tests/long_text.rs` |
 | Failed program sends and journal fallback | `tests/failed_send.rs` · `src/cli/command.rs` |
 | Program paths, wrappers and staff names | `tests/send.rs` · `program_files_give_sender_names` |
-| Program option, invalid ID, name limits and staff conflicts | `tests/send.rs` · `invalid_program_calls_save_no_mail` |
+| Program option, invalid ID and name limits | `tests/send.rs` · `invalid_program_calls_save_no_mail` |
 | Missing ID without the option | `tests/send.rs` · `invalid_send_arguments_and_missing_identity_leave_no_mailbox` |
 | Stored program, single message and group | `tests/send.rs` · `a_program_without_a_conversation_has_no_reply_address` |
 | Starting agent with and without a staff row | `tests/send.rs` · `a_program_keeps_the_conversation_of_the_starting_agent` |
@@ -351,7 +387,8 @@ Paths in this table start at `crates/cargo-courier/`.
 | Program keys, status by key, time limits and concurrent delivery | `tests/key.rs` |
 | Program repeat counts | `tests/send.rs` · `urgent_copies_count_by_program_across_conversations` |
 | Full mailbox after program mail | `tests/notices.rs` · `a_full_mailbox_notice_names_the_program` |
-| Settings faults and name conflicts | `tests/settings.rs` · `settings_notices_name_only_valid_programs` |
+| Second staff name conflict with valid or invalid settings | `src/cli/command.rs` · `failed_sends_use_the_journal` |
+| Settings faults and program names | `tests/settings.rs` · `settings_notices_name_only_valid_programs` |
 | Canonical names and numeric order | `src/mailbox/name.rs` tests |
 | Program mail to a worker and bare name refusal | `tests/send.rs` · `conversation_and_staff_addresses_use_the_staff_mailbox` |
 | Worker mail, turns and notices | `tests/worker.rs` and `tests/hook.rs` |

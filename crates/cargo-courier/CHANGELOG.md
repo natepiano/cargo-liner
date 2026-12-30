@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+- Accept program input up to the larger of the inline limit and the mailbox byte limit for its priority.
+  Use standard input for 128 KiB or more. Linux limits each command argument.
+  Long messages and failure notices give the first line and a path to the complete text.
+  Each path differs, so the urgent repeat guard misses repeats of long text. A key still holds repeats.
+- Reserve only `user` and `cargo-courier` as program names.
+
 - Send the reason and text of a failed or refused program send to the alert duty holder.
-  A key limits repeat notices from the same program.
+  A key limits repeat notices for each program and each `--to` address.
   Older versions with key support move failure notices with a key to `damaged/`.
   If the notice fails, use the Linux journal or standard error. Nobody receives an alert about a journal entry.
   Absent programs, stopped programs and invalid command lines give no failure notice.
@@ -11,6 +17,7 @@
 - Give `--program` a name or a file path in `send` and `status`.
   Both commands derive a lowercase name and add `-program` for a current or former staff name.
   They refuse reserved names and a second staff name conflict.
+  On a second conflict, `send` sends the reason and text to the Linux system journal or standard error.
 
 - Use `status --key KEY --program VALUE --to MEMBER` to find the newest matching delivery without changing files.
   A match gives `WAITS` or `READ` and exit code 0. No match gives `UNKNOWN` and exit code 2.

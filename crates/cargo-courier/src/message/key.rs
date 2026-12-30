@@ -22,11 +22,14 @@ impl TryFrom<String> for MessageKey {
 impl MessageKey {
     pub(crate) fn mark(&self, program: &str) -> u64 {
         // The file name requires the same FNV-1a value on every machine.
-        let bytes = program.bytes().chain([0]).chain(self.0.bytes());
-        bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+        fnv1a(program.bytes().chain([0]).chain(self.0.bytes()))
     }
+}
+
+pub(super) fn fnv1a(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 // Only an absent field permits a message without a key.

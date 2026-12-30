@@ -8,7 +8,6 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use crate::constants::NEW;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::constants::TMP;
 use crate::identity::MessageId;
@@ -31,11 +30,11 @@ pub(super) fn move_file(source: &Path, destination: &Path) -> io::Result<()> {
     outcome::at(&operation, destination, result)
 }
 
-pub(super) fn publish(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn publish(root: &Path, destination: &Path, bytes: &[u8]) -> io::Result<()> {
     let part = root.join(TMP).join(MessageId::new().to_string());
     let mut options = OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);
     let mut file = outcome::at("create", &part, options.open(&part))?;
     outcome::at("write", &part, file.write_all(bytes))?;
-    move_file(&part, &root.join(NEW).join(name))
+    move_file(&part, destination)
 }

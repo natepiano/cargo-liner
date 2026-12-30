@@ -7,6 +7,7 @@ mod quiet;
 mod repeat_guard;
 mod repeat_key;
 mod store;
+mod text;
 mod turn;
 
 use std::fs::File;
@@ -34,6 +35,7 @@ pub(crate) use repeat_key::MailFolder;
 pub(crate) use store::Delivery;
 use store::MailError;
 pub(crate) use store::StoreResult;
+pub(crate) use text::MailText;
 
 use crate::cli::output;
 use crate::constants::DAMAGED;

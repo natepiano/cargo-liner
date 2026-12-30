@@ -25,6 +25,7 @@ use crate::journal;
 use crate::mailbox::ArchiveDates;
 use crate::mailbox::Delivery;
 use crate::mailbox::KeyWindow;
+use crate::mailbox::MailText;
 use crate::mailbox::Mailbox;
 use crate::mailbox::StoreResult;
 use crate::message;
@@ -87,10 +88,10 @@ pub(crate) fn agent(
     let priority = message::priority(options.flag(URGENT), &body, recipient.role());
     let draft = Draft {
         to,
-        body,
+        socket,
+        body: MailText::Inline(body),
         priority,
         repeat: RepeatPolicy::Standard,
-        socket,
     };
     draft.deliver(&staff, recipient, settings, from, options.flag(HUMAN))
 }
@@ -98,7 +99,7 @@ pub(crate) fn agent(
 struct Draft<'a> {
     to:       &'a str,
     socket:   &'a Path,
-    body:     String,
+    body:     MailText,
     priority: Priority,
     repeat:   RepeatPolicy,
 }
@@ -123,25 +124,37 @@ pub(crate) fn program(
     input: ProgramInput<'_>,
     settings: Result<&Settings, &SettingFault>,
     socket: &Path,
-) -> Result<(Outcome, String), Problem> {
-    let limit = settings.map_or(config::MAX_BODY_BYTES, |config| config.body_bytes);
-    let (bytes, valid) = program_text(input, limit);
-    let draft_for = |role| {
+) -> (Outcome, String) {
+    let inline = settings.map_or(config::MAX_BODY_BYTES, |config| config.body_bytes);
+    let upper = |priority| {
+        settings
+            .map_or(notice::LIMITS, |config| config.limits(priority))
+            .bytes
+            .max(inline)
+    };
+    let urgent = options.flag(URGENT);
+    let priority_of = |bytes: &[u8], role| {
         let start = bytes.utf8_chunks().next().map_or("", |chunk| chunk.valid());
-        let priority = message::priority(options.flag(URGENT), start, role);
-        let body = if bytes.len() as u64 > limit {
-            excerpt(&bytes, limit)
-        } else {
-            String::from_utf8(bytes)
-                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
-        };
-        Draft {
-            to,
-            socket,
-            body,
-            priority,
-            repeat,
-        }
+        message::priority(urgent, start, role)
+    };
+    let (bytes, input_result) = program_bytes(input, |prefix| {
+        // A director can have more urgent prefixes. The recipient is still unknown.
+        upper(priority_of(prefix, RecipientRole::Director))
+            .max(upper(priority_of(prefix, RecipientRole::Other)))
+    });
+    let draft_for = |role| {
+        let priority = priority_of(&bytes, role);
+        let (body, valid) = program_text(bytes, input, input_result, inline, upper(priority));
+        (
+            Draft {
+                to,
+                socket,
+                body,
+                priority,
+                repeat,
+            },
+            valid,
+        )
     };
     let conversation = match caller {
         Caller::InvalidStarter(_, key) => {
@@ -155,12 +168,12 @@ pub(crate) fn program(
             let problem = conversation
                 .err()
                 .unwrap_or_else(|| settings.err().map_or(error, Problem::refuse));
-            let text = draft_for(RecipientRole::Director).failure_text(&problem);
-            return Ok(journal::report(socket, &problem, &text));
+            let text = draft_for(RecipientRole::Director).0.failure_text(&problem);
+            return journal::report(socket, &problem, &text);
         },
     };
     let recipient = staff.intended_recipient(to, caller);
-    let draft = draft_for(
+    let (draft, valid) = draft_for(
         recipient
             .as_ref()
             .map_or(RecipientRole::Director, |row| row.role()),
@@ -174,61 +187,94 @@ pub(crate) fn program(
         valid?;
         draft.deliver(&staff, recipient, config, from, options.flag(HUMAN))
     };
-    match attempt() {
-        Ok(result) => Ok(result),
-        Err(problem) => {
-            let Ok(sender) = caller.sender(&staff, AmbiguousAgent::UseAddress) else {
-                return Err(problem);
-            };
-            let text = draft.failure_text(&problem);
-            Ok(notice::undelivered(
-                &staff,
-                settings,
-                sender,
-                draft.priority,
-                &text,
-                draft.repeat,
-            )
-            .map_or_else(
-                |_| journal::report(socket, &problem, &text),
-                |destination| problem.undelivered(format_args!("in {destination}")),
-            ))
-        },
-    }
+    attempt().unwrap_or_else(|problem| {
+        let reason = draft.failure_reason(&problem);
+        let notice = caller
+            .sender(&staff, AmbiguousAgent::UseAddress)
+            .and_then(|sender| {
+                notice::undelivered(
+                    &staff,
+                    settings,
+                    sender.failure_notice(to),
+                    draft.priority,
+                    &reason,
+                    &draft.body,
+                    draft.repeat,
+                )
+            });
+        notice.map_or_else(
+            |_| journal::report(socket, &problem, &format!("{reason}{}", draft.body.full())),
+            |destination| problem.undelivered(format_args!("in {destination}")),
+        )
+    })
 }
 
-fn program_text(source: ProgramInput<'_>, limit: u64) -> (Vec<u8>, Result<(), Problem>) {
-    if let ProgramInput::Argument(text) = source {
-        return match body::read(Some(text), limit) {
-            Ok(body) => (body.into_bytes(), Ok(())),
-            Err(error) => (text.as_bytes().to_vec(), Err(error)),
-        };
-    }
-    let input = io::stdin();
+fn program_bytes(
+    source: ProgramInput<'_>,
+    limit_for: impl FnOnce(&[u8]) -> u64,
+) -> (Vec<u8>, Result<(), Problem>) {
     let mut bytes = Vec::new();
-    let mut read = || -> Result<(), Problem> {
-        if input.is_terminal() {
-            return Err(Problem::refuse("give the message on standard input"));
-        }
-        let length = (limit + 1).max(message::priority_prefix_bytes());
-        input.lock().take(length).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(Problem::Refused(format!(
-                "the message has more than {limit} bytes"
-            )));
-        }
-        let text =
-            str::from_utf8(&bytes).map_err(|_| Problem::refuse("the message is not UTF-8 text"))?;
-        let body = text.trim_end_matches(['\r', '\n']);
-        let empty = body.trim().is_empty();
-        bytes.truncate(body.len());
-        if empty {
-            return Err(Problem::refuse("the message is empty"));
+    let read = || -> Result<(), Problem> {
+        let input = io::stdin();
+        match source {
+            ProgramInput::Argument(text) => {
+                bytes.extend_from_slice(text.as_bytes());
+                body::check_argument(&input)?;
+            },
+            ProgramInput::Stdin => {
+                if input.is_terminal() {
+                    return Err(Problem::refuse("give the message on standard input"));
+                }
+                let mut stream = input.lock();
+                stream
+                    .by_ref()
+                    .take(message::priority_prefix_bytes())
+                    .read_to_end(&mut bytes)?;
+                let limit = limit_for(&bytes);
+                let remaining = limit.saturating_add(1).saturating_sub(bytes.len() as u64);
+                stream.take(remaining).read_to_end(&mut bytes)?;
+            },
         }
         Ok(())
     };
     let valid = read();
     (bytes, valid)
+}
+
+fn program_text(
+    bytes: Vec<u8>,
+    source: ProgramInput<'_>,
+    mut valid: Result<(), Problem>,
+    inline: u64,
+    limit: u64,
+) -> (MailText, Result<(), Problem>) {
+    let size = bytes.len() as u64;
+    if size > limit {
+        let text = excerpt(&bytes, inline);
+        let error = Problem::Refused(format!("the message has more than {limit} bytes"));
+        return (MailText::Inline(text), valid.and(Err(error)));
+    }
+    let mut text = String::from_utf8(bytes).unwrap_or_else(|error| {
+        if valid.is_ok() {
+            valid = Err(Problem::refuse("the message is not UTF-8 text"));
+        }
+        String::from_utf8_lossy(error.as_bytes()).into_owned()
+    });
+    if valid.is_ok() {
+        let blank = text.trim().is_empty();
+        if size <= inline && (!blank || matches!(source, ProgramInput::Stdin)) {
+            text.truncate(text.trim_end_matches(['\r', '\n']).len());
+        }
+        if blank {
+            valid = Err(Problem::refuse("the message is empty"));
+        }
+    }
+    let body = if size > inline {
+        MailText::Separate(text)
+    } else {
+        MailText::Inline(text)
+    };
+    (body, valid)
 }
 
 fn excerpt(bytes: &[u8], limit: u64) -> String {
@@ -245,9 +291,13 @@ fn excerpt(bytes: &[u8], limit: u64) -> String {
 }
 
 impl Draft<'_> {
-    fn failure_text(&self, problem: &Problem) -> String {
+    fn failure_reason(&self, problem: &Problem) -> String {
         let line = outcome::one_line(&format!("Not delivered to {}: {problem}", self.to));
-        format!("{line}\n\n{}", self.body)
+        format!("{line}\n\n")
+    }
+
+    fn failure_text(&self, problem: &Problem) -> String {
+        format!("{}{}", self.failure_reason(problem), self.body.full())
     }
 
     fn deliver(
@@ -281,18 +331,23 @@ impl Draft<'_> {
                 (None, delivery)
             },
         };
-        let message = StoredMessage {
+        let mut message = StoredMessage {
             id: MessageId::new(),
             from,
             to: self.to.to_owned(),
             recipient: recipient.id.clone(),
             sent_at: Timestamp::now(),
             priority,
-            body: self.body.clone(),
+            body: String::new(),
             key,
         };
         let mailbox = Mailbox::open(&recipient.id)?;
-        match mailbox.store(&message, delivery, settings.limits(priority))? {
+        match mailbox.store_text(
+            &mut message,
+            delivery,
+            settings.limits(priority),
+            &self.body,
+        )? {
             StoreResult::Saved(due) => {
                 notice::clear_full(&mailbox, priority);
                 let suffix = if recipient.is_worker() {

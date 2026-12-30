@@ -128,7 +128,7 @@ fn send_mail(args: &Arguments, socket: &Path) -> Result<(Outcome, String), Probl
         if let Err(fault) = &settings {
             notice::settings(fault, Ok(caller.clone()));
         }
-        return send::program(
+        return Ok(send::program(
             &options,
             &caller,
             repeat,
@@ -136,7 +136,7 @@ fn send_mail(args: &Arguments, socket: &Path) -> Result<(Outcome, String), Probl
             input,
             settings.as_ref(),
             socket,
-        );
+        ));
     }
     let settings = match load_settings() {
         Ok(settings) => settings,
@@ -164,6 +164,9 @@ mod tests {
     use std::io;
     use std::os::unix::net::UnixDatagram;
     use std::path::Path;
+    use std::process::ExitCode;
+
+    use serde_json::Value;
 
     use super::Arguments;
     use super::send_mail;
@@ -171,8 +174,84 @@ mod tests {
     use crate::machine::Machine;
     use crate::outcome::Outcome;
 
+    fn check_entry(receiver: &UnixDatagram, to: &str, body: &str, reason: &str) -> io::Result<()> {
+        let mut data = vec![0; 20_000];
+        let size = receiver.recv(&mut data)?;
+        let text = format!("Not delivered to {to}: {reason}\n\n{body}");
+        let message = data[..size]
+            .strip_prefix(b"PRIORITY=3\nSYSLOG_IDENTIFIER=cargo-courier\nMESSAGE\n")
+            .ok_or_else(|| io::Error::other("missing fields"))?;
+        assert_eq!(&message[..8], &(text.len() as u64).to_le_bytes());
+        assert_eq!(&message[8..], format!("{text}\n").as_bytes());
+        Ok(())
+    }
+
+    fn check_name_conflicts(receiver: &UnixDatagram, journal: &Path, long: &str) -> io::Result<()> {
+        let state = Path::new("state/cargo-courier");
+        let boxes = state.join("mailboxes");
+        let mark = state.join("settings-notice");
+        let staff = fs::read_to_string("staff.json")?;
+        let check = |options: &[&str], body: &str, reason: &str| -> io::Result<()> {
+            let args = Arguments::new(
+                options
+                    .iter()
+                    .copied()
+                    .chain(["--to", "reader", "--text", body])
+                    .map(OsString::from),
+            );
+            let (outcome, detail) = send_mail(&args, journal).map_err(io::Error::other)?;
+            assert!(matches!(outcome, Outcome::Refused));
+            assert_eq!(outcome.exit(), ExitCode::from(2));
+            assert_eq!(
+                outcome.line(detail),
+                format!("REFUSED: {reason}. The text is in the system journal")
+            );
+            check_entry(receiver, "reader", body, reason)
+        };
+
+        fs::create_dir(state)?;
+        fs::write(&mark, "notice")?;
+        fs::write("staff.json", staff.replace("previous", "Writer-program"))?;
+        check(
+            &["--program=tools/Writer.sh"],
+            long,
+            "--program still matches a staff name after adding -program",
+        )?;
+        assert!(!boxes.try_exists()?);
+        assert_eq!(fs::metadata(mark)?.len(), 0);
+
+        let zone = "conf/user_zone.conf";
+        fs::write(zone, "zone=Invalid/Zone\n")?;
+        fs::write("staff.json", staff.replace("backup", "previous-program"))?;
+        check(
+            &["--program", "previous", "--urgent"],
+            "report",
+            "user_zone.conf: zone: no folder has the file of the zone `Invalid/Zone`",
+        )?;
+        assert!(!boxes.join("s00000000002").try_exists()?);
+        assert!(!boxes.join("s00000000007").try_exists()?);
+        let holder = "s00000000005";
+        let mut entries = fs::read_dir(boxes.join(holder).join("new"))?;
+        let path = entries
+            .next()
+            .ok_or_else(|| io::Error::other("missing settings notice"))??
+            .path();
+        assert!(entries.next().is_none());
+        assert!(path.to_string_lossy().contains("-urgent-"));
+        let mail: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(mail["recipient"], holder);
+        assert_eq!(mail["priority"], "urgent");
+        assert_eq!(
+            mail["from"]["name"],
+            "cargo-courier, started by an unknown caller"
+        );
+        fs::write(zone, "zone=UTC\n")?;
+        fs::write("staff.json", staff)
+    }
+
     #[test]
     fn failed_sends_use_the_journal() -> io::Result<()> {
+        let long = format!("first\n{}\r\n", "é".repeat(8192));
         // Only the child has the private settings, staff and mailboxes.
         if env::var_os("CONF_DIR") != Some(OsString::from("./conf")) {
             let machine = Machine::new(&[
@@ -187,10 +266,10 @@ mod tests {
                 .env("CONF_DIR", "./conf")
                 .output()?;
             assert!(output.status.success(), "{output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("Not delivered to missing: unknown address missing\n\nreport"),
-                "{output:?}"
+            let start = "Not delivered to missing: unknown address missing\n\n";
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!("{start}report\n{start}{long}\n")
             );
             return Ok(());
         }
@@ -206,6 +285,7 @@ mod tests {
         let journal = Path::new("journal");
         let receiver = UnixDatagram::bind(journal)?;
         receiver.set_nonblocking(true)?;
+        check_name_conflicts(&receiver, journal, &long)?;
         let send = |to: &str, text: &str, socket: &Path| {
             let args = Arguments::new(
                 ["--program=check", "--to", to, "--text", text]
@@ -224,15 +304,7 @@ mod tests {
                 (to, outcome),
                 ("reader", Outcome::Failed) | ("monitor" | "missing", Outcome::Refused)
             ));
-            let mut data = vec![0; 20_000];
-            let size = receiver.recv(&mut data)?;
-            let text = format!("Not delivered to {to}: {reason}\n\n{body}");
-            let message = data[..size]
-                .strip_prefix(b"PRIORITY=3\nSYSLOG_IDENTIFIER=cargo-courier\nMESSAGE\n")
-                .ok_or_else(|| io::Error::other("missing fields"))?;
-            assert_eq!(&message[..8], &(text.len() as u64).to_le_bytes());
-            assert_eq!(&message[8..], format!("{text}\n").as_bytes());
-            Ok(())
+            check_entry(&receiver, to, body, reason)
         };
         assert!(matches!(
             send("monitor", "first", journal)?.0,
@@ -247,12 +319,14 @@ mod tests {
         fs::rename(&boxes, root.join("saved"))?;
         fs::write(boxes, "blocked")?;
         check("missing", "report", "unknown address missing")?;
-        let (outcome, detail) = send("missing", "report", Path::new("absent"))?;
-        assert!(matches!(outcome, Outcome::Refused));
-        assert_eq!(
-            detail,
-            "unknown address missing. The text is on standard error"
-        );
+        for body in ["report", long.as_str()] {
+            let (outcome, detail) = send("missing", body, Path::new("absent"))?;
+            assert!(matches!(outcome, Outcome::Refused));
+            assert_eq!(
+                detail,
+                "unknown address missing. The text is on standard error"
+            );
+        }
         let staff = root.join("staff.json");
         fs::rename(&staff, root.join("unavailable"))?;
         let reason = format!(

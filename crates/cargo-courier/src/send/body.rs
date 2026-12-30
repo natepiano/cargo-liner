@@ -32,16 +32,23 @@ fn has_input(input: &Stdin) -> io::Result<bool> {
     Ok(false)
 }
 
+pub(super) fn check_argument(input: &Stdin) -> Result<(), Problem> {
+    if has_input(input)? {
+        return Err(Problem::Refused(format!(
+            "give the message with {TEXT} or on standard input, but not both"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn read(text: Option<&str>, limit: u64) -> Result<String, Problem> {
     let input = io::stdin();
     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
     let bytes = match text {
-        Some(_) if has_input(&input)? => {
-            return Err(Problem::Refused(format!(
-                "give the message with {TEXT} or on standard input, but not both"
-            )));
+        Some(value) => {
+            check_argument(&input)?;
+            limited_read::read(value.as_bytes(), cap)
         },
-        Some(value) => limited_read::read(value.as_bytes(), cap),
         None if input.is_terminal() => {
             return Err(Problem::refuse("give the message on standard input"));
         },

@@ -103,7 +103,28 @@ impl Sender {
         Self::started_by(PROGRAM, Self::program("an unknown caller".to_owned()))
     }
 
-    // Include the original program in a service notice key. Exclude the starting agent.
+    pub(crate) fn failure_notice(mut self, to: &str) -> Self {
+        let end = self.name.find(STARTED_BY).unwrap_or(self.name.len());
+        let recipient = if to.chars().count() <= 200
+            && !to.contains(char::is_control)
+            && !to.contains(STARTED_BY)
+        {
+            format!(" for {to}")
+        } else {
+            // The colon keeps a literal address distinct from a shortened address.
+            let prefix: String = to
+                .chars()
+                .take(32)
+                .take_while(|ch| !ch.is_control() && *ch != ',')
+                .collect();
+            let hash = key::fnv1a(to.bytes());
+            format!(" for: {prefix}…{hash:016x}")
+        };
+        self.name.insert_str(end, &recipient);
+        Self::started_by(PROGRAM, self)
+    }
+
+    // Exclude the starting agent from the owner of a failure notice key.
     pub(crate) fn key_owner(&self) -> SenderKind<'_> {
         match self.kind() {
             SenderKind::Program(PROGRAM) => {

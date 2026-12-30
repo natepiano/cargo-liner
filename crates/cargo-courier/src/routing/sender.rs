@@ -71,7 +71,7 @@ impl TryFrom<&str> for ProgramName {
                 Self::LIMIT
             )));
         }
-        if matches!(name.as_str(), "nate" | USER | PROGRAM) {
+        if matches!(name.as_str(), USER | PROGRAM) {
             return Err(Problem::Refused(format!(
                 "{PROGRAM_OPTION} cannot use a reserved name"
             )));

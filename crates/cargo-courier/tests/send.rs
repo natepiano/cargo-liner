@@ -766,7 +766,7 @@ fn check_invalid_starter(machine: &Machine, output: &Output) -> io::Result<()> {
     assert_eq!(
         notice["from"],
         json!({
-            "name": "cargo-courier, started by one",
+            "name": "cargo-courier, started by one for reader",
             "identity": {"kind": "unavailable", "reason": "service_notice"}
         })
     );
@@ -786,11 +786,6 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     fs::create_dir(machine.state())?;
     fs::write(machine.state().join("settings-notice"), "notice")?;
-    let path = machine.0.path().join("staff.json");
-    fs::write(
-        &path,
-        fs::read_to_string(&path)?.replace("previous", "Writer-program"),
-    )?;
     let before = machine.snapshot()?;
     let send = || machine.send("reader", "report");
     for name in [
@@ -800,9 +795,7 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
         "two words",
         "tool.tar.gz",
         ".tool.py-wrapped",
-        "nate",
         "user",
-        "/tools/NATE.py",
         "/tools/User.sh",
         "/tools/CARGO-COURIER.exe",
         "a,b",
@@ -842,16 +835,6 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
         }
         assert_eq!(machine.snapshot()?, before);
     }
-    let output = send().arg("--program=tools/Writer.sh").output()?;
-    refused(&output);
-    assert!(
-        !machine.state().join("mailboxes").try_exists()?,
-        "{output:?}"
-    );
-    assert_eq!(
-        fs::metadata(machine.state().join("settings-notice"))?.len(),
-        0
-    );
     let output = send()
         .env("CODEX_THREAD_ID", "bad id")
         .arg("--program=one")
