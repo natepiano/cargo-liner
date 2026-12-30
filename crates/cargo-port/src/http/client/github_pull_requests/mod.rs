@@ -1,4 +1,3 @@
-mod disappearance;
 mod gql_node;
 mod gql_page;
 mod gql_pull_request_status_response;
