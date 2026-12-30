@@ -15512,6 +15512,107 @@ fn a_claim_warns_about_an_active_run_merged_without_a_checkpoint() -> TestResult
 }
 
 #[test]
+fn a_claim_warns_when_the_active_holder_has_two_reservations() -> TestResult {
+    let (lane, id) = active_lane(ACTIVE_LANE)?;
+    let active = IntegrationRepository::recorded_checkout(lane.root(), "active");
+    let second = hook_evidence_templates::claim_for_integration(&active, "other.rs", "second")?;
+    assert_ne!(second, id);
+    hook_evidence_templates::land_active(lane.root())?;
+    assert_active_claim(lane.root(), &id)?;
+    assert_run_still_active(lane.root(), &second);
+    Ok(())
+}
+
+fn change_other_files(root: &Path) -> TestResult {
+    let active = IntegrationRepository::recorded_checkout(root, "active");
+    fs::write(active.join("incoming.rs"), "changed\n")?;
+    fs::write(active.join("untracked.rs"), "new\n")?;
+    Ok(())
+}
+
+#[test]
+fn a_claim_warns_when_the_active_holder_has_other_changes() -> TestResult {
+    let (lane, id) = active_lane(LANDED_ACTIVE)?;
+    change_other_files(lane.root())?;
+    assert_active_claim(lane.root(), &id)
+}
+
+#[test]
+fn bash_warns_when_the_active_holder_has_other_changes() -> TestResult {
+    check_active_bash(change_other_files)
+}
+
+fn check_active_bash(after_landing: impl FnOnce(&Path) -> TestResult) -> TestResult {
+    let (lane, id) = active_lane(ACTIVE_READER)?;
+    let root = lane.root();
+    let payload = begin_bash(root, "reader")?;
+    hook_evidence_templates::land_active(root)?;
+    after_landing(root)?;
+    fs::write(root.join("active.rs"), "reader change\n")?;
+    assert_saved_notice(&run_post_tool_use(root, &payload)?, &id, "active holder")?;
+    assert_run_still_active(root, &id);
+    Ok(())
+}
+
+fn check_active_landing(land: impl FnOnce(&Path)) -> TestResult {
+    let (lane, id) = active_lane(ACTIVE_READER)?;
+    let active = IntegrationRepository::recorded_checkout(lane.root(), "active");
+    commit_fixture_file(&active, "active.rs")?;
+    land(&lane.peer);
+    hook_evidence_templates::advance_integration(lane.root());
+    assert_active_warning(&active_drift(lane.root(), &id)?, &id);
+    Ok(())
+}
+
+#[test]
+fn drift_warns_after_a_squash_of_active_work() -> TestResult {
+    check_active_landing(|peer| {
+        GIT.run_without_hooks(peer, ["merge", "--squash", "active"]);
+        GIT.run_without_hooks(peer, ["commit", "-qm", "squash"]);
+    })
+}
+
+#[test]
+fn drift_warns_after_a_cherry_pick_of_active_work() -> TestResult {
+    check_active_landing(|peer| {
+        commit_nothing(peer);
+        GIT.run_without_hooks(peer, ["cherry-pick", "active"]);
+    })
+}
+
+#[test]
+fn drift_warns_after_a_merge_commit_of_active_work() -> TestResult {
+    check_active_landing(|peer| {
+        GIT.run_without_hooks(peer, ["merge", "--no-ff", "-m", "land", "active"]);
+    })
+}
+
+#[test]
+fn drift_warns_after_the_target_moves_beyond_active_work() -> TestResult {
+    check_active_landing(|peer| {
+        GIT.run_without_hooks(peer, ["merge", "--ff-only", "active"]);
+        commit_nothing(peer);
+    })
+}
+
+#[test]
+fn a_claim_omits_a_target_file_unchanged_since_the_active_phase_start() -> TestResult {
+    let lane = SavedLane::from_template(SAVED_WITH_SPARE)?;
+    let root = lane.root();
+    commit_fixture_file(&lane.peer, "active.rs")?;
+    hook_evidence_templates::advance_integration(root);
+    let spare = IntegrationRepository::recorded_checkout(root, "spare");
+    GIT.run_without_hooks(&spare, ["reset", "--hard", "integration"]);
+    let id = hook_evidence_templates::claim_for_integration(&spare, "active.rs", "spare")?;
+    commit_nothing(&lane.peer);
+    hook_evidence_templates::advance_integration(root);
+    let claim = run_berth_with_session(root, &["claim", "active.rs", "--json"], "reader")?;
+    assert_eq!(saved_warnings(&claim)?, Vec::<Value>::new());
+    assert_run_still_active(root, &id);
+    Ok(())
+}
+
+#[test]
 fn a_claim_warns_after_the_merged_active_checkout_disappears() -> TestResult {
     let (lane, id) = active_lane(LANDED_ACTIVE)?;
     lane.refresh_extents()?;
@@ -15556,14 +15657,7 @@ fn assert_run_still_active(root: &Path, id: &str) {
 
 #[test]
 fn bash_warns_when_an_active_holder_lands_without_a_cover() -> TestResult {
-    let (lane, id) = active_lane(ACTIVE_READER)?;
-    let root = lane.root();
-    let payload = begin_bash(root, "reader")?;
-    hook_evidence_templates::land_active(root)?;
-    fs::write(root.join("active.rs"), "reader change\n")?;
-    assert_saved_notice(&run_post_tool_use(root, &payload)?, &id, "active holder")?;
-    assert_run_still_active(root, &id);
-    Ok(())
+    check_active_bash(|_| Ok(()))
 }
 
 #[test]
@@ -15576,7 +15670,7 @@ fn full_drift_warns_when_an_active_holder_lands_without_a_cover() -> TestResult 
 }
 
 #[test]
-fn full_drift_omits_an_active_holder_with_unmerged_work() -> TestResult {
+fn full_drift_warns_when_only_another_file_has_unmerged_work() -> TestResult {
     let (lane, id) = active_lane(ACTIVE_READER)?;
     let root = lane.root();
     let active = IntegrationRepository::recorded_checkout(root, "active");
@@ -15591,7 +15685,7 @@ fn full_drift_omits_an_active_holder_with_unmerged_work() -> TestResult {
     hook_evidence_templates::advance_integration(root);
     GIT.run_without_hooks(&active, ["switch", "--detach", "integration"]);
     let warnings = active_drift(root, &id)?;
-    assert_eq!(warnings.len(), 0, "{warnings:?}");
+    assert_active_warning(&warnings, &id);
     Ok(())
 }
 
@@ -15604,15 +15698,13 @@ fn active_drift(root: &Path, id: &str) -> TestResult<Vec<Value>> {
 }
 
 #[test]
-fn an_empty_commit_does_not_make_the_holder_the_source_of_another_change() -> TestResult {
-    let lane = SavedLane::from_template(ACTIVE_LANE)?;
+fn a_change_from_another_branch_can_name_the_active_holder() -> TestResult {
+    let (lane, id) = active_lane(ACTIVE_LANE)?;
     let active = IntegrationRepository::recorded_checkout(lane.root(), "active");
     commit_nothing(&active);
     commit_fixture_file(&lane.peer, "active.rs")?;
     hook_evidence_templates::advance_integration(lane.root());
-    let claim = run_berth_with_session(lane.root(), &["claim", "active.rs", "--json"], "reader")?;
-    assert!(saved_warnings(&claim)?.is_empty(), "{claim:?}");
-    Ok(())
+    assert_active_claim(lane.root(), &id)
 }
 
 #[test]
@@ -15888,21 +15980,26 @@ fn a_confirmed_cover_protects_the_file_without_a_warning() -> TestResult {
     Ok(())
 }
 
-fn replace_trunk_history(root: &Path) {
+fn replace_trunk_history(root: &Path) -> TestResult {
     let unrelated = GIT.stdout(root, ["commit-tree", "HEAD^{tree}", "-m", "unrelated"]);
-    GIT.run_without_hooks(root, ["branch", "-f", TRUNK_BRANCH, unrelated.trim()]);
+    fs::write(
+        root.join(TRUNK_REFERENCE_PATH),
+        format!("{}\n", unrelated.trim()),
+    )?;
+    Ok(())
 }
 
-fn switch_to_unrelated_trunk(root: &Path) {
-    replace_trunk_history(root);
+fn switch_to_unrelated_trunk(root: &Path) -> TestResult {
+    replace_trunk_history(root)?;
     GIT.run_without_hooks(root, ["reset", "--hard", TRUNK_BRANCH]);
+    Ok(())
 }
 
 #[test]
 fn a_stale_scan_repeats_a_failed_warning_comparison() -> TestResult {
     let lane = SavedLane::new()?;
     let root = lane.root();
-    switch_to_unrelated_trunk(root);
+    switch_to_unrelated_trunk(root)?;
     let first = saved_warnings(&claim_incoming(root, "reader")?)?;
     assert_eq!(first[0]["comparison"]["status"], "failed");
     age_reservations(root, &[&lane.id])?;
@@ -15946,14 +16043,15 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
     let lane = SavedLane::from_template(SAVED_WITH_SPARE)?;
     let root = lane.root();
     let second = IntegrationRepository::recorded_checkout(root, "spare");
-    GIT.run_without_hooks(root, ["branch", "other-target", TRUNK_BRANCH]);
+    let other_target = root.join(".git/refs/heads/other-target");
+    fs::copy(root.join(TRUNK_REFERENCE_PATH), &other_target)?;
     let claim = run_berth_with_session(
         &second,
         &["claim", "incoming.rs", "--target", "other-target", "--json"],
         "second",
     )?;
     let id = claimed_reservation_id(&claim)?;
-    GIT.run_without_hooks(&second, ["merge", "--ff-only", "peer"]);
+    GIT.run_without_hooks(&second, ["reset", "--hard", "peer"]);
     assert_reservation_open(&run_berth_with_session(
         &second,
         &["release", &id, "--json"],
@@ -15965,7 +16063,7 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
         checkpoints[1]["protected_tip"],
         checkpoints[0]["protected_tip"]
     );
-    replace_trunk_history(root);
+    replace_trunk_history(root)?;
     // Only the second target joins the two histories. The reader has the shared checkpoint.
     let joined = GIT.stdout(
         root,
@@ -15980,22 +16078,22 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
             "joined",
         ],
     );
-    GIT.run_without_hooks(root, ["branch", "-f", "other-target", joined.trim()]);
+    fs::write(other_target, format!("{}\n", joined.trim()))?;
     GIT.run_without_hooks(root, ["reset", "--hard", "other-target"]);
     clear_saved_merges(root)?;
-    let (warnings, commands) = trace_saved_work(root, &["claim", "incoming.rs", "--json"])?;
+    let warnings = saved_warnings(&claim_incoming(root, "reader")?)?;
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0]["reservation_id"], lane.id);
     assert_eq!(warnings[0]["comparison"]["status"], "failed");
     let saved: Vec<Value> = from_slice(&fs::read(root.join(SAVED_MERGES_PATH))?)?;
-    let trunk = GIT.stdout(root, ["rev-parse", TRUNK_BRANCH]);
+    let trunk = fs::read_to_string(root.join(TRUNK_REFERENCE_PATH))?;
     assert!(
         saved.iter().any(|entry| {
-            entry["comparison"]["ours"] == trunk
+            entry["comparison"]["ours"] == trunk.trim()
                 && entry["comparison"]["theirs"] == joined.trim()
                 && entry["paths"] == json!(["incoming.rs"])
         }),
-        "{saved:?} {commands}"
+        "{saved:?}"
     );
     Ok(())
 }
@@ -16004,7 +16102,7 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
 fn a_failed_target_comparison_warns_with_its_error() -> TestResult {
     let lane = SavedLane::new()?;
     let root = lane.root();
-    switch_to_unrelated_trunk(root);
+    switch_to_unrelated_trunk(root)?;
     let output = claim_incoming(root, "reader")?;
     let answer = json_output(&output)?;
     let blocks = required_array(&answer, "/presentation/blocks", "failed comparison")?;
@@ -16295,7 +16393,7 @@ fn age_reservations(root: &Path, ids: &[&str]) -> TestResult {
 }
 
 #[test]
-fn capacity_recovery_keeps_the_wait_of_a_fresh_active_holder() -> TestResult {
+fn capacity_recovery_warns_about_a_fresh_active_holder() -> TestResult {
     let (lane, id) = active_lane(ACTIVE_LANE)?;
     let root = lane.root();
     let (_spare_directory, spare) = add_worktree(&lane.repository, "spare")?;

@@ -8,6 +8,7 @@ use crate::alert;
 use crate::alert::Alert;
 use crate::alert::UncoveredComparison;
 use crate::edge::TargetObservation;
+use crate::git;
 use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::ReservationScopePath;
@@ -29,7 +30,9 @@ struct UncoveredWork<'a> {
     overlaps: Vec<ReservationScope>,
 }
 
-/// Keep overlapping holder scopes for the warning if the comparison fails.
+/// Select overlapping scopes of other unreleased holders without a confirmed cover.
+/// Skip protected files and files that the caller already knows. Keep folders for the file check.
+/// If the target comparison fails, warn about the selected scopes.
 fn pending<'a, 'files>(
     report: &'a ReconciliationReport,
     case: PathCase,
@@ -44,8 +47,6 @@ fn pending<'a, 'files>(
         if holder.actor().worktree == acting
             || target == snapshot.repository_trunk_target()
             || !holder.is_unreleased()
-            || (matches!(holder.lifecycle(), ReservationLifecycle::Active)
-                && !report.covers.waiting.contains(&holder.id()))
             || matches!(
                 snapshot.targets().get(target),
                 Some(TargetObservation::Missing)
@@ -125,6 +126,7 @@ pub(crate) fn judge<'files>(
     alerts
 }
 
+/// Compare only the remaining active files with the phase start after the trunk and HEAD checks.
 fn compare_pending<'files>(
     report: &ReconciliationReport,
     repository: &RepositorySnapshot,
@@ -196,6 +198,14 @@ fn compare_pending<'files>(
                         head_paths.compare(branch, || repository.uncovered_paths(head, branch))
                 {
                     retain_changes(&mut files, changes, case);
+                }
+                if matches!(holder.lifecycle(), ReservationLifecycle::Active) {
+                    git::retain_changes_since_start(
+                        repository.repository_root(),
+                        holder.phase_start_head().as_ref(),
+                        branch,
+                        &mut files,
+                    );
                 }
                 if files.is_empty() {
                     continue;

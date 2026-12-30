@@ -5391,7 +5391,6 @@ fn end_planned_releases(
     }
 }
 
-/// Record waits that drift can prove from an observed HEAD and an empty extent.
 /// Keep a ref for an unobserved holder HEAD unless the target already has that commit.
 fn record_holder_heads(
     context: &ReconciliationEvidenceContext<'_>,
@@ -5411,26 +5410,6 @@ fn record_holder_heads(
             snapshot.recorded_target(reservation.id()).clone(),
         );
         if observed_by_holder.contains_key(&holder) {
-            // Drift defers run endings. Equal tips prove the landing without a history read.
-            if matches!(context.holder_status_read, HolderStatusRead::JudgedFiles(_))
-                && matches!(context.merged_run_endings, MergedRunEndings::Defer)
-                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
-                && !reservation.is_plan_shrink()
-                && plan.action.covers.decision(&holder.1).check().is_err()
-                && let Some((key, head)) = merged_run_head(
-                    reservation,
-                    reservations,
-                    planned_merge_extent(reservation.id(), &plan.operations)
-                        .unwrap_or_else(|| reservation.merge_extent()),
-                    context,
-                    snapshot,
-                )
-                && head == key.trunk
-                && matches!(snapshot.targets().get(&holder.1), Some(TargetObservation::Resolved(tip)) if *tip == head)
-                && run_did_work(reservation, key)
-            {
-                plan.action.covers.waiting.insert(reservation.id());
-            }
             continue;
         }
         let Ok(head) = observed_holder_head(reservation, snapshot) else {
@@ -5785,9 +5764,7 @@ impl CoverState {
 
 #[derive(Default)]
 pub(crate) struct TargetCovers {
-    /// Include landed orphans even when this pass defers the stale scan and its alerts.
-    pub(crate) waiting: HashSet<ReservationId>,
-    branches:           BTreeMap<IntegrationTarget, BranchCover>,
+    branches: BTreeMap<IntegrationTarget, BranchCover>,
 }
 
 impl TargetCovers {
@@ -5838,7 +5815,6 @@ impl TargetCovers {
                 .retain_mut(|alert| alert.retain_reservations(open));
             alerts.append(&mut cover.comparisons);
             if !cover.waiting.is_empty() {
-                self.waiting.extend(&cover.waiting);
                 alerts.push(Alert::TargetUncovered {
                     target:               target.clone(),
                     waiting_reservations: take(&mut cover.waiting),
@@ -8247,12 +8223,8 @@ fn append_orphan_retirements(
                 let keep_open = match context.stale_scope_releases {
                     StaleScopeReleases::Defer => {
                         let branch = snapshot.recorded_target(reservation.id());
-                        let waits = tip != snapshot.repository_trunk()
-                            && action.covers.decision(branch).check().is_err();
-                        if waits && matches!(work, OrphanBranchWork::Landed) {
-                            action.covers.waiting.insert(reservation.id());
-                        }
-                        waits
+                        tip != snapshot.repository_trunk()
+                            && action.covers.decision(branch).check().is_err()
                     },
                     StaleScopeReleases::Observe => uncovered.keeps_open(
                         &mut action.covers,
@@ -10659,7 +10631,11 @@ mod tests {
 
         let check = |reads: usize| -> Result<(), Box<dyn Error>> {
             let (report, history_reads) = pass()?;
-            assert!(report.covers.waiting.contains(&id));
+            let target = report.repository_snapshot.recorded_target(id);
+            assert!(matches!(
+                report.covers.decision(target),
+                CoverState::Missing(CoverCause::NoCheckout)
+            ));
             assert_eq!(history_reads, reads);
             Ok(())
         };

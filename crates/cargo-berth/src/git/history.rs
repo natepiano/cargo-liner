@@ -1,4 +1,4 @@
-//! Parent links read from commit objects without a revision-walk child.
+//! Read parent links and compare tree entries without a Git process.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -156,6 +156,51 @@ fn tree_entry_version(
     })
 }
 
+fn commit_tree<'repo>(
+    repository: &'repo Repository,
+    root: &Path,
+    id: &GitObjectId,
+) -> Option<Tree<'repo>> {
+    repository
+        .find_commit(object_id(root, id).ok()?)
+        .ok()?
+        .tree()
+        .ok()
+}
+
+/// Keep a file for the active holder warning unless both commits prove the same entry.
+/// Two absent entries agree. A change in mode alone keeps the file.
+pub(crate) fn retain_changes_since_start(
+    root: &Path,
+    start: &GitObjectId,
+    target: &GitObjectId,
+    files: &mut Vec<ReservationScopePath>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let reader = CommitRepositoryReader::new(root);
+    let Ok(RepositoryRead::InProcess(repository)) = history_repository(&reader) else {
+        return;
+    };
+    let Some(first) = commit_tree(repository, root, start) else {
+        return;
+    };
+    if start == target {
+        files.retain(|path| tree_entry_version(&first, path).is_err());
+        return;
+    }
+    let Some(last) = commit_tree(repository, root, target) else {
+        return;
+    };
+    files.retain(|path| {
+        !matches!(
+            (tree_entry_version(&first, path), tree_entry_version(&last, path)),
+            (Ok(before), Ok(after)) if before == after
+        )
+    });
+}
+
 /// `matching_holder_paths` uses the `ReservationId` and the tip as its key.
 /// Reservations at the same tip can have different phase starts and first-parent chains.
 pub(crate) struct HolderTipPaths<'a> {
@@ -218,13 +263,7 @@ pub(crate) fn kept_holder_paths(
     let Ok(RepositoryRead::InProcess(repository)) = history_repository(&reader) else {
         return kept;
     };
-    let tree = |id: &GitObjectId| {
-        repository
-            .find_commit(object_id(root, id).ok()?)
-            .ok()?
-            .tree()
-            .ok()
-    };
+    let tree = |id| commit_tree(repository, root, id);
     let (Some(merge), Some(parent)) = (tree(head), tree(first)) else {
         return kept;
     };
@@ -467,7 +506,23 @@ mod tests {
     use crate::git::read::GitReadRequirement;
     use crate::git::read::RepositoryRead;
     use crate::ids::GitObjectId;
+    use crate::ids::ReservationScopePath;
     use crate::test_work::WorkCounter;
+
+    #[test]
+    fn an_unreadable_phase_start_keeps_the_warning_file() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let file = fixture::PRIMARY_PATH.parse::<ReservationScopePath>()?;
+        let mut files = vec![file.clone()];
+        super::retain_changes_since_start(
+            fixture.root(),
+            &UNAVAILABLE_OBJECT_ID.parse()?,
+            &fixture.phase_start_head,
+            &mut files,
+        );
+        assert_eq!(files, vec![file]);
+        Ok(())
+    }
 
     #[test]
     fn history_walk_uses_existing_commit_graph_parent_links() -> FixtureResult {

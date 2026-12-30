@@ -99,6 +99,7 @@ pub(crate) use history::RewritePhaseRange;
 pub(crate) use history::kept_holder_paths;
 pub(crate) use history::matching_holder_paths;
 pub(crate) use history::merge_details;
+pub(crate) use history::retain_changes_since_start;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;
