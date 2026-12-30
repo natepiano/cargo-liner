@@ -501,10 +501,16 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-The stale scan checks the last reservation that can protect each file in a checkout for its target.
-A plan hold protects only its plan files. Each reservation also protects its work on a claim branch that the holder left.
-If every remaining protected file has a local change, `read::dirty_file_changes` compares the committed entries in the process.
+Each stale scan runs one `git diff <target>...<HEAD>` per checkout, target commit and holder commit that reaches the scope check.
+The scan needs this comparison even when it keeps the reservation. It checks the reserved files before it issues a notice.
+The scan also checks work on a claim branch that the holder left.
+
+One other open ordinary reservation for the checkout and target ends the last reservation check for all files.
+A plan hold protects only its plan files. The scan ignores reservations that this pass will end.
+For the remaining dirty files, `read::dirty_file_changes` compares committed entries in the process when the commits differ.
 This check uses no saved merge answer. A failed read or a need for Git keeps the reservation open.
+When this check keeps the reservation, the scan skips the cover check, the phase comparison and remote confirmation for that reservation.
+Otherwise, the phase comparison can add one `git diff` per reservation when the phase start differs from `HEAD`.
 Shallow repositories and replaced commits can require Git for history reads.
 When history reads need Git, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.
 

@@ -1405,7 +1405,8 @@ pub(super) fn dirty_file_changes(
         };
         let original = entry(&base)?;
         let local = entry(&acting)?;
-        if entry(&holder)? != local {
+        let foreign = entry(&holder)?;
+        if foreign != original && foreign != local {
             if local != original {
                 return Err(MergeRequired);
             }

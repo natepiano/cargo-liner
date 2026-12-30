@@ -226,7 +226,7 @@ pub(crate) struct ReconciliationReport {
     pub(crate) evidence:                      Vec<ReconciledEvidence>,
     /// Reservations released by this actual-trunk reconciliation transaction.
     pub(crate) settlements:                   Vec<ReconciledSettlement>,
-    /// Stale reservations that this pass kept, because their released work has no proof.
+    /// Stale reservations that still protect work on the holder branch.
     pub(crate) stale_unlanded:                Vec<StaleUnlandedReservation>,
     /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
@@ -533,12 +533,22 @@ pub(crate) struct ReconciledSettlement {
     pub(crate) disposition:    ReleaseDisposition,
 }
 
-/// A stale `Outstanding` reservation that stays, because nothing proves its released work on the
-/// target.
+/// Why a stale reservation still protects work.
+#[derive(Clone)]
+pub(crate) enum StaleProtection {
+    Released(ProtectedReservationTip),
+    Committed {
+        first:  ReservationScopePath,
+        others: Vec<ReservationScopePath>,
+    },
+    Undecided,
+}
+
+/// A stale reservation and the reason it stays open for this target.
 #[derive(Clone)]
 pub(crate) struct StaleUnlandedReservation {
     pub(crate) reservation_id: ReservationId,
-    pub(crate) protected_tip:  ProtectedReservationTip,
+    pub(crate) protection:     StaleProtection,
     pub(crate) target:         IntegrationTarget,
 }
 
@@ -562,7 +572,7 @@ impl StaleUnlandedReservation {
         );
         (!landed).then(|| Self {
             reservation_id: reservation.id(),
-            protected_tip:  protected_tip.clone(),
+            protection:     StaleProtection::Released(protected_tip.clone()),
             target:         target.clone(),
         })
     }
@@ -8433,17 +8443,42 @@ fn stale_release_candidate(
         && !plan.action.target_upstreams.withholds(reservation.id())
 }
 
-/// Check every path in the `scopes` of `MergeExtent::Protected` that no other reservation covers.
-/// A path outside `modified_paths()` has a committed change. Check the commits for dirty paths.
+/// Check the reserved files and the branch that the holder left before other checkout work.
+fn keeps_stale_share(
+    repository: &git::RepositorySnapshot,
+    reservation: &Reservation,
+    share: &MergeExtent,
+    target: &GitObjectId,
+    branch: &IntegrationTarget,
+    notices: &mut Vec<StaleUnlandedReservation>,
+) -> bool {
+    if share.protects_any(reservation.scopes()) {
+        return true;
+    }
+    // Report the protected commit even when the holder left the branch.
+    if let Some(unlanded) = StaleUnlandedReservation::find(repository, reservation, target, branch)
+    {
+        notices.push(unlanded);
+        return true;
+    }
+    share
+        .last_observed_key()
+        .is_some_and(|key| key.left_branch.is_some())
+}
+
+/// Keep the last reservation for committed changes or an undecided comparison.
+/// One open ordinary sibling protects all files. A plan hold protects only its own files.
 fn needs_last_reservation(
     repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
     extent: &MergeExtent,
     id: ReservationId,
     operations: &[JournalOperation],
-) -> Result<bool, ReservationReplayError> {
+    target: &IntegrationTarget,
+    notices: &mut Vec<StaleUnlandedReservation>,
+) -> bool {
     let MergeExtent::Protected { key, scopes } = extent else {
-        return Ok(false);
+        return false;
     };
     let mut plans = Vec::new();
     if let HolderMergeExtentCoverage::ReservationShares { reservation_ids } = &key.reservation_group
@@ -8452,9 +8487,14 @@ fn needs_last_reservation(
             if other == id || has_planned_release(other, operations) {
                 continue;
             }
-            let sibling = reservations.reservation(other)?;
+            let Some(sibling) = reservations.iter().find(|item| item.id() == other) else {
+                continue;
+            };
+            if !sibling.is_unreleased() {
+                continue;
+            }
             if !sibling.is_plan_shrink() {
-                return Ok(false);
+                return false;
             }
             plans.extend(sibling.scopes().as_slice().iter());
         }
@@ -8462,16 +8502,37 @@ fn needs_last_reservation(
     let covered = crate::scope::ScopeContainmentIndex::new(plans.into_iter());
     let dirty = key.working_tree.modified_paths();
     let mut requested = Vec::new();
+    let mut committed = Vec::new();
     for scope in scopes.as_slice() {
         if covered.contains(scope) {
             continue;
         }
-        if !dirty.contains(&scope.path) {
-            return Ok(true);
+        if dirty.contains(&scope.path) {
+            requested.push(&scope.path);
+        } else {
+            committed.push(scope.path.clone());
         }
-        requested.push(&scope.path);
     }
-    Ok(repository.dirty_files_need_protection(&key.trunk, &key.head, &requested))
+    let comparison = repository.dirty_files_to_protect(&key.trunk, &key.head, &requested);
+    let undecided = comparison.is_err();
+    if let Ok(paths) = comparison {
+        committed.extend(paths);
+    }
+    let mut paths = committed.into_iter();
+    let protection = match paths.next() {
+        Some(first) => StaleProtection::Committed {
+            first,
+            others: paths.collect(),
+        },
+        None if undecided => StaleProtection::Undecided,
+        None => return false,
+    };
+    notices.push(StaleUnlandedReservation {
+        reservation_id: id,
+        protection,
+        target: target.clone(),
+    });
+    true
 }
 
 /// Release stale declarations only after a complete observation of the holder.
@@ -8527,19 +8588,24 @@ fn append_stale_unchanged_releases(
         };
         let share = planned_merge_extent(id, &plan.operations)
             .unwrap_or_else(|| reservation.merge_extent());
-        if share.protects_any(reservation.scopes()) {
+        let notices = &mut plan.action.stale_unlanded;
+        if keeps_stale_share(repository, reservation, share, target, branch, notices) {
             continue;
         }
-        // The holder can move away from its protected commit and delete the claim branch.
-        if let Some(unlanded) =
-            StaleUnlandedReservation::find(repository, reservation, target, branch)
-        {
-            plan.action.stale_unlanded.push(unlanded);
-            continue;
-        }
-        // Check left_branch after StaleUnlandedReservation::find so the board keeps the notice.
-        let key = share.last_observed_key();
-        if key.is_some_and(|key| key.left_branch.is_some()) {
+        let work = if reservation.is_plan_shrink() {
+            share
+        } else {
+            extent
+        };
+        if needs_last_reservation(
+            repository,
+            reservations,
+            work,
+            id,
+            &plan.operations,
+            branch,
+            notices,
+        ) {
             continue;
         }
         let covers = &mut plan.action.covers;
@@ -8553,17 +8619,10 @@ fn append_stale_unchanged_releases(
         {
             continue;
         }
-        let protection = if reservation.is_plan_shrink() {
-            share
-        } else {
-            extent
-        };
-        if needs_last_reservation(repository, reservations, protection, id, &plan.operations)?
-            || matches!(
-                plan.action.unrecorded_commits.plan_end(id),
-                PlannedEnd::Withheld
-            )
-        {
+        if matches!(
+            plan.action.unrecorded_commits.plan_end(id),
+            PlannedEnd::Withheld
+        ) {
             continue;
         }
         record_settlement(plan, id, ReleaseDisposition::UnchangedScopes(evidence));
@@ -11267,6 +11326,31 @@ mod tests {
             ScopedPatchComparisonObservation::Observed(Evaluation::Different)
         ));
         assert_eq!(budget.evaluated_targets.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_sibling_cannot_protect_committed_work() -> Result<(), Box<dyn Error>> {
+        let directory = drift_repository()?;
+        let repository = git::RepositorySnapshot::discover(directory.path())?;
+        let retained = RetainedReservationSet::replay(&checkpoint_events()?)?;
+        let id = RESERVATION_ID.parse()?;
+        let mut extent = later_work_extent("other.rs")?;
+        let MergeExtent::Protected { key, .. } = &mut extent else {
+            return Err("expected a protected extent".into());
+        };
+        key.reservation_group = HolderMergeExtentCoverage::ReservationShares {
+            reservation_ids: vec![id, ReservationId::new()],
+        };
+        assert!(super::needs_last_reservation(
+            &repository,
+            &retained,
+            &extent,
+            id,
+            &[],
+            &IntegrationTarget::from_branch_argument("main")?,
+            &mut Vec::new(),
+        ));
         Ok(())
     }
 
