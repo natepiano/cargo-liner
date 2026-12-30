@@ -16,6 +16,7 @@ mod tests {
     use std::sync::mpsc::RecvTimeoutError;
     use std::thread;
     use std::time::Duration;
+    use std::time::Instant;
 
     use rustix::process;
     use rustix::process::Pid;
@@ -247,16 +248,16 @@ mod tests {
             return Err("the child did not finish its first request".into());
         };
         assert!(first > Duration::ZERO);
-        let idle_start = child.started.elapsed();
+        let idle_start = Instant::now();
         thread::sleep(Duration::from_millis(2));
-        let idle = child.started.elapsed() - idle_start;
+        let idle = idle_start.elapsed();
         assert_eq!(child.exchange(&pipes, "second", KILL_LIMIT)?, "second\n");
         drop(pipes);
         assert!(child.wait(KILL_LIMIT)?.success());
         let lifetime = child.started.elapsed();
         let work = child.work.elapsed(lifetime);
         assert!(first < work && work < lifetime);
-        assert!(lifetime - work >= idle);
+        assert!(work + idle <= lifetime);
         Ok(())
     }
 

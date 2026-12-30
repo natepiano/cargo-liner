@@ -10598,10 +10598,8 @@ mod tests {
             ],
         )?;
         let context = WorktreeContext::discover(&orphan)?;
-        let worktree = ledger::worktree_identity(
-            context.administrative_directory(),
-            context.worktree_kind(),
-        )?;
+        let worktree =
+            ledger::worktree_identity(context.administrative_directory(), context.worktree_kind())?;
         let id = append_file_claim(
             &orphan,
             worktree.id,
@@ -10619,7 +10617,10 @@ mod tests {
             };
             let report = preflight.report;
             let reservation = report.journal_snapshot.reservations().reservation(id)?;
-            assert!(matches!(reservation.lifecycle(), ReservationLifecycle::Active));
+            assert!(matches!(
+                reservation.lifecycle(),
+                ReservationLifecycle::Active
+            ));
             Ok((report, work.finish().history_reads))
         };
 
@@ -10628,7 +10629,10 @@ mod tests {
         std::fs::write(orphan.join(ChangedFileFixture::CLAIMED_FILE), "landed\n")?;
         fixture_git(&orphan, &["commit", "-am", "landed"])?;
         fixture_git(&orphan, &["checkout", "-B", "integration"])?;
-        fixture_git(&orphan, &["commit", "--allow-empty", "-m", "advance target"])?;
+        fixture_git(
+            &orphan,
+            &["commit", "--allow-empty", "-m", "advance target"],
+        )?;
         std::fs::remove_dir_all(&orphan)?;
         fixture_git(root, &["worktree", "prune", "--expire", "now"])?;
 

@@ -998,7 +998,7 @@ mod tests {
         let elapsed = work.elapsed(lifetime);
         assert!(total > Duration::ZERO, "the start request must count");
         assert!(elapsed > total, "the commit request must count");
-        assert!(lifetime - elapsed >= idle, "the idle time must not count");
+        assert!(elapsed + idle <= lifetime, "the idle time must not count");
         assert_eq!(
             fs::read_to_string(path)?.trim(),
             fixture.phase_start_head.to_string()

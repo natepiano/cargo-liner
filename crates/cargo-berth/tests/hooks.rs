@@ -15558,11 +15558,11 @@ fn check_active_bash(after_landing: impl FnOnce(&Path) -> TestResult) -> TestRes
     Ok(())
 }
 
-fn check_active_landing(land: impl FnOnce(&Path)) -> TestResult {
+fn check_active_landing(merge: impl FnOnce(&Path)) -> TestResult {
     let (lane, id) = active_lane(ACTIVE_READER)?;
     let active = IntegrationRepository::recorded_checkout(lane.root(), "active");
     commit_fixture_file(&active, "active.rs")?;
-    land(&lane.peer);
+    merge(&lane.peer);
     hook_evidence_templates::advance_integration(lane.root());
     assert_active_warning(&active_drift(lane.root(), &id)?, &id);
     Ok(())
