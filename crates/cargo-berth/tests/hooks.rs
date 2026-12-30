@@ -13540,6 +13540,40 @@ fn bash_preserves_files_when_identity_recovery_fails() -> TestResult {
 }
 
 #[test]
+fn a_linked_checkout_without_commondir_keeps_its_saved_identity() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (_parent, lane) = add_worktree(&repository, "lane")?;
+    let board = || run_berth(&lane, &["board", "--json"]);
+    require_success(&board()?, "save the linked identity")?;
+    let git = repository.path().join(".git");
+    let admin = git.join("worktrees/lane");
+    let identity = admin.join("cargo-berth-worktree-id");
+    let record = git.join("cargo-berth/worktrees/lane/identity.json");
+    let original = fs::read(&identity)?;
+    let saved = fs::read(&record)?;
+    let mark = admin.join("commondir");
+    let backup = admin.join("commondir.saved");
+    fs::rename(&mark, &backup)?;
+    fs::remove_file(&identity)?;
+
+    let hook = run_post_tool_use(&lane, &bash_payload(&lane, HOLDER_SESSION))?;
+    hook_feedback(&hook, HookResponseEvent::PostToolUse, "missing commondir")?;
+    assert_foreign_files_unavailable(&hook)?;
+    assert!(!identity.try_exists()?);
+    assert_eq!(fs::read(&record)?, saved);
+    let failed = board()?;
+    assert!(!failed.status.success());
+    assert_eq!(json_output(&failed)?["status"], "ledger_unreadable");
+    assert!(!identity.try_exists()?);
+    assert_eq!(fs::read(&record)?, saved);
+
+    fs::rename(backup, mark)?;
+    require_success(&board()?, "restore the linked identity")?;
+    assert_eq!(fs::read(identity)?, original);
+    Ok(())
+}
+
+#[test]
 fn bash_ignores_the_previous_checkout_with_the_same_name() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();

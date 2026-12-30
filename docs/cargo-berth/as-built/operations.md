@@ -711,11 +711,11 @@ Old reservations can remain open under the previous identity.
 
 ### First Bash call after a way back
 
-After a way back to a program without checkout entries, the first Bash call of each checkout has no baseline.
-This call can miss one rewrite of a file that was released with `--keep-work`.
-After the return to the new program, the first Bash call can compare with an old baseline.
-Then it can miss a rewrite or report a rewrite that did not occur.
-Later calls are correct.
+If the new program moved the old baseline, the older program has no baseline for its first Bash call in that checkout.
+That call can miss a rewrite of a file you released with `--keep-work`.
+When you return to the new program, the first Bash call can compare files with an old baseline.
+It can miss a rewrite or report a rewrite that did not occur.
+Later calls give correct results when the program can save the baseline.
 
 ### Damaged checkout entry
 
