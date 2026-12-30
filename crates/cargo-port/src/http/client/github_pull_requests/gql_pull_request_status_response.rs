@@ -2,10 +2,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::support;
-use crate::ci::OwnerRepo;
 use crate::http::GithubAuthentication;
 use crate::http::client::HttpClient;
 use crate::http::client::HttpOutcome;
+use crate::project::OwnerRepo;
 use crate::project::PullRequestGoneReason;
 
 #[derive(Deserialize)]

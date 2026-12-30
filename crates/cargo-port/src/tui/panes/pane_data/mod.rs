@@ -110,7 +110,6 @@ use super::targets::TargetEntry;
 #[cfg(test)]
 use super::targets::TargetSource;
 use super::targets::TargetsData;
-use crate::ci;
 use crate::ci::CiStatus;
 use crate::constants::GIT_CLONE;
 use crate::constants::GIT_DIR;

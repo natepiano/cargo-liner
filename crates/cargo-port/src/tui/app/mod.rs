@@ -253,7 +253,6 @@ use super::terminal;
 use super::test_support::FixtureDirs;
 use crate::channel::Receiver;
 use crate::channel::Sender;
-use crate::ci::OwnerRepo;
 use crate::config;
 use crate::constants::TARGET_DIR;
 use crate::http::RepoMetadataAvailability;
@@ -273,6 +272,7 @@ use crate::project::AbsolutePath;
 #[cfg(test)]
 use crate::project::GitStatus;
 use crate::project::LanguageStats;
+use crate::project::OwnerRepo;
 use crate::project::ProjectFields;
 use crate::project::RootItem;
 use crate::project::RustProject;
@@ -1842,7 +1842,7 @@ impl App {
             let Some(url) = self.project_list.fetch_url_for(path) else {
                 return;
             };
-            let Some(owner_repo) = crate::ci::parse_owner_repo(&url) else {
+            let Some(owner_repo) = project::parse_owner_repo(&url) else {
                 return;
             };
             if seen.insert(owner_repo) {
@@ -3835,8 +3835,8 @@ mod tests {
             // network. Keeping entries with loaded metadata avoids requests for data the cache
             // already has.
             let mut app = make_app(&[]);
-            let success = crate::ci::OwnerRepo::new("acme", "good");
-            let failure = crate::ci::OwnerRepo::new("acme", "bad");
+            let success = crate::project::OwnerRepo::new("acme", "good");
+            let failure = crate::project::OwnerRepo::new("acme", "bad");
             scan::store_cached_repo_data(
                 &app.net.github.fetch_cache,
                 &success,
@@ -13330,7 +13330,7 @@ mod tests {
                 fetched_at: "2026-05-27T20:51:11Z".to_string(),
                 completeness: PullRequestCompleteness::Complete,
                 viewer_login: "natepiano".to_string(),
-                owner_repo: crate::ci::OwnerRepo::new("natepiano", "cargo-port"),
+                owner_repo: crate::project::OwnerRepo::new("natepiano", "cargo-port"),
             }
         }
 
@@ -13538,7 +13538,7 @@ mod tests {
                 path.as_path(),
                 make_git_info(Some("https://github.com/natepiano/cargo-port")),
             );
-            let repo = crate::ci::OwnerRepo::new("natepiano", "cargo-port");
+            let repo = crate::project::OwnerRepo::new("natepiano", "cargo-port");
 
             apply_bg_msg(
                 &mut app,
@@ -13618,7 +13618,7 @@ mod tests {
             apply_bg_msg(
                 &mut app,
                 BackgroundMsg::PullRequests {
-                    repo: crate::ci::OwnerRepo::new("natepiano", "cargo-port"),
+                    repo: crate::project::OwnerRepo::new("natepiano", "cargo-port"),
                     data: test_pr_data(vec![test_pull_request_info(
                         5,
                         "feat: poll PR check state",
@@ -13643,7 +13643,7 @@ mod tests {
                 path.as_path(),
                 make_git_info(Some("https://github.com/natepiano/cargo-port")),
             );
-            let repo = crate::ci::OwnerRepo::new("natepiano", "cargo-port");
+            let repo = crate::project::OwnerRepo::new("natepiano", "cargo-port");
             app.net.github.insert_pr_check_poll(repo.clone(), 7);
 
             apply_bg_msg(
@@ -13679,7 +13679,7 @@ mod tests {
 
             app.net
                 .github
-                .insert_pr_check_poll(crate::ci::OwnerRepo::new("natepiano", "cargo-port"), 7);
+                .insert_pr_check_poll(crate::project::OwnerRepo::new("natepiano", "cargo-port"), 7);
 
             assert_eq!(app.animation_timeout(), Duration::from_millis(80));
         }
@@ -17475,7 +17475,7 @@ mod tests {
             );
 
             // A repo fetch queued after that completion reopens the row.
-            let repo = crate::ci::OwnerRepo::new("natepiano", "cargo-port");
+            let repo = crate::project::OwnerRepo::new("natepiano", "cargo-port");
             app.handle_bg_msg(BackgroundMsg::RepoFetchQueued { repo: repo.clone() });
             assert!(
                 app.startup.repo.complete_at().is_none(),
@@ -17509,7 +17509,7 @@ mod tests {
 
             let now = std::time::Instant::now();
             let scan_started = app.startup.scan_complete_at.expect("scan complete at");
-            let repo = crate::ci::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
+            let repo = crate::project::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
 
             app.startup.git.expected = Denominator::Stable(HashSet::new());
             app.maybe_complete_startup_git(now, scan_started);
@@ -17666,7 +17666,7 @@ mod tests {
                 "the open startup panel owns the network rows"
             );
 
-            let repo = crate::ci::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
+            let repo = crate::project::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
             app.handle_bg_msg(BackgroundMsg::RepoFetchQueued { repo: repo.clone() });
 
             assert!(
@@ -17691,7 +17691,7 @@ mod tests {
 
             let now = std::time::Instant::now();
             let scan_started = app.startup.scan_complete_at.expect("scan complete at");
-            let repo = crate::ci::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
+            let repo = crate::project::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
 
             app.startup.disk.expected = Denominator::Stable(HashSet::new());
             app.startup.git.expected = Denominator::Stable(HashSet::new());
@@ -17731,7 +17731,7 @@ mod tests {
 
             let now = std::time::Instant::now();
             let scan_started = app.startup.scan_complete_at.expect("scan complete at");
-            let repo = crate::ci::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
+            let repo = crate::project::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
 
             app.startup.disk.expected = Denominator::Stable(HashSet::new());
             app.startup.git.expected = Denominator::Stable(HashSet::new());
@@ -17809,7 +17809,7 @@ mod tests {
         fn github_fetch_before_startup_panel_seeds_startup_row() {
             let project_a = make_project(Some("a"), "~/never-real/a");
             let mut app = make_app(std::slice::from_ref(&project_a));
-            let repo = crate::ci::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
+            let repo = crate::project::OwnerRepo::new("pcwalton", "glTF-IBL-Sampler");
 
             assert!(
                 app.net.network_toasts().is_none(),
@@ -17919,7 +17919,7 @@ mod tests {
             let mut app = make_app(std::slice::from_ref(&project_a));
             finish_startup_for_test(&mut app);
 
-            let repo = crate::ci::OwnerRepo::new("natepiano", "cargo-port");
+            let repo = crate::project::OwnerRepo::new("natepiano", "cargo-port");
             app.handle_bg_msg(BackgroundMsg::RepoFetchQueued { repo });
 
             assert!(
@@ -17970,7 +17970,7 @@ mod tests {
             let mut app = make_app(&[]);
             app.scan.state.phase = ScanPhase::Complete;
             app.initialize_startup_phase_tracker();
-            let repo = crate::ci::OwnerRepo::new("acme", "example");
+            let repo = crate::project::OwnerRepo::new("acme", "example");
             app.handle_bg_msg(BackgroundMsg::RepoFetchQueued { repo: repo.clone() });
             app.startup.repo.lifecycle.fail(FailureReason::FetchError);
             // A retry queued while startup owns the row must not clear the failure.

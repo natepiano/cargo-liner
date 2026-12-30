@@ -86,8 +86,8 @@ mod tests {
     use super::build_framework_keymap;
     use super::owner_repo_key;
     use super::path_key;
-    use crate::ci::OwnerRepo;
     use crate::project::AbsolutePath;
+    use crate::project::OwnerRepo;
     use crate::tui::integration::framework_keymap::AppPaneId;
     use crate::tui::test_support;
 

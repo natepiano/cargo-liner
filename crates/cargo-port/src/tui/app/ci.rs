@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::App;
-use crate::ci;
 use crate::ci::CiRun;
 use crate::http::RepoMetadataAvailability;
+use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::CiPagination;
 use crate::project::GithubRunCount;
@@ -36,7 +36,7 @@ impl App {
         let ci_pagination = self
             .project_list
             .primary_url_for(path)
-            .and_then(ci::parse_owner_repo)
+            .and_then(project::parse_owner_repo)
             .map_or(CiPagination::HasMore, |owner_repo| {
                 scan::pagination(owner_repo.owner(), owner_repo.repo())
             });
@@ -107,7 +107,7 @@ impl App {
         // Only an older fetch with no new runs marks exhaustion.
         let ci_pagination = if found_new {
             if let Some(url) = self.project_list.primary_url_for(&absolute_path)
-                && let Some(owner_repo) = ci::parse_owner_repo(url)
+                && let Some(owner_repo) = project::parse_owner_repo(url)
             {
                 scan::clear_exhausted(owner_repo.owner(), owner_repo.repo());
             }
@@ -130,7 +130,7 @@ impl App {
                 },
                 CiFetchKind::Older => {
                     if let Some(url) = self.project_list.primary_url_for(&absolute_path)
-                        && let Some(owner_repo) = ci::parse_owner_repo(url)
+                        && let Some(owner_repo) = project::parse_owner_repo(url)
                     {
                         scan::mark_exhausted(owner_repo.owner(), owner_repo.repo());
                     }

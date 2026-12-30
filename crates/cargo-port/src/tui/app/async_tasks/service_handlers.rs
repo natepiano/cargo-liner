@@ -265,11 +265,11 @@ mod tests {
 
     use super::RecoveryOutcome;
     use super::ToastId;
-    use crate::ci::OwnerRepo;
     use crate::http::RepoMetadataAvailability;
     use crate::http::ServiceKind;
     use crate::http::ServiceSignal;
     use crate::project::GithubRunCount;
+    use crate::project::OwnerRepo;
     use crate::project::ProjectPrData;
     use crate::scan;
     use crate::scan::CachedRepoData;

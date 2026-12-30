@@ -1,36 +1,8 @@
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::constants::SECONDS_PER_HOUR;
 use super::constants::SECONDS_PER_MINUTE;
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct OwnerRepo {
-    owner: String,
-    repo:  String,
-}
-
-impl OwnerRepo {
-    pub(crate) fn new(owner: impl Into<String>, repo: impl Into<String>) -> Self {
-        Self {
-            owner: owner.into(),
-            repo:  repo.into(),
-        }
-    }
-
-    pub(crate) fn owner(&self) -> &str { &self.owner }
-
-    pub(crate) fn repo(&self) -> &str { &self.repo }
-}
-
-impl Display for OwnerRepo {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.owner, self.repo)
-    }
-}
 
 /// Whether a CI run has been fully fetched from the API.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,18 +80,6 @@ pub(crate) fn run_conclusion(jobs: &[CiJob]) -> CiStatus {
         return CiStatus::Passed;
     }
     CiStatus::Skipped
-}
-
-/// Extract `owner/repo` from a GitHub URL like `https://github.com/owner/repo`.
-pub(crate) fn parse_owner_repo(url: &str) -> Option<OwnerRepo> {
-    let stripped = url.strip_prefix("https://github.com/")?;
-    let mut parts = stripped.split('/');
-    let owner = parts.next()?.to_string();
-    let repo = parts.next()?.to_string();
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some(OwnerRepo::new(owner, repo))
 }
 
 pub(crate) fn format_secs(secs: u64) -> String {

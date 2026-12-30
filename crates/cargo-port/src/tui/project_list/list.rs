@@ -34,10 +34,8 @@ use super::visible_rows::ExpandKey;
 use super::visible_rows::LegacyRootExpansion;
 use super::visible_rows::LegacyRootExpansionKind;
 use super::visible_rows::VisibleRow;
-use crate::ci;
 use crate::ci::CiRun;
 use crate::ci::CiStatus;
-use crate::ci::OwnerRepo;
 use crate::config::NonRustInclusion;
 use crate::lint::LintRuns;
 use crate::project;
@@ -52,6 +50,7 @@ use crate::project::GitRepo;
 use crate::project::GitStatus;
 use crate::project::HeadBranch;
 use crate::project::LanguageStats;
+use crate::project::OwnerRepo;
 use crate::project::Package;
 use crate::project::PackageDeclaredName;
 use crate::project::PackageRecord;
@@ -1037,7 +1036,7 @@ impl ProjectList {
             })
             .filter_map(|path| {
                 let url = self.fetch_url_for(path)?;
-                (ci::parse_owner_repo(&url).as_ref() == Some(owner_repo)).then(|| path.clone())
+                (project::parse_owner_repo(&url).as_ref() == Some(owner_repo)).then(|| path.clone())
             })
             .collect();
         for path in targets {
@@ -1053,7 +1052,7 @@ impl ProjectList {
     ) -> Option<&ProjectPrInfo> {
         self.roots.values().find_map(|entry| {
             let url = self.fetch_url_for(entry.root_item.path())?;
-            if ci::parse_owner_repo(&url).as_ref() != Some(owner_repo) {
+            if project::parse_owner_repo(&url).as_ref() != Some(owner_repo) {
                 return None;
             }
             match entry.git_repo.as_ref()?.pr_data.info() {
@@ -1179,7 +1178,7 @@ impl ProjectList {
                     RemoteFetchUrl::Normalized(url) => Some(url.as_str()),
                     RemoteFetchUrl::Unrecognized => None,
                 })
-                .filter(|url| ci::parse_owner_repo(url).is_some())
+                .filter(|url| project::parse_owner_repo(url).is_some())
         };
         parseable("upstream")
             .or_else(|| parseable("origin"))
@@ -1188,7 +1187,7 @@ impl ProjectList {
                     let RemoteFetchUrl::Normalized(url) = &r.url else {
                         return None;
                     };
-                    ci::parse_owner_repo(url).map(|_| url.as_str())
+                    project::parse_owner_repo(url).map(|_| url.as_str())
                 })
             })
             .map(String::from)
@@ -2472,7 +2471,7 @@ impl ProjectList {
         let entry_path = self.entry_containing(path)?.root_item.path().clone();
         self.fetch_url_for(entry_path.as_path())
             .as_deref()
-            .and_then(ci::parse_owner_repo)
+            .and_then(project::parse_owner_repo)
     }
 }
 

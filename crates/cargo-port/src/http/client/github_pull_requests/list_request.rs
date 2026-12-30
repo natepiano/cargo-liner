@@ -1,12 +1,12 @@
 use super::gql_node;
 use super::gql_node::GqlPullRequestNode;
 use super::support;
-use crate::ci::OwnerRepo;
 use crate::http::GithubAuthentication;
 use crate::http::client::HttpClient;
 use crate::http::client::HttpOutcome;
 use crate::http::client::ServiceKind;
 use crate::http::client::ServiceSignal;
+use crate::project::OwnerRepo;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestUnavailableReason;
