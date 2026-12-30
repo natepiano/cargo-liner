@@ -15,6 +15,8 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::constants::BYPASS_SYSTEM_MESSAGE;
+use super::constants::FAIL_OPEN_SYSTEM_MESSAGE;
 use super::constants::SAVED_STATE_PREPARATION_MESSAGE;
 use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
@@ -45,7 +47,6 @@ use crate::verb::claim::CheckReservationSelection;
 
 const BLOCKING_EXIT_CODE: u8 = 2;
 const HOOK_EVENT_NAME: &str = "PreToolUse";
-const FAIL_OPEN_SYSTEM_MESSAGE: &str = "cargo-berth could not establish edit safety.";
 
 /// Serde-only representation of one raw harness payload.
 #[derive(Deserialize)]
@@ -571,7 +572,7 @@ fn render_environment_bypass() -> ExitCode {
     context_notice::write_context_notice(
         HOOK_EVENT_NAME,
         &HarnessContinuationStatement::Omitted,
-        "CARGO_BERTH_BYPASS=1 skipped cargo-berth for this edit.",
+        BYPASS_SYSTEM_MESSAGE,
         &format!("CARGO_BERTH_BYPASS=1 skipped the check of this write. {audit}"),
     );
     ExitCode::SUCCESS

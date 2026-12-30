@@ -270,6 +270,7 @@ const FAILED_MERGES_PATH: &str = ".git/cargo-berth/merge-failures.json";
 const FAIL_OPEN_SENTENCE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
 const FRONT_END_CORPUS_JSON: &str = include_str!("fixtures/front_end_corpus.json");
 const GIT_BINARY: &str = "git";
+const JOURNAL_BYPASS_AUDIT: &str = "The journal records the bypass.";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 /// More journal bytes than the ledger replays without a saved state.
 const LARGE_JOURNAL_BYTES: usize = 300 * 1_024;
@@ -4677,7 +4678,7 @@ fn run_pre_tool_use(repository_root: &Path, payload: &Value) -> TestResult<Outpu
     spawn_pre_tool_use(repository_root, payload, &AmbientHarnessSession::Absent)
 }
 
-/// The hook skips the edit check and records the bypass in the journal.
+/// With `CARGO_BERTH_BYPASS=1`, the hook skips the check and records the bypass in the journal.
 #[test]
 fn pre_tool_use_honors_the_environment_bypass_and_records_it() -> TestResult<()> {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -4696,7 +4697,7 @@ fn pre_tool_use_honors_the_environment_bypass_and_records_it() -> TestResult<()>
 
     assert!(output.status.success(), "{output:?}");
     let notice: Value = serde_json::from_slice(&output.stdout)?;
-    assert_bypass_notice(&notice, "The journal records the bypass.")?;
+    assert_bypass_notice(&notice, JOURNAL_BYPASS_AUDIT)?;
     let bypass = journal_events(repository.path(), "bypass")
         .into_iter()
         .next()
@@ -17352,7 +17353,7 @@ fn a_bypassed_edit_does_not_prepare_the_ledger() -> TestResult {
     let state = UnsavedState::new()?;
     let root = state.repository.path();
     let update = state.hold_update_lock()?;
-    require_bypassed_edit(root, "The journal records the bypass.")?;
+    require_bypassed_edit(root, JOURNAL_BYPASS_AUDIT)?;
     drop(update);
     let version = fs::read_to_string(root.join(ENGINE_VERSION_PATH))?;
     assert_eq!(version, "previous");

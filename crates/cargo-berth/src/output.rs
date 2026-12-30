@@ -50,6 +50,7 @@ use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
 use crate::constants::REVIEW_JOURNAL;
 use crate::constants::REVIEW_ORDER;
+use crate::constants::SAVED_WORK_SYSTEM_MESSAGE;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::drift::DriftEffect;
@@ -5702,7 +5703,8 @@ impl OutputEnvelope {
         }
     }
 
-    /// Show each summary once in block order. Keep the full warnings in the agent context.
+    /// Show each summary once in block order in `systemMessage`.
+    /// Keep the full warnings in `additionalContext`.
     pub(crate) fn edit_system_message(&self, blocks: &[RenderedOutputBlock]) -> String {
         let saved_work = self
             .payload
@@ -5716,7 +5718,7 @@ impl OutputEnvelope {
             .iter()
             .map(|block| {
                 if saved_work.contains(&block.summary) {
-                    "cargo-berth found a possible conflict with saved work."
+                    SAVED_WORK_SYSTEM_MESSAGE
                 } else {
                     block.summary.as_str()
                 }
