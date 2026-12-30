@@ -104,13 +104,14 @@ For a different target, only paths that remain after the acting HEAD comparison 
 At a merge commit, the search stops on that side only. The other side continues, if necessary to its first commit.
 When that search finds no base, `SharedHistory` (`git/merge_base.rs`) reads the parent links of both commits.
 `RepositorySnapshot` keeps these links for the call, so `SharedHistory` reads each commit one time.
-A failed read adds nothing and stops only its own comparison, which then uses the full merge.
+A failed read adds nothing and stops only its own comparison. The full comparison can still use a saved merge.
 `holders_with_merges_share_one_read_of_each_commit` counts the commits that `SharedHistory` reads.
 
-The limit of one read is true only for `SharedHistory`. These reads are not shared, and that test does not count them:
+The limit of one read applies only to `SharedHistory`. The test excludes these reads.
 
 - The fast search starts again for each holder. If the holder branch has a merge commit near its tip, the search can read a long linear history of the acting branch each time. A merge commit in the acting branch has the same effect on the history of the holder.
-- When `SharedHistory` finds no single base, `unmerged_branch_paths` reads the ancestors of the acting commit one more time.
+- When `SharedHistory` finds no single base, `unmerged_branch_paths` checks ancestry before it reads saved merges.
+  The snapshot shares this history for the same checkout and acting commit during the call.
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
@@ -163,8 +164,9 @@ It starts no Git process, except one `git rev-list --first-parent` for each inte
 ### Saved merges
 
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
-`SavedMerges` (`git/saved_merge.rs`) therefore keeps the paths of each successful merge in `merge-answers.json` in the ledger directory.
-`RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
+`SavedMerges` keeps successful merge results and orphan history answers in `merge-answers.json` when the settings are certain.
+For live holders, `RepositorySnapshot::unmerged_branch_paths` checks history first.
+If the target contains the head, this check reads no merge settings and saves no entry.
 `RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
 Even a clean two-parent merge at `HEAD` can start one `git merge-tree` comparison when the combined diff omits a queried file.
 Write selection queries committed files of the phase. Incursion attribution queries committed files with a foreign holder.
@@ -313,7 +315,9 @@ A commit of a holder does not refuse each edit. It refuses an edit when the hold
 `hook/told_record.rs` keeps one record for the repository.
 The repository gets the same folder and error once in 24 hours.
 Two simultaneous checks can both give the alert.
-A successful check, claim or drift can record the alert.
+A successful check or claim can record the alert. Drift leaves hidden unread holder alerts for a later check.
+The repository record has no entry count or size limit. Each entry expires after 24 hours.
+Parallel writes can lose entries, so a later check can repeat a warning.
 The edit hook sends the complete notice in `additionalContext` without a permission decision.
 The key is the complete text of the alert. An error text that names a different file or object gives a new alert. If the record is not writable, each permitted change shows the alert. If the clock goes back, the alert stays silent until 24 hours after the recorded time.
 
@@ -494,7 +498,8 @@ The plan hold and the stale reservation stay open without a proof, or while the 
 
 The orphan scan and the stale scan compare each uncovered target tip with the trunk once per pass.
 They never use a stored failure. The saved work warning uses their result when available.
-The warning skips exact files that this worktree already heard about in the last 24 hours.
+The warning skips each file that the record names for this worktree, reservation and target in the last 24 hours.
+Only the first three names in the notice enter the record. The JSON list can contain more files.
 Without an eligible overlap, it starts no Git process.
 
 Only a matching file needs a second comparison of the target with the acting HEAD.
@@ -509,8 +514,9 @@ Only the warning can reuse a comparison error for the same tips and settings for
 A saved success takes priority. Uncertain settings prevent reuse.
 With saved answers, the warning starts no Git process on a repeated call.
 
-Each pass still checks the claim branch of an eligible orphan against its target to protect later commits.
-This separate check can start `git merge-tree` when the tips differ and the history does not prove ancestry.
+For each active holder with remaining files, the warning opens the repository once.
+It reads each distinct phase start and target commit once for that holder. It compares tree entries without a Git process.
+An empty list needs no phase start read.
 
 A pass prepares its answer outside the ledger lock.
 If another process changes the journal before the pass acquires the lock, the pass prepares again.
@@ -815,8 +821,12 @@ An orphan is a reservation whose worktree is removed.
 This section is about an `Active` orphan whose last observation proved that nothing remained to merge.
 While its target has no cover and its target commit differs from the trunk commit, a Bash hook keeps the orphan open.
 There is one exception. A Bash hook that needs a new reservation at the reservation limit can end the orphan, if the target changed none of its reserved files.
-Each complete reconciliation that can read the target and has not already planned its release compares its claim branch with the target again (`orphan_branch_work` in `reconcile.rs`).
-Without a claim branch, it compares the last recorded HEAD. If the read of the branch fails, it makes no comparison.
+Each complete reconciliation checks the claim branch against the target unless it already plans a release or cannot read the target.
+Without a claim branch, it compares the last recorded HEAD. A failed branch read stops this comparison.
+`orphan_branch_work` calls `RepositorySnapshot::unmerged_orphan_paths`. All orphans share the root checkout and its merge settings.
+Equal tips need no read. For different tips, a saved answer with matching commits and settings avoids the history read and merge.
+Otherwise, the check reads the target history. If the target contains the head, the answer has no paths.
+Otherwise, the check uses the merge session. A failed read saves nothing.
 
 A comparison on December 30, 2026 made 300 pairs of the same hook call in a copy of the cargo-liner repository.
 Install 20 ended two such orphans before the measurement. Install 21 kept them, so it had 17 open reservations and install 20 had 15.
@@ -879,7 +889,12 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 - `git_processes` counts Git processes that started.
   `git_ms` sums the lifetimes of finished processes, including idle time between requests.
   `slowest_git` gives the `operation` and elapsed `ms` of the slowest finished Git process.
+  For each object reader and merge batch, it compares the sum of that process's request times.
+  Each request starts when the caller sends it and ends at the reply or error. Idle time between requests does not count.
+  For each other process, it compares the full lifetime.
   It excludes options, paths and revisions. It is `null` if no Git process finished.
+  The line does not show whether a Git process still ran when the recorder took the measurement.
+  After a gate timeout, the line can omit the slowest process.
 - `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
   `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
   The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
@@ -909,7 +924,9 @@ The recorder ignores write errors. It appends a line directly if the file stays 
 Otherwise, it reads the file and keeps the newest complete lines that fit in 512 KiB.
 It skips any incomplete final line and adds the new line last.
 It writes a temporary file and renames it to replace the old file in one operation.
-It takes no file lock and requests no disk sync. Replacement can lose a line from a parallel call.
+It takes no file lock and requests no disk sync. Replacement can lose lines from parallel calls.
+The cleanup of stale records removes temporary files from interrupted replacements after 24 hours.
+It keeps the published slow call file.
 
 - The write has no time limit and can start while the worker still holds the mutation lock after a gate timeout.
 - A partial write on a full disk leaves a broken line that can also contain the next record.

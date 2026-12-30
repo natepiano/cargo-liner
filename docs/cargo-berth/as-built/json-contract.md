@@ -853,7 +853,9 @@ When `comparison.status` is `"changed"`, `comparison.files` lists the matching f
 A merge of the target into the trunk would change these files or cause a conflict.
 The check excludes files that a merge into the acting HEAD would leave unchanged.
 If that second comparison fails, the list keeps the matches from the trunk comparison.
-It omits files that this worktree heard about for this reservation and target in the last 24 hours.
+The check omits files that the repository recorded for this worktree, reservation and target in the last 24 hours.
+The notice names and records up to three files. `comparison.files` can also list unnamed files.
+Those files can appear again in a later answer.
 When the trunk comparison fails, `comparison.status` is `"failed"` and `comparison.scopes` lists the overlapping holder scopes.
 In that case, `comparison.error` gives the error on one line.
 The failure has its own 24-hour limit for this worktree, reservation and target. It does not suppress a later file alert.
@@ -874,9 +876,9 @@ A notice about a file that both units hold leaves the status and exit code uncha
 A notice about a committed file outside widening also leaves the status and exit code unchanged.
 The message says that the next check compares the file again, and that no reservation must be released before it.
 
-If the worktree is not readable and did not reserve a requested file, the command
-succeeds. `payload.alerts` then has the alert `holder_unread`, one time in 24 hours
-for each folder and error in one repository:
+If an unreadable worktree did not reserve a requested file, the command can succeed.
+A successful check or claim reports `holder_unread` once per folder and error in 24 hours for the repository.
+Drift can include this alert in `payload.alerts` without displaying it. A hidden alert does not start the 24-hour interval.
 
 ```json
 {

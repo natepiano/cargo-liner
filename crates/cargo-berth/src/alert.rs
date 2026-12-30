@@ -216,6 +216,9 @@ pub(crate) enum Alert {
 }
 
 impl Alert {
+    pub(crate) const FAILED_COMPARISON_SUMMARY: &str =
+        "cargo-berth could not compare the target with the trunk.";
+
     pub(crate) fn file_key(
         acting: WorktreeId,
         id: ReservationId,
@@ -416,7 +419,7 @@ impl Alert {
             Self::UncoveredWork {
                 comparison: UncoveredComparison::Failed { .. },
                 ..
-            } => "cargo-berth could not compare the target with the trunk.".to_owned(),
+            } => Self::FAILED_COMPARISON_SUMMARY.to_owned(),
             Self::UncoveredWork { target, .. } => format!(
                 "Your change can conflict with work on {}.",
                 target.short_name()
@@ -472,7 +475,7 @@ impl Display for Alert {
                 match comparison {
                     UncoveredComparison::Changed { files } => write!(
                         formatter,
-                        "WARNING: {} also changed in reservation {reservation_id} of {worktree}. That work is on {target}, and {trunk} does not have it. No reservation protects it. Your change can conflict with it when {target} merges.",
+                        "WARNING: {} also changed in reservation {reservation_id} of {worktree}. The files differ between {target} and {trunk}. No reservation protects this work. Your change can conflict with it when {target} merges.",
                         named_files(files.iter())
                     ),
                     UncoveredComparison::Failed { scopes, error } => write!(

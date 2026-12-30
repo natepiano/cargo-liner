@@ -28,6 +28,7 @@ use crate::alert;
 use crate::alert::Alert;
 use crate::alert::AlertRouting;
 use crate::alert::CoverCause;
+use crate::alert::UncoveredComparison;
 use crate::answer;
 use crate::answer::ContradictedOrdering;
 use crate::answer::OverlapApprover;
@@ -5687,16 +5688,25 @@ impl OutputEnvelope {
             return;
         }
         let mut blocks = self.rendered_blocks();
-        blocks.extend(
-            alerts.map(|alert| {
-                presentation::engine_message_block(&alert.summary(), &alert.to_string())
-            }),
-        );
+        // A transfer can remove the alert from the payload after this block is complete.
+        blocks.extend(alerts.map(|alert| {
+            let summary = match (self.verb, alert) {
+                (
+                    CommandVerb::Check,
+                    Alert::UncoveredWork {
+                        comparison: UncoveredComparison::Changed { .. },
+                        ..
+                    },
+                ) => SAVED_WORK_SYSTEM_MESSAGE.to_owned(),
+                _ => alert.summary(),
+            };
+            presentation::engine_message_block(&summary, &alert.to_string())
+        }));
         self.presentation = rendered_blocks_presentation(blocks);
     }
 
     /// The edit hook shows all caller alerts. Bash has its own unread holder notice.
-    const fn shows_caller_alert(&self, alert: &Alert) -> bool {
+    pub(crate) const fn shows_caller_alert(&self, alert: &Alert) -> bool {
         match self.verb {
             CommandVerb::Drift => matches!(alert, Alert::UncoveredWork { .. }),
             _ => alert.for_caller(),
@@ -5706,35 +5716,36 @@ impl OutputEnvelope {
     /// Show each summary once in block order in `systemMessage`.
     /// Keep the full warnings in `additionalContext`.
     pub(crate) fn edit_system_message(&self, blocks: &[RenderedOutputBlock]) -> String {
-        let saved_work = self
-            .payload
-            .alerts
-            .iter()
-            .filter(|alert| matches!(alert, Alert::UncoveredWork { .. }))
-            .map(Alert::summary)
-            .collect::<HashSet<_>>();
+        debug_assert_eq!(self.exit_code(), BerthExit::Clear);
         let mut seen = HashSet::new();
         blocks
             .iter()
-            .map(|block| {
-                if saved_work.contains(&block.summary) {
-                    SAVED_WORK_SYSTEM_MESSAGE
-                } else {
-                    block.summary.as_str()
-                }
-            })
-            .map(|summary| summary.replace(['\r', '\n'], " "))
+            .map(|block| block.summary.replace(['\r', '\n'], " "))
             .filter(|summary| seen.insert(summary.clone()))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    pub(crate) fn caller_alert_text(&self) -> Option<String> {
-        let texts = self
-            .payload
+    fn caller_alerts(&self) -> impl Iterator<Item = &Alert> {
+        self.payload
             .alerts
             .iter()
             .filter(|alert| self.shows_caller_alert(alert))
+    }
+
+    pub(crate) fn caller_alert_heading(&self, default: &'static str) -> &'static str {
+        match self.caller_alerts().next() {
+            Some(Alert::UncoveredWork {
+                comparison: UncoveredComparison::Failed { .. },
+                ..
+            }) => Alert::FAILED_COMPARISON_SUMMARY,
+            _ => default,
+        }
+    }
+
+    pub(crate) fn caller_alert_text(&self) -> Option<String> {
+        let texts = self
+            .caller_alerts()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         (!texts.is_empty()).then(|| texts.join("\n"))
@@ -8191,12 +8202,14 @@ mod tests {
     use super::ReleaseNextStep;
     use super::ReleasePassNotices;
     use super::ReleaseReservationState;
+    use super::ReservationAcquisition;
     use super::RetainedReservationSet;
     use super::RetentionMaintenance;
     use super::SequenceRejectionKind;
     use super::SessionIdentityMappingPublication;
     use super::StopCause;
     use super::ToldIncursions;
+    use super::UncoveredComparison;
     use super::UndecidedIncursions;
     use super::UnlandedAcceptedFiles;
     use super::assert_release_answer;
@@ -8205,6 +8218,7 @@ mod tests {
     use crate::config::InitializationState;
     use crate::constants::IMMEDIATE_STOP_SUMMARY;
     use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
+    use crate::constants::SAVED_WORK_SYSTEM_MESSAGE;
     use crate::drift::test_support;
     use crate::edge::EdgeHold;
     use crate::edge::EdgeOrderingTarget;
@@ -8498,6 +8512,34 @@ mod tests {
             },
             "scopes": [{"path": "src/lib.rs", "kind": "file"}]
         })
+    }
+
+    #[test]
+    fn an_edit_keeps_the_summary_after_a_transfer() -> Result<(), Box<dyn StandardError>> {
+        let id = ReservationId::new();
+        let touch = first_touch();
+        let mut acquisition: ReservationAcquisition =
+            serde_json::from_value(touch["acquisition"].clone())?;
+        acquisition.transferred_holds = Box::new([id]);
+        let scopes = serde_json::from_value(touch["scopes"].clone())?;
+        let alert = Alert::UncoveredWork {
+            reservation_id: id,
+            worktree:       "/holder".parse()?,
+            target:         IntegrationTarget::from_branch_argument("integration")?,
+            trunk:          IntegrationTarget::from_branch_argument("main")?,
+            comparison:     UncoveredComparison::Changed {
+                files: vec!["src/lib.rs".parse()?],
+            },
+        };
+        let answer = OutputEnvelope::clear_check(scopes, acquisition, None)
+            .with_caller_alerts(vec![alert])
+            .with_alerts(Vec::new());
+        assert_eq!(answer.caller_alert_text(), None);
+        assert_eq!(
+            answer.edit_system_message(&answer.rendered_blocks()),
+            SAVED_WORK_SYSTEM_MESSAGE
+        );
+        Ok(())
     }
 
     /// The detail and the effect that the hook states.

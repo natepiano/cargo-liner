@@ -9,6 +9,21 @@ use serde::Serializer;
 
 static FINISHED_GIT: Mutex<FinishedGit> = Mutex::new(FinishedGit::EMPTY);
 
+/// The time that one finished process contributes to the comparison.
+#[derive(Clone, Copy)]
+pub(super) enum GitWork {
+    Lifetime,
+    Requests(Duration),
+}
+
+impl GitWork {
+    pub(super) fn add_request(&mut self, elapsed: Duration) {
+        if let Self::Requests(total) = self {
+            *total += elapsed;
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum SlowestGit {
@@ -52,17 +67,21 @@ impl FinishedGit {
             .clone()
     }
 
-    pub(super) fn record(&mut self, operation: &str, elapsed: Duration) {
-        self.total += Duration::from_micros(microseconds(elapsed));
+    pub(super) fn record(&mut self, operation: &str, lifetime: Duration, work: GitWork) {
+        self.total += Duration::from_micros(microseconds(lifetime));
+        let elapsed = match work {
+            GitWork::Lifetime => lifetime,
+            GitWork::Requests(total) => total,
+        };
         self.slowest_git.record(operation, elapsed);
     }
 }
 
-pub(super) fn record_exit(operation: &str, elapsed: Duration) {
+pub(super) fn record_exit(operation: &str, lifetime: Duration, work: GitWork) {
     FINISHED_GIT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .record(operation, elapsed);
+        .record(operation, lifetime, work);
 }
 
 pub(super) fn microseconds(elapsed: Duration) -> u64 {

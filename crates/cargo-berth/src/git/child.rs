@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -44,6 +45,7 @@ use super::constants::REAP_CHECK_INTERVAL;
 use super::constants::REAP_DEADLINE;
 use super::constants::TERMINATION_DEADLINE;
 use super::timing;
+use super::timing::GitWork;
 use super::with_spawn_lock;
 
 pub(crate) static GIT_PROCESSES: AtomicU64 = AtomicU64::new(0);
@@ -85,9 +87,9 @@ impl ChildDescription {
         }
     }
 
-    fn record_exit(&mut self, started: Instant) {
+    fn record_exit(&mut self, started: Instant, work: GitWork) {
         if let Self::Git { text, operation } = self {
-            timing::record_exit(&text[operation.clone()], started.elapsed());
+            timing::record_exit(&text[operation.clone()], started.elapsed(), work);
             *self = Self::Untimed(mem::take(text));
         }
     }
@@ -200,6 +202,7 @@ pub(super) struct ChildProcess<Cleanup: DescendantCleanup = OwnedProcessGroup> {
     child:             Child,
     child_description: ChildDescription,
     started:           Instant,
+    work:              GitWork,
     cleanup:           GroupCleanup,
     group:             Cleanup,
     output_eof:        Vec<OwnedFd>,
@@ -324,6 +327,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
             child,
             child_description,
             started,
+            work: GitWork::Lifetime,
             cleanup: GroupCleanup::Required,
             group,
             output_eof: Vec::new(),
@@ -336,6 +340,28 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// Describe the command in a timeout diagnostic.
     #[must_use]
     pub(super) fn command(&self) -> &str { self.child_description.text() }
+
+    /// Exclude idle time even if the reader receives no request.
+    pub(super) const fn start_requests(&mut self) { self.work = GitWork::Requests(Duration::ZERO); }
+
+    /// Count each request through its reply or error, before the caller can stop the process.
+    pub(super) fn request<T>(
+        &mut self,
+        requests: &Sender<String>,
+        line: String,
+        responses: &Receiver<io::Result<T>>,
+        purpose: &'static str,
+        duration: Duration,
+    ) -> io::Result<T> {
+        let deadline = ChildDeadline::new(self.command(), purpose, duration);
+        let started = Instant::now();
+        let result = requests
+            .send(line)
+            .map_err(io::Error::other)
+            .and_then(|()| deadline.receive(responses));
+        self.work.add_request(started.elapsed());
+        result
+    }
 
     /// Limit the collection of this command's output. Create it before the wait for the exit,
     /// so that the exit and the output share one time limit.
@@ -354,7 +380,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
             self.terminate(TERMINATION_DEADLINE);
             self.stop();
         } else {
-            self.child_description.record_exit(self.started);
+            self.child_description.record_exit(self.started, self.work);
         }
         result
     }
@@ -463,7 +489,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         self.group.stop_descendants(self.child.id());
         let end = Instant::now() + REAP_DEADLINE;
         if matches!(check_exit_until(&mut self.child, end), Ok(Some(_))) {
-            self.child_description.record_exit(self.started);
+            self.child_description.record_exit(self.started, self.work);
             self.cleanup = GroupCleanup::Completed;
             #[cfg(test)]
             for continued in DRAINS_AFTER_CLEANUP.take() {

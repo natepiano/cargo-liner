@@ -119,6 +119,10 @@ fn record_if_slow(
 }
 
 fn append(directory: &Path, line: &[u8]) {
+    append_with(directory, line, ledger::publication::publish_bytes);
+}
+
+fn append_with(directory: &Path, line: &[u8], publish: impl FnOnce(&Path, &[u8])) {
     let path = directory.join(SLOW_CALL_FILE_NAME);
     let Ok(mut file) = OpenOptions::new()
         .read(true)
@@ -144,8 +148,8 @@ fn append(directory: &Path, line: &[u8]) {
         return;
     }
     let replacement = [newest_lines(&bytes), line].concat();
-    // `publish_bytes` can lose a line from a parallel call to `append`.
-    ledger::publication::publish_bytes(&path, &replacement);
+    // `publish_bytes` can lose lines from parallel calls to `append`.
+    publish(&path, &replacement);
 }
 
 fn newest_lines(bytes: &[u8]) -> &[u8] {
@@ -168,6 +172,9 @@ fn newest_lines(bytes: &[u8]) -> &[u8] {
 mod tests {
     use std::error::Error;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Barrier;
+    use std::thread;
 
     use tempfile::tempdir;
 
@@ -229,6 +236,52 @@ mod tests {
         let mut oversized = vec![b'1'; half];
         oversized.push(b'\n');
         assert_file_bytes(newest_lines(&oversized), b"");
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_replacements_keep_complete_lines() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join(SLOW_CALL_FILE_NAME);
+        let full = b"0\n".repeat(usize::try_from(MAXIMUM_SLOW_CALL_BYTES)? / 2);
+        fs::write(&path, &full)?;
+        let ready = Barrier::new(2);
+        let root = directory.path();
+        thread::scope(|scope| {
+            for line in [b"1\n", b"2\n"] {
+                let ready = &ready;
+                scope.spawn(move || {
+                    append_with(root, line, |path, replacement| {
+                        // Both calls must read the full file before either replaces it.
+                        ready.wait();
+                        ledger::publication::publish_bytes(path, replacement);
+                    });
+                });
+            }
+        });
+        let bytes = fs::read(path)?;
+        let retained = &full[..usize::try_from(RETAINED_SLOW_CALL_BYTES)?];
+        let added = bytes
+            .strip_prefix(retained)
+            .ok_or("missing retained lines")?;
+        assert!(matches!(added, b"1\n" | b"2\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_old_record() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let root = directory.path();
+        let path = root.join(SLOW_CALL_FILE_NAME);
+        let full = b"0\n".repeat(usize::try_from(MAXIMUM_SLOW_CALL_BYTES)? / 2);
+        fs::write(&path, &full)?;
+        // The file permits an append, but the directory refuses the temporary file.
+        let permissions = fs::metadata(root)?.permissions();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o500))?;
+        append(root, b"1\n");
+        fs::set_permissions(root, permissions)?;
+        assert_file_bytes(&fs::read(&path)?, &full);
+        assert_eq!(fs::read_dir(root)?.count(), 1);
         Ok(())
     }
 

@@ -32,7 +32,9 @@ mod tests {
     use super::DrainScheduling;
     use super::NEXT_DRAIN;
     use super::timing::FinishedGit;
+    use super::timing::GitWork;
     use super::with_spawn_lock;
+    use crate::git::constants::GIT_CAT_FILE_COMMAND;
     use crate::git::constants::GIT_COMMAND_DEADLINE;
     use crate::git::constants::GIT_CONFIG_COMMAND;
     use crate::git::constants::GIT_LOG_COMMAND;
@@ -182,16 +184,38 @@ mod tests {
                 json!({"git_ms": 0, "slowest_git": null})
             );
             for (operation, elapsed) in order {
-                finished_git.record(operation, Duration::from_millis(elapsed));
+                finished_git.record(operation, Duration::from_millis(elapsed), GitWork::Lifetime);
             }
             assert_eq!(
                 to_value(&finished_git)?,
                 json!({"git_ms": 6, "slowest_git": {"operation": GIT_MERGE_TREE_COMMAND, "ms": 3}})
             );
-            finished_git.record("--version", Duration::from_millis(4));
+            finished_git.record("--version", Duration::from_millis(4), GitWork::Lifetime);
             assert_eq!(
                 to_value(finished_git)?["slowest_git"]["operation"],
                 "version"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_time_counts_only_toward_total_git_time() -> Result<(), Box<dyn Error>> {
+        for operation in [GIT_CAT_FILE_COMMAND, GIT_MERGE_TREE_COMMAND] {
+            let mut finished = FinishedGit::EMPTY;
+            let mut work = GitWork::Requests(Duration::ZERO);
+            work.add_request(Duration::from_millis(1));
+            work.add_request(Duration::from_millis(2));
+            // The process stays open for 20 ms. Its two requests take 3 ms in total.
+            finished.record(operation, Duration::from_millis(20), work);
+            assert_eq!(
+                to_value(&finished)?["slowest_git"],
+                json!({"operation": operation, "ms": 3})
+            );
+            finished.record(GIT_LOG_COMMAND, Duration::from_millis(4), GitWork::Lifetime);
+            assert_eq!(
+                to_value(finished)?,
+                json!({"git_ms": 24, "slowest_git": {"operation": GIT_LOG_COMMAND, "ms": 4}})
             );
         }
         Ok(())

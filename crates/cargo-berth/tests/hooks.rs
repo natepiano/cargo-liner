@@ -15755,8 +15755,8 @@ fn an_edit_in_an_unheld_file_warns_after_the_target_moves() -> TestResult {
     assert_eq!(notice["systemMessage"], SAVED_WORK_SUMMARY);
     for words in [
         "WARNING",
-        &format!("{TRUNK_BRANCH} does not have it"),
-        "No reservation protects it",
+        &format!("The files differ between integration and {TRUNK_BRANCH}."),
+        "No reservation protects this work",
     ] {
         assert!(context.contains(words), "{context}");
     }

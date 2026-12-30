@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The common Git directory holds `cargo-berth/slow-calls.jsonl`.
   It gives step times, Git process times and status reads.
   `slowest_git` names the slowest finished Git operation and gives its time in milliseconds.
-  If a line would exceed 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
+  If the new line would increase the file above 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
   It then adds the new line.
   The interactive board, argument errors and calls that end before ledger discovery produce no line.
   A missing directory, a failed write or an interrupted call can prevent a record.
@@ -223,6 +223,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- Bash hooks reuse saved orphan comparisons when both tips and the merge settings match (List 7315).
+- Live holders check history before reading merge settings and save only merge results.
+- Active holders warn for each uncovered file even after another reservation, unrelated changes or a later target commit.
+- A phase start match suppresses a warning only for equal present entries. A rename on main can still give a warning.
+- Drift leaves hidden unread holder alerts for the next edit or claim.
+- An edit keeps the saved work summary when the same check transfers the hold.
+- File warnings describe differences between branches. A failed comparison reports the failure.
+- Cleanup removes stale temporary files from interrupted slow call replacements.
+- `slowest_git` counts only request times for each object reader and merge batch. `git_ms` still includes idle time.
 
 - Edit notices give no permission decision, even with `CARGO_BERTH_BYPASS=1` (List 7368).
   The user sees each distinct summary once. Saved work warnings record only named files.

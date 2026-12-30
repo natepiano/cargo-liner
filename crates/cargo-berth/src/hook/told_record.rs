@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::Serialize;
+use uuid::Uuid;
 
 use super::constants::QUIET_NOTE_FILE_PREFIX;
 use super::constants::READER_FILE_SUFFIX;
@@ -24,6 +25,7 @@ use super::constants::REPOSITORY_RECORD_NAME;
 use super::constants::TOLD_RECORD_FILE_PREFIX;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use crate::constants::NAMED_UNREAD_HOLDER_FILES;
+use crate::constants::SLOW_CALL_FILE_NAME;
 use crate::git::FAILED_MERGES_FILE;
 use crate::git::SAVED_MERGES_FILE;
 use crate::ids::ReservationScopePath;
@@ -469,8 +471,8 @@ fn current_ledger_directory() -> Option<PathBuf> {
         .map(|worktree_context| worktree_context.ledger_directory())
 }
 
-/// Remove every file of a [`HookReader`], [`SAVED_MERGES_FILE`] and [`FAILED_MERGES_FILE`],
-/// temporary ones included, last written before [`TOLD_RECORD_RETENTION`].
+/// Remove stale reader records, merge records and temporary files after [`TOLD_RECORD_RETENTION`].
+/// Keep the published slow call record regardless of its age.
 fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(ledger_directory) else {
         return;
@@ -481,6 +483,11 @@ fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
                 || name.starts_with(QUIET_NOTE_FILE_PREFIX)
                 || name.starts_with(SAVED_MERGES_FILE)
                 || name.starts_with(FAILED_MERGES_FILE)
+                || name
+                    .strip_prefix(SLOW_CALL_FILE_NAME)
+                    .and_then(|suffix| suffix.strip_prefix('.'))
+                    .and_then(|suffix| suffix.strip_suffix(".tmp"))
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
         });
         let stale = entry
             .metadata()
@@ -512,12 +519,14 @@ mod tests {
     use serde::Deserialize;
     use serde::Serialize;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     use super::FAILED_MERGES_FILE;
     use super::HookReader;
     use super::QUIET_NOTE_FILE_PREFIX;
     use super::READER_FILE_SUFFIX;
     use super::SAVED_MERGES_FILE;
+    use super::SLOW_CALL_FILE_NAME;
     use super::TOLD_RECORD_RETENTION;
     use super::ToldRecordFile;
     use super::UntoldDetail;
@@ -849,6 +858,7 @@ mod tests {
         let ledger_directory = TempDir::new().expect("a scratch ledger directory");
         let now = SystemTime::now();
         let expired = now - TOLD_RECORD_RETENTION - Duration::from_secs(60);
+        let slow_temporary = format!("{SLOW_CALL_FILE_NAME}.{}.tmp", Uuid::now_v7());
         let temporary_saved_merges_file = format!("{SAVED_MERGES_FILE}.leftover.tmp");
         let stale_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}stale{READER_FILE_SUFFIX}");
         let fresh_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}fresh{READER_FILE_SUFFIX}");
@@ -861,6 +871,8 @@ mod tests {
             (SAVED_MERGES_FILE, now, true),
             (temporary_saved_merges_file.as_str(), expired, false),
             (FAILED_MERGES_FILE, expired, false),
+            (slow_temporary.as_str(), expired, false),
+            (SLOW_CALL_FILE_NAME, expired, true),
             ("journal.ndjson", expired, true),
         ];
         for (name, modified, _) in paths {
