@@ -264,8 +264,8 @@ Median times of 50 reads and 50 writes on natedev, release build, December 31, 2
 
 | File | Answers | Read | Write |
 | --- | --- | --- | --- |
-| Old form, copy of the Hana file | 200 | 2.84 ms | 0.90 ms |
-| New form, the same answers | 200 | 0.42 ms | 0.98 ms |
+| Old form, copy of the Hana file | 158 | 2.84 ms | 0.90 ms |
+| New form, the same answers | 158 | 0.42 ms | 0.98 ms |
 | New form, full file of 891 KB | 4,096 | 2.33 ms | 2.51 ms |
 
 A command that saves answers reads the file a second time before it writes.
