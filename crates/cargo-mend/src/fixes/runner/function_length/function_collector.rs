@@ -18,6 +18,20 @@ use syn::visit::Visit;
 use crate::fixes::imports::ImportSource;
 use crate::rust_syntax::LexicalRegions;
 
+#[derive(Clone, Copy)]
+pub(super) enum LengthExemption {
+    Limited,
+    Exempt,
+}
+
+pub(super) struct FunctionBody {
+    pub(super) name:             String,
+    pub(super) range:            Range<usize>,
+    pub(super) body_bytes:       usize,
+    pub(super) lines:            usize,
+    pub(super) length_exemption: LengthExemption,
+}
+
 struct FunctionCollector<'a> {
     source:           ImportSource<'a>,
     lexical_regions:  LexicalRegions,
@@ -117,20 +131,6 @@ pub(super) fn collect(text: &str) -> Result<Vec<FunctionBody>> {
     collector.visit_file(&syntax);
     collector.result?;
     Ok(collector.functions)
-}
-
-pub(super) struct FunctionBody {
-    pub(super) name:             String,
-    pub(super) range:            Range<usize>,
-    pub(super) body_bytes:       usize,
-    pub(super) lines:            usize,
-    pub(super) length_exemption: LengthExemption,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum LengthExemption {
-    Limited,
-    Exempt,
 }
 
 fn exemption(attrs: &[Attribute], inherited: LengthExemption) -> LengthExemption {
