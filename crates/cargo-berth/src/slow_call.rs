@@ -195,6 +195,15 @@ mod tests {
         Ok(())
     }
 
+    fn assert_file_bytes(actual: &[u8], expected: &[u8]) {
+        assert!(
+            actual == expected,
+            "actual length {}, expected length {}",
+            actual.len(),
+            expected.len()
+        );
+    }
+
     #[test]
     fn an_exact_fit_fills_the_file_then_the_next_write_keeps_half() -> Result<(), Box<dyn Error>> {
         let directory = tempdir()?;
@@ -211,9 +220,9 @@ mod tests {
             fs::write(&path, &expected)?;
             append(directory.path(), line);
             expected.extend_from_slice(line);
-            assert_eq!(fs::read(&path)?, expected);
+            assert_file_bytes(&fs::read(&path)?, &expected);
             append(directory.path(), next);
-            assert_eq!(fs::read(&path)?, [&expected[start..], next].concat());
+            assert_file_bytes(&fs::read(&path)?, &[&expected[start..], next].concat());
         }
         assert_eq!(newest_lines(b"{}\n[1"), b"{}\n");
         assert!(newest_lines(b"[1").is_empty());
@@ -234,7 +243,7 @@ mod tests {
             fs::write(&target, &bytes)?;
             append(directory.path(), b"{}\n");
             assert_eq!(fs::read_link(&path)?, target);
-            assert_eq!(fs::read(&target)?, bytes);
+            assert_file_bytes(&fs::read(&target)?, &bytes);
         }
         Ok(())
     }
