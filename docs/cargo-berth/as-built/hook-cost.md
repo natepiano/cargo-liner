@@ -115,11 +115,8 @@ The limit of one read applies only to `SharedHistory`. The test excludes these r
 - The fast search starts again for each holder. If the holder branch has a merge commit near its tip, the search can read a long linear history of the acting branch each time. A merge commit in the acting branch has the same effect on the history of the holder.
 - When `SharedHistory` finds no single base, `unmerged_branch_paths` checks ancestry before it reads saved merges.
   For N checkouts with the same common Git folder, object folder and target commit, the snapshot makes N local checks and one history walk.
-  Concurrent callers wait for that walk. Each repository and target commit has its own walk.
-  Checkouts that disagree about use of the commit graph have separate walks.
-  Shallow history, grafts, replacement objects and uncertain folder identities keep reads local.
-  The same applies when the environment sets `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE` or `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
-  If the first walk fails or requires Git, each checkout uses its own result.
+  Shallow history, grafts, replacement objects or uncertain folder identities keep reads local.
+  If the walk fails or needs Git, each checkout reads independently.
   These checks start no Git process.
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
@@ -216,8 +213,8 @@ The key of an answer is `MergeComparison` (the two merged commits, in order, and
 
 A folder attribute file has its name relative to the checkout, so two checkouts with equal settings share an answer, also in one call.
 Raise `ANSWER_VERSION` when cargo-berth can make other paths from the same merge output.
-For N checkouts that need merge settings, the command makes N first reads.
-Each checkout has its own cell, so other checkouts can read their settings in parallel.
+Each `SavedMerges` value reads the settings once for each of N checkouts that need them.
+A command can create another `SavedMerges` value after an upstream update.
 
 The merge has no merge base argument, so the key has none. The two commits decide the merge base.
 
@@ -236,12 +233,13 @@ A search for it must read each folder of the worktree in each command, so this c
 
 A `git merge-tree --stdin` process reads its settings one time, when it starts.
 All merges in a checkout come through `SavedMerges::paths`, so the settings of the key are read before the process starts.
-If M of those checkouts add answers, `SavedMerges::drop` schedules M second reads, for N + M reads in total.
-It checks up to eight checkouts at once (`CONCURRENT_HOLDER_OBSERVATIONS`). A single checkout needs no worker.
-A change, an uncertain result, a reader panic or a failure to start a worker prevents saving new answers for that checkout.
+If M checkouts add answers, `SavedMerges::drop` schedules M second reads, for N + M reads per value when all reads finish.
+One checkout needs no worker. Up to eight workers take checkouts from one queue (`CONCURRENT_HOLDER_OBSERVATIONS`).
+If no worker starts, the queue stays unread. A worker panic discards that worker’s results.
+Only unchanged, certain settings permit a save.
 
 A missing, unreadable or damaged file gives no answers, and the next merge replaces it. A failed merge saves nothing.
-A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
+Each `SavedMerges` value writes the file at most once, when its observations end.
 It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
 No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
 When two commands write at one moment, the answers of one of them can be absent. The next request to `SavedMerges::paths` for a missing answer repeats the merge.

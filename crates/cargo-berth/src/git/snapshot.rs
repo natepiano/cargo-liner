@@ -195,53 +195,27 @@ struct TrunkAncestryKey {
 
 type TrunkAncestryFacts = HashMap<TrunkAncestryKey, Arc<RepositoryFact<ResolvedTrunkAncestry>>>;
 
-/// A commit graph can supply parent links even when an object is missing.
-#[derive(Eq, Hash, PartialEq)]
-enum ParentSource {
-    Objects,
-    GraphIfPresent,
-}
-
 #[derive(Eq, Hash, PartialEq)]
 struct SharedTrunk {
-    common:        PathBuf,
-    objects:       PathBuf,
-    trunk:         GitObjectId,
-    parent_source: ParentSource,
+    common:  PathBuf,
+    objects: PathBuf,
+    trunk:   GitObjectId,
 }
 
 impl SharedTrunk {
-    /// An uncertain identity leaves the original checkout read in charge of the answer.
     fn identify(reader: &CommitRepositoryReader<'_>, trunk: &GitObjectId) -> Option<Self> {
         let RepositoryRead::InProcess(repository) = history::history_repository(reader).ok()?
         else {
             return None;
         };
         let objects = repository.objects.store_ref();
-        if objects.replacements().next().is_some()
-            || [
-                "GIT_GRAFT_FILE",
-                "GIT_SHALLOW_FILE",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            ]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some())
-        {
+        if objects.replacements().next().is_some() {
             return None;
         }
-        let parent_source = match repository
-            .config_snapshot()
-            .try_boolean("core.commitGraph")
-            .ok()?
-        {
-            Some(false) => ParentSource::Objects,
-            Some(true) | None => ParentSource::GraphIfPresent,
-        };
         Some(Self {
-            common: repository.common_dir().canonicalize().ok()?,
+            common:  repository.common_dir().canonicalize().ok()?,
             objects: objects.path().canonicalize().ok()?,
-            trunk: trunk.clone(),
-            parent_source,
+            trunk:   trunk.clone(),
         })
     }
 }
@@ -556,8 +530,7 @@ impl RepositorySnapshot {
         })
     }
 
-    /// Only the first checkout holds the lock for this trunk during a walk.
-    /// Keep its failure local and let the other checkouts read independently.
+    /// Commit IDs determine a complete walk. A read failure belongs to one checkout.
     fn trunk_walk(
         &self,
         checkout: &Path,
@@ -990,13 +963,13 @@ mod tests {
     use std::fs;
     use std::io::Error;
     use std::path::PathBuf;
-    use std::sync::Barrier;
     use std::thread;
 
     use super::RepositorySnapshot;
     use crate::git::HeadAttachment;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
+    use crate::test_work::ReaderStart;
     use crate::test_work::WorkCounter;
 
     #[test]
@@ -1253,13 +1226,13 @@ mod tests {
         }
         let snapshot = &RepositorySnapshot::discover(fixture.root())?;
         let trunk = &fixture.phase_start_head;
-        let barrier = &Barrier::new(checkouts.len());
+        let start = &ReaderStart::new(checkouts.len());
         thread::scope(|scope| -> FixtureResult {
             let mut readers = Vec::new();
             for checkout in &checkouts {
                 readers.push(scope.spawn(move || {
                     let work = WorkCounter::start();
-                    barrier.wait();
+                    start.wait();
                     let answer = snapshot.trunk_history_has(checkout, trunk, trunk);
                     (answer, work.finish().history_reads)
                 }));
