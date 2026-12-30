@@ -1032,11 +1032,12 @@ fn readiness_for_predecessor_liveness(
             fs::remove_dir_all(predecessor_root).expect("predecessor worktree should be removable");
         },
         ObservedPredecessorLiveness::Unknown => {
-            fs::remove_file(
+            fs::write(
                 linked_worktree_administrative_directory(predecessor_root)
                     .join("cargo-berth-worktree-id"),
+                "invalid",
             )
-            .expect("predecessor identity should be removable");
+            .expect("invalidate the predecessor identity");
         },
     }
 

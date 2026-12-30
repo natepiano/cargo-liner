@@ -45,6 +45,7 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::CheckoutEntry;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
@@ -160,6 +161,12 @@ pub(crate) struct WorktreeMarkerSweepContext {
 }
 
 impl WorktreeMarkerSweepContext {
+    pub(crate) fn repair_entry(&self) {
+        if let RegisteredWorktreeIdentity::Resolved(id) = self.identity {
+            CheckoutEntry::repair(&self.context, id);
+        }
+    }
+
     /// Sweep a marker against the active holders from the same reconciliation snapshot.
     pub(crate) fn sweep_coordination_run_marker(
         &self,

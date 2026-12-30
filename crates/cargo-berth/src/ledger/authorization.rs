@@ -210,19 +210,28 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
 
-    use tempfile::tempdir;
+    use tempfile::TempDir;
 
     use super::EditAuthorization;
     use super::EnvironmentCoordinationRunSelection;
     use crate::coordination_identity::PresentedCoordinationRun;
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationId;
+    use crate::ids::WorktreeId;
     use crate::ids::WorktreeKind;
     use crate::ledger::constants::COORDINATION_RUN_MARKER_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::test_support;
     use crate::ledger::worktree_context::WorktreeContext;
     use crate::session::SessionIdentityLookup;
+
+    fn linked_checkout() -> (TempDir, WorktreeId) {
+        let directory = tempfile::tempdir().expect("create the Git directory");
+        fs::write(directory.path().join("commondir"), "../..\n").expect("write commondir");
+        let identity = identity::worktree_identity(directory.path(), WorktreeKind::Linked)
+            .expect("create the checkout identity");
+        (directory, identity.id)
+    }
 
     /// A live session mapping outranks `CARGO_BERTH_RUN`, so a mapped caller presents nothing.
     ///
@@ -237,11 +246,7 @@ mod tests {
     /// that is what the occupancy rule actually consults.
     #[test]
     fn a_live_session_mapping_outranks_a_presented_run() {
-        let administrative_directory = tempdir().expect("administrative directory should exist");
-        let administrative_worktree =
-            identity::worktree_identity(administrative_directory.path(), WorktreeKind::Linked)
-                .expect("worktree identity should be created")
-                .id;
+        let (administrative_directory, administrative_worktree) = linked_checkout();
         let environment_run = CoordinationRunId::new();
         let session_run = CoordinationRunId::new();
         let session_reservation = ReservationId::new();
@@ -282,17 +287,13 @@ mod tests {
 
     #[test]
     fn edit_authorization_prefers_environment_then_marker_then_unidentified() {
-        let administrative_directory = tempdir().expect("administrative directory should exist");
+        let (administrative_directory, administrative_worktree) = linked_checkout();
         let environment_run = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b"
             .parse::<CoordinationRunId>()
             .expect("environment run should parse");
         let marker_run = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c"
             .parse::<CoordinationRunId>()
             .expect("marker run should parse");
-        let administrative_worktree =
-            identity::worktree_identity(administrative_directory.path(), WorktreeKind::Linked)
-                .expect("marker worktree identity should be created")
-                .id;
         fs::write(
             administrative_directory
                 .path()
@@ -382,14 +383,10 @@ mod tests {
 
     #[test]
     fn unusable_environment_coordination_run_falls_back_to_marker_then_unidentified() {
-        let administrative_directory = tempdir().expect("administrative directory should exist");
+        let (administrative_directory, administrative_worktree) = linked_checkout();
         let marker_run = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c"
             .parse::<CoordinationRunId>()
             .expect("marker run should parse");
-        let administrative_worktree =
-            identity::worktree_identity(administrative_directory.path(), WorktreeKind::Linked)
-                .expect("marker worktree identity should resolve")
-                .id;
         fs::write(
             administrative_directory
                 .path()

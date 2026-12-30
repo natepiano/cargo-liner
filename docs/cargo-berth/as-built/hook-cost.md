@@ -117,6 +117,7 @@ The limit of one read applies only to `SharedHistory`. The test excludes these r
   For N checkouts with the same common Git folder, object folder and target commit, the snapshot makes N local checks and one history walk.
   Shallow history, grafts, replacement objects or uncertain folder identities keep reads local.
   If the walk fails or needs Git, each checkout reads independently.
+  The other checkouts first wait for the failed walk, so such a call can take the time of two walks.
   These checks start no Git process.
   Two measurements on natedev on December 31, 2026, release build, each with both programs in one run:
   With one linked checkout (6 groups of 5 calls, against `157296314`), a call takes 12.3 ms, before 12.0 ms, when the target is at rest. After the target moved, it takes 45.4 ms, before 45.8 ms: no clear difference.
@@ -865,6 +866,21 @@ Current hook cost: the complete post-Bash hook, release build, on the real cargo
 - 133 ms wall.
 - 140 ms CPU: 88 ms user and 51 ms system.
 - 3 git children: `config`, `rev-list` and `update-ref`.
+
+### Entries of the checkouts
+
+A complete pass compares the ledger entry of each checkout with its Git folder and removes the entries of ended checkouts.
+It starts no Git process.
+Median times of 20 calls on natedev, release build, December 31, 2026, before and after List 7478 row A in one run:
+
+| Linked checkouts | Bash hook before | Bash hook now | `board` before | `board` now |
+| --- | --- | --- | --- | --- |
+| 58 | 15.2 ms | 16.1 ms | 16.8 ms | 17.2 ms |
+| 185 | 25.6 ms | 25.9 ms | 31.4 ms | 32.2 ms |
+
+The first pass after the install writes all entries under the ledger lock, without a forced disk save.
+The Bash hook call with this pass took 29.0 ms for 185 checkouts and 22.0 ms for 58 checkouts.
+The pass that removed 184 entries took 13.2 ms. The next pass took 11.5 ms.
 
 ### Post-Bash hook in daily use
 

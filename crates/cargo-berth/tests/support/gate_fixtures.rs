@@ -186,7 +186,8 @@ pub(super) fn initialized_repository() -> TempDir {
 
 /// A scratch repository with berth initialized and its configuration committed on `main`.
 ///
-/// The configuration commit skips the hooks: with no reservation yet they write nothing, which
+/// The configuration commit skips the hooks: with no reservation yet they write only the entry of
+/// the main checkout, which
 /// `hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged` proves.
 pub(super) fn build_initialized_repository(repository_root: &Path) {
     STAGED_CONFIGURATION_REPOSITORY.restore_into(repository_root);

@@ -15,7 +15,7 @@ use crate::ids::EventId;
 use crate::ids::GitObjectId;
 
 /// Initialize an empty git repository in a temporary directory.
-pub(super) fn scratch_repository() -> TempDir {
+pub(crate) fn scratch_repository() -> TempDir {
     let repository = tempdir().expect("temporary repository should exist");
     let git_init = fixtures::fixture_git_command()
         .args(["init", "--quiet"])

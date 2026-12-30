@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 // bash baseline
-/// The worktree's own Git file that holds the baseline.
+/// A hook moves this Git file before the first comparison for the checkout identity.
 pub(super) const BASELINE_FILE: &str = "cargo-berth-bash.json";
 
 // edit notices
