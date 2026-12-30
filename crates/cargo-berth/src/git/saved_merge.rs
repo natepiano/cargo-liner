@@ -853,7 +853,14 @@ mod tests {
         );
         assert_eq!(serde_json::to_vec(&super::encode(&saved))?, bytes);
         saved[0].paths = Arc::from(&saved[1].paths[..1]);
+        saved[2].paths = Arc::clone(&saved[0].paths);
         let distinct = super::decode(super::encode(&saved)).ok_or("invalid number")?;
+        assert!(
+            distinct
+                .iter()
+                .zip(&saved)
+                .all(|(decoded, answer)| decoded.paths == answer.paths)
+        );
         assert!(Arc::ptr_eq(&distinct[0].paths[0], &distinct[1].paths[0]));
         Ok(())
     }
@@ -887,7 +894,7 @@ mod tests {
         assert_eq!(super::read_saved(&file).len(), 2);
 
         // The old reader must repeat the merge for the new pair.
-        let mut rows: Vec<Value> = serde_json::from_slice(&fs::read(&old)?)?;
+        let rows: Vec<Value> = serde_json::from_slice(&fs::read(&old)?)?;
         let next = answer(&moved);
         assert!(
             !rows.iter().any(|row| row["settings"] == next["settings"]
@@ -899,8 +906,7 @@ mod tests {
             &moved.to_string(),
             &branches.head.to_string(),
         ])?;
-        rows.push(next);
-        fs::write(&old, serde_json::to_vec(&rows)?)?;
+        fs::write(&old, serde_json::to_vec(&[next])?)?;
         assert_eq!(fs::read(&file)?, current);
         assert_eq!(branches.branch_starts()?, 0);
         assert_eq!(new_pair()?, 0);
