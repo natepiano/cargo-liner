@@ -800,8 +800,9 @@ They include calls with a saved quiet answer, so the median is below the cost of
 In the last measurement, 10 of the 84 calls (11.9 %) took more than 500 ms.
 On December 30 at 15:36 UTC+07, a merge gate of this repository reached its total deadline of 10 seconds without an integration decision.
 The load was 108. The slow-call record has no line for that gate, so its slow step is not known.
-That record reached its limit of 1 MiB at 09:37 UTC+07 on the same day, so it has a gap from that time.
-In the gap, a missing line does not mean that no call was slow.
+Its last line ended at 09:37:50 UTC+07 on the same day. The file has 1,048,345 bytes, 231 bytes below its limit of 1 MiB.
+The recorder skips each line that would pass the limit.
+After the last line, a missing line does not mean that no call was slow.
 The comparison in the next section ran at the same time, and both installs were slow.
 In its 33 pairs from 15:34 to 15:38, the median was 441 ms with install 20 and 674 ms with install 21.
 Their median processor time stayed usual, at 206 and 240 ms. This suggests that most of the added time was a wait.
