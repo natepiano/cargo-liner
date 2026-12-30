@@ -665,16 +665,19 @@ The check considers saved checkpoints and active reservations that remain open b
 This includes a merged holder whose checkout no longer exists.
 Drift and Bash can identify a live active holder from an empty extent when its HEAD equals the target tip.
 If the tips differ, the next claim or complete check must verify that the target contains the holder commit.
-The warning changes no decision. An edit hook with only this warning sends context and a system message.
+The warning changes no decision. The edit hook puts the full notice in `additionalContext`.
+It puts a short message in `systemMessage`. The notice gives no permission decision.
 
 The check finds unprotected files that a merge of the target into the trunk would change.
 It then keeps only files that a merge of the target into your HEAD would change or put in conflict.
 A squash or cherry-pick gives no warning for a file if the merge leaves that file unchanged.
 A later change on the target can still give a warning even if your branch contains the original checkpoint.
 
-Each worktree gets one warning per file, reservation and target in 24 hours.
-The warning lists only files that the worktree has not heard about in that time.
-If the trunk comparison fails, the warning gives the error once per worktree, reservation and target in 24 hours.
+When the trunk comparison succeeds, each warning names up to three files.
+Each worktree gets one warning per named file, reservation and target in 24 hours.
+If this warning says “and N more”, the next matching check names the next files.
+If the trunk comparison fails, each worktree gets the error once per reservation and target
+in 24 hours. This limit applies even when the error lists only some scopes.
 That warning does not suppress a later warning about files.
 If the HEAD comparison fails, the warning lists the files from the trunk comparison.
 

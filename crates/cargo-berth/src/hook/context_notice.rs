@@ -126,7 +126,7 @@ pub(super) fn write_quiet_answer(
     });
 }
 
-fn publish(notice: &HookContextNotice<'_>) {
+pub(super) fn publish(notice: &impl Serialize) {
     let mut standard_output = std::io::stdout().lock();
     if serde_json::to_writer(&mut standard_output, notice).is_ok() {
         std::mem::drop(standard_output.write_all(b"\n"));

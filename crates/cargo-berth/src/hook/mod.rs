@@ -25,4 +25,5 @@ pub(crate) use bash_observation::refresh_baseline;
 pub(crate) use bash_observation::remove_baseline_paths;
 pub(crate) use told_record::UntoldDetail;
 pub(crate) use told_record::repository_lines;
+pub(crate) use told_record::retain_untold_files;
 pub(crate) use told_record::tell_repository_once;

@@ -32,6 +32,8 @@ const GIT: GitDriver = GitDriver {
 pub(super) const EVIDENCE_SESSION: &str = "evidence-session";
 pub(super) const INCURSION_SESSION: &str = "incursion-session";
 pub(super) const HOLDER_SESSION: &str = "holder-session";
+pub(super) const CLAIM_ID: &str = ".git/hook-claim-id";
+pub(super) const HELD_FINGERPRINT: &str = ".git/held-bash-fingerprint.json";
 pub(super) const STATE: &str = ".git/hook-evidence-state.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -76,94 +78,185 @@ pub(super) const REWRITTEN_TRUNK_LOST_EVIDENCE: LedgerTemplate = LedgerTemplate 
 pub(super) const SAVED_LANE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "hook-saved-lane",
-        build: |root| build_saved_lane(root, |_| Ok(())),
+        build: |root| {
+            let built = prepare_saved_lane(root, "incoming.rs", "incoming.rs", |_| Ok(()));
+            assert!(built.is_ok(), "saved lane failed: {built:?}");
+        },
         ..INCURSION_ANSWERED_LOST_EVIDENCE.repository
     },
     ..INCURSION_ANSWERED_LOST_EVIDENCE
 };
 
-pub(super) const SAVED_FOLDER: LedgerTemplate = LedgerTemplate {
-    repository: RepositoryTemplate {
-        name: "hook-saved-folder",
-        build: build_saved_folder,
-        ..SAVED_LANE.repository
-    },
-    ..SAVED_LANE
-};
-
-fn build_saved_folder(root: &Path) {
-    CONFIGURED_REPOSITORY.restore_into(root);
-    let built = prepare_saved_lane(
-        root,
-        "src/a.rs",
-        "tree:src",
-        |_| Ok(()),
-        |_, peer| {
-            fs::write(peer.join("src/b.rs"), "second file\n")?;
-            GIT.run_without_hooks(peer, ["add", "src/b.rs"]);
-            Ok(())
+const fn saved_history(name: &'static str, build: fn(&Path)) -> LedgerTemplate {
+    LedgerTemplate {
+        repository: RepositoryTemplate {
+            name,
+            build,
+            ..SAVED_LANE.repository
         },
-    );
-    assert!(built.is_ok(), "saved folder failed: {built:?}");
+        ..SAVED_LANE
+    }
 }
 
-pub(super) const SAVED_LANE_WITH_HELD_FILE: LedgerTemplate = LedgerTemplate {
-    repository: RepositoryTemplate {
-        name: "hook-saved-lane-with-held-file",
-        build: |root| build_saved_lane(root, hold_incoming),
-        ..SAVED_LANE.repository
-    },
-    ..SAVED_LANE
-};
+pub(super) const SAVED_FILE: LedgerTemplate = saved_history("hook-saved-file", |root| {
+    let built = prepare_saved_lane(root, "src/a.rs", "src/a.rs", |_| Ok(()));
+    assert!(built.is_ok(), "saved file failed: {built:?}");
+    let other = hook_repository::commit_fixture_file(&saved_peer(root), "src/b.rs");
+    assert!(other.is_ok(), "second file failed: {other:?}");
+    advance_integration(root);
+});
 
-pub(super) const TWO_SAVED_RESERVATIONS: LedgerTemplate = LedgerTemplate {
-    repository: RepositoryTemplate {
-        name: "hook-two-saved-reservations",
-        build: |root| {
-            SAVED_LANE.restore_into(root);
-            let built = save_second_reservation(root);
-            assert!(built.is_ok(), "second reservation failed: {built:?}");
-        },
-        ..SAVED_LANE.repository
-    },
-    ..SAVED_LANE
-};
+pub(super) const RESET_HOLDER: LedgerTemplate = saved_history("hook-reset-holder", |root| {
+    SAVED_LANE.restore_into(root);
+    GIT.run_without_hooks(&saved_peer(root), ["reset", "--hard", TRUNK_BRANCH]);
+});
 
-fn build_saved_lane(root: &Path, before_save: impl FnOnce(&Path) -> TestResult) {
-    CONFIGURED_REPOSITORY.restore_into(root);
-    let built = prepare_saved_lane(root, "incoming.rs", "incoming.rs", before_save, |_, _| {
+pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |root| {
+    SAVED_LANE_WITH_HELD_FILE.restore_into(root);
+    let baseline = hook_repository::begin_bash(root, "reader").and_then(|_| {
+        // IdentityRenewal::apply uses DirectorySnapshot::replace_text to renew IDs
+        // in file contents. File names keep the old ID. Use HELD_FINGERPRINT
+        // so the fixture can restore the file under the new ID.
+        fs::rename(reader_fingerprint(root)?, root.join(HELD_FINGERPRINT))?;
         Ok(())
     });
-    assert!(built.is_ok(), "saved lane failed: {built:?}");
+    assert!(baseline.is_ok(), "held file baseline failed: {baseline:?}");
+});
+
+pub(super) fn reader_fingerprint(root: &Path) -> TestResult<PathBuf> {
+    let id = fs::read_to_string(root.join(fixtures::WORKTREE_IDENTITY_PATH))?;
+    Ok(fingerprint_path(root, id.trim()))
 }
 
-pub(super) fn hold_incoming(root: &Path) -> TestResult {
-    hook_repository::claim_path(root, "incoming.rs", "reader").map(drop)
+pub(super) fn fingerprint_path(root: &Path, worktree: &str) -> PathBuf {
+    root.join(format!(
+        ".git/cargo-berth/drift-fingerprint-{worktree}.json"
+    ))
 }
+
+fn add_checkout(root: &Path, name: &str) {
+    let checkout = IntegrationRepository::recorded_checkout(root, name);
+    let added = hook_repository::add_named_worktree(root, name, &checkout);
+    assert!(added.is_ok(), "{name} checkout failed: {added:?}");
+}
+
+fn save_claim_id(root: &Path, claim: TestResult<String>) {
+    let saved = claim.and_then(|id| fs::write(root.join(CLAIM_ID), id).map_err(Into::into));
+    assert!(saved.is_ok(), "save claim ID: {saved:?}");
+}
+
+pub(super) const SAVED_WITH_SPARE: LedgerTemplate = saved_history("hook-saved-spare", |root| {
+    SAVED_LANE.restore_into(root);
+    add_checkout(root, "spare");
+});
+
+pub(super) const BUSY_SPARE: LedgerTemplate = saved_history("hook-busy-spare", |root| {
+    SAVED_WITH_SPARE.restore_into(root);
+    let spare = IntegrationRepository::recorded_checkout(root, "spare");
+    let claim = hook_repository::claim_path(&spare, "busy.rs", "spare");
+    save_claim_id(root, claim);
+});
+
+pub(super) const ACTIVE_LANE: LedgerTemplate = saved_history("hook-active-lane", |root| {
+    SAVED_LANE.restore_into(root);
+    let active = IntegrationRepository::recorded_checkout(root, "active");
+    GIT.add_worktree_without_hooks(root, &active, "active", "integration");
+    let claim = hook_repository::copy_configuration(root, &active)
+        .and_then(|()| claim_for_integration(&active, "active.rs", "active"));
+    save_claim_id(root, claim);
+});
+
+pub(super) const ACTIVE_READER: LedgerTemplate = saved_history("hook-active-reader", |root| {
+    ACTIVE_LANE.restore_into(root);
+    let claim = hook_repository::claim_path(root, "active.rs", "reader");
+    assert!(claim.is_ok(), "reader claim failed: {claim:?}");
+});
+
+pub(super) const LANDED_ACTIVE: LedgerTemplate = saved_history("hook-landed-active", |root| {
+    ACTIVE_LANE.restore_into(root);
+    let landed = land_active(root);
+    assert!(landed.is_ok(), "active commit failed: {landed:?}");
+});
+
+pub(super) fn land_active(root: &Path) -> TestResult {
+    let active = IntegrationRepository::recorded_checkout(root, "active");
+    hook_repository::commit_fixture_file(&active, "active.rs")?;
+    GIT.run_without_hooks(root, ["branch", "-f", "integration", "active"]);
+    Ok(())
+}
+
+pub(super) const SAVED_FOLDER: LedgerTemplate =
+    saved_history("hook-saved-folder", build_saved_folder);
+
+fn build_saved_folder(root: &Path) {
+    let built = prepare_saved_lane(root, "src/a.rs", "tree:src", |peer| {
+        fs::write(peer.join("src/b.rs"), "second file\n")?;
+        GIT.run_without_hooks(peer, ["add", "src/b.rs"]);
+        Ok(())
+    });
+    assert!(built.is_ok(), "saved folder failed: {built:?}");
+    add_checkout(root, "other");
+}
+
+pub(super) const HELD_BEFORE_CHECKPOINT: LedgerTemplate =
+    saved_history("hook-held-before-checkpoint", |root| {
+        let claim = prepare_lane(root).and_then(|peer| {
+            hook_repository::claim_path(root, "incoming.rs", "reader")?;
+            claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)
+        });
+        save_claim_id(root, claim);
+    });
+
+pub(super) const SAVED_LANE_WITH_HELD_FILE: LedgerTemplate =
+    saved_history("hook-saved-lane-with-held-file", |root| {
+        HELD_BEFORE_CHECKPOINT.restore_into(root);
+        let saved = finish_held_lane(root);
+        assert!(saved.is_ok(), "held checkpoint failed: {saved:?}");
+    });
+
+pub(super) fn finish_held_lane(root: &Path) -> TestResult<String> {
+    let id = fs::read_to_string(root.join(CLAIM_ID))?;
+    finish_checkpoint(root, "incoming.rs", id)
+}
+
+pub(super) const TWO_SAVED_RESERVATIONS: LedgerTemplate =
+    saved_history("hook-two-saved-reservations", |root| {
+        SAVED_LANE.restore_into(root);
+        let built = save_second_reservation(root);
+        assert!(built.is_ok(), "second reservation failed: {built:?}");
+    });
 
 pub(super) fn saved_peer(root: &Path) -> PathBuf {
     IntegrationRepository::recorded_checkout(root, "peer")
 }
 
-pub(super) fn prepare_saved_lane(
-    root: &Path,
-    file: &str,
-    scope: &str,
-    before_save: impl FnOnce(&Path) -> TestResult,
-    baseline: impl FnOnce(&Path, &Path) -> TestResult,
-) -> TestResult<String> {
-    let peer = saved_peer(root);
+fn prepare_lane(root: &Path) -> TestResult<PathBuf> {
+    CONFIGURED_REPOSITORY.restore_into(root);
     fs::create_dir_all(root.join(".git/fixture-worktrees"))?;
+    let peer = saved_peer(root);
     hook_repository::add_named_worktree(root, "peer", &peer)?;
     GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
     GIT.run_without_hooks(root, ["switch", "-qc", "reader"]);
-    before_save(root)?;
+    Ok(peer)
+}
+
+fn prepare_saved_lane(
+    root: &Path,
+    file: &str,
+    scope: &str,
+    before_commit: impl FnOnce(&Path) -> TestResult,
+) -> TestResult<String> {
+    let peer = prepare_lane(root)?;
     if let Some(parent) = peer.join(file).parent() {
         fs::create_dir_all(parent)?;
     }
     let id = claim_for_integration(&peer, scope, HOLDER_SESSION)?;
-    baseline(root, &peer)?;
-    let id = finish_lane_save(&peer, file, HOLDER_SESSION, id)?;
+    before_commit(&peer)?;
+    finish_checkpoint(root, file, id)
+}
+
+fn finish_checkpoint(root: &Path, file: &str, id: String) -> TestResult<String> {
+    let id = finish_lane_save(&saved_peer(root), file, HOLDER_SESSION, id)?;
     advance_integration(root);
     Ok(id)
 }

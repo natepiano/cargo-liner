@@ -310,7 +310,11 @@ A pass that read each holder makes no second read, so the usual check has no add
 
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
 
-`hook/told_record.rs` keeps the alert in one record for the repository. Thus the repository gets the same folder and error one time in 24 hours. Two checks at one moment can both give it. The record gets the alert only after the change is permitted, so a check or a claim that fails does not use it. The edit hook gives the alert in `additionalContext`, because Claude does not get the reason of an "allow" decision.
+`hook/told_record.rs` keeps one record for the repository.
+The repository gets the same folder and error once in 24 hours.
+Two simultaneous checks can both give the alert.
+A successful check, claim or drift can record the alert.
+The edit hook sends the complete notice in `additionalContext` without a permission decision.
 The key is the complete text of the alert. An error text that names a different file or object gives a new alert. If the record is not writable, each permitted change shows the alert. If the clock goes back, the alert stays silent until 24 hours after the recorded time.
 
 Known limits of the second read:
@@ -781,6 +785,49 @@ Current hook cost: the complete post-Bash hook, release build, on the real cargo
 - 133 ms wall.
 - 140 ms CPU: 88 ms user and 51 ms system.
 - 3 git children: `config`, `rev-list` and `update-ref`.
+
+### Post-Bash hook in daily use
+
+These call records of December 2026 come from a large repository with about 130 open reservations.
+They include calls with a saved quiet answer, so the median is below the cost of a complete hook.
+
+| Installed version | Calls | Median load | Median | 95 % value | Longest |
+| --- | --- | --- | --- | --- | --- |
+| Install 19, first measurement | 716 | 26 | 18 ms | 1,141 ms | — |
+| Install 21, first hour | — | — | 23 ms | — | — |
+| Install 21, December 30, 11:10 to 12:00 UTC+07 | 84 | 36 | 30 ms | 1,443 ms | 2,073 ms |
+
+In the last measurement, 10 of the 84 calls (11.9 %) took more than 500 ms.
+On December 30 at 15:36 UTC+07, a merge gate of this repository reached its total deadline of 10 seconds without an integration decision.
+The load was 108. The slow-call record has no line for that gate, so its slow step is not known.
+Its last line ended at 09:37:50 UTC+07 on the same day. The file has 1,048,345 bytes, 231 bytes below its limit of 1 MiB.
+The recorder skips each line that would pass the limit.
+After the last line, a missing line does not mean that no call was slow.
+The comparison in the next section ran at the same time, and both installs were slow.
+In its 33 pairs from 15:34 to 15:38, the median was 441 ms with install 20 and 674 ms with install 21.
+Their median processor time stayed usual, at 206 and 240 ms. This suggests that most of the added time was a wait.
+The cause of the slow calls is not known.
+Give the share of calls above 500 ms in each later measurement.
+
+### Orphans that stay open on a target without a cover
+
+An orphan is a reservation whose worktree is removed.
+This section is about an `Active` orphan whose last observation proved that nothing remained to merge.
+While its target has no cover and its target commit differs from the trunk commit, a Bash hook keeps the orphan open.
+Each complete reconciliation that can read the target and has not already planned its release compares its claim branch with the target again (`orphan_branch_work` in `reconcile.rs`).
+
+A comparison on December 30, 2026 made 300 pairs of the same hook call in a copy of the cargo-liner repository.
+Install 20 ended two such orphans before the measurement. Install 21 kept them, so it had 17 open reservations and install 20 had 15.
+
+| Change before the call | Pairs | Median, 20 and 21 | Calls above 500 ms, 20 and 21 | Added processor time |
+| --- | --- | --- | --- | --- |
+| Target moved | 100 | 358 and 395 ms | 30 and 32 | 38 ms |
+| File of another holder changed | 100 | 151 and 189 ms | 4 and 18 | 35 ms |
+| No change | 100 | 27 and 27 ms | 1 and 0 | 0 ms |
+
+The added processor time is the median of the pair differences. The load was between 25 and 148.
+The source shows this comparison as the additional work, but its own time is not measured.
+At 15:49 UTC+07 on that day, the cargo-liner board had no such orphan.
 
 ## Why
 

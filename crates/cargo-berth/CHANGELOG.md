@@ -220,6 +220,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Edit notices give no permission decision. Saved work warnings record only named files (List 7368).
 - Automatic orphan retirement and plain `release` wait for a cover at the judged target tip (List 7124).
   The board explains how to restore the cover. The stale scan also checks accepted files.
   A release keeps the diagnostic when a reservation ends between passes. It removes that reservation from the alerts.
