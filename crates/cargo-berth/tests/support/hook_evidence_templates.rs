@@ -407,7 +407,7 @@ fn build_reported_incursion(root: &Path) -> TestResult {
     let incident = incursion
         .incidents
         .first()
-        .expect("the hook reports one incursion");
+        .ok_or("the hook reports no incursion")?;
     let ids = (
         incursion.straying_root,
         incursion.straying_reservation_id,
@@ -418,8 +418,17 @@ fn build_reported_incursion(root: &Path) -> TestResult {
     Ok(())
 }
 
+// Checkout repair removes Bash files that name a previous owner.
+fn restore_reported_incursion(root: &Path) {
+    REPORTED_INCURSION.restore_with_worktree_file(root, "straying", |id| {
+        root.join(format!(
+            ".git/cargo-berth/worktrees/straying/bash-{id}.json"
+        ))
+    });
+}
+
 fn build_incursion_beside_stop_text_files(root: &Path) -> TestResult {
-    REPORTED_INCURSION.restore_into(root);
+    restore_reported_incursion(root);
     fs::remove_file(root.join(STATE))?;
     let second = root.join(".git/fixture-worktrees/second-holder");
     hook_repository::add_named_worktree(root, "second-holder", &second)?;
@@ -496,7 +505,7 @@ fn build_pending_sibling(root: &Path) -> TestResult {
 }
 
 fn build_answered_incursion_with_lost_evidence(root: &Path) -> TestResult {
-    REPORTED_INCURSION.restore_into(root);
+    restore_reported_incursion(root);
     let (checkout, straying, incident_id, foreign_reservation_id): (
         PathBuf,
         String,

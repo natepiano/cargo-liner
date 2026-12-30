@@ -21,13 +21,7 @@ pub(super) fn copy_recorded_repository(
 ) -> Vec<(String, String)> {
     let source_spelling = source.to_string_lossy().into_owned();
     let source = fs::canonicalize(source).expect("history source should resolve");
-    let listed = git_driver::git_command(executable)
-        .current_dir(&source)
-        .args(["worktree", "list", "--porcelain", "-z"])
-        .bounded_output()
-        .expect("history worktrees should list");
-    assert!(listed.status.success(), "{listed:?}");
-    let listed = String::from_utf8(listed.stdout).expect("fixture paths should be UTF-8");
+    let listed = list_worktrees(executable, &source);
     let mut relocations = Vec::new();
     let mut linked = Vec::new();
     for path in listed
@@ -69,6 +63,26 @@ pub(super) fn copy_recorded_repository(
         snapshot.restore(&path);
     }
     relocations
+}
+
+fn list_worktrees(executable: &str, source: &Path) -> String {
+    // Git keeps one entry here for each linked checkout.
+    let git = source.join(".git");
+    if git.is_dir()
+        && !git
+            .join("worktrees")
+            .try_exists()
+            .expect("worktree directory should be accessible")
+    {
+        return String::new();
+    }
+    let listed = git_driver::git_command(executable)
+        .current_dir(source)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .bounded_output()
+        .expect("history worktrees should list");
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8(listed.stdout).expect("fixture paths should be UTF-8")
 }
 
 /// Relocate paths in text files, JSON values, and journal records.

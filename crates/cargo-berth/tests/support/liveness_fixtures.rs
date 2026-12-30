@@ -742,49 +742,14 @@ pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_MERGED_ANCEST
     recorded_history::template(
         "liveness-rewritten-integration-replacement-accepts-merged-ancestry",
         |destination| {
-            let sources = BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE.instantiate();
-            let RewrittenIntegrationReplacementValidatesEvidenceState {
+            let sources =
+                HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_EQUIVALENT_CONTENT.instantiate();
+            let repository = sources.path();
+            let RewrittenIntegrationReplacementAcceptsEquivalentContentHistory {
                 rewritten_id,
                 unreachable_tip,
-            } = recorded_history::read(sources.path());
-            let repository = sources.path();
-            let rejected = run_berth(
-                repository,
-                &[
-                    "resolve",
-                    &rewritten_id,
-                    "--integrated-as",
-                    &unreachable_tip,
-                    "--json",
-                ],
-            );
-            assert_eq!(rejected.status.code(), Some(5));
-
-            let unrelated_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
-            assert_integrated_as_lacks_the_work(
-                repository,
-                &rewritten_id,
-                &unrelated_commit,
-                &unreachable_tip,
-                ExpectedRetirementAdvice::Withheld,
-            );
-
-            commit_rewritten_trunk_without_hooks(repository, "squashed integration");
-            let squashed_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
-            let settlement = json_output(&run_berth(
-                repository,
-                &["release", &rewritten_id, "--json"],
-            ));
-            assert_eq!(settlement["status"], "integrated", "{settlement:#}");
-            let settled = json_output(&run_berth(
-                repository,
-                &["release", &rewritten_id, "--json"],
-            ));
-            assert_eq!(settled["status"], "integrated", "{settled:#}");
-            assert_eq!(
-                settled["payload"]["data"]["evidence"]["witness"]["commit"],
-                squashed_commit.as_str()
-            );
+                unrelated_commit,
+            } = recorded_history::read(repository);
 
             lose_the_integration_witness(repository, &rewritten_id, &unrelated_commit);
             assert_integrated_as_lacks_the_work(

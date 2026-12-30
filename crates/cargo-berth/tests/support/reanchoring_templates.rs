@@ -82,7 +82,7 @@ pub(super) const SPLIT_OUTSTANDING_PHASE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "split-outstanding-phase",
         build: |root| {
-            build_split_phase(root);
+            restore_split_holder(root, SPLIT_ACTIVE_PHASE);
             let state: SplitPhaseState = read_state(root);
             RewriteRepository::at_root(root).checkpoint(&state.id);
         },
@@ -738,21 +738,8 @@ pub(super) const SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT: LedgerTemplate = Ledg
 };
 
 fn build_switched_checkout(root: &Path) {
-    SPLIT_OUTSTANDING_PHASE.restore_into(root);
-    let state: SplitPhaseState = serde_json::from_slice(
-        &fs::read(root.join(STATE_PATH)).expect("split phase state should read"),
-    )
-    .expect("split phase state should decode");
-    write_state(
-        root,
-        &SplitLowerCheckpointState {
-            trunk:         GIT.stdout(root, ["rev-parse", "main"]),
-            lower:         state.id,
-            old_upper:     state.old_tip.clone(),
-            old_lower:     state.old_tip,
-            active_phases: Vec::new(),
-        },
-    );
+    let (_, state) = build_lower_checkpoint(root);
+    write_state(root, &state);
 }
 
 /// Reservation identities and final interval tips left by the two-rebase prefix.
@@ -1279,11 +1266,21 @@ fn commit_file(root: &Path, path: &str, content: &str, message: &str) {
     GIT.run(root, ["commit", "--quiet", "-m", message]);
 }
 
+// The next commit must update the same fingerprint. Restore renews IDs only inside files.
+fn restore_split_holder(root: &Path, template: LedgerTemplate) {
+    template.restore_with_worktree_file(root, "fixture-holder", |id| {
+        root.join(format!(".git/cargo-berth/drift-fingerprint-{id}.json"))
+    });
+}
+
 fn build_stacked_upper_checkpoint(root: &Path) {
-    let (fixture, upper) = restore_claimed_phase(root);
-    let trunk = fixture.head();
-    fixture.commit("one", "two");
-    let old_lower = fixture.head();
+    restore_split_holder(root, SPLIT_ACTIVE_PHASE);
+    let fixture = RewriteRepository::at_root(root);
+    let SplitPhaseState {
+        id: upper,
+        old_tip: old_lower,
+    } = read_state(root);
+    let trunk = loose_refs::read_loose_ref(root, "refs/heads/main");
     GIT.run_without_hooks(&fixture.holder, ["branch", "lower"]);
     fixture.commit("one", "three");
     let old_upper = fixture.head();
@@ -1316,13 +1313,14 @@ fn build_updated_sibling(root: &Path) {
     write_state(root, &state);
 }
 
-// A restore after the first commit changes the owner of the next drift fingerprint.
 fn build_lower_checkpoint(root: &Path) -> (RewriteRepository, SplitLowerCheckpointState) {
-    let (fixture, lower) = restore_claimed_phase(root);
-    let trunk = fixture.head();
-    fixture.commit("one", "two");
-    let old_lower = fixture.head();
-    fixture.checkpoint(&lower);
+    restore_split_holder(root, SPLIT_OUTSTANDING_PHASE);
+    let fixture = RewriteRepository::at_root(root);
+    let SplitPhaseState {
+        id: lower,
+        old_tip: old_lower,
+    } = read_state(root);
+    let trunk = loose_refs::read_loose_ref(root, "refs/heads/main");
     let state = SplitLowerCheckpointState {
         trunk,
         lower,
@@ -1721,12 +1719,12 @@ fn build_drained_sibling_checkpoint(root: &Path) {
 }
 
 fn build_continued_retention(root: &Path) {
-    build_active_retention(root);
+    restore_split_holder(root, SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION);
     build_continued_split(root, SplitRefChange::ActiveRetention);
 }
 
 fn build_continued_sibling(root: &Path) {
-    build_updated_sibling(root);
+    restore_split_holder(root, SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING);
     build_continued_split(root, SplitRefChange::UpdatedSibling);
 }
 

@@ -948,10 +948,23 @@ pub(super) const SAVED_HOLDER: &str = "holder";
 const PHASE_PATH: &str = "phase.rs";
 const PLAN_PATH: &str = "plan.md";
 
+const RECYCLED_FOREIGN_LANE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "recycled-foreign-lane",
+        build: |root| {
+            let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
+            recycle_foreign_worktree(&repo);
+            let _ = repo.main_lane(CHECKPOINT_LANE);
+            repo.write_recorded_template(root);
+        },
+        ..UNHOOKED_PAIR.repository
+    },
+    ..UNHOOKED_PAIR
+};
+
 fn build_lone_phase_after_target_merges(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
-    recycle_foreign_worktree(&repo);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(RECYCLED_FOREIGN_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let phase = claim_for_session(
         &holder,
         PHASE_PATH,
@@ -993,9 +1006,8 @@ fn recycle_foreign_worktree(repo: &IntegrationRepository) {
 }
 
 fn build_director_and_phase_on_target(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
-    recycle_foreign_worktree(&repo);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(RECYCLED_FOREIGN_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let director = claim_for_session(&holder, PLAN_PATH, "70f44494-9d6b-48ea-8231-2870af189ac1");
     let phase = claim_for_session(
         &holder,
@@ -1360,16 +1372,45 @@ const RENAME_LANE: LedgerTemplate = LedgerTemplate {
     ..UNHOOKED_PAIR
 };
 
+const RENAME_FILE_CLAIMS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "rename-file-claims",
+        build: |root| build_rename_claims(root, "src/a.rs"),
+        ..RENAME_LANE.repository
+    },
+    ..RENAME_LANE
+};
+
+const SEPARATE_FILE_CLAIMS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "separate-file-claims",
+        build: |root| build_rename_claims(root, PHASE_PATH),
+        ..RENAME_LANE.repository
+    },
+    ..RENAME_LANE
+};
+
+fn build_rename_claims(root: &Path, path: &str) {
+    RENAME_LANE.restore_into(root);
+    let holder = IntegrationRepository::recorded_checkout(root, CHECKPOINT_LANE);
+    let phase = claim_rename_group(&holder, path);
+    fs::write(root.join(STATE), phase).expect("phase ID should write");
+}
+
+fn rename_group(edit: PhaseEdit) -> (IntegrationRepository, &'static str, String) {
+    let (template, path) = match edit {
+        PhaseEdit::RenamedFile => (RENAME_FILE_CLAIMS, "src/a.rs"),
+        PhaseEdit::SeparateFile => (SEPARATE_FILE_CLAIMS, PHASE_PATH),
+    };
+    let repo = IntegrationRepository::from_recorded_template(template);
+    let phase = fs::read_to_string(repo.root().join(STATE)).expect("phase ID should read");
+    (repo, path, phase)
+}
+
 fn build_group_with_trunk_rename(root: &Path, edit: PhaseEdit) {
-    let repo = IntegrationRepository::from_recorded_template(RENAME_LANE);
+    let (repo, phase_path, phase) = rename_group(edit);
     let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let original_path = "src/a.rs";
-    let phase_path = match edit {
-        PhaseEdit::RenamedFile => original_path,
-        PhaseEdit::SeparateFile => PHASE_PATH,
-    };
-    let phase = claim_for_session(&holder, phase_path, "rename-group.phase-1");
-    claim_for_session(&holder, PLAN_PATH, "rename-group.phase-2");
     repo.commit_file(&holder, phase_path, "phase work\n", "record phase work");
     fs::create_dir_all(repo.root().join("other")).expect("the rename destination should exist");
     repo.git(repo.root(), &["mv", original_path, "other/a.rs"]);
@@ -1437,13 +1478,8 @@ fn build_group_with_prestart_rename(root: &Path) {
 }
 
 fn build_group_with_criss_cross_rename(root: &Path, edit: PhaseEdit) {
-    let repo = IntegrationRepository::from_recorded_template(RENAME_LANE);
+    let (repo, phase_path, phase) = rename_group(edit);
     let holder = repo.recorded_lane(CHECKPOINT_LANE);
-    let phase_path = match edit {
-        PhaseEdit::RenamedFile => "src/a.rs",
-        PhaseEdit::SeparateFile => PHASE_PATH,
-    };
-    let phase = claim_rename_group(&holder, phase_path);
     repo.commit_file(&holder, PLAN_PATH, "plan edit\n", "record plan work");
     let lane_base = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     repo.commit_file(repo.root(), "src/a.rs", "trunk edit\n", "advance trunk");

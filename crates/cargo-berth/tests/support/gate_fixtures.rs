@@ -1566,56 +1566,77 @@ pub(super) struct PostCommitReservationCardinalityTraceHistory {
     pub(super) subject_root: PathBuf,
 }
 
-fn build_history_post_commit_reservation_cardinality_trace(
-    destination: &Path,
-    reservation_count: usize,
-) {
-    let fixture = PostCommitCellFixture::new();
+const FIRST_SUBJECT_COMMIT: LedgerTemplate =
+    recorded_history::template("gate-first-subject-commit", |destination| {
+        let fixture = PostCommitCellFixture::new();
 
-    let repository_root = fixture.repository.path();
-    let subject_root = fixture.subject_root.as_path();
-    dirty_source(repository_root, "hook-incursion/entered.txt");
-    assert!(
-        claim(
-            repository_root,
-            "tree:hook-incursion",
-            FIRST_RUN,
-            "docs/hook-incursion-holder.md",
-            "hook incursion holder",
-        )
-        .status
-        .success()
-    );
-    for index in 0..reservation_count {
-        let subject_path = format!("subject-{index}.txt");
+        let repository_root = fixture.repository.path();
+        let subject_root = fixture.subject_root.as_path();
+        dirty_source(repository_root, "hook-incursion/entered.txt");
         assert!(
             claim(
-                subject_root,
-                &format!("file:{subject_path}"),
-                SECOND_RUN,
-                "docs/hook-incursion-subject.md",
-                &format!("hook incursion subject {index}"),
+                repository_root,
+                "tree:hook-incursion",
+                FIRST_RUN,
+                "docs/hook-incursion-holder.md",
+                "hook incursion holder",
             )
             .status
             .success()
         );
-        fs::write(
-            subject_root.join(&subject_path),
-            format!("subject {index}\n"),
-        )
-        .expect("hook subject path should write");
-        git(subject_root, &["add", &subject_path]);
-        git(
-            subject_root,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "commit",
-                "--quiet",
-                "-m",
-                &format!("hook subject {index}"),
-            ],
+        commit_claimed_subject(subject_root, 0);
+        recorded_history::save(
+            destination,
+            repository_root,
+            &PostCommitReservationCardinalityTraceHistory {
+                subject_root: subject_root.to_path_buf(),
+            },
         );
+        drop(fixture.worktrees);
+    });
+
+fn commit_claimed_subject(subject_root: &Path, index: usize) {
+    let subject_path = format!("subject-{index}.txt");
+    assert!(
+        claim(
+            subject_root,
+            &format!("file:{subject_path}"),
+            SECOND_RUN,
+            "docs/hook-incursion-subject.md",
+            &format!("hook incursion subject {index}"),
+        )
+        .status
+        .success()
+    );
+    fs::write(
+        subject_root.join(&subject_path),
+        format!("subject {index}\n"),
+    )
+    .expect("hook subject path should write");
+    git(subject_root, &["add", &subject_path]);
+    git(
+        subject_root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            &format!("hook subject {index}"),
+        ],
+    );
+}
+
+fn build_history_post_commit_reservation_cardinality_trace(
+    destination: &Path,
+    reservation_count: usize,
+) {
+    FIRST_SUBJECT_COMMIT.restore_into(destination);
+    let PostCommitReservationCardinalityTraceHistory { subject_root } =
+        recorded_history::read(destination);
+    let subject_root = subject_root.as_path();
+    for index in 1..reservation_count {
+        commit_claimed_subject(subject_root, index);
     }
     fs::create_dir_all(subject_root.join("hook-incursion"))
         .expect("hook incursion directory should exist");
@@ -1633,15 +1654,6 @@ fn build_history_post_commit_reservation_cardinality_trace(
             "hook incursion work",
         ],
     );
-
-    recorded_history::save(
-        destination,
-        repository_root,
-        &PostCommitReservationCardinalityTraceHistory {
-            subject_root: subject_root.to_path_buf(),
-        },
-    );
-    drop(fixture.worktrees);
 }
 
 pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C1: LedgerTemplate =

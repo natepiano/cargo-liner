@@ -20,6 +20,7 @@ mod checkpoint_group_templates;
 #[path = "support/proof_subject_templates.rs"]
 mod proof_subject_templates;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::fs::OpenOptions;
@@ -376,7 +377,7 @@ const fn single_target_probe_templates() -> [LedgerTemplate; 2] {
 }
 
 fn templates_for_setup() -> Vec<LedgerTemplate> {
-    EARLY_TEMPLATES
+    let templates: Vec<_> = EARLY_TEMPLATES
         .iter()
         .copied()
         .chain([
@@ -428,7 +429,13 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
         .chain(OVERLAP_SLOW_HISTORIES.iter().copied())
         .chain(LIVENESS_SLOW_HISTORIES.iter().copied())
         .chain(DRIFT_HELPER_HISTORIES.iter().copied())
-        .collect()
+        .collect();
+    let mut names = HashSet::new();
+    for template in &templates {
+        let name = template.repository.name;
+        assert!(names.insert(name), "duplicate setup template {name}");
+    }
+    templates
 }
 
 enum SetupTestSelection {
@@ -546,7 +553,8 @@ const fn round_two_histories() -> [LedgerTemplate; 74] {
     ]
 }
 
-// Start long chains early. Independent builds separate each base from its users.
+// Register each test template once in templates_for_setup. Move early entries here from their
+// lists. Start long chains early. Independent builds separate each base from its users.
 const EARLY_TEMPLATES: &[LedgerTemplate] = &[
     gate_fixtures::INITIALIZED_REPOSITORY.before_run(),
     edges_templates::INITIAL_INTEGRATION_PAIR,
@@ -586,7 +594,6 @@ const EARLY_TEMPLATES: &[LedgerTemplate] = &[
     edges_fixtures::HISTORY_SAME_TARGET_EDGE_REFUSES_INTEGRATION_BEFORE_THE_PREDECESSOR,
     board_templates::LANDED_PREDECESSOR,
     SPLIT_ACTIVE_PHASE,
-    SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION,
     gate_fixtures::HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_1,
     gate_fixtures::HISTORY_DEFERRED_ENDPOINT_FORCE,
     SPLIT_OUTSTANDING_PHASE,
@@ -595,6 +602,7 @@ const EARLY_TEMPLATES: &[LedgerTemplate] = &[
     ACTIVE_LANE,
     PARTLY_LANDED_PREDECESSOR,
     gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_3,
+    SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION,
     STACKED_UPPER_CHECKPOINT,
     SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING,
     edges_fixtures::HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDECESSOR_LANDS,

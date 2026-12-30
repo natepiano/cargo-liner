@@ -50,30 +50,14 @@ pub(super) const GIT: GitDriver = GitDriver {
 pub(super) const SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("sibling-commit-below-claim", |root| {
         RELEASED_STACKED_CLAIMS.restore_into(root);
-        reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        reverse_and_land_first_file(root);
     });
 
 /// The same history, but the second claim did not release its commit.
 pub(super) const ACTIVE_SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("active-sibling-commit-below-claim", |root| {
         STACKED_CLAIMS.restore_into(root);
-        // Keep the landing distinct even if both commits occur in the same second.
-        let original = GIT.stdout(root, ["show", "-s", "--format=%at", "HEAD^"]);
-        let landing = original.parse::<u64>().expect("read the author time") + 1;
-        reverse_the_phase_commits(root);
-        GIT.run_without_hooks(root, ["checkout", "--quiet", "phase", "--", FIRST_FILE]);
-        GIT.run_without_hooks(
-            root,
-            [
-                "commit",
-                "--quiet",
-                "--date",
-                &format!("@{landing}"),
-                "-m",
-                FIRST_FILE,
-            ],
-        );
+        reverse_and_land_first_file(root);
     });
 
 /// The rebase put two commits below the commit of the first claim: the released commit of the
@@ -83,8 +67,7 @@ pub(super) const UNHELD_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("unheld-commit-below-claim", |root| {
         RELEASED_STACKED_CLAIMS.restore_into(root);
         commit_file(root, THIRD_FILE);
-        reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        reverse_and_land_first_file(root);
     });
 
 /// The rebase put one commit below the commit of the first claim. It has the file of the active
@@ -95,8 +78,7 @@ pub(super) const PARTLY_HELD_COMMIT_BELOW_CLAIM: LedgerTemplate =
         fs::write(root.join(THIRD_FILE), "// Work of no claim.\n").expect("write the file");
         GIT.run(root, ["add", THIRD_FILE]);
         GIT.run_without_hooks(root, ["commit", "--quiet", "--amend", "--no-edit"]);
-        reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        reverse_and_land_first_file(root);
     });
 
 /// Two claims with one start released their commits, then a rebase moved both commits onto a new
@@ -210,14 +192,28 @@ fn build_released_stacked_claims(root: &Path) {
     assert_protected_tip(root, &second, BUILDER_SESSION, &head_commit(root));
 }
 
-/// Rebase the `phase` branch with its commits in the opposite order, then check out `main`. The
-/// hooks record the rewrite.
-fn reverse_the_phase_commits(root: &Path) {
+/// Reverse the phase commits and land the first file on `main`.
+fn reverse_and_land_first_file(root: &Path) {
     GIT.rebase_in_reverse_order(root, "main");
     let changed = GIT.stdout(root, ["diff", "--name-only", "HEAD~1", "HEAD"]);
     assert_eq!(changed, FIRST_FILE);
     assert_rewrite_is_pending(root);
+    // The rebase keeps the author date. Give the landing a different date from the original.
+    let original = GIT.stdout(root, ["show", "-s", "--format=%at", "HEAD"]);
+    let landing = original.parse::<u64>().expect("read the author time") + 1;
     GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
+    GIT.run_without_hooks(root, ["checkout", "--quiet", "phase", "--", FIRST_FILE]);
+    GIT.run_without_hooks(
+        root,
+        [
+            "commit",
+            "--quiet",
+            "--date",
+            &format!("@{landing}"),
+            "-m",
+            FIRST_FILE,
+        ],
+    );
 }
 
 /// Commit `file` on `main`, rebase the `phase` branch onto it, then check out `main`. The hooks
