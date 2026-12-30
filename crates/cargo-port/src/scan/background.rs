@@ -6,7 +6,6 @@ use super::cargo_metadata::CargoMetadataError;
 use super::discovery::ProjectGitLayout;
 use super::disk_usage::DirSizes;
 use super::disk_usage::ProjectStorage;
-use crate::cache_paths;
 use crate::channel::Sender;
 use crate::ci::CiRun;
 use crate::constants::CI_CACHE_DIR;
@@ -34,6 +33,7 @@ use crate::project::RootItem;
 use crate::project::Submodule;
 use crate::project::TestCounts;
 use crate::project::WorkspaceMetadata;
+use crate::support::cache_root;
 
 pub(crate) enum DetailRelevance<'a> {
     AffectsPath(&'a Path),
@@ -385,4 +385,4 @@ pub(crate) fn emit_git_info(sender: &Sender<BackgroundMsg>, path: &AbsolutePath)
 pub(crate) fn cache_dir() -> AbsolutePath { ci_cache_root() }
 
 /// Cache root for CI data keyed by repository.
-fn ci_cache_root() -> AbsolutePath { cache_paths::app_cache_root().join(CI_CACHE_DIR).into() }
+fn ci_cache_root() -> AbsolutePath { cache_root::app_cache_root().join(CI_CACHE_DIR).into() }
