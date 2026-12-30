@@ -2986,8 +2986,8 @@ fn hooked_worktree_add_of_a_new_branch_leaves_the_repository_unchanged() {
 /// `initialized_repository` and `IntegrationRepository::new` commit the configuration without
 /// the hooks this test runs. The hooked commit starts `cargo-berth` at both reference-transaction
 /// phases and for the post-commit drift check, and every file under the git directory apart from
-/// git's own records of the commit reads the same after it. The first complete pass after `init`
-/// saves the checkout entry, so a `board` runs before the comparison.
+/// git's own records of the commit reads the same after it. Only the entry of the main checkout is
+/// new, because the first complete pass after `init` saves it.
 #[test]
 fn hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged() {
     for source_baseline in [false, true] {
@@ -2998,7 +2998,6 @@ fn hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchang
                 .expect("source baseline should write");
             GIT.run(repository.path(), ["add", "phase.txt"]);
         }
-        assert_success(&run_berth(repository.path(), &["board", "--json"]));
         let git_directory = repository.path().join(".git");
         let before = files_under(&git_directory);
         let hooked_git = HookedGit::new();
@@ -3027,7 +3026,9 @@ fn hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchang
             .chain(after.keys())
             .filter(|path| !commit_record(path) && before.get(*path) != after.get(*path))
             .collect();
-        assert!(changed.is_empty(), "the hooked commit changed {changed:?}");
+        let entry = PathBuf::from("cargo-berth/main-worktree/identity.json");
+        assert_eq!(changed, [&entry]);
+        assert!(!before.contains_key(&entry));
     }
 }
 

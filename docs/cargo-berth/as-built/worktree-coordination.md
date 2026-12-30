@@ -556,7 +556,7 @@ Drift keeps the commit comparisons from `f828a9c82`.
 For foreground Bash calls, the hook filters only the dirty paths.
 The hook reads `cargo-berth-worktree-id` first.
 Without a readable identity, it leaves both baseline paths alone.
-Only an older program writes the old Git file `cargo-berth-bash.json`, so that file is newer when it exists.
+The old Git file `cargo-berth-bash.json` is newer when it exists: an older program wrote it, or a rename failed.
 The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.
 After a failed rename, the hook uses the old file if it is still there.
 After a successful rename and a way back to an older program, the first Bash call of a checkout has no baseline there. That call can miss a rewrite of a file that was released with `--keep-work`.

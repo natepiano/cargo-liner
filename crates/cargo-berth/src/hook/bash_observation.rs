@@ -192,7 +192,8 @@ impl Content {
 
 /// The baseline file of this checkout identity.
 ///
-/// Only an older program writes the old file, so that file is newer and replaces the baseline.
+/// The old file is newer when it exists: an older program wrote it, or a move failed. It replaces
+/// the baseline.
 /// After a failed move, the old file stays in use, except when another hook moved it.
 fn baseline_path(context: &WorktreeContext) -> Option<PathBuf> {
     let directory = context.administrative_directory();

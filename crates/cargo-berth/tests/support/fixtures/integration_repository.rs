@@ -172,7 +172,7 @@ impl IntegrationRepository {
         git.run(root, ["commit", "--quiet", "-m", "initial"]);
         exit_code::assert_success(&berth_output(executable, root, &["init", "--json"]));
         git.run(root, ["add", "--force", CONFIGURATION_PATH]);
-        // The gate's unreserved-trunk test proves these hooks write no state.
+        // The gate's unreserved-trunk test proves these hooks write only the main checkout entry.
         git.run_without_hooks(
             root,
             ["commit", "--quiet", "-m", "track berth configuration"],
