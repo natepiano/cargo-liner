@@ -66,7 +66,8 @@ pub(super) fn copy_recorded_repository(
 }
 
 fn list_worktrees(executable: &str, source: &Path) -> String {
-    // Git keeps one entry here for each linked checkout.
+    // Skip one Git process when the main checkout has no linked checkouts.
+    // The next Git command checks the copy.
     let git = source.join(".git");
     if git.is_dir()
         && !git

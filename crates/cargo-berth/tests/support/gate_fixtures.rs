@@ -143,8 +143,8 @@ fn commit_scoped_files(repository_root: &Path, message: &str) {
 
 const PAIR_IDS: &str = ".git/pending-ordered-pair.json";
 
-#[derive(serde::Deserialize)]
-pub(super) struct PairIds {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct DeferredPairIds {
     pub(super) blocked_id: String,
     pub(super) holder_id:  String,
 }
@@ -157,11 +157,15 @@ pub(super) const DEFERRED_PAIR: LedgerTemplate =
             root,
             pair.repository.path(),
             PAIR_IDS,
-            serde_json::json!({"blocked_id":pair.blocked_id,"holder_id":pair.holder_id}),
+            serde_json::to_value(DeferredPairIds {
+                blocked_id: pair.blocked_id,
+                holder_id:  pair.holder_id,
+            })
+            .expect("pair IDs should encode"),
         );
     });
 
-pub(super) fn pair_ids(root: &Path) -> PairIds {
+pub(super) fn pair_ids(root: &Path) -> DeferredPairIds {
     serde_json::from_slice(&fs::read(root.join(PAIR_IDS)).expect("pair IDs should read"))
         .expect("pair IDs should decode")
 }
@@ -169,7 +173,7 @@ pub(super) fn pair_ids(root: &Path) -> PairIds {
 fn restore_deferred_pair() -> DeferredPair {
     let worktrees = tempdir().expect("worktree parent should exist");
     let repository = DEFERRED_PAIR.instantiate_with_external_worktrees(worktrees.path());
-    let PairIds {
+    let DeferredPairIds {
         blocked_id,
         holder_id,
     } = pair_ids(repository.path());

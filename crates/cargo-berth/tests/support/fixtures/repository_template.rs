@@ -21,6 +21,7 @@ use std::fs::File;
 use std::hash::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::panic::UnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -38,6 +39,7 @@ use super::recorded_history;
 // Only the setup executable sets this path. The cold probe starts with an empty directory.
 // A nested restore and a scheduled build must take the same lock for the same name.
 static SETUP_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+// Only the first builder that fails reports a name. Its callers and other builders cancel.
 static FAILED_TEMPLATE: OnceLock<&str> = OnceLock::new();
 
 /// Beside a template's builds, the file whose lock one builder at a time holds.
@@ -416,29 +418,40 @@ impl LedgerTemplate {
     pub fn prepare_before_run(self, directory: &Path) { self.prepare_root(directory); }
 
     fn prepare_root(self, directory: &Path) -> PathBuf {
-        fs::create_dir_all(directory).expect("before-run directory should exist");
-        // Build at the canonical path, the one Git records for a linked worktree.
-        let directory =
-            fs::canonicalize(directory).expect("before-run directory should canonicalize");
-        let lock = File::create(directory.join(format!("{}.lock", self.repository.name)))
-            .expect("setup lock should open");
-        lock.lock().expect("setup lock should be taken");
-        let root = directory.join(self.repository.name);
-        if !self.complete(&root) {
-            if let Some(name) = FAILED_TEMPLATE.get() {
-                std::panic::resume_unwind(Box::new(*name));
+        let (_lock, root) = self.setup_step(|| {
+            fs::create_dir_all(directory).expect("before-run directory should exist");
+            let directory =
+                fs::canonicalize(directory).expect("before-run directory should canonicalize");
+            let lock = File::create(directory.join(format!("{}.lock", self.repository.name)))
+                .expect("setup lock should open");
+            lock.lock().expect("setup lock should be taken");
+            (lock, directory.join(self.repository.name))
+        });
+        // Check for cancellation after acquiring the lock. Report a failure before releasing it.
+        self.setup_step(|| {
+            if !self.complete(&root) {
+                if root.exists() {
+                    fs::remove_dir_all(&root).expect("expired fixture should remove");
+                }
+                self.build_at(&root);
             }
-            if root.exists() {
-                fs::remove_dir_all(&root).expect("expired fixture should remove");
-            }
-            if let Err(failure) = std::panic::catch_unwind(|| self.build_at(&root)) {
+        });
+        root
+    }
+
+    fn setup_step<T>(self, step: impl FnOnce() -> T + UnwindSafe) -> T {
+        if FAILED_TEMPLATE.get().is_some() {
+            std::panic::resume_unwind(Box::new(()));
+        }
+        match std::panic::catch_unwind(step) {
+            Ok(result) => result,
+            Err(failure) => {
                 if FAILED_TEMPLATE.set(self.repository.name).is_ok() {
                     eprintln!("cargo-berth template failed: {}", self.repository.name);
                 }
                 std::panic::resume_unwind(failure);
-            }
+            },
         }
-        root
     }
 
     /// The canonical root of this template's complete build in a before-run directory.

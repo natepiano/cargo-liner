@@ -28,7 +28,7 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -140,7 +140,6 @@ use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
-use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::fixture_cache_root;
 use crate::fixtures::fixture_tempdir;
 use crate::git::fixture_output_with_deadline;
@@ -290,18 +289,20 @@ fn main() {
         .is_some_and(|argument| argument == "--probe-failed-template")
     {
         let directory = PathBuf::from(arguments.next().expect("failure probe needs a directory"));
-        let template = LedgerTemplate {
-            repository: RepositoryTemplate {
-                name: "failed-fixture",
-                build: |_| {
-                    eprintln!("deliberate fixture build failure");
-                    std::panic::resume_unwind(Box::new("deliberate fixture build failure"));
-                },
-                ..edges_templates::RECORDED_PROJECTION.repository
-            },
-            ..edges_templates::RECORDED_PROJECTION
-        };
-        prepare_template_builds(&[template], &directory);
+        if arguments
+            .next()
+            .is_some_and(|argument| argument == "--shared-base")
+        {
+            prepare_template_builds(
+                &[
+                    recorded_history::template("first-parent", build_from_failed_base),
+                    recorded_history::template("second-parent", build_from_failed_base),
+                ],
+                &directory,
+            );
+        } else {
+            prepare_template_builds(&[FAILED_FIXTURE], &directory);
+        }
         return;
     }
     if env::args().any(|argument| argument == "--list") {
@@ -659,20 +660,15 @@ const EARLY_TEMPLATES: &[LedgerTemplate] = &[
     DRAINED_SPLIT_SIBLING_CHECKPOINT,
 ];
 
-/// Bound stalled setup rather than leave nextest waiting on a stuck fixture child.
-fn require_template_progress(
-    progress: &mpsc::Receiver<Result<&str, &str>>,
-    names: &[&str],
-    deadline: Duration,
-) {
+/// Stop setup if no builder makes progress before the deadline.
+fn require_template_progress(progress: &mpsc::Receiver<&str>, names: &[&str], deadline: Duration) {
     let mut unfinished = names.to_vec();
     while !unfinished.is_empty() {
         match progress.recv_timeout(deadline) {
-            Ok(Ok(name)) => {
+            Ok(name) => {
                 unfinished.retain(|pending| *pending != name);
                 eprintln!("cargo-berth template complete: {name}");
             },
-            Ok(Err(name)) => eprintln!("cargo-berth template failed: {name}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 eprintln!(
                     "cargo-berth template SETUP failed: no template completed within {deadline:?}; unfinished templates: {}",
@@ -691,19 +687,48 @@ fn require_template_progress(
     }
 }
 
+const FAILED_FIXTURE: LedgerTemplate = recorded_history::template("failed-fixture", |_| {
+    eprintln!("deliberate fixture build failure");
+    std::panic::resume_unwind(Box::new("deliberate fixture build failure"));
+});
+
+fn build_from_failed_base(root: &Path) {
+    // Both parents must start before either can fail. The base lock admits only one builder.
+    static PARENTS: Barrier = Barrier::new(2);
+    PARENTS.wait();
+    FAILED_FIXTURE.restore_into(root);
+}
+
 fn assert_failed_template_name() {
-    let directory = fixture_tempdir("failed-template-probe-");
-    let output = Command::new(env::current_exe().expect("builder should resolve"))
-        .arg("--probe-failed-template")
-        .arg(directory.path())
-        .output()
-        .expect("failed setup probe should run");
-    assert_eq!(output.status.code(), Some(1));
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("deliberate fixture build failure"));
-    assert!(diagnostic.contains("template failed: failed-fixture"));
-    assert!(diagnostic.contains("workers stopped; unfinished templates: failed-fixture"));
-    assert!(!diagnostic.contains("no template completed within"));
+    for (arguments, unfinished) in [
+        (&[][..], "failed-fixture"),
+        (&["--shared-base"][..], "first-parent, second-parent"),
+    ] {
+        let directory = fixture_tempdir("failed-template-probe-");
+        let output = Command::new(env::current_exe().expect("builder should resolve"))
+            .arg("--probe-failed-template")
+            .arg(directory.path())
+            .args(arguments)
+            .output()
+            .expect("failed setup probe should run");
+        assert_eq!(output.status.code(), Some(1));
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            diagnostic
+                .matches("deliberate fixture build failure")
+                .count(),
+            1
+        );
+        let failures: Vec<_> = diagnostic
+            .lines()
+            .filter_map(|line| line.strip_prefix("cargo-berth template failed: "))
+            .collect();
+        assert_eq!(failures, ["failed-fixture"], "{diagnostic}");
+        assert!(diagnostic.contains(&format!(
+            "workers stopped; unfinished templates: {unfinished}"
+        )));
+        assert!(!diagnostic.contains("no template completed within"));
+    }
 }
 
 fn assert_stalled_template_deadline() {
@@ -954,28 +979,19 @@ const DRIFT_HELPER_HISTORIES: &[LedgerTemplate] = &[
 fn prepare_template_builds(templates: &[LedgerTemplate], builds: &Path) {
     LedgerTemplate::use_setup_directory(builds);
     let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let (completed, progress) = mpsc::channel();
         for _ in 0..MAX_PARALLEL_TEMPLATE_BUILDS {
             let completed = completed.clone();
-            let failed = &failed;
             let next = &next;
             scope.spawn(move || {
                 while let Some(template) = templates.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let name = template.repository.name;
+                    // The first failing template reports its own name. Other workers stop quietly.
                     if std::panic::catch_unwind(|| template.prepare_before_run(builds)).is_err() {
-                        failed.store(true, Ordering::Relaxed);
-                        completed
-                            .send(Err(name))
-                            .expect("setup failure should publish");
                         break;
                     }
                     completed
-                        .send(Ok(name))
+                        .send(template.repository.name)
                         .expect("setup progress should publish");
                 }
             });
