@@ -4,6 +4,7 @@ mod rule;
 mod setting_reader;
 mod settings;
 
+pub(crate) use rule::delay_ms;
 pub(crate) use setting_reader::SettingFault;
 pub(crate) use settings::Limits;
 pub(crate) use settings::Settings;

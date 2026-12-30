@@ -18,7 +18,7 @@ The sender reads the schema 2 staff record once to resolve the address and ident
 It uses the staff name for a known sender and the conversation address for a sender without a staff row.
 A program without a conversation uses its own name and the identity kind `unavailable` with reason `service_notice`.
 A program that an agent starts uses `<program>, started by <agent>` and the `session` identity with the conversation ID.
-The stored fields stay the same. Programs never store a staff ID in the sender identity.
+Programs never store a staff ID in the sender identity.
 It checks the address, sender and body before it creates a mailbox.
 Current and former names of members other than workers take precedence over worker names.
 With `--text`, the program checks for a second body without waiting.
@@ -33,7 +33,7 @@ A director can use a bare name for its own worker. A worker can use one for a wo
 A program has no unit, even when an agent starts it. A bare worker name causes a refusal with the address hint.
 Use `worker:<unit>/<worker>` for another unit. Staff and conversation addresses also select workers.
 A worker must still have a staff row. The machine check uses the director row.
-All worker mail is due immediately. Mailbox limits and the urgent repeat guard still apply.
+All worker mail is due immediately. Mailbox limits still apply. The urgent repeat guard applies to sends without a key.
 Workers use hook output without a waiter or a direct signal.
 
 After publication, `send` checks the process ID in `turn`.
@@ -57,12 +57,14 @@ A missing director or a full director mailbox gives one error line. The original
 1. Create missing directories with mode 0700.
 2. Open the permanent `lock` file with mode 0600.
 3. Take an exclusive file lock without a timeout.
-4. Count regular mail files of the selected priority in `new/`.
-5. Add their byte sizes to the size of the complete JSON message.
-6. Check the repeat guard and the limits.
-7. Create a unique file in `tmp/` with mode 0600.
-8. Write the complete message.
-9. Rename the file into `new/`.
+4. For a message with a key, check for an earlier delivery.
+5. Count regular mail files of the selected priority in `new/`.
+6. Add their byte sizes to the size of the complete JSON message.
+7. Check the urgent repeat guard when applicable.
+8. Check the limits.
+9. Create a unique file in `tmp/` with mode 0600.
+10. Write the complete message.
+11. Rename the file into `new/`.
 
 The same lock protects the due time, repeat check, count and rename.
 Urgent mail uses the send time.
@@ -71,7 +73,25 @@ Producers and test producers use `producer_batch_minutes`. Other members with a 
 Both values must be at least 0.001 minutes. The delay in milliseconds cannot exceed `jiff::Timestamp::MAX.as_millisecond() / 2`.
 The capacity scan also finds the earliest future routine time. That time takes precedence.
 
-The urgent repeat guard uses `window_seconds` and `repeat_count` from `send_repeat_guard.conf`.
+Only `send --program NAME` accepts `--key KEY`.
+The key has 1 to 256 Unicode characters without control characters.
+Only a send with a key accepts `--repeat-minutes N`. The same number limits apply as for the batch periods.
+Without a time limit, the search covers `new/` and every date folder in `read/`.
+With a limit, the search checks the time in each version 7 UUID against the current time under the lock.
+In both folders, the ID time must differ from the current time by less than N minutes.
+The search skips archive dates before the day before the local start date to allow for a time zone change.
+
+The search checks both priorities in the recipient's mailbox.
+It checks the mark before it inspects or opens a message file.
+It ignores unreadable and damaged files.
+A match requires the complete key and the program name from `SenderKind::Program`.
+The starting conversation and the body do not affect the match.
+The smallest matching ID wins, even in a full mailbox.
+The command prints `HELD: <ID> for <recipient> has the same key` and returns 0.
+It saves nothing, sends no notice or signal and leaves the full mailbox marks unchanged.
+`--human` cannot bypass the key check.
+
+For sends without a key, the urgent repeat guard uses `window_seconds` and `repeat_count` from `send_repeat_guard.conf`.
 The minimum values are one second and three copies.
 The guard selects urgent names by the time in the version 7 UUID.
 It checks `new/` and only the local dates of `read/` that intersect the window.
@@ -80,7 +100,7 @@ It compares bodies. For two agents, it compares staff IDs if both have one. Othe
 For programs, it compares only the names before the first `, started by `. An agent never matches a program.
 If the next copy reaches the limit, the command prints `HELD`, saves no message and returns 3.
 Valid settings can still cause the command to empty the settings mark.
-Only `--human` bypasses this guard for an urgent send.
+An urgent send bypasses this guard with `--human` or a key.
 Two writers cannot both reserve the last place.
 The program never replaces the lock file. A replacement would permit two separate locks.
 The mailbox and `new/` can exist before the first send.
@@ -172,7 +192,14 @@ Service notices never request a direct signal.
 
 ## Names and reading
 
-`MailName` reads and writes `<due>-<priority>-<id>`.
+`MailName` reads and writes `<due>-<priority>-<id>` for a message without a key.
+For a message with a key, it uses `<due>-<priority>-<id>-<mark>`.
+The mark contains exactly 16 lowercase hexadecimal digits.
+It uses 64-bit FNV-1a over the UTF-8 program name, one zero byte and the UTF-8 key.
+The name excludes the suffix `, started by <agent>`.
+The JSON record includes `key` only for messages with a key.
+The reader checks the key and program against the mark. A mismatch indicates damage.
+Older versions ignore the marked file name and cannot read the message.
 The due time is a decimal number of milliseconds since the Unix epoch.
 The sender reports this time in the user zone.
 The priority is `routine` or `urgent`. The ID is a canonical version 7 UUID with the RFC 4122 variant.
@@ -265,6 +292,7 @@ Paths in this table start at `crates/cargo-courier/`.
 | Stored program, single message and group | `tests/send.rs` · `a_program_without_a_conversation_has_no_reply_address` |
 | Starting agent with and without a staff row | `tests/send.rs` · `a_program_keeps_the_conversation_of_the_starting_agent` |
 | Program names and sender forms | `src/message/mod.rs` · `program_names_preserve_the_caller_and_identify_the_outer_program` |
+| Program keys, time limits and concurrent delivery | `tests/key.rs` |
 | Program repeat counts | `tests/send.rs` · `urgent_copies_count_by_program_across_conversations` |
 | Full mailbox after program mail | `tests/notices.rs` · `a_full_mailbox_notice_names_the_program` |
 | Settings faults and name conflicts | `tests/settings.rs` · `settings_notices_name_only_valid_programs` |

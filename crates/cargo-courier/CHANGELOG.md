@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Use `send --program NAME --key KEY` to hold repeats in the same mailbox.
+  The search checks both priorities in `new/` and `read/`. Use `--repeat-minutes N` to limit the age of a match.
+  A match prints `HELD: <ID> for <recipient> has the same key` with the smallest matching ID and returns 0.
+  Older versions ignore the new `<due>-<priority>-<id>-<mark>` name and cannot read mail with a key.
+
 - Use `send --program NAME` to send mail from a program with or without an agent conversation.
 - Send worker mail immediately by name, unit, staff ID or conversation.
 - Deliver worker mail at prompts and after tool calls without a waiter.
@@ -32,7 +37,7 @@
 - On Linux, omit `, not live` for a waiter, an empty direct scan, or a successful Codex signal. Append it otherwise.
 - Schedule routine mail with the quiet period of the recipient.
 - Require both batch periods and the settings in `send_repeat_guard.conf`.
-- Hold repeated urgent mail with exit code 3. Permit a repeat with `--human`.
+- Hold repeated urgent mail without a key with exit code 3. Permit a repeat with `--human`.
 - Report a full mailbox to the alert duty holder. Later refusals of the same priority send no notice until a store succeeds, unless a store and a refusal overlap.
 - Name the caller in notices and empty each mark under its lock.
 - Move damaged mail to `damaged/`. Keep unreadable files in `new/`.

@@ -5,6 +5,7 @@ mod lock;
 mod name;
 mod quiet;
 mod repeat_guard;
+mod repeat_key;
 mod store;
 mod turn;
 
@@ -21,10 +22,12 @@ pub(crate) use listing::entries;
 pub(crate) use listing::files;
 pub(crate) use lock::LockMode;
 pub(crate) use lock::lock;
+use name::KeyMark;
 pub(crate) use name::MailName;
 #[cfg(target_os = "linux")]
 pub(crate) use quiet::QUIET_UNTIL;
 pub(crate) use quiet::QuietPeriod;
+pub(crate) use repeat_key::KeyWindow;
 pub(crate) use store::Delivery;
 use store::MailError;
 pub(crate) use store::StoreResult;
@@ -137,7 +140,9 @@ impl Mailbox {
         })?;
         let message: StoredMessage = serde_json::from_slice(&bytes)
             .map_err(|error| MailError::Damaged(error.to_string()))?;
-        let matches_name = message.id == name.id && message.priority == name.priority;
+        let matches_name = message.id == name.id
+            && message.priority == name.priority
+            && KeyMark::for_message(&message) == Ok(name.mark);
         if !matches_name || message.recipient != self.owner {
             return Err(MailError::Damaged(
                 "the message does not match its mailbox or file name".to_owned(),

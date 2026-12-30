@@ -40,3 +40,22 @@ pub(crate) fn files(
         Err(error) => Some(Err(error)),
     }))
 }
+
+pub(super) fn archives(
+    path: &Path,
+    include: impl Fn(Date) -> bool,
+) -> io::Result<impl Iterator<Item = io::Result<DirEntry>>> {
+    Ok(entries(path)?.filter_map(move |item| {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) => return Some(Err(error)),
+        };
+        if !include(archive_date(&entry)?) {
+            return None;
+        }
+        match outcome::at("inspect", &entry.path(), entry.file_type()) {
+            Ok(kind) => kind.is_dir().then_some(Ok(entry)),
+            Err(error) => Some(Err(error)),
+        }
+    }))
+}

@@ -7,7 +7,7 @@ The program does not start a session or send mail to another machine.
 ## Commands
 
 ```text
-cargo-courier send --to NAME [--program NAME] [--urgent] [--human] [--text TEXT]
+cargo-courier send --to NAME [--program NAME [--key KEY [--repeat-minutes N]]] [--urgent] [--human] [--text TEXT]
 cargo-courier read
 cargo-courier status ID
 cargo-courier --help
@@ -82,10 +82,28 @@ Routine mail for other recipients waits for their quiet period.
 A producer or test producer uses `producer_batch_minutes`. Other members with a quiet period use `session_batch_minutes`.
 If routine mail already waits for a future time, the new message uses the earliest such time.
 
-The repeat guard counts urgent copies from the same sender with the same body in the configured window.
+Use `--key KEY` with `--program NAME` to identify a delivery.
+Use 1 to 256 Unicode characters without control characters.
+The command checks both priorities in the recipient's `new/` and all date folders in `read/`.
+It opens only files with a matching mark and checks the full program name and key.
+The body and the conversation that started the program can differ.
+
+Use `--repeat-minutes N` only with a key. The same number limits apply as for `session_batch_minutes`.
+The command counts an ID only if its time differs from the current time by less than N minutes.
+It skips archive dates before the day before the local start date.
+For a match, the command prints the following line with the smallest matching ID and returns 0.
+
+```text
+HELD: <message ID> for <recipient> has the same key
+```
+
+This check precedes mailbox limits and applies even with `--human`.
+A match saves nothing, sends no signal or notice and leaves full mailbox marks unchanged.
+
+Without a key, the repeat guard counts urgent copies from the same sender with the same body in the configured window.
 The guard counts each program by name across all conversations. It counts the starting agent separately.
 The count includes archived copies and the proposed message.
-At `repeat_count`, the command prints `HELD` and saves no message.
+At `repeat_count`, the command prints `HELD`, saves no message and returns 3.
 Use `--human` to permit this copy. All other checks still apply.
 
 A full mailbox causes a refusal and one urgent notice per priority to the alert duty holder.
@@ -94,7 +112,7 @@ A successful store empties only the mark for its priority in that mailbox.
 If a store and a refusal overlap, there can be one extra notice or no notice for that refusal.
 A full mailbox of the duty holder causes no notice. A notice never causes another notice.
 
-A successful send prints one line.
+When the command saves mail, it prints one line.
 
 ```text
 SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>[, not live]
@@ -238,10 +256,10 @@ For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | The command succeeded. A saved message keeps this code even if the result write fails. |
+| 0 | The command succeeded. This includes `HELD` for a matching key. A saved message keeps this code even if the result write fails. |
 | 1 | A disk or system error stopped the command. A failed send prints `FAILED:`. |
 | 2 | The command lacks valid input, settings or mailbox capacity. A refused send prints `REFUSED:`. This code also applies to `UNKNOWN`. |
-| 3 | The repeat guard held the message. |
+| 3 | The urgent repeat guard held a message without a key. |
 
 ## Files
 
@@ -269,15 +287,18 @@ mailboxes/<staff ID>/
     signal-notice
     turn
     unread-notices
-    damaged/<due>-<priority>-<message ID>
+    damaged/<due>-<priority>-<message ID>[-<mark>]
     tmp/<unique ID>
-    new/<due>-<priority>-<message ID>
-    read/<YYYY-MM-DD>/<due>-<priority>-<message ID>
+    new/<due>-<priority>-<message ID>[-<mark>]
+    read/<YYYY-MM-DD>/<due>-<priority>-<message ID>[-<mark>]
 settings-notice
 ```
 
 The due time counts milliseconds since the Unix epoch.
 The priority is `routine` or `urgent`. The message ID is a version 7 UUID with the RFC 4122 variant.
+Only messages with a key have a mark. It has 16 lowercase hexadecimal digits.
+The mark uses 64-bit FNV-1a over the UTF-8 program name, one zero byte and the UTF-8 key.
+Older versions ignore this file name and cannot read the message.
 The archive date uses the time zone of the reader at the time of the read.
 Files with other names in `new/` do not count as mail.
 An interrupted write can leave a file in `tmp/`. The program never removes a file.
@@ -293,6 +314,7 @@ Each valid mail file contains one JSON object. Unknown fields make a message inv
 | `sent_at` | UTC time in RFC 3339 format |
 | `priority` | Mail priority |
 | `body` | Message text |
+| `key` | Program key. The command omits this field for messages without a key. |
 
 The identity has a `kind`. A `staff` identity has `staff_id` and `native_id`.
 A `session` identity has only `native_id` with its kind.

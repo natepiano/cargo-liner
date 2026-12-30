@@ -1,5 +1,7 @@
 use std::io::Error;
 
+use super::KeyMark;
+use super::KeyWindow;
 use super::LockMode;
 use super::MailName;
 use super::Mailbox;
@@ -8,25 +10,35 @@ use super::files;
 use super::lock;
 use super::repeat_guard::RepeatDecision;
 use super::repeat_guard::RepeatGuard;
+use super::repeat_key;
+use super::repeat_key::KeyMatch;
 use crate::config::Limits;
 use crate::config::Settings;
 use crate::constants::LOCK;
 use crate::constants::NEW;
+use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::StoredMessage;
 use crate::outcome;
 use crate::outcome::Problem;
+use crate::zone::Zone;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Delivery<'a> {
     Routine(u64),
     Guarded(&'a Settings),
     Immediate,
+    Keyed {
+        delay:  u64,
+        window: KeyWindow,
+        zone:   &'a Zone,
+    },
 }
 
 pub(crate) enum StoreResult {
     Saved(u64),
     Held,
+    SameKey(MessageId),
     Full(String),
 }
 
@@ -54,6 +66,7 @@ impl Mailbox {
         if self.owner != message.recipient {
             return Err(Problem::refuse("wrong mailbox"));
         }
+        let mark = KeyMark::for_message(message).map_err(Problem::refuse)?;
         let bytes = serde_json::to_vec(message).map_err(Problem::refuse)?;
         let _guard = lock(&self.root.join(LOCK), LockMode::Create)?;
         let now = message.sent_at.unix_millis();
@@ -65,6 +78,17 @@ impl Mailbox {
                 RepeatCheck::Bypassed
             },
             Delivery::Immediate => RepeatCheck::Bypassed,
+            Delivery::Keyed {
+                delay,
+                window,
+                zone,
+            } => {
+                if let KeyMatch::First(id) = repeat_key::find(self, message, mark, window, zone)? {
+                    return Ok(StoreResult::SameKey(id));
+                }
+                due = now.saturating_add(delay);
+                RepeatCheck::Bypassed
+            },
         };
         let mut total = bytes.len() as u64;
         let mut count = 0u64;
@@ -100,6 +124,7 @@ impl Mailbox {
         due = earliest.unwrap_or(due);
         let name = MailName {
             due,
+            mark,
             id: message.id,
             priority: message.priority,
         };

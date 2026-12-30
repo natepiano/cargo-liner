@@ -3,7 +3,9 @@ use std::process::ExitCode;
 
 use super::arguments::Arguments;
 use super::arguments::HUMAN;
+use super::arguments::KEY;
 use super::arguments::PROGRAM_OPTION;
+use super::arguments::REPEAT_MINUTES;
 use super::arguments::SEND_OPTIONS;
 use super::arguments::TEXT;
 use super::arguments::TO;
@@ -37,13 +39,13 @@ enum Command {
 fn usage() -> String {
     format!(
         "Usage: {PROGRAM} <command> [options]
-  {SEND} {TO} NAME [{PROGRAM_OPTION} NAME] [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
+  {SEND} {TO} NAME [{PROGRAM_OPTION} NAME [{KEY} KEY [{REPEAT_MINUTES} N]]] [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
   {READ}   Prints due mail and archives it. Moves invalid mail to damaged/.
   {STATUS} ID   Shows waiting, read or unknown mail. Changes no mailbox.
   {HOOK}   Only for the hook entries: saves the prompt time and starts the waiter.
   {WAIT}   Only for hook: waits beside the agent and wakes it when mail is due.
 
-Routine mail waits for the quiet period. {HUMAN} permits repeated urgent mail.
+Routine mail waits for the quiet period. {HUMAN} permits repeated urgent mail without a key.
 With valid settings, {STATUS} clears the settings-notice mark."
     )
 }
@@ -106,6 +108,7 @@ fn send_mail(args: &Arguments) -> Result<(Outcome, String), Problem> {
     let options = args.read(&SEND_OPTIONS)?;
     options.no_words()?;
     let caller = Caller::for_send(&options)?;
+    let repeat = send::RepeatPolicy::read(&options, &caller)?;
     let settings = match load_settings() {
         Ok(settings) => settings,
         Err(fault) => {
@@ -113,7 +116,7 @@ fn send_mail(args: &Arguments) -> Result<(Outcome, String), Problem> {
             return Err(Problem::refuse(fault));
         },
     };
-    send::run(&options, &settings, &caller)
+    send::run(&options, &settings, &caller, repeat)
 }
 
 fn load_settings() -> Result<Settings, SettingFault> {

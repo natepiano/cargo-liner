@@ -92,16 +92,19 @@ mod tests {
     #[test]
     fn only_complete_signal_records_round_trip() {
         let name = "1-urgent-01900000-0000-7000-8000-00000000000b";
-        for (suffix, state) in [
-            ("", SignalState::Once),
-            (" again", SignalState::Again),
-            (" twice", SignalState::Twice),
-        ] {
-            let line = format!("{name}{suffix}\n");
-            assert_eq!(records(&line).collect::<Vec<_>>(), [(name, state)]);
-            let mut text = String::new();
-            state.append(name, &mut text);
-            assert_eq!(text, line);
+        let marked = format!("{name}-0123456789abcdef");
+        for name in [name, marked.as_str()] {
+            for (suffix, state) in [
+                ("", SignalState::Once),
+                (" again", SignalState::Again),
+                (" twice", SignalState::Twice),
+            ] {
+                let line = format!("{name}{suffix}\n");
+                assert_eq!(records(&line).collect::<Vec<_>>(), [(name, state)]);
+                let mut text = String::new();
+                state.append(name, &mut text);
+                assert_eq!(text, line);
+            }
         }
         for suffix in [" ", " aga", " unknown"] {
             assert_eq!(records(&format!("{name}{suffix}")).count(), 0);

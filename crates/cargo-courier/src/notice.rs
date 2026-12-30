@@ -139,6 +139,7 @@ pub(crate) fn clear_signal(folder: &Path) {
 fn urgent(from: Sender, to: String, recipient: StaffId, body: String) -> StoredMessage {
     StoredMessage {
         id: MessageId::new(),
+        key: None,
         from,
         to,
         recipient,
@@ -294,6 +295,7 @@ fn report_unread(
 ) -> Result<(), Problem> {
     let message = StoredMessage {
         id:        MessageId::new(),
+        key:       None,
         from:      Sender::started_by(PROGRAM, caller.clone()),
         to:        format!("{}{}", constants::STAFF_PREFIX, director.id),
         recipient: director.id.clone(),

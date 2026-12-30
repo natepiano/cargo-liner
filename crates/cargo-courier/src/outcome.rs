@@ -14,6 +14,7 @@ use crate::constants::USAGE_STATUS;
 pub(crate) enum Outcome {
     Saved,
     Held,
+    SameKey,
     Waits,
     Read,
     Unknown,
@@ -25,6 +26,7 @@ impl Outcome {
     const fn result(self) -> (&'static str, u8) {
         match self {
             Self::Held => ("HELD", 3),
+            Self::SameKey => ("HELD", 0),
             Self::Waits => ("WAITS", 0),
             Self::Read => ("READ", 0),
             Self::Unknown => ("UNKNOWN", USAGE_STATUS),

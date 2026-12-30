@@ -11,7 +11,11 @@ pub(crate) const TO: &str = "--to";
 pub(crate) const URGENT: &str = "--urgent";
 pub(crate) const TEXT: &str = "--text";
 pub(crate) const HUMAN: &str = "--human";
-pub(super) const SEND_OPTIONS: [(&str, OptionForm); 5] = [
+pub(crate) const KEY: &str = "--key";
+pub(crate) const REPEAT_MINUTES: &str = "--repeat-minutes";
+pub(super) const SEND_OPTIONS: [(&str, OptionForm); 7] = [
+    (KEY, OptionForm::Value),
+    (REPEAT_MINUTES, OptionForm::Value),
     (PROGRAM_OPTION, OptionForm::Value),
     (HUMAN, OptionForm::Flag),
     (TO, OptionForm::Value),

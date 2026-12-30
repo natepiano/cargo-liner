@@ -21,7 +21,7 @@ The waiter creates missing folders with mode `0700` under the state folder. Each
 | Mailbox path | Use |
 | --- | --- |
 | `waiter.lock` | The waiter uses `F_SETLK` for an exclusive POSIX lock on the whole file without waiting. The file stays in place. |
-| `new/<time>-<priority>-<ID>` | Time in milliseconds since 1970. The message ID is a version 7 UUID. The waiter ignores names that `read` rejects. |
+| `new/<time>-<priority>-<ID>[-<mark>]` | Time in milliseconds since 1970. The message ID is a version 7 UUID. The waiter ignores names that `read` rejects. |
 | `quiet-until` | One decimal time in milliseconds. A missing, unreadable or damaged file gives no delay. The waiter ignores symbolic links. |
 | `signaled` | One name per line with an optional signal state. The waiter writes `.signaled` and renames it to `signaled`. |
 | `signal-notice` | The ID of the urgent notice for a continuous Codex queue fault. Success empties this file. |

@@ -1,6 +1,7 @@
 //! The record of one stored message and the facts that decide its delivery.
 
 mod constants;
+mod key;
 pub(crate) mod notice;
 #[cfg(test)]
 #[allow(
@@ -12,6 +13,7 @@ mod timestamp;
 mod urgency;
 
 use constants::STARTED_BY;
+pub(crate) use key::MessageKey;
 use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
@@ -35,6 +37,12 @@ pub(crate) struct StoredMessage {
     pub(crate) sent_at:   Timestamp,
     pub(crate) priority:  Priority,
     pub(crate) body:      String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "key::read_key"
+    )]
+    pub(crate) key:       Option<MessageKey>,
 }
 
 /// The original sender. A program that delivers the message is never the sender.
@@ -154,6 +162,7 @@ mod tests {
     fn stored(message_id: MessageId, from: Sender) -> StoredMessage {
         StoredMessage {
             id: message_id,
+            key: None,
             from,
             to: "director".to_owned(),
             recipient: StaffId::try_from("s0a1b2c3d4e5").unwrap(),
