@@ -2929,12 +2929,35 @@ mod slow_calls {
         let repository = PROJECTION_HISTORY.instantiate();
         let root = repository.path();
         for count in 1..=2 {
-            assert_success(&measured(root, &["board", "--json"], b""));
+            let trace = root.join(format!(".git/board-{count}.events"));
+            let output = berth_command(BERTH_EXECUTABLE)
+                .current_dir(root)
+                .args(["board", "--json"])
+                .env(LIMIT_ENVIRONMENT, "0")
+                .env("GIT_TRACE2_EVENT", &trace)
+                .output()
+                .expect("run the board with Git tracing");
+            assert_success(&output);
             let lines = records(root);
             assert_eq!(lines.len(), count);
             let line = lines.last().expect("a measurement");
-            assert_eq!(line.as_object().expect("object").len(), 12);
+            assert_eq!(line.as_object().expect("object").len(), 13);
             assert_eq!(line["call"], "board");
+            let slowest = &line["slowest_git"];
+            let operation = slowest["operation"].as_str().expect("Git operation");
+            let events = fs::read_to_string(trace).expect("read the Git trace");
+            assert!(
+                events.lines().any(|event| {
+                    let event: Value = from_str(event).expect("Git trace event");
+                    event["event"] == "cmd_name" && event["name"] == operation
+                }),
+                "{line}"
+            );
+            assert!(
+                slowest["ms"].as_u64().expect("process time")
+                    <= line["git_ms"].as_u64().expect("total Git time"),
+                "{line}"
+            );
             assert!(
                 line["ended_at"]
                     .as_str()

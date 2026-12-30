@@ -833,6 +833,8 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   Both counts are `null` without reconciliation, as on the usual edit hook path for a file the caller already holds.
 - `git_processes` counts Git processes that started.
   `git_ms` sums the lifetimes of finished processes, including idle time between requests.
+  `slowest_git` gives the `operation` and elapsed `ms` of the slowest Git process.
+  It excludes options, paths and revisions. It is `null` if no Git process finished.
 - `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
   `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
   The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
@@ -848,6 +850,8 @@ With a current engine and a held file, the usual edit hook enters three steps wi
 `EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
 A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
 Each Git process adds two clock reads. Each successful status read inside the program adds four.
+When a Git process ends, the recorder compares its time with the longest time under a mutex.
+It copies the operation name only when the process sets a new maximum.
 
 ### Missing or incomplete records
 
@@ -856,8 +860,11 @@ The recorder creates no directory. A missing or unwritable directory prevents a 
 A signal or a panic on the main thread can prevent a record.
 Unknown values are `null`. The record excludes arguments, paths and file contents.
 
-The recorder ignores write errors and never trims the file.
-It skips a line that would exceed 1 MiB.
+The recorder ignores write errors. It appends a line directly if the file stays within 1 MiB.
+Otherwise, it reads the file and keeps the newest complete lines that fit in 512 KiB.
+It skips any incomplete final line and adds the new line last.
+It writes a temporary file and renames it to replace the old file in one operation.
+It takes no file lock and requests no disk sync. Replacement can lose a line from a parallel call.
 
 - The write has no time limit and can start while the worker still holds the mutation lock after a gate timeout.
 - A partial write on a full disk leaves a broken line that can also contain the next record.

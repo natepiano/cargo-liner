@@ -8,6 +8,7 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
@@ -17,6 +18,8 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -30,6 +33,8 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::Signal;
+use serde::Serialize;
+use serde::Serializer;
 
 use super::constants::CHILD_EXIT;
 use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
@@ -45,6 +50,38 @@ use super::with_spawn_lock;
 
 pub(crate) static GIT_PROCESSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GIT_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) static SLOWEST_GIT: Mutex<SlowestGit> = Mutex::new(SlowestGit::NoProcess);
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum SlowestGit {
+    NoProcess,
+    Finished {
+        operation: String,
+        #[serde(rename = "ms", serialize_with = "serialize_milliseconds")]
+        elapsed:   Duration,
+    },
+}
+
+impl SlowestGit {
+    pub(crate) fn record(&mut self, operation: &str, elapsed: Duration) {
+        if matches!(self, Self::Finished { elapsed: longest, .. } if *longest >= elapsed) {
+            return;
+        }
+        *self = Self::Finished {
+            operation: operation.to_owned(),
+            elapsed,
+        };
+    }
+}
+
+fn serialize_milliseconds<S: Serializer>(
+    elapsed: &Duration,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u128(elapsed.as_millis())
+}
 
 #[cfg(test)]
 enum DrainScheduling {
@@ -63,13 +100,16 @@ thread_local! {
 }
 
 /// Omit revisions and path arguments from Git diagnostics.
-pub(super) fn description(command: &Command) -> String {
+pub(super) fn description(command: &Command) -> String { description_and_git_operation(command).0 }
+
+fn description_and_git_operation(command: &Command) -> (String, Option<Range<usize>>) {
     if command.get_program() != GIT_BINARY {
-        return std::iter::once(command.get_program())
+        let description = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|arg| arg.to_string_lossy())
             .collect::<Vec<_>>()
             .join(" ");
+        return (description, None);
     }
     let operation = command
         .get_args()
@@ -79,12 +119,13 @@ pub(super) fn description(command: &Command) -> String {
                     .as_encoded_bytes()
                     .starts_with(GIT_DIR_PREFIX.as_bytes())
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_string_lossy();
     let directory = command.get_current_dir().unwrap_or_else(|| Path::new("."));
-    format!(
-        "git {} at {}",
-        operation.to_string_lossy(),
-        directory.display()
+    let start = GIT_BINARY.len() + 1;
+    (
+        format!("{GIT_BINARY} {operation} at {}", directory.display()),
+        Some(start..start + operation.len()),
     )
 }
 
@@ -156,12 +197,12 @@ impl ChildDeadline {
 
 /// An owned child and process group, stopped and reaped on every exit path.
 pub(super) struct ChildProcess<Cleanup: DescendantCleanup = OwnedProcessGroup> {
-    git_started: Option<Instant>,
-    child:       Child,
-    command:     String,
-    cleanup:     GroupCleanup,
-    group:       Cleanup,
-    output_eof:  Vec<OwnedFd>,
+    git_timing: Option<(Instant, Range<usize>)>,
+    child:      Child,
+    command:    String,
+    cleanup:    GroupCleanup,
+    group:      Cleanup,
+    output_eof: Vec<OwnedFd>,
 }
 
 /// The descendants an owner may terminate when its child exits or times out.
@@ -240,13 +281,13 @@ impl ChildProcess<OwnedProcessGroup> {
     /// # Errors
     /// Returns the operating system's spawn error.
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
-        let description = description(command);
+        let (description, operation) = description_and_git_operation(command);
         let started = Instant::now();
         let child = command.process_group(0).spawn()?;
         let mut process = Self::from_child(child, description, OwnedProcessGroup);
-        if command.get_program() == GIT_BINARY {
+        if let Some(operation) = operation {
             GIT_PROCESSES.fetch_add(1, Ordering::Relaxed);
-            process.git_started = Some(started);
+            process.git_timing = Some((started, operation));
         }
         // Keep close-on-exec read handles even when a drain or protocol worker
         // owns the original streams. EOF is a kernel fact, not worker progress.
@@ -270,7 +311,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         Self {
             child,
             command,
-            git_started: None,
+            git_timing: None,
             cleanup: GroupCleanup::Required,
             group,
             output_eof: Vec::new(),
@@ -307,8 +348,13 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     }
 
     fn record_git_exit(&mut self) {
-        if let Some(started) = self.git_started.take() {
-            add_microseconds(&GIT_MICROSECONDS, started.elapsed());
+        if let Some((started, operation)) = self.git_timing.take() {
+            let elapsed = started.elapsed();
+            add_microseconds(&GIT_MICROSECONDS, elapsed);
+            SLOWEST_GIT
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record(&self.command[operation], elapsed);
         }
     }
 

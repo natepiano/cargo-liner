@@ -13,9 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
 - `check --accept-held` can skip conflict checks for files that the selected active reservation declares. A local plan hold on a requested file requires the ordinary check.
 - Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
-  The file `cargo-berth/slow-calls.jsonl` in the common Git directory gives step times, Git process times and status reads.
+  The common Git directory holds `cargo-berth/slow-calls.jsonl`.
+  It gives step times, Git process times and status reads.
+  `slowest_git` names the slowest Git operation and gives its time in milliseconds.
+  If a line would exceed 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
+  It then adds the new line.
   The interactive board, argument errors and calls that end before ledger discovery produce no line.
-  A missing directory, a failed write, the 1 MiB limit or an interrupted call can prevent a record.
+  A missing directory, a failed write or an interrupted call can prevent a record.
   Debug builds require `CARGO_BERTH_SLOW_CALL_MS` to enable the recorder.
 - An open `release` with the status `evidence_revalidated` and the evidence
   `not_integrated` has `pending_paths`: the reserved or accepted files that the

@@ -64,6 +64,8 @@ pub(crate) use accepted_files::rewritten_accepted_files;
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
 pub(crate) use child::GIT_MICROSECONDS;
 pub(crate) use child::GIT_PROCESSES;
+pub(crate) use child::SLOWEST_GIT;
+pub(crate) use child::SlowestGit;
 pub(crate) use command::GitReply;
 #[cfg(test)]
 pub(crate) use command::command_fixture;

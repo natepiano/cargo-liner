@@ -3,11 +3,13 @@
 #[cfg(debug_assertions)]
 use std::env::var_os;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -24,9 +26,11 @@ use crate::gate_timing;
 use crate::gate_timing::CallTime;
 use crate::git::GIT_MICROSECONDS;
 use crate::git::GIT_PROCESSES;
+use crate::git::SLOWEST_GIT;
 use crate::git::STATUS_MICROSECONDS;
 use crate::git::STATUS_PROCESSOR_MICROSECONDS;
 use crate::git::STATUS_READS;
+use crate::git::SlowestGit;
 use crate::ids::RecordedAt;
 use crate::ledger;
 
@@ -48,6 +52,7 @@ struct SlowCall {
     reserved_files:      Option<usize>,
     git_processes:       u64,
     git_ms:              u128,
+    slowest_git:         SlowestGit,
     status_reads:        u64,
     status_ms:           u128,
     status_processor_ms: u128,
@@ -95,6 +100,10 @@ fn record_if_slow(
     let Some(time) = measure() else { return };
     let milliseconds = |microseconds| Duration::from_micros(microseconds).as_millis();
     let counts = RESERVATIONS.get();
+    let slowest_git = SLOWEST_GIT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let record = SlowCall {
         ended_at,
         call,
@@ -103,6 +112,7 @@ fn record_if_slow(
         reserved_files: counts.map(|counts| counts.reserved_files),
         git_processes: GIT_PROCESSES.load(Ordering::Relaxed),
         git_ms: milliseconds(GIT_MICROSECONDS.load(Ordering::Relaxed)),
+        slowest_git,
         status_reads: STATUS_READS.load(Ordering::Relaxed),
         status_ms: milliseconds(STATUS_MICROSECONDS.load(Ordering::Relaxed)),
         status_processor_ms: milliseconds(STATUS_PROCESSOR_MICROSECONDS.load(Ordering::Relaxed)),
@@ -115,22 +125,49 @@ fn record_if_slow(
 }
 
 fn append(directory: &Path, line: &[u8]) {
+    let path = directory.join(SLOW_CALL_FILE_NAME);
     let Ok(mut file) = OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(directory.join(SLOW_CALL_FILE_NAME))
+        .open(&path)
     else {
         return;
     };
     let Ok(metadata) = file.metadata() else {
         return;
     };
-    if metadata.is_file()
-        && metadata.len().saturating_add(line.len() as u64) <= MAXIMUM_SLOW_CALL_BYTES
-    {
-        let _ = file.write(line);
+    if !metadata.is_file() {
+        return;
     }
+    if metadata.len().saturating_add(line.len() as u64) <= MAXIMUM_SLOW_CALL_BYTES {
+        let _ = file.write(line);
+        return;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return;
+    }
+    let replacement = [newest_lines(&bytes), line].concat();
+    // Replacement can lose a line from a parallel call.
+    ledger::publication::publish_bytes(&path, &replacement);
+}
+
+fn newest_lines(bytes: &[u8]) -> &[u8] {
+    let Some(last) = bytes.iter().rposition(|&byte| byte == b'\n') else {
+        return &[];
+    };
+    let complete = &bytes[..=last];
+    let half = usize::try_from(MAXIMUM_SLOW_CALL_BYTES / 2).unwrap_or(usize::MAX);
+    if complete.len() <= half {
+        return complete;
+    }
+    // Start one byte before the cutoff to keep a line that fits exactly.
+    let tail = &complete[last - half..];
+    tail.splitn(2, |&byte| byte == b'\n')
+        .nth(1)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -165,17 +202,64 @@ mod tests {
     }
 
     #[test]
-    fn an_exact_fit_fills_the_file_and_further_writes_preserve_it() -> Result<(), Box<dyn Error>> {
+    fn an_exact_fit_fills_the_file_then_the_next_write_keeps_half() -> Result<(), Box<dyn Error>> {
         let directory = tempdir()?;
         let path = directory.path().join(SLOW_CALL_FILE_NAME);
-        let line = b"{}\n";
-        let mut expected = vec![b'x'; usize::try_from(MAXIMUM_SLOW_CALL_BYTES)? - line.len()];
-        fs::write(&path, &expected)?;
-        append(directory.path(), line);
-        expected.extend_from_slice(line);
-        assert_eq!(fs::read(&path)?, expected);
-        append(directory.path(), line);
-        assert_eq!(fs::read(path)?, expected);
+        let half = usize::try_from(MAXIMUM_SLOW_CALL_BYTES / 2)?;
+        let line = b"[2]\n";
+        let next = b"[]\n";
+        for boundary in ["0\n", "123\n"] {
+            let mut expected = b"0\n".repeat((half - 2) / 2);
+            expected.extend_from_slice(boundary.as_bytes());
+            let start = expected.len();
+            expected.extend(b"1\n".repeat((2 * half - start - line.len()) / 2));
+            fs::write(&path, &expected)?;
+            append(directory.path(), line);
+            expected.extend_from_slice(line);
+            assert_eq!(fs::read(&path)?, expected);
+            append(directory.path(), next);
+            assert_eq!(fs::read(&path)?, [&expected[start..], next].concat());
+        }
+        assert_eq!(newest_lines(b"{}\n[1"), b"{}\n");
+        assert!(newest_lines(b"[1").is_empty());
+        let mut oversized = vec![b'1'; half];
+        oversized.push(b'\n');
+        assert!(newest_lines(&oversized).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_symbolic_link_preserves_the_target_and_the_link() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join(SLOW_CALL_FILE_NAME);
+        let target = directory.path().join("target");
+        std::os::unix::fs::symlink(&target, &path)?;
+        for size in [0, MAXIMUM_SLOW_CALL_BYTES] {
+            let bytes = vec![b'x'; usize::try_from(size)?];
+            fs::write(&target, &bytes)?;
+            append(directory.path(), b"{}\n");
+            assert_eq!(fs::read_link(&path)?, target);
+            assert_eq!(fs::read(&target)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_longest_git_process_wins_in_either_order() -> Result<(), Box<dyn Error>> {
+        let processes = [("config", 1), ("log", 2), ("merge-tree", 3)];
+        let mut reverse = processes;
+        reverse.reverse();
+        for order in [processes, reverse] {
+            let mut slowest = SlowestGit::NoProcess;
+            assert_eq!(serde_json::to_value(&slowest)?, serde_json::Value::Null);
+            for (operation, ms) in order {
+                slowest.record(operation, Duration::from_millis(ms));
+            }
+            assert_eq!(
+                serde_json::to_value(slowest)?,
+                serde_json::json!({"operation": "merge-tree", "ms": 3})
+            );
+        }
         Ok(())
     }
 }

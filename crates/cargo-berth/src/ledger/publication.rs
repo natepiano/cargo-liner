@@ -74,10 +74,13 @@ pub(crate) fn replace(
 ///
 /// No writer waits for a lock or for the disk, and a failure keeps the earlier record.
 pub(crate) fn publish_record(record_path: &Path, record: &impl Serialize) {
-    let (Ok(bytes), Some(file_name)) = (
-        serde_json::to_vec(record),
-        record_path.file_name().and_then(|name| name.to_str()),
-    ) else {
+    if let Ok(bytes) = serde_json::to_vec(record) {
+        publish_bytes(record_path, &bytes);
+    }
+}
+
+pub(crate) fn publish_bytes(record_path: &Path, bytes: &[u8]) {
+    let Some(file_name) = record_path.file_name().and_then(|name| name.to_str()) else {
         return;
     };
     let temporary_path = record_path.with_file_name(format!("{file_name}.{}.tmp", Uuid::now_v7()));
