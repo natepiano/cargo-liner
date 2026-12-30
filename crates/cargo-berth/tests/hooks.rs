@@ -298,7 +298,7 @@ const RESERVATION_LIMIT_SUMMARY: &str =
 const RETIRED_MISSING_PRESENTATION_DIAGNOSTIC: &str =
     "the engine returned a blocking check answer without a presentation";
 const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
-const SAVED_MERGES_PATH: &str = ".git/cargo-berth/merge-answers.json";
+const SAVED_MERGES_PATH: &str = ".git/cargo-berth/merge-answers-v2.json";
 const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
 const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
@@ -6989,8 +6989,7 @@ fn the_hook_and_drift_share_the_merge_of_a_merge_commit() -> TestResult {
     let merge = git_revision(&workless.issuing, "HEAD")?;
     let saved_merges = root.join(SAVED_MERGES_PATH);
     let is_answer = |answer: &Value| answer["comparison"]["compared"] == merge.as_str();
-    let saved =
-        || -> TestResult<Vec<Value>> { Ok(serde_json::from_slice(&fs::read(&saved_merges)?)?) };
+    let saved = || saved_answers(&saved_merges);
     let traces = TempDir::new()?;
     let merges = |command: &mut Command, name: &str| -> TestResult<(Output, usize)> {
         let trace = traces.path().join(name);
@@ -7028,11 +7027,12 @@ fn the_hook_and_drift_share_the_merge_of_a_merge_commit() -> TestResult {
     require_success(&drifted, "drift after the merge")?;
     assert_eq!(drift_merges, 0);
     // Drift merges again without the answer of the hook, so it asks the same question.
-    let others = saved()?
-        .into_iter()
-        .filter(|answer| !is_answer(answer))
-        .collect::<Vec<_>>();
-    fs::write(&saved_merges, serde_json::to_vec(&others)?)?;
+    let mut record: Value = serde_json::from_slice(&fs::read(&saved_merges)?)?;
+    record["answers"]
+        .as_array_mut()
+        .ok_or("missing answers")?
+        .retain(|answer| !is_answer(answer));
+    fs::write(&saved_merges, serde_json::to_vec(&record)?)?;
     let (_, repeated_merges) = merges(&mut drift(), "drift-again")?;
     assert_eq!(repeated_merges, 1);
     assert!(saved()?.iter().any(is_answer));
@@ -15437,6 +15437,11 @@ fn expire_saved_notice(root: &Path, id: &str) -> TestResult {
     Ok(())
 }
 
+fn saved_answers(file: &Path) -> TestResult<Vec<Value>> {
+    let mut record: Value = serde_json::from_slice(&fs::read(file)?)?;
+    Ok(serde_json::from_value(record["answers"].take())?)
+}
+
 fn clear_saved_merges(root: &Path) -> TestResult {
     let file = root.join(SAVED_MERGES_PATH);
     if file.try_exists()? {
@@ -16218,13 +16223,19 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0]["reservation_id"], lane.id);
     assert_eq!(warnings[0]["comparison"]["status"], "failed");
-    let saved: Vec<Value> = from_slice(&fs::read(root.join(SAVED_MERGES_PATH))?)?;
+    let record: Value = serde_json::from_slice(&fs::read(root.join(SAVED_MERGES_PATH))?)?;
+    let saved = record["answers"].as_array().ok_or("missing answers")?;
+    let lists: Vec<Vec<usize>> = serde_json::from_value(record["lists"].clone())?;
+    let paths: Vec<String> = serde_json::from_value(record["paths"].clone())?;
     let trunk = GIT.stdout(root, ["rev-parse", TRUNK_BRANCH]);
     assert!(
         saved.iter().any(|entry| {
             entry["comparison"]["ours"] == trunk.trim()
                 && entry["comparison"]["theirs"] == joined.trim()
-                && entry["paths"] == json!(["incoming.rs"])
+                && entry["list"]
+                    .as_u64()
+                    .and_then(|number| usize::try_from(number).ok())
+                    .is_some_and(|list| matches!(lists[list].as_slice(), [path] if paths[*path] == "incoming.rs"))
         }),
         "{saved:?}"
     );
@@ -16419,13 +16430,13 @@ fn a_divergent_reader_still_merges_and_warns_for_the_changed_file() -> TestResul
         })
     };
     let file = root.join(SAVED_MERGES_PATH);
-    let before: Vec<Value> = from_slice(&fs::read(&file)?)?;
+    let before = saved_answers(&file)?;
     assert!(has_pair(&before, &trunk), "{before:?}");
     assert!(!has_pair(&before, &head), "{before:?}");
     let (warnings, commands) = trace_saved_work(root, &["drift", "--full", "--json"])?;
     assert_active_warning(&warnings, &id);
     assert_target_comparisons(&commands, 1);
-    let after: Vec<Value> = from_slice(&fs::read(file)?)?;
+    let after = saved_answers(&file)?;
     assert!(has_pair(&after, &head), "{after:?}");
     Ok(())
 }

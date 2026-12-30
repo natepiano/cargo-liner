@@ -114,7 +114,13 @@ The limit of one read applies only to `SharedHistory`. The test excludes these r
 
 - The fast search starts again for each holder. If the holder branch has a merge commit near its tip, the search can read a long linear history of the acting branch each time. A merge commit in the acting branch has the same effect on the history of the holder.
 - When `SharedHistory` finds no single base, `unmerged_branch_paths` checks ancestry before it reads saved merges.
-  The snapshot shares this history for the same checkout and acting commit during the call.
+  For N checkouts with the same common Git folder, object folder and target commit, the snapshot makes N local checks and one history walk.
+  Shallow history, grafts, replacement objects or uncertain folder identities keep reads local.
+  If the walk fails or needs Git, each checkout reads independently.
+  These checks start no Git process.
+  Two measurements on natedev on December 31, 2026, release build, each with both programs in one run:
+  With one linked checkout (6 groups of 5 calls, against `157296314`), a call takes 12.3 ms, before 12.0 ms, when the target is at rest. After the target moved, it takes 45.4 ms, before 45.8 ms: no clear difference.
+  With 12 checkouts and a moved target (3 groups of 5 calls, against `aa4ee262a`), the median falls from 174 ms to 133 ms.
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
@@ -167,7 +173,7 @@ It starts no Git process, except one `git rev-list --first-parent` for each inte
 ### Saved merges
 
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
-`SavedMerges` keeps successful merge results and history answers for orphans and saved work warnings in `merge-answers.json` when the settings are certain.
+`SavedMerges` keeps successful merge results and history answers for orphans and saved work warnings in `merge-answers-v2.json` when the settings are certain.
 For live holders, `RepositorySnapshot::unmerged_branch_paths` checks history first.
 If the history read proves that the target contains the head, the check reads no merge settings and saves no entry.
 A shallow repository can require Git even when the target contains the head.
@@ -210,7 +216,8 @@ The key of an answer is `MergeComparison` (the two merged commits, in order, and
 
 A folder attribute file has its name relative to the checkout, so two checkouts with equal settings share an answer, also in one call.
 Raise `ANSWER_VERSION` when cargo-berth can make other paths from the same merge output.
-A command reads the settings one time for each checkout. Each checkout has its own cell, so a slow read does not stop the threads that read other checkouts.
+Each `SavedMerges` value reads the settings once for each of N checkouts that need them.
+A command can create another `SavedMerges` value after an upstream update.
 
 The merge has no merge base argument, so the key has none. The two commits decide the merge base.
 
@@ -229,20 +236,42 @@ A search for it must read each folder of the worktree in each command, so this c
 
 A `git merge-tree --stdin` process reads its settings one time, when it starts.
 All merges in a checkout come through `SavedMerges::paths`, so the settings of the key are read before the process starts.
-The last step reads them again and saves no answer after a change.
+If M checkouts add answers, `SavedMerges::drop` schedules M second reads, for N + M reads per value when all reads finish.
+One checkout needs no worker. Up to eight workers take checkouts from one queue (`CONCURRENT_HOLDER_OBSERVATIONS`).
+With two or more checkouts, the queue stays unread if no worker starts. A worker panic discards that worker’s results.
+Only unchanged, certain settings permit a save.
 
-A missing, unreadable or damaged file gives no answers, and the next merge replaces it. A failed merge saves nothing.
-A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
+The file stores each settings digest, path and ordered path list once.
+Each list contains path numbers. Each answer contains a settings number, the comparison and a list number.
+A command builds each list once and shares it across answers. It indexes answers by settings and comparison.
+Only a request for paths copies the selected list.
+An invalid number or an unreadable file gives no answers. The next successful save replaces the file.
+Only when the new file is absent does a command read `merge-answers.json` for its initial answers.
+The first save writes only the new file. Older programs continue to use the old file.
+If the old file is nearly full and shares few paths, the first save can discard its oldest answers and cause repeated merges.
+A failed merge saves nothing.
+Each `SavedMerges` value writes the file at most once, when its observations end.
 It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
 No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
 When two commands write at one moment, the answers of one of them can be absent. The next request to `SavedMerges::paths` for a missing answer repeats the merge.
 
-The file keeps at most 512 answers and 1 MiB. One answer above 1 MiB is not saved and removes no other answer. Its order is the use order of the compared commits: the commit that receives the merge, or the merge commit.
-A writer moves the answers of each compared commit that it used to the end, and the answers at the start leave first.
-A complete check uses the present target, so the answers for that target stay, and the answers for an old target leave.
-512 is about 110 reservations against the present target, the same number against the target before it, and room for the comparisons between worktrees.
-1 MiB is about 40 paths for each answer.
-`SessionStart` removes the file, and a temporary file of a stopped writer, 24 hours after its last write.
+The 1 MiB limit bounds the encoded bytes that each command reads.
+The 4,096 answer limit leaves room for many worktree heads and bounds the number of answers that a command expands.
+A writer moves the answers for each compared commit that it used to the end.
+It keeps the newest answers first and counts each shared row once.
+An answer that exceeds the byte limit alone removes no other answer.
+A complete check uses the present target, so its answers stay longer than those for an old target.
+`SessionStart` removes each file and each temporary file 24 hours after its last write.
+
+Median times of 50 reads and 50 writes on natedev, release build, December 31, 2026. A read includes the index. A write includes the encoding.
+
+| File | Answers | Read | Write |
+| --- | --- | --- | --- |
+| Old form, copy of the Hana file | 158 | 2.84 ms | 0.90 ms |
+| New form, the same answers | 158 | 0.42 ms | 0.98 ms |
+| New form, full file of 891 KB | 4,096 | 2.33 ms | 2.51 ms |
+
+A command that saves answers reads the file a second time before it writes.
 
 ### Status of the other worktrees
 
@@ -551,7 +580,7 @@ A failed trunk comparison ends the check for that target.
 With uncertain settings, the same costs apply on each complete check, even without a new commit.
 The warning skips the history walk in that case because it cannot save the result.
 
-For different tips, the warning checks `merge-answers.json` before it walks the history of HEAD.
+For different tips, the warning checks `merge-answers-v2.json` before it walks the history of HEAD.
 Only the warning can reuse a comparison error for the same tips and settings for one hour.
 A saved success takes priority. A saved answer avoids both the walk and the merge.
 One walk serves all holders of the same target tip.

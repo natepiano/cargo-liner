@@ -25,6 +25,7 @@ use super::constants::TOLD_RECORD_FILE_PREFIX;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use crate::constants::SLOW_CALL_FILE_NAME;
 use crate::git::FAILED_MERGES_FILE;
+use crate::git::OLD_SAVED_MERGES_FILE;
 use crate::git::SAVED_MERGES_FILE;
 use crate::ledger::FINISHED_HISTORY_RETENTION;
 use crate::ledger::WorktreeContext;
@@ -458,7 +459,7 @@ fn current_ledger_directory() -> Option<PathBuf> {
         .map(|worktree_context| worktree_context.ledger_directory())
 }
 
-/// Remove stale [`HookReader`] records, [`SAVED_MERGES_FILE`] and [`FAILED_MERGES_FILE`].
+/// Remove stale [`HookReader`] records, both saved merge files and [`FAILED_MERGES_FILE`].
 /// Remove their temporary files after the same [`TOLD_RECORD_RETENTION`] interval.
 /// For [`SLOW_CALL_FILE_NAME`], remove only stale temporary files.
 fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
@@ -469,6 +470,7 @@ fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
         let expiring_file = entry.file_name().to_str().is_some_and(|name| {
             name.starts_with(TOLD_RECORD_FILE_PREFIX)
                 || name.starts_with(QUIET_NOTE_FILE_PREFIX)
+                || name.starts_with(OLD_SAVED_MERGES_FILE)
                 || name.starts_with(SAVED_MERGES_FILE)
                 || name.starts_with(FAILED_MERGES_FILE)
                 || name
@@ -511,6 +513,7 @@ mod tests {
 
     use super::FAILED_MERGES_FILE;
     use super::HookReader;
+    use super::OLD_SAVED_MERGES_FILE;
     use super::QUIET_NOTE_FILE_PREFIX;
     use super::READER_FILE_SUFFIX;
     use super::SAVED_MERGES_FILE;
@@ -851,6 +854,7 @@ mod tests {
             "{SLOW_CALL_FILE_NAME}.{}{TEMPORARY_FILE_SUFFIX}",
             Uuid::now_v7()
         );
+        let old_temporary = format!("{OLD_SAVED_MERGES_FILE}.leftover{TEMPORARY_FILE_SUFFIX}");
         let temporary_saved_merges_file =
             format!("{SAVED_MERGES_FILE}.leftover{TEMPORARY_FILE_SUFFIX}");
         let temporary_reader = format!("hook-told-stale.json.leftover{TEMPORARY_FILE_SUFFIX}");
@@ -862,6 +866,8 @@ mod tests {
             ("hook-told-fresh.json", now, true),
             (stale_quiet_note.as_str(), expired, false),
             (fresh_quiet_note.as_str(), now, true),
+            (OLD_SAVED_MERGES_FILE, expired, false),
+            (old_temporary.as_str(), expired, false),
             (SAVED_MERGES_FILE, now, true),
             (temporary_saved_merges_file.as_str(), expired, false),
             (FAILED_MERGES_FILE, expired, false),
@@ -884,5 +890,11 @@ mod tests {
                 "{name} should be kept: {kept}"
             );
         }
+
+        remove_stale_records(
+            ledger_directory.path(),
+            now + TOLD_RECORD_RETENTION + Duration::from_secs(1),
+        );
+        assert!(!ledger_directory.path().join(SAVED_MERGES_FILE).exists());
     }
 }

@@ -73,7 +73,7 @@ Quick edit answers skip this work.
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received, and the facts of each incursion line. `hook-told-repository.json` has the `holder_unread` alerts that the repository received. |
 | `hook-quiet-<reader>.json` | The state digest, the time and the foreign-held files of the last quiet answer to one hook reader. Disposable cache. |
-| `merge-answers.json` | The paths of earlier `git merge-tree` answers, for each pair of commits and merge settings. Disposable cache. |
+| `merge-answers-v2.json` | Saved merge answers share paths and lists. The first save uses answers from `merge-answers.json` if the new file is absent. |
 | `merge-failures.json` | The merge commits whose repeated merge failed in the last hour, so that a `PostToolUse` call does not wait for the same merge again. Disposable cache. |
 | `gate-targets` | Sorted recorded targets of non-released reservations other than the trunk, one full ref per line; the `reference-transaction` hook's shell filter, rewritten from replay. |
 
