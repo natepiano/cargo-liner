@@ -166,7 +166,8 @@ It starts no Git process, except one `git rev-list --first-parent` for each inte
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
 `SavedMerges` keeps successful merge results and orphan history answers in `merge-answers.json` when the settings are certain.
 For live holders, `RepositorySnapshot::unmerged_branch_paths` checks history first.
-If the target contains the head, this check reads no merge settings and saves no entry.
+If the history read proves that the target contains the head, the check reads no merge settings and saves no entry.
+A shallow repository can require Git even when the target contains the head.
 `RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
 Even a clean two-parent merge at `HEAD` can start one `git merge-tree` comparison when the combined diff omits a queried file.
 Write selection queries committed files of the phase. Incursion attribution queries committed files with a foreign holder.
@@ -313,9 +314,10 @@ A pass that read each holder makes no second read, so the usual check has no add
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
 
 `hook/told_record.rs` keeps one record for the repository.
-The repository gets the same folder and error once in 24 hours.
+A successful check or claim can record the alert once per folder and error in 24 hours.
 Two simultaneous checks can both give the alert.
-A successful check or claim can record the alert. Drift leaves hidden unread holder alerts for a later check.
+Plain text from `drift` repeats the alert on each call while the fault remains.
+The Bash hook omits this alert. Neither form of drift records it for the repository.
 The repository record has no entry count or size limit. Each entry expires after 24 hours.
 Parallel writes can lose entries, so a later check can repeat a warning.
 The edit hook sends the complete notice in `additionalContext` without a permission decision.
@@ -824,7 +826,8 @@ There is one exception. A Bash hook that needs a new reservation at the reservat
 Each complete reconciliation checks the claim branch against the target unless it already plans a release or cannot read the target.
 Without a claim branch, it compares the last recorded HEAD. A failed branch read stops this comparison.
 `orphan_branch_work` calls `RepositorySnapshot::unmerged_orphan_paths`. All orphans share the root checkout and its merge settings.
-Equal tips need no read. For different tips, a saved answer with matching commits and settings avoids the history read and merge.
+After the branch lookup, equal tips need no history read or merge.
+For different tips, a saved answer with matching commits and settings avoids the history read and merge.
 Otherwise, the check reads the target history. If the target contains the head, the answer has no paths.
 Otherwise, the check uses the merge session. A failed read saves nothing.
 
@@ -889,8 +892,10 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 - `git_processes` counts Git processes that started.
   `git_ms` sums the lifetimes of finished processes, including idle time between requests.
   `slowest_git` gives the `operation` and elapsed `ms` of the slowest finished Git process.
-  For each object reader and merge batch, it compares the sum of that process's request times.
-  Each request starts when the caller sends it and ends at the reply or error. Idle time between requests does not count.
+  It sums request times separately for each object reader, merge batch and prepared `git update-ref --stdin` transaction.
+  For a prepared transaction, it counts the start request through its reply and the commit request through process exit.
+  It excludes the wait for the ledger lock between these requests.
+  For readers and merge batches, each request runs from the send to the reply or error.
   For each other process, it compares the full lifetime.
   It excludes options, paths and revisions. It is `null` if no Git process finished.
   The line does not show whether a Git process still ran when the recorder took the measurement.

@@ -773,6 +773,8 @@ impl PreparedRetentionRefTransaction {
             },
         };
         if let RetentionRefWriter::Started { child, .. } = &mut transaction.writer {
+            child.start_requests();
+            child.begin_request();
             let response = (|| {
                 let stdin = child
                     .child_mut()
@@ -784,6 +786,7 @@ impl PreparedRetentionRefTransaction {
                 child.read_startup_line()
             })()
             .map_err(|error| child.git_error(error))?;
+            child.end_request();
             Self::check_start(child.command(), &response)?;
         }
         Ok(transaction)
@@ -840,7 +843,7 @@ impl Drop for PreparedRetentionRefTransaction {
 
 /// Finish the prestarted Git transaction; an empty set commits without touching any ref locks.
 fn commit_retention_writes(
-    child: ChildProcess,
+    mut child: ChildProcess,
     repository_root: &Path,
     writes: &[RetentionRefMutation],
 ) -> Result<(), GitError> {
@@ -849,6 +852,7 @@ fn commit_retention_writes(
         write.encode(&mut input);
     }
     input.push_str("commit\n");
+    child.begin_request();
     let output = command::child_reply(child, input.as_bytes()).map_err(GitError::Io)?;
     error::ref_write_result(repository_root, &output)
 }

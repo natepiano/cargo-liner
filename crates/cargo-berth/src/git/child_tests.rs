@@ -39,6 +39,8 @@ mod tests {
     use crate::git::constants::GIT_CONFIG_COMMAND;
     use crate::git::constants::GIT_LOG_COMMAND;
     use crate::git::constants::GIT_MERGE_TREE_COMMAND;
+    use crate::git::constants::GIT_UPDATE_REF_COMMAND;
+    use crate::git::protocol::LineExchange;
 
     type ExitWait = fn(&mut Child, Duration) -> io::Result<ExitStatus>;
 
@@ -201,11 +203,17 @@ mod tests {
 
     #[test]
     fn idle_time_counts_only_toward_total_git_time() -> Result<(), Box<dyn Error>> {
-        for operation in [GIT_CAT_FILE_COMMAND, GIT_MERGE_TREE_COMMAND] {
+        let requests = GitWork::Requests(Duration::from_millis(3));
+        let committing = GitWork::InRequest {
+            total: Duration::from_millis(1),
+            start: Duration::from_millis(18),
+        };
+        for (operation, work) in [
+            (GIT_CAT_FILE_COMMAND, requests),
+            (GIT_MERGE_TREE_COMMAND, requests),
+            (GIT_UPDATE_REF_COMMAND, committing),
+        ] {
             let mut finished = FinishedGit::EMPTY;
-            let mut work = GitWork::Requests(Duration::ZERO);
-            work.add_request(Duration::from_millis(1));
-            work.add_request(Duration::from_millis(2));
             // The process stays open for 20 ms. Its two requests take 3 ms in total.
             finished.record(operation, Duration::from_millis(20), work);
             assert_eq!(
@@ -218,6 +226,33 @@ mod tests {
                 json!({"git_ms": 24, "slowest_git": {"operation": GIT_LOG_COMMAND, "ms": 4}})
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_counts_both_requests_without_the_idle_interval() -> Result<(), Box<dyn Error>> {
+        let mut command = Command::new("cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = with_spawn_lock(|| ChildProcess::spawn(&mut command))??;
+        child.start_requests();
+        let input = child.child_mut().stdin.take().ok_or("missing stdin")?;
+        let output = child.child_mut().stdout.take().ok_or("missing stdout")?;
+        let pipes = LineExchange::new(input, output)?;
+        assert_eq!(child.exchange(&pipes, "first", KILL_LIMIT)?, "first\n");
+        let GitWork::Requests(first) = child.work else {
+            return Err("the child did not finish its first request".into());
+        };
+        assert!(first > Duration::ZERO);
+        let idle_start = child.started.elapsed();
+        thread::sleep(Duration::from_millis(2));
+        let idle = child.started.elapsed() - idle_start;
+        assert_eq!(child.exchange(&pipes, "second", KILL_LIMIT)?, "second\n");
+        drop(pipes);
+        assert!(child.wait(KILL_LIMIT)?.success());
+        let lifetime = child.started.elapsed();
+        let work = child.work.elapsed(lifetime);
+        assert!(first < work && work < lifetime);
+        assert!(lifetime - work >= idle);
         Ok(())
     }
 

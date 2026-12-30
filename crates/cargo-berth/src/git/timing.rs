@@ -14,12 +14,21 @@ static FINISHED_GIT: Mutex<FinishedGit> = Mutex::new(FinishedGit::EMPTY);
 pub(super) enum GitWork {
     Lifetime,
     Requests(Duration),
+    /// The final reply can end the process. Measure the start from the same clock as its lifetime.
+    InRequest {
+        total: Duration,
+        start: Duration,
+    },
 }
 
 impl GitWork {
-    pub(super) fn add_request(&mut self, elapsed: Duration) {
-        if let Self::Requests(total) = self {
-            *total += elapsed;
+    pub(super) const fn elapsed(self, lifetime: Duration) -> Duration {
+        match self {
+            Self::Lifetime => lifetime,
+            Self::Requests(total) => total,
+            Self::InRequest { total, start } => {
+                total.saturating_add(lifetime.saturating_sub(start))
+            },
         }
     }
 }
@@ -69,11 +78,7 @@ impl FinishedGit {
 
     pub(super) fn record(&mut self, operation: &str, lifetime: Duration, work: GitWork) {
         self.total += Duration::from_micros(microseconds(lifetime));
-        let elapsed = match work {
-            GitWork::Lifetime => lifetime,
-            GitWork::Requests(total) => total,
-        };
-        self.slowest_git.record(operation, elapsed);
+        self.slowest_git.record(operation, work.elapsed(lifetime));
     }
 }
 

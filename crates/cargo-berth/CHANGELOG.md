@@ -229,10 +229,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Active holders warn for each uncovered file even after another reservation, unrelated changes or a later target commit.
 - A phase start match suppresses a warning only for equal present entries. A rename on main can still give a warning.
 - Drift leaves hidden unread holder alerts for the next edit or claim.
-- An edit keeps the saved work summary when the same check transfers the hold.
+- `check` uses the short saved work summary for each successful file comparison, including in `check --json`.
+  The detail names the target branch. An edit keeps the short summary when the check transfers a hold.
 - File warnings describe differences between branches. A failed comparison reports the failure.
 - Cleanup removes stale temporary files from interrupted slow call replacements.
-- `slowest_git` counts only request times for each object reader and merge batch. `git_ms` still includes idle time.
+- `slowest_git` counts only request times for each object reader, merge batch and prepared `git update-ref --stdin` transaction.
+  `git_ms` still includes idle time.
 
 - Edit notices give no permission decision, even with `CARGO_BERTH_BYPASS=1` (List 7368).
   The user sees each distinct summary once. Saved work warnings record only named files.

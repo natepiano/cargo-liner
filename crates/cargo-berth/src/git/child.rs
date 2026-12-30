@@ -344,6 +344,22 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// Exclude idle time even if the reader receives no request.
     pub(super) const fn start_requests(&mut self) { self.work = GitWork::Requests(Duration::ZERO); }
 
+    /// A request that ends the process stays open until the exit record.
+    pub(super) fn begin_request(&mut self) {
+        if let GitWork::Requests(total) = self.work {
+            self.work = GitWork::InRequest {
+                total,
+                start: self.started.elapsed(),
+            };
+        }
+    }
+
+    pub(super) fn end_request(&mut self) {
+        if matches!(self.work, GitWork::InRequest { .. }) {
+            self.work = GitWork::Requests(self.work.elapsed(self.started.elapsed()));
+        }
+    }
+
     /// Count each request through its reply or error, before the caller can stop the process.
     pub(super) fn request<T>(
         &mut self,
@@ -354,12 +370,12 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         duration: Duration,
     ) -> io::Result<T> {
         let deadline = ChildDeadline::new(self.command(), purpose, duration);
-        let started = Instant::now();
+        self.begin_request();
         let result = requests
             .send(line)
             .map_err(io::Error::other)
             .and_then(|()| deadline.receive(responses));
-        self.work.add_request(started.elapsed());
+        self.end_request();
         result
     }
 

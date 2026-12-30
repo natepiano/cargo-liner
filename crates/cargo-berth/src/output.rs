@@ -8516,14 +8516,15 @@ mod tests {
 
     #[test]
     fn an_edit_keeps_the_summary_after_a_transfer() -> Result<(), Box<dyn StandardError>> {
-        let id = ReservationId::new();
+        let local_hold = ReservationId::new();
+        let foreign = ReservationId::new();
         let touch = first_touch();
         let mut acquisition: ReservationAcquisition =
             serde_json::from_value(touch["acquisition"].clone())?;
-        acquisition.transferred_holds = Box::new([id]);
+        acquisition.transferred_holds = Box::new([local_hold]);
         let scopes = serde_json::from_value(touch["scopes"].clone())?;
         let alert = Alert::UncoveredWork {
-            reservation_id: id,
+            reservation_id: foreign,
             worktree:       "/holder".parse()?,
             target:         IntegrationTarget::from_branch_argument("integration")?,
             trunk:          IntegrationTarget::from_branch_argument("main")?,
@@ -8531,10 +8532,11 @@ mod tests {
                 files: vec!["src/lib.rs".parse()?],
             },
         };
+        let warning = alert.to_string();
         let answer = OutputEnvelope::clear_check(scopes, acquisition, None)
             .with_caller_alerts(vec![alert])
             .with_alerts(Vec::new());
-        assert_eq!(answer.caller_alert_text(), None);
+        assert_eq!(answer.caller_alert_text(), Some(warning));
         assert_eq!(
             answer.edit_system_message(&answer.rendered_blocks()),
             SAVED_WORK_SYSTEM_MESSAGE
