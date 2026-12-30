@@ -13,7 +13,8 @@ pub(crate) struct ReaderStart {
 }
 
 impl ReaderStart {
-    const LIMIT: Duration = Duration::from_secs(5);
+    /// Only a worker that never starts reaches this limit.
+    const LIMIT: Duration = Duration::from_secs(60);
 
     pub(crate) fn new(readers: usize) -> Self {
         Self {

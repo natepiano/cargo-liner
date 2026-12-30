@@ -235,7 +235,7 @@ A `git merge-tree --stdin` process reads its settings one time, when it starts.
 All merges in a checkout come through `SavedMerges::paths`, so the settings of the key are read before the process starts.
 If M checkouts add answers, `SavedMerges::drop` schedules M second reads, for N + M reads per value when all reads finish.
 One checkout needs no worker. Up to eight workers take checkouts from one queue (`CONCURRENT_HOLDER_OBSERVATIONS`).
-If no worker starts, the queue stays unread. A worker panic discards that worker’s results.
+With two or more checkouts, the queue stays unread if no worker starts. A worker panic discards that worker’s results.
 Only unchanged, certain settings permit a save.
 
 A missing, unreadable or damaged file gives no answers, and the next merge replaces it. A failed merge saves nothing.
