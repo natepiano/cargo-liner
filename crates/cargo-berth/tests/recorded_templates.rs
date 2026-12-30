@@ -548,10 +548,10 @@ const fn round_two_histories() -> [LedgerTemplate; 92] {
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
         cached_history(PENDING_REWRITE_WITH_OTHER_ACTIVE, |root| {
-            PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root)
+            PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root);
         }),
         cached_history(PENDING_REWRITE_WITH_OTHER_OUTSTANDING, |root| {
-            PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root)
+            PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root);
         }),
         REFUSED_REF_WITH_OTHER_ACTIVE,
         REFUSED_REF_WITH_OTHER_OUTSTANDING,

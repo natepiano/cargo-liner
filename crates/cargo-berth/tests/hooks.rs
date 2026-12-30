@@ -15752,7 +15752,7 @@ fn full_drift_keeps_the_warning_in_the_payload_and_the_presentation() -> TestRes
         "{answer}"
     );
     let repeat = || run_berth_with_session(root, &["drift", "--full", "--json"], "reader");
-    assert!(saved_warnings(&repeat()?)?.is_empty());
+    assert_eq!(saved_warnings(&repeat()?)?, [] as [Value; 0]);
     expire_saved_notice(root, &lane.id)?;
     assert_eq!(saved_warnings(&repeat()?)?[0]["reservation_id"], lane.id);
     Ok(())
