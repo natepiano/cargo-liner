@@ -13466,42 +13466,54 @@ fn baseline_existing_repository_after_upgrade() -> TestResult {
     assert_first_bash_claim(root, root)
 }
 
+const OLD_BASELINE: &str = ".git/cargo-berth-bash.json";
+
 /// Give the content record of `a.rs` to the file of an older program, then rewrite `a.rs`.
 /// Return whether that file is still there after the hook found the rewrite.
 fn old_baseline_after_a_rewrite(
-    replace_current: impl FnOnce(&Path) -> std::io::Result<()>,
+    replace_current: impl FnOnce(&Path, &Path) -> TestResult,
 ) -> TestResult<bool> {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();
     let current = support::bash_baseline(root)?;
-    let old = root.join(".git/cargo-berth-bash.json");
+    let old = root.join(OLD_BASELINE);
     assert!(bash_fingerprint(root)?["files"]["a.rs"].is_object());
     fs::rename(&current, &old)?;
-    replace_current(&current)?;
     fs::write(root.join("a.rs"), "second shell write")?;
+    replace_current(root, &current)?;
     assert_second_shell_claim(root, &payload)?;
     Ok(old.try_exists()?)
 }
 
 #[test]
 fn bash_migrates_the_old_baseline_before_a_rewrite() -> TestResult {
-    assert!(!old_baseline_after_a_rewrite(|_| Ok(()))?);
+    assert!(!old_baseline_after_a_rewrite(|_, _| Ok(()))?);
     Ok(())
 }
 
 #[test]
 fn bash_prefers_the_baseline_that_an_older_program_wrote_later() -> TestResult {
-    let stale = |current: &Path| fs::write(current, r#"{"hooked":{},"files":{}}"#);
-    assert!(!old_baseline_after_a_rewrite(stale)?);
+    // The current baseline already has the second contents, so only the old one shows a change.
+    let kept = old_baseline_after_a_rewrite(|root, current| {
+        let hash = git_command(BERTH_EXECUTABLE)
+            .args(["hash-object", "a.rs"])
+            .current_dir(root)
+            .output()?;
+        require_success(&hash, "git hash-object")?;
+        let mut saved: Value = from_slice(&fs::read(root.join(OLD_BASELINE))?)?;
+        saved["files"]["a.rs"]["Present"]["blob"] = json!(String::from_utf8(hash.stdout)?.trim());
+        fs::write(current, saved.to_string())?;
+        Ok(())
+    })?;
+    assert!(!kept);
     Ok(())
 }
 
 #[test]
 fn bash_uses_the_old_baseline_after_a_failed_move() -> TestResult {
     // A folder at the new path makes the rename fail.
-    assert!(old_baseline_after_a_rewrite(|current| fs::create_dir(
-        current
-    ))?);
+    let kept = old_baseline_after_a_rewrite(|_, current| Ok(fs::create_dir(current)?))?;
+    assert!(kept);
     Ok(())
 }
 
