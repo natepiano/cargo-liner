@@ -22,10 +22,10 @@ use super::RootItem;
 use super::Submodule;
 use super::Visibility;
 use super::WorktreeStatus;
-use super::ci;
 use super::formatting;
 use super::formatting::GitReadFailures;
 use crate::constants::GIT_UNREADABLE_LABEL;
+use crate::project;
 use crate::project::CommitDate;
 use crate::project::Comparison;
 use crate::project::FirstCommit;
@@ -536,7 +536,7 @@ impl<'a> GithubDescriptionSource<'a> {
                 RemoteList::Unreadable => Self::AwaitingRemotes,
                 RemoteList::Listed(remotes) => {
                     if remotes.iter().any(|remote| match &remote.url {
-                        RemoteFetchUrl::Normalized(url) => ci::parse_owner_repo(url).is_some(),
+                        RemoteFetchUrl::Normalized(url) => project::parse_owner_repo(url).is_some(),
                         RemoteFetchUrl::Unrecognized => false,
                     }) {
                         github.map_or(Self::AwaitingReply, Self::Reply)
@@ -579,7 +579,7 @@ pub(super) fn build_git_detail_fields(app: &App, abs_path: &Path) -> GitDetailFi
         None if app
             .project_list
             .fetch_url_for(abs_path)
-            .is_some_and(|url| ci::parse_owner_repo(&url).is_some()) =>
+            .is_some_and(|url| project::parse_owner_repo(&url).is_some()) =>
         {
             if matches!(
                 app.net.github_status(),
@@ -653,7 +653,7 @@ fn project_pull_request_section(app: &App, path: &Path) -> PullRequestSection {
                 .listed()
                 .iter()
                 .any(|remote| match &remote.url {
-                    RemoteFetchUrl::Normalized(url) => ci::parse_owner_repo(url).is_some(),
+                    RemoteFetchUrl::Normalized(url) => project::parse_owner_repo(url).is_some(),
                     RemoteFetchUrl::Unrecognized => false,
                 })
         },
@@ -667,7 +667,7 @@ fn project_pull_request_section(app: &App, path: &Path) -> PullRequestSection {
     let check_polls = app
         .project_list
         .fetch_url_for(path)
-        .and_then(|url| ci::parse_owner_repo(&url))
+        .and_then(|url| project::parse_owner_repo(&url))
         .map_or_default(|repo| app.net.github.pr_check_poll_numbers(&repo));
     repository.map_or_else(
         || PullRequestSection {
@@ -949,7 +949,7 @@ mod git_field_tests {
             fetched_at:     "2026-11-08T12:00:00Z".to_string(),
             completeness:   PullRequestCompleteness::Complete,
             viewer_login:   "viewer".to_string(),
-            owner_repo:     crate::ci::OwnerRepo::new("acme", "proof"),
+            owner_repo:     crate::project::OwnerRepo::new("acme", "proof"),
         }
     }
 
@@ -1184,8 +1184,7 @@ mod git_field_tests {
             }],
         );
         app.project_list.rebuild_path_index();
-        let owner =
-            crate::ci::parse_owner_repo("https://github.com/acme/proof").context("owner")?;
+        let owner = project::parse_owner_repo("https://github.com/acme/proof").context("owner")?;
         for (state, expected, visible) in [
             (
                 ProjectPrData::Unfetched,

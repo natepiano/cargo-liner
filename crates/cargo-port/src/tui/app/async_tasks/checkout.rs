@@ -8,9 +8,8 @@ use tui_pane::TrackedItemActivity;
 use tui_pane::TrackedItemTiming;
 
 use crate::channel::Sender;
-use crate::ci;
-use crate::ci::OwnerRepo;
 use crate::http::RepoMetadataAvailability;
+use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
 use crate::project::CommitDate;
@@ -21,6 +20,7 @@ use crate::project::GitRepo;
 use crate::project::GitStatus;
 use crate::project::GithubRunCount;
 use crate::project::LocalGitState;
+use crate::project::OwnerRepo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrUnavailable;
 use crate::project::PullRequestInfoAccess;
@@ -50,7 +50,7 @@ impl App {
         path: &Path,
         repo_url: &str,
     ) {
-        let Some(owner_repo) = ci::parse_owner_repo(repo_url) else {
+        let Some(owner_repo) = project::parse_owner_repo(repo_url) else {
             return;
         };
         // Dedup by `OwnerRepo`: a fetch for this repo is either already
@@ -296,7 +296,7 @@ impl App {
         if fetch_head_advanced
             && self.scan.is_complete()
             && let Some(url) = self.project_list.fetch_url_for(path)
-            && let Some(owner_repo) = ci::parse_owner_repo(&url)
+            && let Some(owner_repo) = project::parse_owner_repo(&url)
             && !self.net.github.contains_in_flight(&owner_repo)
         {
             scan::invalidate_cached_repo_data(&self.net.github.fetch_cache, &owner_repo);
@@ -424,7 +424,7 @@ impl App {
             let Some(url) = self.project_list.fetch_url_for(path) else {
                 return;
             };
-            if ci::parse_owner_repo(&url).as_ref() != Some(repo) {
+            if project::parse_owner_repo(&url).as_ref() != Some(repo) {
                 return;
             }
             targets.push((

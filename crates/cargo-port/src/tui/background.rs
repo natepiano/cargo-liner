@@ -177,7 +177,7 @@ mod tests {
 
     fn make_msg() -> BackgroundMsg {
         BackgroundMsg::RepoFetchQueued {
-            repo: crate::ci::OwnerRepo::new("owner", "repo"),
+            repo: crate::project::OwnerRepo::new("owner", "repo"),
         }
     }
 

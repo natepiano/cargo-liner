@@ -1,7 +1,7 @@
 use tui_pane::RunningTracker;
 use tui_pane::ToastTaskId;
 
-use crate::ci::OwnerRepo;
+use crate::project::OwnerRepo;
 
 /// The standalone GitHub / crates.io running-toast slots. One sticky toast
 /// per service, created only in steady state. This value exists exclusively

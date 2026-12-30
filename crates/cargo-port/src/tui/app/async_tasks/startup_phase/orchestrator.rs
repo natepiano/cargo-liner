@@ -21,9 +21,9 @@ use tui_pane::ColoredToastId;
 use tui_pane::PERF_LOG_TARGET;
 use tui_pane::ProgressDetail;
 
-use crate::ci::OwnerRepo;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::OwnerRepo;
 use crate::tui::app::CountedPhase;
 use crate::tui::app::KeyedPhase;
 use crate::tui::app::LanguagePhase;

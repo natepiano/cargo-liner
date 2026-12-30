@@ -100,7 +100,7 @@ fn native_id_text(sender: &Sender) -> String {
             native_id.to_string()
         },
         SenderIdentity::Unavailable { .. } => {
-            format!("{UNAVAILABLE} (the delivery service wrote this notice)")
+            format!("{UNAVAILABLE} (a program wrote this message)")
         },
     }
 }

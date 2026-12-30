@@ -1,13 +1,13 @@
 # cargo-courier
 
-Use `cargo-courier` to send and read local mail between agent sessions.
+Agents and programs can send local mail to agents with `cargo-courier`.
 Each staff ID has one mailbox. Mail stays there when the member changes sessions.
 The program does not start a session or send mail to another machine.
 
 ## Commands
 
 ```text
-cargo-courier send --to NAME [--urgent] [--human] [--text TEXT]
+cargo-courier send --to NAME [--program NAME] [--urgent] [--human] [--text TEXT]
 cargo-courier read
 cargo-courier status ID
 cargo-courier --help
@@ -44,11 +44,32 @@ printf '%s\n' 'The build is ready.' | cargo-courier send --to reviewer
 The body must contain UTF-8 text with at least one nonblank character.
 The size check includes final line endings. The saved body omits final CR and LF characters.
 
-Only an agent can send mail.
-`send` uses `CODEX_THREAD_ID` first. If it is absent or empty, the command uses `CLAUDE_CODE_SESSION_ID`.
-If the selected ID is missing or invalid, the command prints `REFUSED` before it writes any files.
-A staff row supplies the sender name and staff ID.
-A conversation without a row supplies its own address as the name.
+Use `--program NAME` once to send mail from a program.
+
+```sh
+cargo-courier send --program night-check --to reviewer --text 'The checks passed.'
+```
+
+Use 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
+The name cannot match a current or former staff name in any letter case.
+This rule includes workers, removed members and members on other machines.
+
+`send` checks `CODEX_THREAD_ID` first. If it is absent or empty, the command checks `CLAUDE_CODE_SESSION_ID`.
+An invalid ID causes `REFUSED` even with `--program`. Without an ID, only a program can send mail.
+The name `cargo-courier` belongs to the delivery service. No other program can use it.
+The command checks the conversation ID and the program name format before it writes any files.
+It also refuses a missing, repeated or reserved program value before any write.
+After a successful settings load, it clears the settings mark before it reads the staff record.
+A staff name conflict stops the send without a mailbox change.
+
+| Caller | Sender name | Sender native ID |
+| --- | --- | --- |
+| Agent | Staff name or conversation address | Conversation address |
+| Program without an agent | `night-check` | `unavailable (a program wrote this message)` |
+| Program that an agent started | `night-check, started by <agent>` | Conversation address of the agent |
+
+`<agent>` uses the staff name or the conversation address if the agent has no staff row.
+For program mail, `read` prints `Reply to: unavailable` in single messages and groups.
 
 `--urgent` or the exact prefix `URGENT:` makes the message urgent.
 For a director, the prefixes are `URGENT:`, `FAULT:`, `OUTAGE:` and `BLOCKED:` in any letter case.
@@ -58,6 +79,7 @@ A producer or test producer uses `producer_batch_minutes`. Other recipients use 
 If routine mail already waits for a future time, the new message uses the earliest such time.
 
 The repeat guard counts urgent copies from the same sender with the same body in the configured window.
+The guard counts each program by name across all conversations. It counts the starting agent separately.
 The count includes archived copies and the proposed message.
 At `repeat_count`, the command prints `HELD` and saves no message.
 Use `--human` to permit this copy. All other checks still apply.
@@ -239,7 +261,7 @@ Each valid mail file contains one JSON object. Unknown fields make a message inv
 
 The identity has a `kind`. A `staff` identity has `staff_id` and `native_id`.
 A `session` identity has only `native_id` with its kind.
-Only a service notice uses the `unavailable` identity. Its `reason` is `service_notice`.
+Program mail uses `session` for a known conversation. Otherwise it uses `unavailable` with the reason `service_notice`.
 
 ## Settings
 
@@ -295,7 +317,8 @@ The program writes `settings-notice` after it stores the notice.
 A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
 The next `send`, `read` or `hook` tries again. `status` never sends a settings notice. A command with valid settings empties the mark under its lock.
 The program never removes a file.
-Settings and full mailbox notices use the sender name `cargo-courier, started by <agent>`.
-The agent name comes from the staff row or the conversation address.
-The caller supplies the native ID. The reply address stays unavailable.
-Without a valid ID, the name ends with `started by an unknown caller` and the identity stays unavailable.
+Settings and full mailbox notices use `cargo-courier, started by <sender>`.
+For a program, `<sender>` includes the name of the starting agent when available.
+The notice keeps the conversation ID if available. It has no reply address.
+If several rows claim the conversation, the settings notice uses the conversation address for the agent.
+If the staff record rejects the program name, the settings notice uses `cargo-courier, started by an unknown caller`.

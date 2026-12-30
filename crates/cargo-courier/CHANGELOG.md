@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Use `send --program NAME` to send mail from a program with or without an agent conversation.
 - Record Codex waiter signals after success. Retry failed commands after the specified delay.
   Record a timeout without a retry. Send one alert per mailbox for each continuous fault.
 - At Claude `Stop`, permit one more signal for unread mail that received one signal during the turn.

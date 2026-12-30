@@ -105,7 +105,7 @@ fn a_sender_without_a_staff_record_has_no_address_in_the_reply_line() {
         (session(), "session:b-2", "session:b-2", "unavailable"),
         (
             Sender::delivery_service(),
-            "unavailable (the delivery service wrote this notice)",
+            "unavailable (a program wrote this message)",
             "cargo-courier, started by an unknown caller",
             "unavailable",
         ),

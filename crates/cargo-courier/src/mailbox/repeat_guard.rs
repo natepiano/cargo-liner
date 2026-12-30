@@ -12,7 +12,9 @@ use super::files;
 use crate::config::Settings;
 use crate::constants::READ;
 use crate::identity::Priority;
+use crate::message::Sender;
 use crate::message::SenderIdentity;
+use crate::message::SenderKind;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome;
@@ -51,7 +53,7 @@ impl<'a> RepeatGuard<'a> {
             && self.candidate(name)
             && let Ok(copy) = mailbox.load(name, path)
             && copy.body == self.message.body
-            && same_sender(&copy.from.identity, &self.message.from.identity)
+            && same_sender(&copy.from, &self.message.from)
         {
             self.remaining -= 1;
         }
@@ -84,8 +86,13 @@ impl<'a> RepeatGuard<'a> {
     }
 }
 
-fn same_sender(left: &SenderIdentity, right: &SenderIdentity) -> bool {
-    match (left, right) {
+fn same_sender(left: &Sender, right: &Sender) -> bool {
+    match (left.kind(), right.kind()) {
+        (SenderKind::Program(a), SenderKind::Program(b)) => return a == b,
+        (SenderKind::Agent, SenderKind::Agent) => {},
+        _ => return false,
+    }
+    match (&left.identity, &right.identity) {
         (Staff { staff_id: a, .. }, Staff { staff_id: b, .. }) => a == b,
         (Unavailable { .. }, _) | (_, Unavailable { .. }) => false,
         (
