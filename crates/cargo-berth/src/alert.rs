@@ -448,7 +448,7 @@ impl Display for Alert {
                 let (names, comparison) = comparison.warning_parts(target, trunk);
                 write!(
                     formatter,
-                    "WARNING: {names} also changed in reservation {reservation_id} of {worktree}. That work is on {target}{comparison} No reservation protects it. Your change can conflict with it when {target} merges. For the other files of that reservation, run `cargo-berth board --reservation {reservation_id} --json`."
+                    "WARNING: {names} also changed in reservation {reservation_id} of {worktree}. That work is on {target}{comparison} No reservation protects it. Your change can conflict with it when {target} merges."
                 )
             },
             Self::HolderUnread {

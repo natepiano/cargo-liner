@@ -15459,7 +15459,10 @@ fn a_folder_claim_names_only_the_changed_files_of_the_holder() -> TestResult {
         blocks
             .iter()
             .any(|block| block["detail"].as_str().is_some_and(|line| {
-                line.contains(&lane.id) && line.contains("src/a.rs") && !line.contains("src/b.rs")
+                line.contains(&lane.id)
+                    && line.contains("src/a.rs")
+                    && !line.contains("src/b.rs")
+                    && !line.contains("cargo-berth board")
             })),
         "{answer}"
     );

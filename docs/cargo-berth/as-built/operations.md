@@ -664,14 +664,14 @@ A claim, a widening, an edit check or a Bash hook can warn about a file that ano
 The warning applies when the target differs from the trunk in that file and no cover or holder extent protects it.
 If the comparison fails, the warning includes the error.
 The warning permits the change.
-It does not appear if your HEAD contains the saved commit.
+It does not appear if your HEAD already contains the saved commit.
 Each worktree gets one warning per reservation and target in 24 hours, even if another file matches.
-The next check after a Bash call includes edits to files you already hold.
+An edit of a file that you already hold gives no warning at once. The next check after a Bash call gives it.
 It checks the open reservations for committed changes and dirty files that your target lacks.
 An earlier change can also give the warning.
 If the check cannot read an extent, it can miss files outside the protection that it retains.
 A commit from a worktree without a reservation gives no warning until that worktree has a reservation and another check runs.
-If the holder discards an uncommitted change that protected the file, the Bash hook can delay the warning for up to five minutes.
+When an uncommitted change of the holder protected the file and that change ends, the warning can come up to five minutes later.
 For a commit outside the agent's Bash tool, only the next check can give the warning.
 
 ### Stale work on an uncovered target
