@@ -5,14 +5,30 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-pub(crate) fn command(root: &Path, group: &str) -> io::Result<Command> {
+pub(crate) struct Fixture<'a> {
+    pub(crate) group: &'a str,
+    pub(crate) names: &'a [&'a str],
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for Fixture<'a> {
+    fn from(group: &'a T) -> Self {
+        Self {
+            group: group.as_ref(),
+            names: &[],
+        }
+    }
+}
+
+pub(crate) fn command<'a>(root: &Path, fixture: impl Into<Fixture<'a>>) -> io::Result<Command> {
+    let fixture = fixture.into();
     build_config(root)?;
     let mut command = Command::new("python3");
     command
         .args(["-I", "-B", "-S"])
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fixed.py"))
         .arg(root)
-        .arg(group);
+        .arg(fixture.group)
+        .args(fixture.names);
     Ok(command)
 }
 

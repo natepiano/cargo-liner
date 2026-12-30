@@ -921,7 +921,7 @@ impl ReservationFacts {
     /// Keep the reservations that still participate in edit and gate decisions.
     fn into_live(mut self) -> LiveReservationFacts {
         self.reservations
-            .retain(|reservation| is_unreleased(reservation));
+            .retain(|reservation| reservation.is_unreleased());
         LiveReservationFacts(self)
     }
 }
@@ -930,19 +930,12 @@ impl TryFrom<ReservationFacts> for LiveReservationFacts {
     type Error = &'static str;
 
     fn try_from(facts: ReservationFacts) -> Result<Self, Self::Error> {
-        if facts.iter().all(is_unreleased) {
+        if facts.iter().all(Reservation::is_unreleased) {
             Ok(Self(facts))
         } else {
             Err("the live checkpoint part contains a settled reservation")
         }
     }
-}
-
-const fn is_unreleased(reservation: &Reservation) -> bool {
-    !matches!(
-        reservation.lifecycle(),
-        ReservationLifecycle::Released { .. }
-    )
 }
 
 impl LiveReservationFacts {
@@ -1074,7 +1067,7 @@ impl ReservationFacts {
     /// The report includes other worktrees even when the caller owns their claims.
     pub(crate) fn has_failed_holder_read_outside(&self, worktree: WorktreeId) -> bool {
         self.has_failed_holder_read(|holder| {
-            holder.actor().worktree != worktree && is_unreleased(holder)
+            holder.actor().worktree != worktree && holder.is_unreleased()
         })
     }
 

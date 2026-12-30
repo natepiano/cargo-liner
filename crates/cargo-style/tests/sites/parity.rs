@@ -15,15 +15,16 @@ use wal::read_wal;
 
 use crate::support;
 use crate::support::TestResult;
+use crate::support::parity::Fixture;
 use crate::support::parity::STATE_DIRECTORY;
 use crate::support::parity::test_process;
 use crate::support::parity::test_process::TestProcess;
 
 #[derive(Deserialize)]
 pub(super) struct SitesParityCase {
-    name:                String,
+    pub(super) name:     String,
     pub(super) rule:     String,
-    ledger:              String,
+    pub(super) ledger:   String,
     pub(super) expected: ExpectedSites,
 }
 
@@ -112,7 +113,20 @@ pub(super) fn reader(state: &Path) -> Command {
     command
 }
 
-pub(super) fn oracle_cases(root: &Path, oracle: &str) -> TestResult<Vec<SitesParityCase>> {
+pub(super) fn oracle_cases(
+    root: &Path,
+    oracle: &str,
+    select: impl Fn(&SitesParityCase) -> bool,
+) -> TestResult<Vec<SitesParityCase>> {
+    let saved = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixed/{oracle}.json"));
+    let cases: Vec<SitesParityCase> = serde_json::from_slice(&std::fs::read(saved)?)?;
+    let names: Vec<_> = cases
+        .iter()
+        .filter(|case| select(case))
+        .map(|case| case.name.as_str())
+        .collect();
+    assert!(!names.is_empty(), "no saved cases for {oracle}");
+
     let repo = root.join("repo");
     std::fs::create_dir(&repo)?;
     let _ = support::git(
@@ -126,21 +140,34 @@ pub(super) fn oracle_cases(root: &Path, oracle: &str) -> TestResult<Vec<SitesPar
     )?;
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = support::restore(root, oracle)?;
+    let output = support::restore(
+        root,
+        Fixture {
+            group: oracle,
+            names: &names,
+        },
+    )?;
     assert!(
         output.status.success(),
         "Python sites oracle: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Ok(serde_json::from_slice(&output.stdout)?)
+    let cases: Vec<SitesParityCase> = serde_json::from_slice(&output.stdout)?;
+    assert!(!cases.is_empty(), "empty group {oracle}");
+    // fixed.py selects by name. Cases with the same name must stay in one group.
+    assert_eq!(cases.len(), names.len(), "case count for {oracle}");
+    Ok(cases)
 }
 
-pub(super) fn run_sites_parity(oracle: &str, directory_prefix: &str) -> TestResult<()> {
+pub(super) fn run_sites_parity(
+    oracle: &str,
+    directory_prefix: &str,
+    select: impl Fn(&SitesParityCase) -> bool,
+) -> TestResult<()> {
     let directory = test_process::private_directory(directory_prefix);
     let root = directory.path();
     let mut mismatches = Vec::new();
-    let cases = oracle_cases(root, oracle)?;
-    assert!(!cases.is_empty(), "empty group {oracle}");
+    let cases = oracle_cases(root, oracle, select)?;
     for case in cases {
         let state = test_process::private_directory("cargo-style-sites-state-");
         mismatches.extend(case.difference(root, &mut reader(state.path()))?);

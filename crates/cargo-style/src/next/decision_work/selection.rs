@@ -25,6 +25,7 @@ use crate::finding::ProjectedSites;
 use crate::finding::RuleFindingReader;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::finding_source::TreeBlobs;
 use crate::footprint::FootprintBase;
 use crate::footprint::FootprintReader;
 use crate::footprint::TicketReservation;
@@ -101,11 +102,11 @@ pub(in crate::next) struct DecisionSelection<'a, 'repo> {
 }
 
 pub(in crate::next) struct DecisionProjection {
-    files:  DecisionFiles,
-    rows:   DecisionRows,
-    held:   HashMap<String, HeldSite>,
-    built:  BuiltHistory,
-    closed: BTreeSet<PathBuf>,
+    files:           DecisionFiles,
+    pub(super) rows: DecisionRows,
+    held:            HashMap<String, HeldSite>,
+    built:           BuiltHistory,
+    closed:          BTreeSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -185,7 +186,22 @@ pub(in crate::next) struct DecisionCandidate {
     pub(super) issue:           PathBuf,
     pub(super) rule:            String,
     /// The buildable finding ids of `member`, in path order.
-    pub(super) findings:        Vec<String>,
+    pub(super) findings:        Vec<(String, PlannedChange)>,
+}
+
+pub(super) enum PlannedChange {
+    File {
+        plan:  FileRenamePlan,
+        files: Vec<String>,
+    },
+    Qualified {
+        owner: String,
+        old:   String,
+        new:   String,
+        files: Vec<String>,
+    },
+    Binding(Vec<String>),
+    Edit(Vec<String>),
 }
 
 impl DecisionProjection {
@@ -915,6 +931,41 @@ fn belongs(row: &DecisionFinding, decision: &ApprovedDecision, catalog: &Catalog
             .is_ok_and(|rule| rule.policy.family == RuleFamily::Known(decision.family))
 }
 
+fn occupied_destination(
+    source: &mut FindingSource<'_>,
+    synced: &str,
+    unit: &CommitResolution,
+    plan: &FileRenamePlan,
+) -> Result<Option<String>, QueueError> {
+    let head = match unit {
+        CommitResolution::Resolved(head) if head != synced => Some(head.as_str()),
+        _ => None,
+    };
+    for commit in std::iter::once(synced).chain(head) {
+        let TreeBlobs::Listed(entries) = source.tree(commit)? else {
+            return Ok(Some(format!("cannot read destination at {commit}")));
+        };
+        for item in plan.moves() {
+            if !entries
+                .get(&item.old)
+                .is_some_and(crate::finding_source::TreeEntry::is_regular_file)
+            {
+                return Ok(Some(format!("rename source {} is missing", item.old)));
+            }
+            for path in [
+                item.new.as_str(),
+                item.old.strip_suffix(".rs").unwrap_or(&item.old),
+                item.new.strip_suffix(".rs").unwrap_or(&item.new),
+            ] {
+                if entries.contains_key(path) {
+                    return Ok(Some(format!("rename path {path} already exists")));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn footprint_base(base: &CommitResolution) -> FootprintBase {
     match base {
         CommitResolution::Resolved(commit) => FootprintBase::WithBase(commit.clone()),
@@ -988,22 +1039,25 @@ impl DecisionSelection<'_, '_> {
         let mut footprints = Vec::new();
         for (path, ids) in free {
             let footprint = self.decision_footprint(work, &path, &ids, edits, &mut waits)?;
-            if !footprint.ids.is_empty() {
+            if !footprint.findings.is_empty() {
                 footprints.push((path, footprint));
             }
         }
         finding_waits(self.notes, &decision.path, waits);
-        for (path, footprint) in footprints {
+        for (path, mut footprint) in footprints {
             let member = tip.crate_of(&path);
-            let ids = footprint.ids.clone();
-            let wait =
-                self.decision_ticket_wait(decision, member, footprint, main_edits.as_deref_mut())?;
+            let wait = self.decision_ticket_wait(
+                decision,
+                member,
+                &mut footprint,
+                main_edits.as_deref_mut(),
+            )?;
             if matches!(wait, DecisionWait::None) {
                 if let Some(candidate) = available
                     .iter_mut()
                     .find(|candidate| candidate.member == member)
                 {
-                    candidate.findings.extend(ids);
+                    candidate.findings.extend(footprint.findings);
                 } else {
                     available.push(DecisionCandidate {
                         kind,
@@ -1011,7 +1065,7 @@ impl DecisionSelection<'_, '_> {
                         member: member.to_owned(),
                         issue: decision.path.clone(),
                         rule: rule_snapshot::base_rule(&decision.rule).to_owned(),
-                        findings: ids,
+                        findings: footprint.findings,
                     });
                 }
             } else if matches!(result.wait, DecisionWait::None) {
@@ -1131,8 +1185,9 @@ impl DecisionSelection<'_, '_> {
             let Some(site) = self.decisions.held.get(id) else {
                 continue;
             };
+            let finding = &site.finding;
             let footprint = edits
-                .read(&site.finding, self.source)
+                .read(finding, self.source)
                 .map_err(FindingFailure::from)?;
             let reason = footprint
                 .uncertain()
@@ -1155,38 +1210,60 @@ impl DecisionSelection<'_, '_> {
                             !matches!(self.busy.availability(file), FileAvailability::Free)
                         })
                         .map(|file| format!("edits {file}, busy"))
-                })
-                .map_or_else(|| self.single_rename_refusal(id), |reason| Ok(Some(reason)))?;
+                });
             if let Some(reason) = reason {
                 *waits.entry((path.to_owned(), reason)).or_insert(0) += 1;
-            } else {
-                result.ids.push(id.clone());
-                result.paths.extend(footprint.files().iter().cloned());
+                continue;
             }
+            let change = match self.queued_rename_plan(&BTreeSet::from([id.clone()])) {
+                QueuedRenamePlan::Valid(mut plans) => {
+                    if let Some(plan) = plans.pop() {
+                        if let Some(reason) =
+                            occupied_destination(self.source, self.synced, self.unit, &plan)?
+                        {
+                            *waits.entry((path.to_owned(), reason)).or_insert(0) += 1;
+                            continue;
+                        }
+                        PlannedChange::File {
+                            plan,
+                            files: footprint.files().to_vec(),
+                        }
+                    } else {
+                        let files = footprint.files().to_vec();
+                        match RenameIntent::read(path, &finding.edit) {
+                            RenameIntent::Qualified(rename) => PlannedChange::Qualified {
+                                owner: rename.owner.to_owned(),
+                                old: rename.old.to_owned(),
+                                new: rename.new.to_owned(),
+                                files,
+                            },
+                            RenameIntent::Binding => PlannedChange::Binding(files),
+                            _ => PlannedChange::Edit(files),
+                        }
+                    }
+                },
+                QueuedRenamePlan::Refused { reason } => {
+                    *waits.entry((path.to_owned(), reason)).or_insert(0) += 1;
+                    continue;
+                },
+                QueuedRenamePlan::ReadFailure(error) => return Err(error),
+            };
+            result.findings.push((id.clone(), change));
+            result.paths.extend(footprint.files().iter().cloned());
         }
         Ok(result)
-    }
-
-    /// The refusal of one finding's own file renames, as Python `ticket_file_renames` of one
-    /// finding.
-    fn single_rename_refusal(&self, id: &str) -> Result<Option<String>, QueueError> {
-        match self.queued_rename_plan(&BTreeSet::from([id.to_owned()])) {
-            QueuedRenamePlan::Valid(_) => Ok(None),
-            QueuedRenamePlan::Refused { reason } => Ok(Some(reason)),
-            QueuedRenamePlan::ReadFailure(error) => Err(error),
-        }
     }
 
     fn decision_ticket_wait(
         &mut self,
         decision: &ApprovedDecision,
         member: &str,
-        mut footprint: DecisionFootprint,
+        footprint: &mut DecisionFootprint,
         main_edits: Option<&mut FootprintReader<'_>>,
     ) -> Result<DecisionWait, QueueError> {
         let mut certainty = MainFootprint::Certain;
         if let Some(edits) = main_edits {
-            for id in &footprint.ids {
+            for (id, change) in &mut footprint.findings {
                 let Some(site) = self.decisions.held.get(id) else {
                     continue;
                 };
@@ -1196,6 +1273,13 @@ impl DecisionSelection<'_, '_> {
                 if !at_main.uncertain().is_empty() {
                     certainty = MainFootprint::Uncertain;
                 }
+                let files = match change {
+                    PlannedChange::File { files, .. }
+                    | PlannedChange::Qualified { files, .. }
+                    | PlannedChange::Binding(files)
+                    | PlannedChange::Edit(files) => files,
+                };
+                files.extend(at_main.files().iter().cloned());
                 footprint.paths.extend(at_main.files().iter().cloned());
             }
         }
@@ -1206,7 +1290,7 @@ impl DecisionSelection<'_, '_> {
                 "footprint unknown: selected footprint at main is uncertain".to_owned(),
             )));
         }
-        let files: Vec<_> = footprint.paths.into_iter().collect();
+        let files: Vec<_> = footprint.paths.drain().collect();
         if let Some(wait) = self.peers.check(&files)? {
             return Ok(DecisionWait::Merge(wait));
         }
@@ -1243,8 +1327,8 @@ impl DecisionSelection<'_, '_> {
 
 #[derive(Default)]
 struct DecisionFootprint {
-    ids:   Vec<String>,
-    paths: HashSet<String>,
+    findings: Vec<(String, PlannedChange)>,
+    paths:    HashSet<String>,
 }
 
 #[derive(Default)]

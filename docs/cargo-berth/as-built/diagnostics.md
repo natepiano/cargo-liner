@@ -49,16 +49,29 @@ Berth cannot read branch <branch>, which orders these reservations. Run `git log
 
 ## Open release (List 6298)
 
-A command that saves or replaces a checkpoint checks it once in the same command.
+The first pass saves or replaces the checkpoint. It lists differences without judging integration.
+For example, it can report “Files that differ from main (12345678): a.rs, b.rs.”
+The second pass checks integration. The target can move between these passes.
+If the recorded target is missing, Berth tries to compare the checkpoint with the trunk.
+If the comparison leaves the reservation open, the comparison message names the trunk and its commit.
+The last complete reconciliation supplies the alerts, including `target_missing` when applicable.
 
 - A successful release gives the usual proof and exit 0.
 - An open reservation keeps the checkpoint payload and exit 8. “The checkpoint is saved.” precedes the comparison below.
-- A failed comparison with a known open reservation keeps the checkpoint payload and exit 8. “cargo-berth could not compare the checkpoint with the integration target.” precedes the cause and the next command.
+- A failed comparison with a known open reservation keeps the checkpoint payload and exit 8. “cargo-berth could not find out if the integration target has the work of the checkpoint.” precedes the cause and the next command.
 
-The answer includes each notice from both passes once.
-The last complete reconciliation supplies the alerts and the maintenance result.
+The answer includes each distinct notice about kept work and local releases from both passes.
+The last complete reconciliation supplies failed remote reads, alerts and the maintenance result.
+When the target has the work but lacks a cover, the answer gives the cause and the next command.
+The target owner must register a missing checkout. The checkout owner must publish or update a branch at a different tip.
+After the owner corrects the problem, run `cargo-berth release <id>` for your outstanding reservation.
+The answer removes the ID of an ended reservation from waiting alerts, even when the second pass fails.
+An alert for lost integration evidence can still name a reservation that ended before the command.
+For a shared upstream failure, the notice for the other reservations names the branch.
 If the second pass fails without a reservation state, `release` reads the journal without the mutation lock.
-A recorded release gives `already_ended` and exit 0.
+A successful end after the checkpoint gives `ended_now` and exit 0.
+Lost integration evidence keeps exit 2 and the recovery instructions.
+The success message starts with “Reservation <id> ended while this release ran.” It then gives the disposition. For `object_unknown`, it also gives the failed check and the recovery step.
 If the read fails, the answer gives `unknown` and the exit code of the failure.
 A busy ledger gives “The ledger lock is busy.” and the command to repeat.
 
@@ -89,8 +102,8 @@ It omits the commands for those files until the reservation moves to the rewritt
 |---|---|
 | The target does not have the saved work. The holder worktree still exists and has an uncommitted change to a file of the reservation. | "Commit the change. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | The target does not have the work. | "Merge the work into <target>. Then run `cargo-berth release <id>`." |
-| The target has the saved commit, and a file of the reservation differs. | "<target> has the saved commit <commit>, but not the later work. Commit and merge the later work into <target>. Then run `cargo-berth release <id>`." |
-| The target has the saved commit, and only other files differ. | "<target> has the saved commit <commit>. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release <id> --json` to list them in `pending_paths`. When <target> and the holder worktree agree on these files, run `cargo-berth release <id>`." |
+| The target has the work of the saved commit, and a file of the reservation differs. | "<target> has the work of the saved commit <commit>, but not the later work. Commit and merge the later work into <target>. Then run `cargo-berth release <id>`." |
+| The target has the work of the saved commit, and only other files differ. | "<target> has the work of the saved commit <commit>. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release <id> --json` to list them in `pending_paths`. When <target> and the holder worktree agree on these files, run `cargo-berth release <id>`." |
 | Only the local target branch has the work, also through a squash. | "Reservation <id>: the local branch <target> contains this work, but <copy> is not confirmed to contain it. Push <target>. If <remote> already has the merge, run `git fetch <remote>`. Then try again." |
 | The trunk has the work, but the recorded target does not. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Choose one. (1) If units that merge into <target> still need protection, merge the work into <target>. Then run `cargo-berth release <id>`. (2) Run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`. Choice 2 ends protection of these files for units that merge into <target>." |
 | Only the local trunk has the work. | "The local trunk <trunk> contains this work, but <copy> is not confirmed to contain it. The recorded target <target> does not contain it. Choose one. (1) If units that merge into <target> still need protection, merge the work into <target>. Then run `cargo-berth release <id>`. (2) Push <trunk>. Then run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`. Choice 2 ends protection of these files for units that merge into <target>." |
@@ -120,7 +133,10 @@ The first applicable rule selects among the other steps.
    This rule also applies after removal of the holder worktree.
 4. Without such a notice, the message gives `integrate` and the alternatives `resolve --integrated-as` and `release --abandon`.
 
-The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
+For an open reservation, `evidence_revalidated` with `object_unknown` gives exit 9.
+If the protected commit is missing, `release` creates no retention ref for it.
+It omits the notice about a missing upstream copy. Reconciliation can maintain other refs.
+Otherwise it gives that notice when the upstream copy is missing.
 
 If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, the exit code is 8. If the command saved no checkpoint, `payload.data.status` is `target_unread`. The cause is:
 
@@ -138,14 +154,17 @@ A `release` does not end a reservation because the trunk has the work. If other 
 
 This applies to a reservation with a checkpoint. Git must not list the holder worktree, also not as prunable, and nothing must be at its recorded path.
 Any session can run `release` from any worktree. Berth checks the saved commit, later work and `kept` paths.
-The target can contain the saved commit through a squash or a rebase.
-If the target has the saved commit and Berth finds no later commit, a reservation without `kept` paths ends with exit 0.
-If the target does not have the saved commit, the reservation stays open with exit 8, and the message names the commit.
+A squash or a rebase can give the target the work of the saved commit.
+The target must have the work of the saved commit.
+The target must also have all later work within the reservation.
+Berth must find no `kept` paths.
+If these conditions hold, the reservation ends with exit 0 once Berth has any required cover and remote confirmation.
+If the target lacks the work of the saved commit, the reservation stays open with exit 8, and the message names the commit.
 
 The claim branch can have later commits on reserved files that the target does not have. The reservation then stays open with exit 8:
 
 ```text
-Reservation <id> remains outstanding; refs/heads/<target> has the saved commit <oid>, but not the later work of refs/heads/<branch>. Pending paths: <paths>. Integrate refs/heads/<branch>. Run `cargo-berth release <id>`.
+Reservation <id> remains outstanding; refs/heads/<target> has the work of the saved commit <oid>, but not the later work of refs/heads/<branch>. Pending paths: <paths>. Integrate refs/heads/<branch>. Run `cargo-berth release <id>`.
 ```
 
 `release` also reads the last commit that the journal records for the holder. This finds later work on a second branch, on a detached HEAD, or on a claim branch that was deleted or made again. The message then names `commit <oid>` and not a branch.
@@ -154,7 +173,7 @@ If an amend or a rebase replaced that commit and the target has different conten
 A later commit that no `cargo-berth` command recorded and that the claim branch does not have is not found.
 A squash or a rebase in the history of the target is accepted, also when the target changed the same files later.
 
-If the target has the saved commit, Berth finds no later commit and `kept` lists paths, the reservation stays open with exit 9.
+If the target has the work of the saved commit, Berth finds no later commit and `kept` lists paths, the reservation stays open with exit 9.
 
 ```text
 Reservation <id> remains outstanding. The holder worktree <path> is gone. An earlier comparison found work in <paths> that the recorded commits do not explain. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree that contains this work. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.

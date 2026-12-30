@@ -100,24 +100,23 @@ struct ProofTargetCase {
 }
 
 #[test]
-fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
+fn rename_applied_matches_python_without_a_policy() -> TestResult<()> {
     let directory = private_directory("cargo-style-rename-applied-");
     let root = directory.path();
-    let repository = root.join("repo");
-    std::fs::create_dir(&repository)?;
-    git(
-        &repository,
-        &[
-            "init",
-            "-q",
-            "--object-format=sha1",
-            "--initial-branch=main",
-        ],
-    )?;
     let oracle = read_oracle(root)?;
-    for request in &oracle.requests {
-        assert_answers(root, request, &oracle.synced_tip)?;
-    }
+    assert_requests(root, &oracle, |policy| {
+        matches!(policy, RenamePolicy::Omitted)
+    })
+}
+
+#[test]
+fn rename_applied_matches_python_with_policy_and_proof_targets() -> TestResult<()> {
+    let directory = private_directory("cargo-style-rename-applied-");
+    let root = directory.path();
+    let oracle = read_oracle(root)?;
+    assert_requests(root, &oracle, |policy| {
+        !matches!(policy, RenamePolicy::Omitted)
+    })?;
     let first = oracle
         .requests
         .iter()
@@ -131,6 +130,20 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
     assert_proofs_before_sync(root, &oracle.proof_target)?;
     assert_rename_without_synced_commit(root, &oracle.missing_synced_commit)?;
     assert_companion_admissions(root, &oracle.companion_admissions, &oracle.synced_tip)
+}
+
+fn assert_requests(
+    root: &Path,
+    oracle: &OracleAnswers,
+    selects: impl Fn(&RenamePolicy) -> bool,
+) -> TestResult<()> {
+    let mut requests = oracle
+        .requests
+        .iter()
+        .filter(|request| selects(&request.policy))
+        .peekable();
+    assert!(requests.peek().is_some(), "no saved requests");
+    requests.try_for_each(|request| assert_answers(root, request, &oracle.synced_tip))
 }
 
 fn assert_rename_without_synced_commit(

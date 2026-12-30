@@ -2,11 +2,14 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::Path;
 use std::path::PathBuf;
 
 use super::evidence;
 use super::selection::DecisionCandidate;
 use super::selection::DecisionSelection;
+use super::selection::PlannedChange;
 use crate::ledger_read::decisions::FindingKind;
 use crate::queue::reply::ProposalDecisions;
 use crate::queue::request::QueueError;
@@ -64,7 +67,141 @@ impl DecisionBatch {
     }
 }
 
+fn module_paths(file: &str) -> [&Path; 2] {
+    [
+        Path::new(file),
+        Path::new(file.strip_suffix(".rs").unwrap_or(file)),
+    ]
+}
+
+fn reserve_moves<'a>(
+    ordered: &[(&'a str, &'a PlannedChange)],
+    deferred: &mut HashSet<&'a str>,
+) -> HashSet<&'a Path> {
+    let mut destinations = HashSet::new();
+    let mut reserved = HashSet::new();
+    let mut occupied = HashSet::new();
+    for &(id, change) in ordered {
+        let PlannedChange::File { plan, .. } = change else {
+            continue;
+        };
+        let paths = || {
+            plan.moves()
+                .flat_map(|item| [&item.old, &item.new])
+                .flat_map(|file| module_paths(file))
+        };
+        if paths()
+            .any(|path| occupied.contains(path) || path.ancestors().any(|p| reserved.contains(p)))
+        {
+            deferred.insert(id);
+            continue;
+        }
+        for item in plan.moves() {
+            destinations.extend(module_paths(&item.new));
+            destinations.insert(module_paths(&item.old)[1]);
+        }
+        reserved.extend(paths());
+        occupied.extend(paths().flat_map(Path::ancestors));
+    }
+    destinations
+}
+
+/// Reserve both module folders and the destination before accepting source edits.
+/// New source edits can delay a filed rename. An edit that cannot follow stays open for a new
+/// reading.
+fn deferred_changes<'a>(ordered: &[(&'a str, &'a PlannedChange)]) -> HashSet<&'a str> {
+    let mut deferred = HashSet::new();
+    let destinations = reserve_moves(ordered, &mut deferred);
+    let blocked = |files: &[String]| {
+        files
+            .iter()
+            .flat_map(|file| Path::new(file).ancestors())
+            .any(|path| destinations.contains(path))
+    };
+    let mut edited = HashSet::<&String>::new();
+    for &(id, change) in ordered {
+        if let PlannedChange::Edit(files) = change {
+            if blocked(files) {
+                deferred.insert(id);
+            } else {
+                edited.extend(files);
+            }
+        }
+    }
+    let mut parts = HashSet::new();
+    let mut leaves = HashSet::new();
+    let mut renamed = HashSet::<&String>::new();
+    for &(id, change) in ordered {
+        let PlannedChange::Qualified {
+            owner,
+            old,
+            new,
+            files,
+        } = change
+        else {
+            continue;
+        };
+        let names = [old.as_str(), new.as_str()];
+        if blocked(files)
+            || files.iter().any(|file| edited.contains(file))
+            || names.iter().any(|name| parts.contains(name))
+            || owner.split("::").any(|part| leaves.contains(part))
+        {
+            deferred.insert(id);
+            continue;
+        }
+        leaves.extend(names);
+        parts.extend(owner.split("::").chain(names));
+        renamed.extend(files);
+    }
+    let mut bindings = Vec::new();
+    for &(id, change) in ordered {
+        if let PlannedChange::Binding(files) = change {
+            if blocked(files)
+                || files
+                    .iter()
+                    .any(|file| edited.contains(file) || renamed.contains(file))
+            {
+                deferred.insert(id);
+            } else {
+                bindings.extend(files.iter());
+            }
+        }
+    }
+    renamed.extend(bindings);
+    for &(id, change) in ordered {
+        if let PlannedChange::File { plan, files } = change
+            && (plan.moves().any(|item| edited.contains(&item.old))
+                || files.iter().any(|file| renamed.contains(file)))
+        {
+            deferred.insert(id);
+        }
+    }
+    deferred
+}
+
 impl DecisionSelection<'_, '_> {
+    fn conflicts<'a>(&self, candidates: &[&'a DecisionCandidate]) -> HashSet<&'a str> {
+        let changes: HashMap<_, _> = candidates
+            .iter()
+            .filter(|candidate| candidate.member == candidates[0].member)
+            .flat_map(|candidate| &candidate.findings)
+            .map(|(id, change)| (id.as_str(), change))
+            .collect();
+        let ordered = self
+            .decisions
+            .rows
+            .findings
+            .iter()
+            .filter_map(|row| {
+                changes
+                    .get_key_value(row.id.as_str())
+                    .map(|(&id, &change)| (id, change))
+            })
+            .collect::<Vec<_>>();
+        deferred_changes(&ordered)
+    }
+
     /// Fill one rule and crate, then add same-family findings on its selected files.
     ///
     /// `candidates` are in work order and share `family`; the first is the primary decision.
@@ -73,7 +210,18 @@ impl DecisionSelection<'_, '_> {
         candidates: &[&DecisionCandidate],
         family: Family,
     ) -> Result<DecisionBatch, QueueError> {
-        let first = candidates[0];
+        let deferred = self.conflicts(candidates);
+        let first = candidates
+            .iter()
+            .copied()
+            .find(|candidate| {
+                candidate.member == candidates[0].member
+                    && candidate
+                        .findings
+                        .iter()
+                        .any(|(id, _)| !deferred.contains(id.as_str()))
+            })
+            .unwrap_or(candidates[0]);
         let primary: Vec<_> = candidates
             .iter()
             .copied()
@@ -82,14 +230,16 @@ impl DecisionSelection<'_, '_> {
         let primary_files: BTreeSet<String> = primary
             .iter()
             .flat_map(|candidate| &candidate.findings)
-            .map(|id| self.decisions.finding(id).map(|row| row.path.clone()))
+            .filter(|(id, _)| !deferred.contains(id.as_str()))
+            .map(|(id, _)| self.decisions.finding(id).map(|row| row.path.clone()))
             .collect::<Result<_, QueueError>>()?;
         let lengths = self.line_counts(&primary_files)?;
         let mut selected = Vec::new();
         for path in &primary_files {
             for candidate in &primary {
-                for id in &candidate.findings {
-                    if &self.decisions.finding(id)?.path == path {
+                for (id, _) in &candidate.findings {
+                    if !deferred.contains(id.as_str()) && &self.decisions.finding(id)?.path == path
+                    {
                         let finding = self.admission(candidate, id)?;
                         admit(&mut selected, finding, &lengths);
                     }
@@ -105,8 +255,10 @@ impl DecisionSelection<'_, '_> {
                 && candidate.family == family
                 && candidate.rule != first.rule
             {
-                for id in &candidate.findings {
-                    if files.contains(&self.decisions.finding(id)?.path) {
+                for (id, _) in &candidate.findings {
+                    if !deferred.contains(id.as_str())
+                        && files.contains(&self.decisions.finding(id)?.path)
+                    {
                         let finding = self.admission(candidate, id)?;
                         admit(&mut selected, finding, &lengths);
                     }
@@ -215,13 +367,120 @@ mod tests {
     use std::path::PathBuf;
 
     use super::Admitted;
+    use super::PlannedChange;
     use super::StructureLimit;
     use super::admit;
+    use super::deferred_changes;
     use crate::queue::slices::Limits;
     use crate::queue::slices::SliceKind;
+    use crate::rename_classifiers::FileRename;
+    use crate::rename_classifiers::FileRenamePlan;
 
     const FIRST: &str = "src/a.rs";
     const SECOND: &str = "src/b.rs";
+
+    fn file_move(old: &str, new: &str) -> PlannedChange {
+        PlannedChange::File {
+            files: vec![old.to_owned(), new.to_owned()],
+            plan:  FileRenamePlan {
+                first:      FileRename {
+                    old: old.to_owned(),
+                    new: new.to_owned(),
+                },
+                companions: Vec::new(),
+            },
+        }
+    }
+
+    fn qualified(owner: &str, old: &str, new: &str) -> PlannedChange {
+        PlannedChange::Qualified {
+            owner: owner.to_owned(),
+            old:   old.to_owned(),
+            new:   new.to_owned(),
+            files: vec![FIRST.to_owned()],
+        }
+    }
+
+    #[test]
+    fn conflicts_follow_source_destination_and_creation_order() {
+        let change = file_move(FIRST, "src/meter.rs");
+        for (file, other, loser) in [
+            (FIRST, SECOND, "move"),
+            ("src/a/helper.rs", SECOND, "edit"),
+            ("src/meter.rs", SECOND, "edit"),
+            ("src/meter/helper.rs", SECOND, "edit"),
+            ("src/meter/helper.rs", FIRST, "edit"),
+        ] {
+            let edit = PlannedChange::Edit(vec![other.to_owned(), file.to_owned()]);
+            let mut pair = [("move", &change), ("edit", &edit)];
+            for _ in 0..2 {
+                assert_eq!(deferred_changes(&pair), [loser].into(), "{file}");
+                pair.reverse();
+            }
+        }
+        let binding = PlannedChange::Binding(vec![FIRST.to_owned()]);
+        let original = qualified("Kind", "Old", "Current");
+        for (first, second) in [
+            (&change, file_move(SECOND, "src/meter.rs")),
+            (&original, qualified("::Kind", "Current", "Latest")),
+            (&original, qualified("Kind", "Other", "Current")),
+            (&original, qualified("nested::Kind", "Current", "Latest")),
+            (&original, qualified("nested", "Kind", "Category")),
+            (&original, qualified("Kind", "Old", "New")),
+        ] {
+            let mut pair = [("a", first), ("b", &second)];
+            for _ in 0..2 {
+                assert_eq!(deferred_changes(&pair), [pair[1].0].into());
+                pair.reverse();
+            }
+        }
+        let edit = PlannedChange::Edit(vec![FIRST.to_owned()]);
+        let mut shared_move = file_move(FIRST, "src/meter.rs");
+        let mut shared_type = qualified("a", "Old", "Fresh");
+        if let PlannedChange::File { files, .. } = &mut shared_move {
+            files.push("src/lib.rs".to_owned());
+        }
+        if let PlannedChange::Qualified { files, .. } = &mut shared_type {
+            files.push("src/lib.rs".to_owned());
+        }
+        let second = qualified("Kind", "C", "D");
+        for (first, later) in [
+            (&edit, &binding),
+            (&edit, &original),
+            (&original, &binding),
+            (&binding, &change),
+            (&original, &change),
+            (&shared_type, &shared_move),
+        ] {
+            let mut pair = [("first", first), ("later", later)];
+            for _ in 0..2 {
+                assert_eq!(deferred_changes(&pair), ["later"].into());
+                pair.reverse();
+            }
+        }
+        let other_binding = PlannedChange::Binding(vec![FIRST.to_owned()]);
+        for (left, right) in [(&binding, &other_binding), (&original, &second)] {
+            let mut pair = [("left", left), ("right", right)];
+            for _ in 0..2 {
+                assert!(deferred_changes(&pair).is_empty());
+                pair.reverse();
+            }
+        }
+        let independent: Vec<_> = (0..500)
+            .map(|n| {
+                let id = n.to_string();
+                (
+                    id,
+                    file_move(&format!("src/old{n}.rs"), &format!("src/new{n}.rs")),
+                )
+            })
+            .collect();
+        let rows = independent
+            .iter()
+            .map(|(id, change)| (id.as_str(), change))
+            .collect::<Vec<_>>();
+        assert!(deferred_changes(&rows).is_empty());
+    }
 
     #[test]
     fn secondary_structure_findings_preserve_a_primary_batch_above_the_structure_line_cap() {

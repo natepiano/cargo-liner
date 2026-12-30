@@ -1034,13 +1034,18 @@ fn next_never_waives_at_a_later_held_judgment() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_scope_rank_and_footprint_for_decisions() -> TestResult<()> {
-    compare_groups([
-        "decision-scope-and-rank",
-        "decision-rank-exemption",
-        "decision-structure-and-busy",
-        "decision-unsynced-and-footprint",
-    ])
+fn next_checks_decision_scope_rank_structure_and_busy_files() -> TestResult<()> {
+    compare_groups(["decision-scope-and-rank", "decision-structure-and-busy"])
+}
+
+#[test]
+fn next_checks_decision_rank_exemptions() -> TestResult<()> {
+    compare_group("decision-rank-exemption")
+}
+
+#[test]
+fn next_checks_decision_sync_and_footprint() -> TestResult<()> {
+    compare_group("decision-unsynced-and-footprint")
 }
 
 #[test]
@@ -1071,6 +1076,211 @@ fn next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResul
 #[test]
 fn next_skips_an_unparsed_rename_when_it_forms_new_work() -> TestResult<()> {
     compare_group("new-proposal-skips-unparsed-rename")
+}
+
+/// Write a child commit without changing the fixture's checkout or index.
+fn proposal_commit(repo: &Path, parent: &str, files: &[(&str, &str)]) -> TestResult<String> {
+    let repository = gix::open(repo)?;
+    let parent = repository.find_commit(gix::ObjectId::from_hex(parent.as_bytes())?)?;
+    let mut commit = parent.decode()?.into_owned()?;
+    let mut tree = repository.edit_tree(commit.tree)?;
+    for &(path, text) in files {
+        tree.upsert(
+            path,
+            gix::objs::tree::EntryKind::Blob,
+            repository.write_blob(text)?,
+        )?;
+    }
+    commit.tree = tree.write()?.detach();
+    commit.parents.clear();
+    commit.parents.push(parent.id);
+    commit.message = "Prepare proposal files\n".into();
+    Ok(repository.write_object(commit)?.to_string())
+}
+
+#[test]
+fn next_separates_conflicting_file_moves() -> TestResult<()> {
+    with_next_fixture("new-proposal-skips-unparsed-rename", |fixture| {
+        let db = Connection::open(fixture.directory.join("ledger.sqlite"))?;
+        db.execute_batch("PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY")?;
+        let parent: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+        let tip = proposal_commit(
+            &fixture.directory.join("repo"),
+            &parent,
+            &[
+                ("crates/alpha/src/third.rs", "fn sample() {}"),
+                ("crates/alpha/src/fourth.rs", "fn sample() {}"),
+                ("crates/alpha/src/fifth.rs", "fn sample() {}"),
+            ],
+        )?;
+        fixture.sync_to(&tip)?;
+        let head = proposal_commit(
+            &fixture.directory.join("repo"),
+            &tip,
+            &[("crates/alpha/src/local.rs/child", "occupied")],
+        )?;
+        let repo = gix::open(fixture.directory.join("repo"))?;
+        repo.reference(
+            repo.head_name()?.ok_or("missing unit branch")?,
+            gix::ObjectId::from_hex(head.as_bytes())?,
+            gix::refs::transaction::PreviousValue::Any,
+            "Occupy the rename destination",
+        )?;
+        let setup = db.unchecked_transaction()?;
+        setup.execute_batch(
+            "UPDATE held_findings SET after='Rename probe.rs to frame.rs.' WHERE finding_id='63f69650d779282e';
+             CREATE TEMP TABLE extra AS SELECT * FROM held_findings WHERE finding_id='ebca579d8012485b';",
+        )?;
+        for (id, file, kind, after) in [
+            ("0000000000000001", "fifth", "type", "u16"),
+            (
+                "0000000000000006",
+                "fifth",
+                "rename",
+                "Rename fifth.rs to typed.rs.",
+            ),
+            (
+                "0000000000000002",
+                "gauge",
+                "restructure",
+                "Move sample into sample.rs.",
+            ),
+            (
+                "0000000000000003",
+                "gauge",
+                "restructure",
+                "Split gauge.rs into parts.rs.",
+            ),
+            (
+                "0000000000000004",
+                "third",
+                "rename",
+                "Rename third.rs to frame.rs.",
+            ),
+            (
+                "0000000000000005",
+                "fourth",
+                "rename",
+                "Rename fourth.rs to local.rs.",
+            ),
+        ] {
+            setup.execute(
+                "UPDATE extra SET finding_id=?,path=?,kind=?,after=?,created_at='2026-12-24'",
+                (id, format!("{ALPHA}/src/{file}.rs"), kind, after),
+            )?;
+            setup.execute("INSERT INTO held_findings SELECT * FROM extra", [])?;
+        }
+        setup.commit()?;
+        let output = fixture.next_without_store()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            reply["ticket"]["finding_ids"],
+            json!([
+                "0000000000000001",
+                "0000000000000002",
+                "0000000000000003",
+                "63f69650d779282e"
+            ]),
+            "{reply}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn next_ticket_yields_only_independent_module_edits() -> TestResult<()> {
+    let directory = test_process::private_directory("cargo-style-yield-");
+    let repo = directory.path();
+    let repository = gix::init(repo)?;
+    let author = gix::actor::SignatureRef {
+        name:  "Next Test".into(),
+        email: "next@example.invalid".into(),
+        time:  "1 +0000",
+    };
+    let parent = repository
+        .commit_as(
+            author,
+            author,
+            "HEAD",
+            "base",
+            repository.empty_tree().id,
+            None::<gix::ObjectId>,
+        )?
+        .to_string();
+    let ledger = repo.join("ledger.sqlite");
+    let db = Connection::open(&ledger)?;
+    db.execute_batch(
+        r#"PRAGMA synchronous=OFF;
+           PRAGMA journal_mode=MEMORY;
+           BEGIN;
+           CREATE TABLE ledger_revision(revision);
+           INSERT INTO ledger_revision VALUES(1);
+           CREATE TABLE ticket_publications(ticket);
+           CREATE TABLE ticket_finding_yields(ticket,finding_id);
+           CREATE TABLE finding_needs(finding_id,path);
+           CREATE TABLE blocked_finding_needs(finding_id,path);
+           CREATE TABLE sync(id,tip);
+           INSERT INTO sync VALUES(1,'');
+           CREATE TABLE held_findings(finding_id,path,kind,before,after);
+           INSERT INTO held_findings VALUES
+             ('63f69650d779282e','crates/alpha/src/group/probe.rs','restructure','','Split the file.'),
+             ('ebca579d8012485b','crates/alpha/src/group/gauge.rs','restructure','','Split the file.');
+           CREATE TABLE tickets(id,state,kind,base,files,finding_ids);
+           INSERT INTO tickets VALUES('1','assigned','proposal','','[]','["63f69650d779282e","ebca579d8012485b"]');
+           COMMIT;"#,
+    )?;
+    let request = json!({"operation":"yield_findings","id":"1","named":["63f69650d779282e"]});
+    for (visibility, extra, base) in [
+        ("", "fn helper() {}", "tip"),
+        ("", "mod inline {}", "tip"),
+        ("", "", "tip"),
+        ("pub(in crate::group) ", "", "tip"),
+        ("", "", ""),
+    ] {
+        let owner = format!("{visibility}mod gauge;\npub mod probe;\n{extra}\n");
+        let tip = proposal_commit(
+            repo,
+            &parent,
+            &[
+                ("crates/alpha/src/group/mod.rs", &owner),
+                ("crates/alpha/src/group/probe.rs", "fn sample() {}"),
+                ("crates/alpha/src/group/gauge.rs", "fn sample() {}"),
+            ],
+        )?;
+        let setup = db.unchecked_transaction()?;
+        setup.execute("UPDATE sync SET tip=?", [&tip])?;
+        setup.execute(
+            "UPDATE tickets SET base=?",
+            [if base.is_empty() { base } else { &tip }],
+        )?;
+        setup.commit()?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
+        command
+            .args(["ticket", "yield-findings", "--repo"])
+            .arg(repo)
+            .arg("--ledger")
+            .arg(&ledger);
+        let output =
+            TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
+        if extra.is_empty() && !base.is_empty() {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let plan: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(plan["kept"], json!(["ebca579d8012485b"]));
+            assert_eq!(plan["freed"][0]["finding_id"], "63f69650d779282e");
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("frees every finding"));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1167,15 +1377,21 @@ fn next_checks_a_stored_finding_against_its_commit_history() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_the_holding_judgment_for_a_stored_finding() -> TestResult<()> {
+fn next_checks_the_rule_pin_fingerprint_and_file_scope_of_a_holding_judgment() -> TestResult<()> {
     compare_groups([
         "stored-site-holder-pin-and-fingerprint",
-        "stored-site-holder-ancestry",
-        "stored-site-holder-removal",
-        "stored-site-manifest-inputs",
-        "stored-site-explicit-inputs",
         "stored-site-file-scope",
     ])
+}
+
+#[test]
+fn next_checks_the_history_of_a_holding_judgment() -> TestResult<()> {
+    compare_groups(["stored-site-holder-ancestry", "stored-site-holder-removal"])
+}
+
+#[test]
+fn next_checks_manifest_and_explicit_inputs_of_a_holding_judgment() -> TestResult<()> {
+    compare_groups(["stored-site-manifest-inputs", "stored-site-explicit-inputs"])
 }
 
 #[test]
@@ -1362,7 +1578,15 @@ fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()>
     let root = fixture.path();
     for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
-        compare_case_with_work_tree(root, case, Some(&work_tree))?;
+        let store = tempfile::tempdir_in(root)?;
+        let _ = compare_case_with_environment(
+            root,
+            case,
+            [
+                (STATE_DIRECTORY, store.path()),
+                ("GIT_WORK_TREE", &work_tree),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -1409,7 +1633,48 @@ fn next_reads_wal_with_an_alternate_home() -> TestResult<()> {
 }
 
 #[test]
-fn next_reads_staff_from_the_remote_authority() -> TestResult<()> { compare_group("remote-staff") }
+fn next_reads_staff_from_the_remote_authority() -> TestResult<()> {
+    let fixture = test_process::private_directory("style-remote-change-");
+    let root = fixture.path();
+    let mut cases = oracle_cases(root, "remote-staff")?;
+    let index = cases
+        .iter()
+        .position(|case| case.name == "legacy-decision-from-natedev")
+        .ok_or("missing remote case")?;
+    let case = cases.remove(index);
+    for other in cases {
+        compare_case(root, other)?;
+    }
+    let directory = root.join(&case.name);
+    let unit = case.unit.clone();
+    let store = root.join("store");
+    let first = compare_case_with_environment(root, case, [(STATE_DIRECTORY, store.as_path())])?;
+    assert!(first.status.success());
+    let database = Connection::open(store.join("repo/selection.sqlite"))?;
+    check_stored_workspace(&database)?;
+    fs::remove_file(directory.join("bin/staff-snapshot.json"))?;
+    let mut command = next_command(root, &directory, &unit, StaffSource::Remote)?;
+    let changed = test_process::output(command.env(STATE_DIRECTORY, &store))?;
+    assert!(!changed.status.success());
+    assert_eq!(
+        changed,
+        run_next(root, &directory, &unit, StaffSource::Remote)?
+    );
+    Ok(())
+}
+
+fn check_stored_workspace(database: &Connection) -> TestResult<()> {
+    let members: Vec<u8> = database.query_row(
+        "SELECT value FROM observed_input WHERE kind='committed_workspace' AND length(stamp)=32",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_ne!(
+        serde_json::from_slice::<Vec<Value>>(&members)?,
+        [] as [serde_json::Value; 0]
+    );
+    Ok(())
+}
 
 #[test]
 fn next_refuses_an_unsupported_staff_schema() -> TestResult<()> {
@@ -1551,65 +1816,77 @@ fn follow_memo_reuses_unaffected_synced_tip_reads() -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
+fn follow_memo_rejects_a_changed_recorded_source() -> TestResult<()> {
     with_follow_memo(|answers| {
-        let changed_path = answers.memo_path()?;
-        let source = answers.directory.join("repo").join(&changed_path);
-        let changed_text = fs::read_to_string(source)? + "\n// Change a recorded source.\n";
-        let changes = [
-            (changed_path.as_str(), changed_text.as_str()),
-            (
-                "crates/alpha/src/extra.md",
-                "New crate file.
-",
-            ),
-            (
-                "new-probe.rs",
-                "struct Parent;
-",
-            ),
-            (
-                "crates/alpha/src/dependency.rs",
-                "fn dependency() {}
-",
-            ),
-            (
-                "rustfmt.toml",
-                "max_width = 95
-",
-            ),
-        ];
-        let recorded = [
-            json!({"read": "path", "path": changed_path}),
-            json!({"read": "folder", "folder": "crates/alpha/src"}),
-            json!({"read": "name", "name": "Parent", "files": "rust"}),
-            json!({"read": "path", "path": "crates/alpha/src/dependency.rs"}),
-            json!({"read": "path", "path": "unrelated.md"}),
-        ];
-        let baseline = answers.memo_tip()?;
-        for (change, read) in changes.into_iter().zip(recorded) {
-            answers.sync_to(&baseline)?;
-            let _ = answers.next(answers.unit)?;
-            answers.mark_follow_memo()?;
-            answers.add_memo_read(read)?;
-            let tip = answers.commit_after(&baseline, "Change a memo input", &[change])?;
-            answers.sync_to(&tip)?;
-            answers.check_follow_memo(FollowMemoResult::Replaced)?;
-        }
-        answers.sync_to(&baseline)?;
-        let _ = answers.next(answers.unit)?;
-        answers.mark_follow_memo()?;
+        let path = answers.memo_path()?;
+        let source = answers.directory.join("repo").join(&path);
+        let text = fs::read_to_string(source)? + "\n// Change a recorded source.\n";
+        answers.check_changed_tip_read(&path, &text, Some(json!({"read": "path", "path": path})))
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_new_file_in_the_crate_folder() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        answers.check_changed_tip_read(
+            "crates/alpha/src/extra.md",
+            "New crate file.\n",
+            Some(json!({"read": "folder", "folder": "crates/alpha/src"})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_new_occurrence_of_the_recorded_name() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        answers.check_changed_tip_read(
+            "new-probe.rs",
+            "struct Parent;\n",
+            Some(json!({"read": "name", "name": "Parent", "files": "rust"})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_new_file_at_a_recorded_path() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let path = "crates/alpha/src/dependency.rs";
+        answers.check_changed_tip_read(
+            path,
+            "fn dependency() {}\n",
+            Some(json!({"read": "path", "path": path})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_changed_rustfmt_toml() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        answers.check_changed_tip_read(
+            "rustfmt.toml",
+            "max_width = 95\n",
+            Some(json!({"read": "path", "path": "unrelated.md"})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_changed_manifest() -> TestResult<()> {
+    with_follow_memo(|answers| {
         let manifest = answers.directory.join("repo/Cargo.toml");
-        let manifest = fs::read_to_string(manifest)? + "\n# Change the manifest.\n";
-        let tip = answers.commit_after(
-            &baseline,
-            "Change the manifest",
-            &[("Cargo.toml", &manifest)],
-        )?;
-        answers.sync_to(&tip)?;
-        answers.check_follow_memo(FollowMemoResult::Replaced)?;
-        Ok(())
-    })?;
+        let text = fs::read_to_string(manifest)? + "\n# Change the manifest.\n";
+        let baseline = answers.memo_tip()?;
+        answers.check_changed_tip_read("Cargo.toml", &text, None)?;
+
+        // After sync_to returns to the older tip, next leaves one memo and a populated workspace.
+        answers.sync_to(&baseline)?;
+        answers.run_next_and_mark_follow_memo()?;
+        check_stored_workspace(&answers.database()?)
+    })
+}
+
+#[test]
+fn follow_memos_record_the_dependency_for_both_replayed_renames() -> TestResult<()> {
     with_follow_memo(check_replayed_rename_reads)
 }
 
@@ -1824,6 +2101,7 @@ fn follow_memo_checks_same_tip_ancestry() -> TestResult<()> {
         let repo = answers.directory.join("repo");
         let tip = answers.memo_tip()?;
         let shallow = repo.join(".git/shallow");
+        check_stored_workspace(&answers.database()?)?;
         fs::write(
             &shallow,
             format!(
@@ -2235,13 +2513,7 @@ fn with_follow_memo_case(
     check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
     with_next_fixture(group, |answers| {
-        let output = answers.next(answers.unit)?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        answers.mark_follow_memo()?;
+        answers.run_next_and_mark_follow_memo()?;
         check(answers)
     })
 }
@@ -2362,6 +2634,17 @@ impl NextFixture<'_> {
         Ok(())
     }
 
+    #[track_caller]
+    fn run_next_and_mark_follow_memo(&self) -> TestResult<()> {
+        let output = self.next(self.unit)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.mark_follow_memo()
+    }
+
     fn mark_follow_memo(&self) -> TestResult<()> {
         let changed = self.database()?.execute(
             "UPDATE follow_memos SET result = CAST(json_set(CAST(result AS TEXT), '$.memo_probe', 1) AS BLOB)",
@@ -2372,9 +2655,25 @@ impl NextFixture<'_> {
     }
 
     #[track_caller]
+    fn check_changed_tip_read(
+        &self,
+        path: &str,
+        text: &str,
+        read: Option<Value>,
+    ) -> TestResult<()> {
+        let baseline = self.memo_tip()?;
+        if let Some(read) = read {
+            self.add_memo_read(read)?;
+        }
+        check_stored_workspace(&self.database()?)?;
+        let tip = self.commit_after(&baseline, "Change a memo input", &[(path, text)])?;
+        self.sync_to(&tip)?;
+        self.check_follow_memo(FollowMemoResult::Replaced)
+    }
+
+    #[track_caller]
     fn check_follow_memo(&self, expected: FollowMemoResult) -> TestResult<()> {
-        let warm = self.next(self.unit)?;
-        let fresh = self.next_without_store()?;
+        let (warm, fresh) = self.next_pair()?;
         assert_eq!(warm.status, fresh.status);
         assert_eq!(warm.stderr, fresh.stderr);
         assert_eq!(warm.stdout, fresh.stdout);
@@ -2487,6 +2786,13 @@ impl NextFixture<'_> {
         )?)
     }
 
+    fn next_pair(&self) -> TestResult<(Output, Output)> {
+        let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
+        let warm = TestProcess::start(command.env(STATE_DIRECTORY, self.store))?;
+        let fresh = self.next_without_store()?;
+        Ok((warm.output_with_input(&[])?, fresh))
+    }
+
     fn next_without_store(&self) -> TestResult<Output> {
         run_next(self.root, self.directory, self.unit, StaffSource::Local)
     }
@@ -2594,7 +2900,9 @@ fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
 }
 
 fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
-    compare_case_with_work_tree(root, case, None)
+    let store = tempfile::tempdir_in(root)?;
+    let _ = compare_case_with_environment(root, case, [(STATE_DIRECTORY, store.path())])?;
+    Ok(())
 }
 
 // Some saved rank waits omit the waiting family. Fill it from the unit's ordered ranks.
@@ -2615,11 +2923,11 @@ fn add_waiting_family(directory: &Path, notes: &mut [Value]) -> TestResult<()> {
     Ok(())
 }
 
-fn compare_case_with_work_tree(
+fn compare_case_with_environment<'a>(
     root: &Path,
     case: NextCase,
-    git_work_tree: Option<&Path>,
-) -> TestResult<()> {
+    environment: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> TestResult<Output> {
     let NextCase {
         name,
         unit,
@@ -2628,7 +2936,8 @@ fn compare_case_with_work_tree(
         expected,
     } = case;
     let directory = root.join(&name);
-    let output = run_read_only_next(root, &directory, &name, &unit, staff_source, git_work_tree)?;
+    let mut command = next_command(root, &directory, &unit, staff_source)?;
+    let output = run_read_only_next(command.envs(environment), &directory, &name)?;
 
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     if let ExpectedResult::Refusal {
@@ -2649,7 +2958,7 @@ fn compare_case_with_work_tree(
                     .all(|fragment| diagnostic.contains(fragment)),
             "{name}: expected {expected:?} in {diagnostic}"
         );
-        return Ok(());
+        return Ok(output);
     }
     let mut reply: Map<String, Value> =
         serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -2718,7 +3027,7 @@ fn compare_case_with_work_tree(
         },
         ExpectedResult::Refusal { .. } => return Err("a refusal cannot return a reply".into()),
     }
-    Ok(())
+    Ok(output)
 }
 
 fn check_sync_wait(
@@ -2761,21 +3070,10 @@ fn check_decisions_read(
     Ok(())
 }
 
-fn run_read_only_next(
-    root: &Path,
-    directory: &Path,
-    name: &str,
-    unit: &str,
-    staff_source: StaffSource,
-    git_work_tree: Option<&Path>,
-) -> TestResult<Output> {
+fn run_read_only_next(command: &mut Command, directory: &Path, name: &str) -> TestResult<Output> {
     let mut before = BTreeMap::new();
     read_entries(directory, &mut before)?;
-    let mut command = next_command(root, directory, unit, staff_source)?;
-    if let Some(work_tree) = git_work_tree {
-        command.env("GIT_WORK_TREE", work_tree);
-    }
-    let output = next_with_fresh_state(root, &mut command)?;
+    let output = test_process::output(command)?;
     let mut after = BTreeMap::new();
     read_entries(directory, &mut after)?;
     assert!(after == before, "{name}: next changed its input files");
@@ -3083,4 +3381,185 @@ fn read_entries(directory: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Tes
         let _ = entries.insert(path, value);
     }
     Ok(())
+}
+
+fn with_decision_store(check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>) -> TestResult<()> {
+    let fixture = test_process::private_directory("style-decision-observations-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "decision-stores")?
+        .into_iter()
+        .find(|case| case.name == "decision-in-former-store")
+        .ok_or("missing former store")?;
+    let directory = root.join(case.name);
+    let answers = NextFixture {
+        root,
+        directory: &directory,
+        unit: &case.unit,
+        store: &root.join("store"),
+        sync_refs: OnceLock::new(),
+    };
+    check(&answers)
+}
+
+#[test]
+fn decision_file_changes_match_a_fresh_scan() -> TestResult<()> {
+    with_decision_store(|answers| {
+        let directory = answers.directory;
+        let folder = directory.join("former-proposals");
+        let decision = folder.join("decision.md");
+        let text = fs::read_to_string(&decision)?;
+        answers.check_decision_scan()?;
+        answers.check_observation_store()?;
+
+        fs::write(&decision, text.replace("status: open", "status: shut"))?;
+        answers.check_decision_scan()?;
+        let replacement = folder.join("replacement");
+        fs::write(&replacement, &text)?;
+        fs::rename(&replacement, &decision)?;
+        answers.check_decision_scan()?;
+        let added = folder.join("added.md");
+        fs::write(&added, "ordinary text")?;
+        answers.check_decision_scan()?;
+        fs::write(&added, &text)?;
+        answers.check_decision_scan()?;
+        let nested = folder.join("archive/2026/12");
+        fs::create_dir_all(&nested)?;
+        let moved = nested.join("moved.md");
+        fs::rename(&added, &moved)?;
+        answers.check_decision_scan()?;
+        fs::remove_file(&moved)?;
+        answers.check_decision_scan()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn decision_links_registration_and_damaged_inputs_match_a_fresh_scan() -> TestResult<()> {
+    with_decision_store(|answers| {
+        let directory = answers.directory;
+        let folder = directory.join("former-proposals");
+        let text = fs::read_to_string(folder.join("decision.md"))?;
+        let added = folder.join("added.md");
+        // The seed request reads the empty archive before the link exists. added.md is absent.
+        fs::create_dir_all(folder.join("archive/2026/12"))?;
+        let seed = answers.next(answers.unit)?;
+        assert!(
+            seed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&seed.stderr)
+        );
+        let registry = directory.join("showrunners/review-folders");
+        let owner = fs::read_dir(&registry)?
+            .next()
+            .ok_or("missing owner")??
+            .path();
+        let registration = owner.join("proposal.json");
+        let original = fs::read(&registration)?;
+        let target = directory.join("target");
+        fs::write(&target, "before")?;
+        symlink(&target, &added)?;
+        answers.check_decision_scan()?;
+        fs::write(&target, "after!")?;
+        answers.check_decision_scan()?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
+        answers.check_decision_scan()?;
+        fs::remove_file(&target)?;
+        answers.check_decision_scan()?;
+        fs::write(&registration, "[]")?;
+        answers.check_decision_scan()?;
+        fs::write(&registration, original)?;
+        answers.check_decision_scan()?;
+        let extra = directory.join("extra");
+        fs::create_dir(&extra)?;
+        fs::write(extra.join("extra.md"), text)?;
+        fs::write(
+            answers.root.join("production.md"),
+            format!("- **Proposals:** `{}`", extra.display()),
+        )?;
+        let fresh = answers.check_decision_scan()?;
+        // Only observed_input changes. The three repairs have the same fresh answer.
+        let database = answers.database()?;
+        for sql in [
+            "UPDATE observed_input SET value = X'ff'",
+            "UPDATE observed_input SET digest = zeroblob(32)",
+            "UPDATE observed_input SET program_version = 'old'",
+        ] {
+            assert!(database.execute(sql, [])? > 0);
+            assert_decision_scan(&answers.next(answers.unit)?, &fresh);
+        }
+        check_missing_and_damaged_manifest(answers, &database)
+    })
+}
+
+fn assert_decision_scan(warm: &Output, fresh: &Output) {
+    assert!(
+        fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    assert_eq!(warm, fresh);
+}
+
+fn check_missing_and_damaged_manifest(
+    answers: &NextFixture<'_>,
+    database: &Connection,
+) -> TestResult<()> {
+    let repo = answers.directory.join("repo");
+    let manifest = git(&repo, &["rev-parse", "HEAD:Cargo.toml"])?;
+    let (prefix, suffix) = manifest.split_at(2);
+    let object = repo.join(".git/objects").join(prefix).join(suffix);
+    check_stored_workspace(database)?;
+    fs::remove_file(&object)?;
+    let (missing, fresh) = answers.next_pair()?;
+    assert!(!missing.status.success());
+    assert_eq!(missing, fresh);
+    check_stored_workspace(database)?;
+    fs::write(object, b"damaged")?;
+    let (damaged, fresh) = answers.next_pair()?;
+    assert!(!damaged.status.success());
+    assert_eq!(damaged, fresh);
+    Ok(())
+}
+
+impl NextFixture<'_> {
+    fn check_decision_scan(&self) -> TestResult<Output> {
+        let (warm, fresh) = self.next_pair()?;
+        assert_decision_scan(&warm, &fresh);
+        Ok(fresh)
+    }
+
+    fn check_observation_store(&self) -> TestResult<()> {
+        let database = self.database()?;
+        let count = |table: &str| {
+            database.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        assert!(count("observed_input")? > 0);
+        let cells = count("cell_summaries")?;
+        database.execute_batch(
+            "CREATE TABLE observation_writes (kind TEXT);
+             CREATE TRIGGER added AFTER INSERT ON observed_input BEGIN INSERT INTO observation_writes VALUES ('insert'); END;
+             CREATE TRIGGER changed AFTER UPDATE ON observed_input BEGIN INSERT INTO observation_writes VALUES ('update'); END;
+             CREATE TRIGGER removed AFTER DELETE ON observed_input BEGIN INSERT INTO observation_writes VALUES ('delete'); END;"
+        )?;
+        // More files can pass the stamp margin between requests. Only new rows may appear.
+        let (warm, fresh) = self.next_pair()?;
+        assert_eq!(warm, fresh);
+        assert_eq!(count("observation_writes WHERE kind != 'insert'")?, 0);
+        let removed = database.execute("DELETE FROM observed_input", [])?;
+        database.execute_batch("DELETE FROM observation_writes;")?;
+        let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
+        let first = TestProcess::start(command.env(STATE_DIRECTORY, self.store))?;
+        let second = TestProcess::start(&mut command)?;
+        let fresh = self.next_without_store()?;
+        assert_eq!(first.output_with_input(&[])?, fresh);
+        assert_eq!(second.output_with_input(&[])?, fresh);
+        assert_eq!(count("observation_writes")?, count("observed_input")?);
+        assert!(count("observed_input")? >= i64::try_from(removed)?);
+        assert!(count("observed_input")? > 0);
+        assert_eq!(count("cell_summaries")?, cells);
+        assert_eq!(self.next(self.unit)?, fresh);
+        Ok(())
+    }
 }

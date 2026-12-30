@@ -8,8 +8,8 @@ use tui_pane::VimMode;
 
 use super::AppearanceConfig;
 use super::MouseConfig;
-use super::cache::CacheConfig;
-use super::debug::DebugConfig;
+use super::cache_config::CacheConfig;
+use super::debug_config::DebugConfig;
 use crate::config::CpuConfig;
 use crate::config::HttpConfig;
 use crate::config::NonRustInclusion;

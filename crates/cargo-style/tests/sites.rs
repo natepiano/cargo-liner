@@ -5,6 +5,7 @@ mod cache_constants;
 #[path = "support/search.rs"]
 mod search;
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
@@ -20,6 +21,7 @@ use serde_json::json;
 #[path = "support/parity.rs"]
 mod support;
 
+use support::Fixture;
 use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::test_process::TestProcess;
@@ -53,10 +55,22 @@ struct SitesCase {
     expected: ExpectedSites,
 }
 
-fn oracle_cases(root: &Path) -> TestResult<Vec<SitesCase>> {
+fn saved_cases() -> TestResult<Vec<SitesCase>> {
+    Ok(serde_json::from_str(include_str!(
+        "fixed/sites/oracle.json"
+    ))?)
+}
+
+fn oracle_cases(root: &Path, names: &[&str]) -> TestResult<Vec<SitesCase>> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = support::restore(root, "sites/oracle")?;
+    let output = support::restore(
+        root,
+        Fixture {
+            group: "sites/oracle",
+            names,
+        },
+    )?;
     assert!(
         output.status.success(),
         "Python sites oracle: {}",
@@ -69,6 +83,15 @@ impl SitesCase {
     /// Run the case with the reader state in `state`, so later runs read what earlier runs
     /// stored.
     fn run(&self, root: &Path, state: &Path) -> TestResult<Output> {
+        self.run_with_python(root, state, None)
+    }
+
+    fn run_with_python(
+        &self,
+        root: &Path,
+        state: &Path,
+        python: Option<&Path>,
+    ) -> TestResult<Output> {
         let ledger = root.join(&self.ledger);
         let before = std::fs::read(&ledger)?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
@@ -84,6 +107,16 @@ impl SitesCase {
             .arg(root.join("repo"))
             .arg("--ledger")
             .arg(&ledger);
+        if let Some(program) = python {
+            command
+                .env(
+                    "PROBE_PYTHON",
+                    std::env::var_os("CLAUDE_PYTHON")
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| "python3".into()),
+                )
+                .env("CLAUDE_PYTHON", program);
+        }
         if self.checkout != "repo" {
             command.arg("--checkout").arg(root.join(&self.checkout));
         }
@@ -141,31 +174,75 @@ impl SitesCase {
 enum SitesGroup {
     SyncedListing,
     NamedListing,
-    ConfiguredSearch,
-    Marker,
+    CaseSensitiveSearchesWithExternalIgnores,
+    OtherConfigurations,
+    FreshMarker,
+    LegacyMarker,
+    SchemaAndIgnoreChanges,
+    CatalogMembers,
+    Prefilter,
     OtherRules,
-    Failures,
+    RepositoryFailures,
+    CheckoutFailures,
 }
 
 impl SitesCase {
     fn group(&self) -> SitesGroup {
-        // The only failing --all request has an unresolved tip. It fails before listed_rules.
-        if matches!(self.expected, ExpectedSites::Failure { .. }) {
-            SitesGroup::Failures
-        } else if self.rule == "--all" {
-            if self.tip.is_some() {
-                SitesGroup::NamedListing
-            } else {
-                SitesGroup::SyncedListing
-            }
-        } else if matches!(self.settings, RegexSettings::Configured { .. }) {
-            SitesGroup::ConfiguredSearch
-        } else if self.rule == "global:rust/marker.md" {
-            SitesGroup::Marker
-        } else {
-            SitesGroup::OtherRules
+        // An unresolved tip makes --all fail before listed_rules runs.
+        match (&self.expected, self.rule.as_str(), &self.settings) {
+            (ExpectedSites::Failure { .. }, _, _) => match self.checkout.as_str() {
+                "repo" => SitesGroup::RepositoryFailures,
+                _ => SitesGroup::CheckoutFailures,
+            },
+            (_, "--all", _) => match self.tip {
+                Some(_) => SitesGroup::NamedListing,
+                None => SitesGroup::SyncedListing,
+            },
+            (_, _, RegexSettings::Configured { config, .. }) => {
+                if config.lines().any(|line| line == "--ignore-file")
+                    && !config.lines().any(|line| line == "--ignore-case")
+                {
+                    SitesGroup::CaseSensitiveSearchesWithExternalIgnores
+                } else {
+                    SitesGroup::OtherConfigurations
+                }
+            },
+            (_, "global:rust/marker.md", _) => match self.ledger.as_str() {
+                "fresh ledger.sqlite" => SitesGroup::FreshMarker,
+                ledger if ledger.contains("legacy") || ledger == "incomplete markers.sqlite" => {
+                    SitesGroup::LegacyMarker
+                },
+                _ => SitesGroup::SchemaAndIgnoreChanges,
+            },
+            (_, "local:docs/focus/style/marker.md", _) => SitesGroup::CatalogMembers,
+            (_, "global:rust/filter.md", _) => SitesGroup::Prefilter,
+            _ => SitesGroup::OtherRules,
         }
     }
+}
+
+#[test]
+fn sites_selects_python_once_for_multiple_searches() -> TestResult<()> {
+    let directory = private_directory("cargo-style-sites-python-");
+    let root = directory.path();
+    let case = candidate_listing(root, |_| true)?;
+    let program = root.join("python-probe");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "$0.log"
+exec "$PROBE_PYTHON" "$@"
+"#,
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    let output = case.run_with_python(root, &root.join("state"), Some(&program))?;
+
+    let starts = std::fs::read_to_string(program.with_extension("log"))?;
+    let checks = starts.lines().filter(|line| *line == "-I -c").count();
+    let searches = starts.lines().filter(|line| *line == "-I -S").count();
+    assert_eq!(checks, 1, "{starts}");
+    assert!(searches >= 2, "{starts}");
+    case.compare(&output)
 }
 
 #[test]
@@ -179,13 +256,38 @@ fn regex_sites_match_the_python_ledger_at_named_tips() -> TestResult<()> {
 }
 
 #[test]
-fn regex_sites_match_the_python_ledger_with_config() -> TestResult<()> {
-    check_group(SitesGroup::ConfiguredSearch)
+fn regex_sites_match_the_python_ledger_for_case_sensitive_searches() -> TestResult<()> {
+    check_group(SitesGroup::CaseSensitiveSearchesWithExternalIgnores)
 }
 
 #[test]
-fn regex_sites_match_the_python_ledger_for_marker() -> TestResult<()> {
-    check_group(SitesGroup::Marker)
+fn regex_sites_match_the_python_ledger_with_other_configurations() -> TestResult<()> {
+    check_group(SitesGroup::OtherConfigurations)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_fresh_marker() -> TestResult<()> {
+    check_group(SitesGroup::FreshMarker)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_legacy_markers() -> TestResult<()> {
+    check_group(SitesGroup::LegacyMarker)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_schema_and_ignore_changes() -> TestResult<()> {
+    check_group(SitesGroup::SchemaAndIgnoreChanges)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_catalog_members() -> TestResult<()> {
+    check_group(SitesGroup::CatalogMembers)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_prefilter() -> TestResult<()> {
+    check_group(SitesGroup::Prefilter)
 }
 
 #[test]
@@ -194,17 +296,31 @@ fn regex_sites_match_the_python_ledger_for_other_rules() -> TestResult<()> {
 }
 
 #[test]
-fn regex_sites_match_the_python_ledger_for_failures() -> TestResult<()> {
-    check_group(SitesGroup::Failures)
+fn regex_sites_match_the_python_ledger_for_repository_failures() -> TestResult<()> {
+    check_group(SitesGroup::RepositoryFailures)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_checkout_failures() -> TestResult<()> {
+    check_group(SitesGroup::CheckoutFailures)
 }
 
 fn check_group(group: SitesGroup) -> TestResult<()> {
     let directory = private_directory("cargo-style-sites-");
     let root = directory.path();
     let state = root.join("state");
-    let mut cases = oracle_cases(root)?;
-    cases.retain(|case| case.group() == group);
+    let saved = saved_cases()?;
+    let names: Vec<_> = saved
+        .iter()
+        .filter(|case| case.group() == group)
+        .map(|case| case.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return Err(format!("no saved cases for {group:?}").into());
+    }
+    let cases = oracle_cases(root, &names)?;
     assert!(!cases.is_empty(), "no oracle cases for {group:?}");
+    assert_eq!(cases.len(), names.len(), "case count for {group:?}");
     for case in &cases {
         case.compare(&case.run(root, &state)?)?;
     }
@@ -328,24 +444,35 @@ fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResu
     Ok(TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
 }
 
+fn candidate_listing(root: &Path, select: impl Fn(&Value) -> bool) -> TestResult<SitesCase> {
+    let saved = saved_cases()?;
+    let listing = saved
+        .iter()
+        .find(|case| {
+            case.rule == "--all"
+                && matches!(case.settings, RegexSettings::Default)
+                && matches!(&case.expected, ExpectedSites::Reply { value } if select(value))
+        })
+        .ok_or("missing listing")?;
+    oracle_cases(root, &[&listing.name])?
+        .pop()
+        .ok_or_else(|| "missing restored listing".into())
+}
+
 #[test]
 fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()> {
     let directory = private_directory("candidate-mismatch-");
     let root = directory.path();
-    let cases = oracle_cases(root)?;
-    let (case, tip) = cases
-        .iter()
-        .find_map(|case| {
-            if case.rule == "--all"
-                && matches!(case.settings, RegexSettings::Default)
-                && let ExpectedSites::Reply { value } = &case.expected
-                && !value["observed"]["rule_pins"].as_object()?.is_empty()
-            {
-                return Some((case, value["observed"]["tip"].as_str()?));
-            }
-            None
-        })
-        .ok_or("missing listing")?;
+    let case = candidate_listing(root, |value| {
+        value["observed"]["rule_pins"]
+            .as_object()
+            .is_some_and(|pins| !pins.is_empty())
+            && value["observed"]["tip"].is_string()
+    })?;
+    let ExpectedSites::Reply { value } = &case.expected else {
+        return Err("missing listing".into());
+    };
+    let tip = value["observed"]["tip"].as_str().ok_or("missing tip")?;
     for (commit, reason) in [
         (
             "missing-commit",
@@ -362,7 +489,7 @@ fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()>
     ] {
         let current = json!({"commit":commit,"catalog":"catalog","pins":[["wrong","pin"]],"regex_tool":"new"});
         let decision = json!({"refresh_candidate_sites":{"checkout":root.join(&case.checkout),"current":current,"previous":null}});
-        let output = candidate_output(root, case, &decision)?;
+        let output = candidate_output(root, &case, &decision)?;
         assert!(!output.status.success());
         let message = String::from_utf8(output.stderr)?;
         assert!(message.starts_with(&reason), "{message}");
@@ -381,23 +508,16 @@ fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()>
 fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
     let directory = private_directory("candidate-sites-");
     let root = directory.path();
-    let cases = oracle_cases(root)?;
-    let (case, value) = cases
-        .iter()
-        .find_map(|case| {
-            if case.rule == "--all"
-                && matches!(case.settings, RegexSettings::Default)
-                && let ExpectedSites::Reply { value } = &case.expected
-                && value["rules"]
-                    .as_object()?
-                    .values()
-                    .any(|sites| sites.as_array().is_some_and(|rows| !rows.is_empty()))
-            {
-                return Some((case, value));
-            }
-            None
+    let case = candidate_listing(root, |value| {
+        value["rules"].as_object().is_some_and(|rules| {
+            rules
+                .values()
+                .any(|sites| sites.as_array().is_some_and(|rows| !rows.is_empty()))
         })
-        .ok_or("missing full listing")?;
+    })?;
+    let ExpectedSites::Reply { value } = &case.expected else {
+        return Err("missing full listing".into());
+    };
     let database = root.join(&case.ledger);
     let db = Connection::open(&database)?;
     let tip = &value["observed"]["tip"];
@@ -408,7 +528,7 @@ fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
     let mut previous = current.clone();
     previous["regex_tool"] = json!("old");
     let run = |decision: Value| -> TestResult<Value> {
-        let output = candidate_output(root, case, &decision)?;
+        let output = candidate_output(root, &case, &decision)?;
         assert!(
             output.status.success(),
             "{}",

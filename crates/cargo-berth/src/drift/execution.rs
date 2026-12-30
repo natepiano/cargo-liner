@@ -11,7 +11,6 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::io::ErrorKind;
-use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,6 +65,7 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::exit::BerthExit;
 use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::CheckoutChanges;
@@ -98,6 +98,7 @@ use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
+use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
@@ -106,6 +107,7 @@ use crate::reconcile::ObservedReservationsStatus;
 use crate::reconcile::ReconcileError;
 use crate::reconcile::ReconciledDriftPreflight;
 use crate::reconcile::ReconciledJournalSnapshot;
+use crate::reconcile::ReconciledPathCase;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationConflict;
@@ -120,7 +122,9 @@ use crate::session;
 use crate::session::EarlierClaimsNotRead;
 use crate::session::LocalSessionClaim;
 use crate::session::SessionClaims;
+use crate::uncovered_work;
 use crate::unread_holder;
+use crate::unread_holder::CallerAlerts;
 use crate::unread_holder::DriftFileJudgment;
 use crate::verb::claim;
 use crate::verb::claim::ClaimCapacityRecovery;
@@ -182,6 +186,7 @@ pub(crate) enum ForeignHeldFiles {
         files:        CheckedBashFiles,
         worktree:     WorktreeId,
         holder_paths: HolderPaths,
+        path_case:    PathCase,
     },
 }
 
@@ -195,6 +200,9 @@ impl ForeignHeldFiles {
 
     /// Drift defers all writes during a merge. Read the paths only for the holder report.
     fn during_merge(repository: &RepositorySnapshot, report: &ReconciliationReport) -> Self {
+        let ReconciledPathCase::Known(path_case) = report.path_case else {
+            return Self::Unavailable;
+        };
         let Ok(holder_paths) =
             HolderPaths::during_merge(repository, report.repository_snapshot.repository_trunk())
         else {
@@ -207,32 +215,26 @@ impl ForeignHeldFiles {
             },
             worktree: report.invoking_worktree(),
             holder_paths,
+            path_case,
         }
     }
 
-    /// Keep the paths for an incursion check even if first touch discards the replay.
-    fn keep_paths(&mut self, observation: BashObservation) {
-        let (
-            Self::Checked(files),
-            BashObservation::Observed {
-                authorization,
-                paths,
-                ..
+    /// Keep the comparison policy and paths for a later holder check.
+    fn observed(
+        worktree: WorktreeId,
+        paths: Vec<ReservationScopePath>,
+        path_case: PathCase,
+        foreign: Vec<ReservationScopePath>,
+    ) -> Self {
+        Self::Observed {
+            files: CheckedBashFiles {
+                foreign_held_files:   ForeignFileCheck::Checked(foreign),
+                changed_file_holders: HolderReport::Unknown,
             },
-        ) = (&mut *self, observation)
-        else {
-            return;
-        };
-        if paths.is_empty() {
-            return;
-        }
-        let worktree = authorization.worktree_id;
-        files.changed_file_holders = HolderReport::Unknown;
-        *self = Self::Observed {
-            files: mem::take(files),
             worktree,
             holder_paths: paths.into(),
-        };
+            path_case,
+        }
     }
 
     /// A failed reconciliation can change the journal before it reports the error.
@@ -250,10 +252,11 @@ impl ForeignHeldFiles {
             files,
             worktree,
             holder_paths,
+            path_case,
         } = self
         {
             files.changed_file_holders =
-                HolderReport::collect(snapshot.reservations(), *worktree, holder_paths);
+                HolderReport::collect(snapshot.reservations(), *worktree, holder_paths, *path_case);
         }
     }
 }
@@ -283,11 +286,12 @@ impl DriftReplay<'_> {
             files,
             worktree,
             holder_paths,
+            path_case,
         } = self.foreign_held_files
         {
             if let Ok(reservations) = state.reservations() {
                 files.changed_file_holders =
-                    HolderReport::collect(reservations, *worktree, holder_paths);
+                    HolderReport::collect(reservations, *worktree, holder_paths, *path_case);
                 self.holder_read = HolderRead::Updated(state.journal_end_offset());
             } else {
                 self.holder_read = HolderRead::Unavailable;
@@ -618,31 +622,15 @@ pub(crate) fn execute(
         ledger,
         mut observation,
     } = reconciled_drift_preflight;
-    // A Git operation can start after an earlier observation saved the Bash baseline.
-    // `CompletedUnchanged` then compares nothing, so the next call must check these files again.
-    let deferred = matches!(
-        observation,
-        Ok(PreparedDriftExecution::CompletedUnchanged(_))
+    *foreign_held_files = check_bash_files(
+        &repository,
+        &reconciliation_report,
+        dirty_files,
+        &mut observation,
+        prior_baseline,
+        &invocation_directory,
     );
-    if deferred {
-        prior_baseline.restore_for_retry(&invocation_directory);
-    }
-    *foreign_held_files = if completed_bash_call()
-        && deferred
-        && WorktreeOperation::observe(repository.context().administrative_directory())
-            == WorktreeOperation::Merge
-    {
-        ForeignHeldFiles::during_merge(&repository, &reconciliation_report)
-    } else {
-        check_bash_files(
-            &repository,
-            &reconciliation_report.journal_snapshot,
-            &dirty_files,
-            &mut observation,
-        )
-    };
     let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
-    foreign_held_files.keep_paths(dirty_files);
     let mut replay = DriftReplay {
         ledger: &ledger,
         foreign_held_files,
@@ -669,7 +657,13 @@ pub(crate) fn execute(
         &reconciliation_report,
     );
     let output = drift_result(result, &ledger, &repository, &reconciliation_report);
-    finish_drift_output(output, reconciliation_report, capacity_recovery)
+    finish_drift_output(
+        output,
+        reconciliation_report,
+        capacity_recovery,
+        &repository,
+        request.reservation,
+    )
 }
 
 fn restore_after_drift(
@@ -887,10 +881,28 @@ fn judge_drift_files(
 }
 
 fn finish_drift_output(
-    output_envelope: OutputEnvelope,
-    reconciliation_report: ReconciliationReport,
-    capacity_recovery: ClaimCapacityRecovery,
+    mut output_envelope: OutputEnvelope,
+    mut reconciliation_report: ReconciliationReport,
+    mut capacity_recovery: ClaimCapacityRecovery,
+    repository: &RepositorySnapshot,
+    selection: DriftReservationSelection,
 ) -> OutputEnvelope {
+    // The managed Git hook suppresses a clear answer. Leave the warning for the next Bash check.
+    let managed_hook = matches!(
+        selection,
+        DriftReservationSelection::EveryActiveForPostCommit { .. }
+    ) && !completed_bash_call();
+    if !managed_hook
+        && output_envelope.exit_code() == BerthExit::Clear
+        && matches!(output_envelope.drift_check_end(), DriftCheckEnd::Completed)
+    {
+        let report = capacity_recovery.latest_or(&mut reconciliation_report);
+        let alerts = uncovered_work::judge_drift(report, repository);
+        if !alerts.is_empty() {
+            output_envelope =
+                CallerAlerts::new(report, repository, alerts).show_on(output_envelope);
+        }
+    }
     let alert_routing = reconciliation_report.alert_routing(EngineAnswerOccasion::current());
     let output_envelope = output_envelope
         .with_alerts(alert_routing.route(reconciliation_report.alerts))
@@ -978,10 +990,23 @@ enum ProtectionScope {
 /// Check all dirty files, including paths that the Bash baseline excludes from drift.
 fn check_bash_files(
     repository: &RepositorySnapshot,
-    snapshot: &ReconciledJournalSnapshot,
-    bash_observation: &BashObservation,
+    report: &ReconciliationReport,
+    bash_observation: BashObservation,
     prepared: &mut Result<PreparedDriftExecution, DriftExecutionError>,
+    prior_baseline: &mut PriorBaseline,
+    invocation_directory: &Path,
 ) -> ForeignHeldFiles {
+    // A Git operation can start after an earlier observation saved the Bash baseline.
+    // `CompletedUnchanged` compares nothing. The next call must check these files again.
+    if matches!(prepared, Ok(PreparedDriftExecution::CompletedUnchanged(_))) {
+        prior_baseline.restore_for_retry(invocation_directory);
+        if completed_bash_call()
+            && WorktreeOperation::observe(repository.context().administrative_directory())
+                == WorktreeOperation::Merge
+        {
+            return ForeignHeldFiles::during_merge(repository, report);
+        }
+    }
     let BashObservation::Observed {
         authorization,
         paths,
@@ -990,9 +1015,21 @@ fn check_bash_files(
     else {
         return ForeignHeldFiles::Unavailable;
     };
-    let reservations = snapshot.reservations();
-    if paths.is_empty() || reservations.iter().next().is_none() {
+    let reservations = report.journal_snapshot.reservations();
+    if paths.is_empty() {
         return ForeignHeldFiles::Checked(CheckedBashFiles::default());
+    }
+    let worktree = authorization.worktree_id;
+    if reservations.iter().next().is_none() {
+        return match report.path_case {
+            ReconciledPathCase::Known(path_case) => {
+                ForeignHeldFiles::observed(worktree, paths, path_case, Vec::new())
+            },
+            ReconciledPathCase::Unavailable => ForeignHeldFiles::Checked(CheckedBashFiles {
+                foreign_held_files:   ForeignFileCheck::Checked(Vec::new()),
+                changed_file_holders: HolderReport::Unknown,
+            }),
+        };
     }
     let Ok(path_case) = PathCase::read(repository.context().common_git_directory()) else {
         return ForeignHeldFiles::Unavailable;
@@ -1001,17 +1038,17 @@ fn check_bash_files(
         return ForeignHeldFiles::Unavailable;
     };
     let dirty = dirty.into_exact_file_antichain(path_case);
-    if reservations.has_failed_foreign_holder_read(*authorization) {
+    if reservations.has_failed_foreign_holder_read(authorization) {
         return ForeignHeldFiles::Unavailable;
     }
-    if !reservations.has_foreign_drift_overlap(&dirty, *authorization, path_case) {
-        return ForeignHeldFiles::Checked(CheckedBashFiles::default());
+    if !reservations.has_foreign_drift_overlap(&dirty, authorization, path_case) {
+        return ForeignHeldFiles::observed(worktree, paths, path_case, Vec::new());
     }
     let containment = match scope {
         ProtectionScope::DirtyFiles => ActingHeadContainment::observe_for_dirty_files(
             reservations,
             repository,
-            *authorization,
+            authorization,
             &dirty,
             path_case,
         ),
@@ -1024,25 +1061,21 @@ fn check_bash_files(
             ActingHeadContainment::observe_for_drift(
                 reservations,
                 repository,
-                *authorization,
+                authorization,
                 &changed,
                 path_case,
             )
         },
     };
     let result = reservations
-        .foreign_file_probe(*authorization, &containment, path_case)
+        .foreign_file_probe(authorization, &containment, path_case)
         .map_or(ForeignHeldFiles::Unavailable, |probe| {
-            ForeignHeldFiles::Checked(CheckedBashFiles {
-                foreign_held_files: ForeignFileCheck::Checked(classification::foreign_held_files(
-                    &probe, paths,
-                )),
-                ..CheckedBashFiles::default()
-            })
+            let foreign = classification::foreign_held_files(&probe, &paths);
+            ForeignHeldFiles::observed(worktree, paths, path_case, foreign)
         });
     if matches!(scope, ProtectionScope::AllChanges)
         && let Ok(PreparedDriftExecution::Observed(drift)) = prepared
-        && drift.resolved_edit_authorization == *authorization
+        && drift.resolved_edit_authorization == authorization
         && drift.initial_reservations.checkpoint() == reservations.checkpoint()
     {
         drift.containment = DriftContainment::FromBash(containment);
@@ -2338,11 +2371,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::BashObservation;
-    use super::CheckedBashFiles;
     use super::DriftExecutionError;
     use super::DriftReplay;
     use super::DriftSelectionError;
-    use super::ForeignFileCheck;
     use super::ForeignHeldFiles;
     use super::HeadCommitRecord;
     use super::HolderRead;
@@ -2741,17 +2772,18 @@ mod tests {
         let preflight = fixture.observe();
         let authorization = ledger::resolve_identity(preflight.repository.context())?;
         let observation = BashObservation::from_status(&preflight.repository, authorization);
-        let BashObservation::Observed { paths, .. } = &observation else {
+        let BashObservation::Observed { paths, .. } = observation else {
             panic!("the fixture must have dirty paths");
         };
         let expected = paths.clone();
         assert_ne!(expected, [] as [ReservationScopePath; 0]);
-        let mut result = ForeignHeldFiles::Checked(CheckedBashFiles {
-            foreign_held_files: ForeignFileCheck::Checked(expected.clone()),
-            ..CheckedBashFiles::default()
-        });
+        let mut result = ForeignHeldFiles::observed(
+            authorization.worktree_id,
+            paths,
+            PathCase::Sensitive,
+            expected.clone(),
+        );
         fs::remove_file(preflight.ledger.journal_path())?;
-        result.keep_paths(observation);
         DriftReplay {
             ledger:             &preflight.ledger,
             foreign_held_files: &mut result,

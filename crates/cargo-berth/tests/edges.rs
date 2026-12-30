@@ -25,6 +25,7 @@ use edges_fixtures::CheckpointReadiness;
 use edges_fixtures::CheckpointReadinessHistory;
 use edges_fixtures::EdgeReadinessFixture;
 use edges_fixtures::FIFTH_RUN;
+use edges_fixtures::FULLY_LANDED_PREDECESSOR;
 use edges_fixtures::GIT;
 use edges_fixtures::HISTORY_READINESS_INCORPORATED;
 use edges_fixtures::HISTORY_READINESS_MISSING_OBJECT;
@@ -65,6 +66,7 @@ use edges_templates::sequence;
 
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::IntegrationRepository;
+use crate::fixtures::RESERVATION_UNJUDGED_EXIT_CODE;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
@@ -1578,8 +1580,7 @@ fn a_release_from_another_worktree_keeps_a_predecessor_when_only_the_protected_t
 /// The target now has both commits.
 #[test]
 fn a_release_from_another_worktree_succeeds_after_the_later_commit_lands() {
-    let (repo, predecessor) = predecessor_fixture(PARTLY_LANDED_PREDECESSOR);
-    repo.merge_by_commit("early-a");
+    let (repo, predecessor) = predecessor_fixture(FULLY_LANDED_PREDECESSOR);
     assert_success(&release_from_successor(&repo, &predecessor));
 }
 
@@ -1614,6 +1615,37 @@ fn assert_release_from_successor_keeps(
     assert_eq!(
         reservation_row(&board, &predecessor.reservation_id)["lifecycle"],
         serde_json::json!({"stage": "outstanding", "protected_tip": &predecessor.protected_tip})
+    );
+}
+
+#[test]
+fn release_names_the_missing_checkpoint_and_keeps_the_reservation_open() {
+    let repository = HISTORY_READINESS_MISSING_OBJECT.instantiate();
+    let root = repository.path();
+    let CheckpointReadinessHistory { predecessor_id, .. } = recorded_history::read(root);
+    let checkpoint = read_journal(root)
+        .into_iter()
+        .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == predecessor_id)
+        .expect("the predecessor has a checkpoint");
+    let refs = || git_stdout(root, &["for-each-ref", "refs/cargo-berth/"]);
+    let before = refs();
+    let release = run_berth(root, &["release", &predecessor_id, "--json"]);
+    let answer = json_output(&release);
+    assert_eq!(
+        release.status.code(),
+        Some(RESERVATION_UNJUDGED_EXIT_CODE),
+        "{answer}"
+    );
+    assert_eq!(answer["status"], "object_unknown");
+    let cause = &answer["payload"]["cause"];
+    assert_eq!(cause["kind"], "object_missing");
+    assert_eq!(cause["object_id"], checkpoint["protected_tip"]);
+    assert_eq!(refs(), before);
+
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        reservation_row(&board, &predecessor_id)["lifecycle"]["stage"],
+        "outstanding"
     );
 }
 

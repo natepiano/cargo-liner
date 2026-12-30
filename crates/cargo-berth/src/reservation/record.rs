@@ -15,6 +15,8 @@ use serde::Serialize;
 
 use super::absent_holder::HolderIntegration;
 use super::absent_holder::HolderIntegrationRecord;
+use super::conflict::ReservationConflict;
+use super::containment;
 use super::evidence::ProtectedReservationTip;
 use super::lifecycle::EditBlockingStatus;
 use super::lifecycle::IntegrationEvidenceStatus;
@@ -360,6 +362,10 @@ impl Reservation {
     /// Return the reservation's owning actor.
     pub(crate) const fn actor(&self) -> &JournalActor { &self.actor }
 
+    pub(crate) const fn is_unreleased(&self) -> bool {
+        !matches!(self.lifecycle, ReservationLifecycle::Released { .. })
+    }
+
     /// Return whether this reservation is still in `Active`, whoever holds it.
     ///
     /// Every eligibility predicate below is this test plus identity terms, so the `Active`
@@ -562,11 +568,32 @@ impl Reservation {
         }
     }
 
+    /// Whether this reservation protects a refused scope for the holder worktree of `conflict`.
+    pub(crate) fn contributes_to_conflict(
+        &self,
+        conflict: &ReservationConflict,
+        worktree: WorktreeId,
+        path_case: PathCase,
+    ) -> bool {
+        let ReservationProtection::Protected(scopes) = self.protection_in_worktree(worktree) else {
+            return false;
+        };
+        self.actor.worktree == conflict.holder_worktree_id()
+            && scopes.as_slice().iter().any(|held| {
+                containment::overlaps_requested(held, &conflict.overlapping_scopes, path_case)
+            })
+    }
+
     /// Check the board protection without a containment test.
-    pub(crate) fn protects_path_in_worktree(&self, worktree: WorktreeId, path: &[u8]) -> bool {
+    pub(crate) fn protects_path_in_worktree(
+        &self,
+        worktree: WorktreeId,
+        path: &[u8],
+        path_case: PathCase,
+    ) -> bool {
         match self.protection_in_worktree(worktree) {
             ReservationProtection::Clear => false,
-            ReservationProtection::Protected(scopes) => scopes.covers_path(path),
+            ReservationProtection::Protected(scopes) => scopes.contains_file_path(path, path_case),
         }
     }
 

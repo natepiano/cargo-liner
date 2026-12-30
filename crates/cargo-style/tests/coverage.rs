@@ -20,6 +20,7 @@ mod test_result;
 #[path = "support/wal.rs"]
 mod wal;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -34,6 +35,7 @@ use cell_summary::set_commits;
 use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
+use fixed::Fixture;
 use rayon::ThreadBuilder;
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::IntoParallelRefIterator as _;
@@ -53,20 +55,29 @@ use wal::read_wal;
 const CASE_WORKERS: usize = 4;
 const CARGO_STYLE_CASE_DEADLINE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
-enum CoverageGroup {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoverageFixture {
     Judgments,
     Membership,
     Refresh,
 }
 
-impl CoverageGroup {
+impl CoverageFixture {
     const fn name(self) -> &'static str {
         match self {
             Self::Judgments => "judgments",
             Self::Membership => "membership",
             Self::Refresh => "refresh",
         }
+    }
+
+    fn saved_cases(self) -> TestResult<Vec<CoverageCase>> {
+        let saved = match self {
+            Self::Judgments => include_str!("fixed/coverage/judgments.json"),
+            Self::Membership => include_str!("fixed/coverage/membership.json"),
+            Self::Refresh => include_str!("fixed/coverage/refresh.json"),
+        };
+        Ok(serde_json::from_str(saved)?)
     }
 }
 
@@ -96,131 +107,402 @@ enum ExpectedCoverage {
     Refused { diagnostic: String },
 }
 
-#[test]
-fn coverage_matches_python_cells_and_rule_counts() -> TestResult<()> {
-    compare_group(CoverageGroup::Judgments)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverageGroup {
+    Projections,
+    RuleRequests,
+    LegacyRules,
+    Refusals,
+    WholeTierB,
+    OtherMembership,
+    AlphaCrate,
+    PartialAndUnclassified,
+    Generators,
+    UnsupportedGenerators,
+    Components,
+    OtherRefreshInputs,
+    RefreshFiles,
+}
+
+impl CoverageGroup {
+    const fn fixture(self) -> CoverageFixture {
+        match self {
+            Self::Projections | Self::RuleRequests | Self::LegacyRules | Self::Refusals => {
+                CoverageFixture::Judgments
+            },
+            Self::WholeTierB
+            | Self::OtherMembership
+            | Self::AlphaCrate
+            | Self::PartialAndUnclassified => CoverageFixture::Membership,
+            Self::Generators
+            | Self::UnsupportedGenerators
+            | Self::RefreshFiles
+            | Self::Components
+            | Self::OtherRefreshInputs => CoverageFixture::Refresh,
+        }
+    }
+}
+
+impl CoverageCase {
+    fn group(&self, fixture: CoverageFixture) -> TestResult<CoverageGroup> {
+        let group = match self.name.as_str() {
+            "repository coverage"
+            | "schema 47 coverage"
+            | "crate coverage"
+            | "counts without the cell projection" => CoverageGroup::Projections,
+            "tier A rule request" | "tier C rule request" => CoverageGroup::RuleRequests,
+            "complete empty legacy markers yield zero B cells"
+            | "legacy WAL supplies an ignored Rust path"
+            | "legacy D path that equals its crate uses crate scope"
+            | "stale marker pin refreshes membership"
+            | "candidate cache forces refresh" => CoverageGroup::LegacyRules,
+            "malformed judgment history"
+            | "failed Git read after a resolved commit"
+            | "removal row at a missing commit"
+            | "unknown rule" => CoverageGroup::Refusals,
+            "whole tier B deduplicates multiple sites in one file"
+            | "whole tier B has zero cells outside its membership"
+            | "whole tier B includes a site at the earlier tip"
+            | "fresh symlinked B rule repeats the listed rule key"
+            | "symlinked B rule repeats the cell and count row" => CoverageGroup::WholeTierB,
+            "tier D joins Rust and Markdown paths and compares their scopes"
+            | "tier D without candidates covers Rust paths"
+            | "manifest tier D includes the root and a crate without Rust files"
+            | "all five tiers with a nested crate filter"
+            | "old candidate cache without generators or markers does not read the missing blob" => {
+                CoverageGroup::OtherMembership
+            },
+            "member prefilter uses the non-Rust paths of sibling generators"
+            | "member generator excludes ignored and outside paths"
+            | "explicit uncovered projects and counts only C cells"
+            | "the separate checkout controls membership and pin" => CoverageGroup::AlphaCrate,
+            "partial B projects both components and folds counts"
+            | "known unclassified rule has no cells or count row"
+            | "unclassified field_affixes has empty coverage"
+            | "partial B counts without the cell projection" => {
+                CoverageGroup::PartialAndUnclassified
+            },
+            "unsupported generator refuses local:docs/style/names.md"
+            | "unsupported generator refuses whole coverage"
+            | "direct sites lists the requested generator despite an unsupported sibling"
+            | "direct sites keeps a typed unsupported generator" => {
+                CoverageGroup::UnsupportedGenerators
+            },
+            "invalid regex generator refuses local:docs/style/names.md"
+            | "invalid regex generator refuses whole coverage"
+            | "invalid sibling prefilter refuses local:docs/style/names.md"
+            | "invalid sibling prefilter refuses whole coverage" => CoverageGroup::Generators,
+            "TOML 1.1 root manifest fails before selected coverage"
+            | "TOML 1.1 member manifest fails before selected coverage"
+            | "TOML 1.1 ignore file fails before selected coverage"
+            | "coverage refuses a non-UTF-8 comment in rustfmt.toml"
+            | "sites refuses a non-UTF-8 comment in rustfmt.toml"
+            | "unreadable source refuses local:docs/style/names.md"
+            | "unreadable source refuses whole coverage" => CoverageGroup::RefreshFiles,
+            "TOML 1.1 member manifest in the rule checkout fails with a valid synced manifest"
+            | "coverage ignore class matches a literal hyphen after a removed range"
+            | "sites follows a replace ref and removes the changed affix site"
+            | "coverage follows a replace ref and removes the changed affix cell"
+            | "coverage reports no synced tip when the sync row is missing" => {
+                CoverageGroup::OtherRefreshInputs
+            },
+            "invalid component sites-b#uncovered"
+            | "invalid component alpha/prefilter#uncovered"
+            | "invalid component sites-d#uncovered"
+            | "invalid component absent#uncovered" => CoverageGroup::Components,
+            _ => return Err(format!("ungrouped coverage case: {}", self.name).into()),
+        };
+        if group.fixture() != fixture {
+            return Err(format!("wrong fixture for coverage case: {}", self.name).into());
+        }
+        Ok(group)
+    }
 }
 
 #[test]
-fn coverage_membership_matches_python() -> TestResult<()> {
-    compare_group(CoverageGroup::Membership)
+fn coverage_matches_python_for_judgment_projections() -> TestResult<()> {
+    check_group(CoverageGroup::Projections)
 }
 
 #[test]
-fn coverage_refresh_matches_python() -> TestResult<()> { compare_group(CoverageGroup::Refresh) }
+fn coverage_matches_python_for_legacy_rule_judgments() -> TestResult<()> {
+    check_group(CoverageGroup::LegacyRules)
+}
 
-fn compare_group(group: CoverageGroup) -> TestResult<()> {
-    let fixture = private_directory("cargo-style-coverage-");
-    let home = fixture.path().join("home");
-    fs::create_dir(&home)?;
-    let cases = oracle_cases(fixture.path(), group)?;
-    // Cases share read-only ledgers. Each child owns a separate state folder.
+#[test]
+fn coverage_matches_python_for_tier_a_and_c_judgments() -> TestResult<()> {
+    check_group(CoverageGroup::RuleRequests)
+}
+
+#[test]
+fn coverage_matches_python_for_judgment_refusals() -> TestResult<()> {
+    check_group(CoverageGroup::Refusals)
+}
+
+#[test]
+fn coverage_whole_tier_b_membership_matches_python() -> TestResult<()> {
+    check_group(CoverageGroup::WholeTierB)
+}
+
+#[test]
+fn coverage_other_membership_matches_python() -> TestResult<()> {
+    check_group(CoverageGroup::OtherMembership)
+}
+
+#[test]
+fn coverage_membership_for_the_alpha_crate_matches_python() -> TestResult<()> {
+    check_group(CoverageGroup::AlphaCrate)
+}
+
+#[test]
+fn coverage_partial_and_unclassified_membership_matches_python() -> TestResult<()> {
+    check_group(CoverageGroup::PartialAndUnclassified)
+}
+
+#[test]
+fn coverage_and_sites_match_python_for_unsupported_generators() -> TestResult<()> {
+    check_group(CoverageGroup::UnsupportedGenerators)
+}
+
+#[test]
+fn coverage_refresh_with_invalid_generators_matches_python() -> TestResult<()> {
+    check_group(CoverageGroup::Generators)
+}
+
+#[test]
+fn coverage_refresh_with_invalid_components_matches_python() -> TestResult<()> {
+    check_group(CoverageGroup::Components)
+}
+
+#[test]
+fn coverage_and_sites_match_python_for_invalid_synced_files() -> TestResult<()> {
+    check_group(CoverageGroup::RefreshFiles)
+}
+
+#[test]
+fn coverage_other_refresh_inputs_matches_python() -> TestResult<()> {
+    check_group(CoverageGroup::OtherRefreshInputs)
+}
+
+fn check_group(group: CoverageGroup) -> TestResult<()> {
+    let directory = private_directory("cargo-style-coverage-");
+    let fixture = group.fixture();
+    let saved = fixture.saved_cases()?;
+    let mut names = Vec::new();
+    for case in &saved {
+        if case.group(fixture)? == group {
+            names.push(case.name.as_str());
+        }
+    }
+    if names.is_empty() {
+        return Err(format!("no saved cases for {group:?}").into());
+    }
+    let cases = oracle_cases(directory.path(), fixture, &names)?;
+    assert_eq!(cases.len(), names.len(), "case count for {group:?}");
+    check_cases(&cases, |case| {
+        let state = private_directory("cargo-style-coverage-state-");
+        compare_case(directory.path(), state.path(), case)
+    })
+}
+
+fn check_cases(
+    cases: &[CoverageCase],
+    check: impl Fn(&CoverageCase) -> TestResult<()> + Sync,
+) -> TestResult<()> {
     ThreadPoolBuilder::new()
         .num_threads(CASE_WORKERS)
         .build_scoped(ThreadBuilder::run, |workers| {
             workers.install(|| {
                 cases.par_iter().try_for_each(|case| {
-                    let state = private_directory("cargo-style-coverage-state-");
-                    compare_case(fixture.path(), state.path(), case)
-                        .map_err(|error| format!("{}: {error}", case.name))
+                    check(case).map_err(|error| format!("{}: {error}", case.name))
                 })
             })
         })??;
     Ok(())
 }
 
-/// A stored reply is served on a hit and replaced when it is damaged or an input changes. A
-/// ledger without `ledger_revision` stores no reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SummaryGroup {
+    LegacyMarkers,
+    SchemaAndRules,
+    OtherRequests,
+}
+
+impl CoverageCase {
+    // Each group starts with a projection that fills membership_summaries.
+    fn summary_group(&self) -> SummaryGroup {
+        match self.name.as_str() {
+            "repository coverage"
+            | "complete empty legacy markers yield zero B cells"
+            | "legacy WAL supplies an ignored Rust path"
+            | "legacy D path that equals its crate uses crate scope" => SummaryGroup::LegacyMarkers,
+            "schema 47 coverage" | "tier A rule request" | "tier C rule request" => {
+                SummaryGroup::SchemaAndRules
+            },
+            _ => SummaryGroup::OtherRequests,
+        }
+    }
+}
+
 #[test]
-fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
+fn coverage_summaries_for_legacy_markers() -> TestResult<()> {
+    check_stored_replies(SummaryGroup::LegacyMarkers)
+}
+
+#[test]
+fn coverage_summaries_for_schema_and_rule_requests() -> TestResult<()> {
+    check_stored_replies(SummaryGroup::SchemaAndRules)
+}
+
+#[test]
+fn coverage_summaries_for_other_requests() -> TestResult<()> {
+    check_stored_replies(SummaryGroup::OtherRequests)
+}
+
+/// Coverage serves a stored reply on a hit and replaces it after damage or an input change.
+/// A ledger without `ledger_revision` stores no reply.
+fn check_stored_replies(group: SummaryGroup) -> TestResult<()> {
     let fixture = private_directory("cargo-style-coverage-summary-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
-    let state = root.join("state");
-    let database = state.join("repo").join(FACT_DATABASE_NAME);
-    let cases = oracle_cases(root, CoverageGroup::Judgments)?;
-    let replies: Vec<&CoverageCase> = cases
+    let cases = CoverageFixture::Judgments.saved_cases()?;
+    let names: Vec<_> = cases
         .iter()
         .filter(|case| matches!(case.result, ExpectedCoverage::Reply { .. }))
+        .filter(|case| case.summary_group() == group)
+        .map(|case| case.name.as_str())
         .collect();
+    if names.is_empty() {
+        return Err(format!("no saved coverage replies for {group:?}").into());
+    }
+    let mut replies = oracle_cases(root, CoverageFixture::Judgments, &names)?;
     assert!(!replies.is_empty(), "the oracle returned no coverage reply");
-    for case in &replies {
-        drop_ledger_revision(&root.join(&case.ledger))?;
+    assert_eq!(replies.len(), names.len());
+    // SQLite applies the legacy WAL when drop_ledger_revision closes the last connection.
+    let ledgers: BTreeSet<_> = replies.iter().map(|case| root.join(&case.ledger)).collect();
+    for ledger in ledgers {
+        drop_ledger_revision(&ledger)?;
     }
-    for case in &replies {
-        compare_case(root, &state, case)?;
+    for (index, case) in replies.iter_mut().enumerate() {
+        let ledger = root.join(&case.ledger);
+        case.ledger = format!("summary-{index}.sqlite");
+        let _ = fs::copy(ledger, root.join(&case.ledger))?;
     }
+
+    // The first request fills the fact database without a cell summary.
+    let first = &replies[0];
+    let seed = root.join("seed");
+    check_without_revision(root, &seed, first)?;
+    let database = seed.join("repo").join(FACT_DATABASE_NAME);
+    let seed_memberships = memberships(&database)?;
+    assert!(
+        !seed_memberships.is_empty(),
+        "the seed stored no membership"
+    );
+    let facts = fs::read(database)?;
+    check_cases(&replies, |case| {
+        let state = private_directory("cargo-style-coverage-summary-state-");
+        let repo = state.path().join("repo");
+        fs::create_dir(&repo)?;
+        let database = repo.join(FACT_DATABASE_NAME);
+        fs::write(&database, &facts)?;
+        if case.ledger != first.ledger {
+            check_without_revision(root, state.path(), case)?;
+        }
+        check_summary(root, state.path(), case)?;
+        assert!(
+            seed_memberships.is_subset(&memberships(&database)?),
+            "{}: the case changed or removed seed membership",
+            case.name
+        );
+        Ok(())
+    })
+}
+
+fn memberships(database: &Path) -> TestResult<BTreeSet<(String, String, String)>> {
+    let connection = Connection::open(database)?;
+    let mut statement = connection
+        .prepare("SELECT summary_key, program_version, membership FROM membership_summaries")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn check_without_revision(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<()> {
+    compare_case(root, state, case)?;
+    let database = state.join("repo").join(FACT_DATABASE_NAME);
     assert!(
         stored_summaries(&database)?.is_empty(),
-        "a ledger without ledger_revision stored a summary"
+        "{}: a ledger without ledger_revision stored a summary",
+        case.name
+    );
+    Ok(())
+}
+
+fn check_summary(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<()> {
+    let ledger = root.join(&case.ledger);
+    let database = state.join("repo").join(FACT_DATABASE_NAME);
+    set_ledger_revision(&ledger, 1)?;
+    clear_summaries(&database)?;
+    compare_case(root, state, case)?;
+    let filled = stored_summaries(&database)?;
+    assert!(
+        !filled.is_empty(),
+        "{}: the cold run stored no summary",
+        case.name
+    );
+    compare_case(root, state, case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: a hit changed the stored summary",
+        case.name
     );
 
-    for case in &replies {
-        let ledger = root.join(&case.ledger);
-        set_ledger_revision(&ledger, 1)?;
-        clear_summaries(&database)?;
-        compare_case(root, &state, case)?;
-        let filled = stored_summaries(&database)?;
-        assert!(
-            !filled.is_empty(),
-            "{}: the cold run stored no summary",
-            case.name
-        );
-        compare_case(root, &state, case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: a hit changed the stored summary",
-            case.name
-        );
+    // The planted reply proves that a hit skips the computation.
+    set_summaries(&database, br#"{"planted":true}"#)?;
+    let output = run_case(root, state, case)?;
+    assert!(output.status.success(), "{}: planted reply", case.name);
+    let served: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        served,
+        json!({"planted": true}),
+        "{}: the planted reply was not served",
+        case.name
+    );
 
-        // A planted reply is served as stored, so a hit computes nothing.
-        set_summaries(&database, br#"{"planted":true}"#)?;
-        let output = run_case(root, &state, case)?;
-        assert!(output.status.success(), "{}: planted reply", case.name);
-        let served: Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(
-            served,
-            json!({"planted": true}),
-            "{}: the planted reply was not served",
+    // HEAD resolves now, so an unresolved HEAD in the stored commits makes the reply stale.
+    set_commits(&database, r#"{"HEAD":"Unresolved"}"#)?;
+    compare_case(root, state, case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: a stale reply was not replaced",
+        case.name
+    );
+
+    // Coverage must compute and store a new reply after damage.
+    set_summaries(&database, b"not a reply")?;
+    compare_case(root, state, case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: a damaged reply was not replaced",
+        case.name
+    );
+
+    // A ledger write changes the revision, so the stored key no longer matches.
+    set_ledger_revision(&ledger, 2)?;
+    compare_case(root, state, case)?;
+    let rekeyed = stored_summaries(&database)?;
+    assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
+    for (after, before) in rekeyed.iter().zip(&filled) {
+        assert_eq!(after.request, before.request, "{}", case.name);
+        assert_ne!(
+            after.key, before.key,
+            "{}: the revision is not in the key",
             case.name
         );
-
-        // A revision that resolves now and did not at the store makes the reply stale.
-        set_commits(&database, r#"{"HEAD":"Unresolved"}"#)?;
-        compare_case(root, &state, case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: a stale reply was not replaced",
-            case.name
-        );
-
-        // A damaged reply is computed fresh and replaced.
-        set_summaries(&database, b"not a reply")?;
-        compare_case(root, &state, case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: a damaged reply was not replaced",
-            case.name
-        );
-
-        // A ledger write changes the revision, so the stored key no longer matches.
-        set_ledger_revision(&ledger, 2)?;
-        compare_case(root, &state, case)?;
-        let rekeyed = stored_summaries(&database)?;
-        assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
-        for (after, before) in rekeyed.iter().zip(&filled) {
-            assert_eq!(after.request, before.request, "{}", case.name);
-            assert_ne!(
-                after.key, before.key,
-                "{}: the revision is not in the key",
-                case.name
-            );
-            assert_eq!(after.summary, before.summary, "{}", case.name);
-        }
-        set_ledger_revision(&ledger, 1)?;
+        assert_eq!(after.summary, before.summary, "{}", case.name);
     }
     Ok(())
 }
@@ -291,9 +573,7 @@ fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> 
     )?;
     let (prefix, suffix) = blob.split_at(2);
     fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
-    let warm = run_case(root, &state, &case)?;
-    let fresh_store = private_directory("cargo-style-fresh-coverage-");
-    let fresh = run_case(root, fresh_store.path(), &case)?;
+    let (warm, fresh) = warm_and_fresh(root, &state, &case)?;
     assert!(!fresh.status.success());
     let diagnostic = String::from_utf8(fresh.stderr)?;
     assert_eq!(
@@ -320,12 +600,18 @@ fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
     fs::write(&path, format!("// At the judgment.\n{text}"))?;
     let _ = coverage_git(repo, &["add", "--", relative])?;
     let _ = coverage_git(repo, &["commit", "-qm", "Add the historical comment"])?;
-    let judged = coverage_git(repo, &["rev-parse", "HEAD"])?;
-    let blob = coverage_git(repo, &["rev-parse", &format!("HEAD:{relative}")])?;
     fs::write(path, format!("// At the synced tip.\n{text}"))?;
     let _ = coverage_git(repo, &["commit", "-qam", "Change only the comment"])?;
-    let tip = coverage_git(repo, &["rev-parse", "HEAD"])?;
-    Ok((judged, blob, tip))
+    // The second commit has one parent. Resolve all three objects in one Git process.
+    let objects = coverage_git(
+        repo,
+        &["rev-parse", "HEAD^", &format!("HEAD^:{relative}"), "HEAD"],
+    )?;
+    let ids: Vec<_> = objects.lines().collect();
+    let [judged, blob, tip] = ids.as_slice() else {
+        return Err(format!("unexpected rev-parse output: {objects}").into());
+    };
+    Ok(((*judged).to_owned(), (*blob).to_owned(), (*tip).to_owned()))
 }
 
 #[test]
@@ -371,9 +657,7 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
          CREATE TRIGGER count_cell_replacements AFTER INSERT ON cell_summaries
          BEGIN INSERT INTO summary_replacements VALUES (NEW.request); END;",
     )?;
-    let fresh_store = private_directory("cargo-style-fresh-coverage-");
-    let warm = run_case(root, &state, &case)?;
-    let fresh = run_case(root, fresh_store.path(), &case)?;
+    let (warm, fresh) = warm_and_fresh(root, &state, &case)?;
     assert_eq!(warm.status, fresh.status);
     assert_eq!(warm.stdout, fresh.stdout);
     assert_eq!(warm.stderr, fresh.stderr);
@@ -386,9 +670,7 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
     assert_eq!(writes, 0);
 
     let _ = coverage_git(&repo, &["update-ref", reference, &moved])?;
-    let fresh_store = private_directory("cargo-style-fresh-coverage-");
-    let warm = run_case(root, &state, &case)?;
-    let fresh = run_case(root, fresh_store.path(), &case)?;
+    let (warm, fresh) = warm_and_fresh(root, &state, &case)?;
     assert_eq!(warm.status, fresh.status);
     assert_eq!(warm.stdout, fresh.stdout);
     assert_eq!(warm.stderr, fresh.stderr);
@@ -405,10 +687,30 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
     Ok(())
 }
 
+fn warm_and_fresh(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<(Output, Output)> {
+    let fresh_store = private_directory("cargo-style-fresh-coverage-");
+    let (fresh, warm) = std::thread::scope(|scope| {
+        let fresh = scope
+            .spawn(|| run_case(root, fresh_store.path(), case).map_err(|error| error.to_string()));
+        let warm = run_case(root, state, case);
+        (fresh.join(), warm)
+    });
+    let fresh = fresh.unwrap_or_else(|_| Err("thread failed".into()));
+    match (warm, fresh) {
+        (Ok(warm), Ok(fresh)) => Ok((warm, fresh)),
+        (Err(warm), Err(fresh)) => {
+            Err(format!("warm coverage: {warm}\nfresh coverage: {fresh}").into())
+        },
+        (Err(error), _) => Err(format!("warm coverage: {error}").into()),
+        (_, Err(error)) => Err(format!("fresh coverage: {error}").into()),
+    }
+}
+
 fn repository_coverage_case(root: &Path) -> TestResult<CoverageCase> {
-    oracle_cases(root, CoverageGroup::Judgments)?
+    let name = "repository coverage";
+    oracle_cases(root, CoverageFixture::Judgments, &[name])?
         .into_iter()
-        .find(|case| case.name == "repository coverage")
+        .find(|case| case.name == name)
         .ok_or_else(|| "no repository coverage case".into())
 }
 
@@ -422,9 +724,17 @@ fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-fn oracle_cases(root: &Path, group: CoverageGroup) -> TestResult<Vec<CoverageCase>> {
-    let name = group.name();
-    let output = output(&mut fixed::command(root, &format!("coverage/{name}"))?)?;
+fn oracle_cases(
+    root: &Path,
+    fixture: CoverageFixture,
+    names: &[&str],
+) -> TestResult<Vec<CoverageCase>> {
+    let name = fixture.name();
+    let selection = Fixture {
+        group: &format!("coverage/{name}"),
+        names,
+    };
+    let output = output(&mut fixed::command(root, selection)?)?;
     assert!(
         output.status.success(),
         "Python coverage oracle ({name}): {}",

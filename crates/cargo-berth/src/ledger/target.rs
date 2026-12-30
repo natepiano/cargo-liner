@@ -6,6 +6,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -77,9 +78,12 @@ impl IntegrationTarget {
 
     /// Whether the `branch.<name>.cargoBerthTarget` setting of `branch` names this target.
     pub(crate) fn is_setting_of(&self, common_git_directory: &Path, branch: &str) -> bool {
-        branch_target_setting(common_git_directory, branch).is_some_and(|setting| {
-            Self::from_branch_argument(&setting).is_ok_and(|target| target == *self)
-        })
+        branch_target_setting(common_git_directory, branch)
+            .ok()
+            .flatten()
+            .is_some_and(|setting| {
+                Self::from_branch_argument(&setting).is_ok_and(|target| target == *self)
+            })
     }
 
     /// Select the branch that judges a reservation after a target ref disappears.
@@ -217,6 +221,25 @@ impl JsonSchema for ClaimTarget {
 }
 
 impl ClaimTarget {
+    /// Only a missing branch permits the fallback after a Git lookup.
+    pub(crate) fn cover_parent(
+        common: &Path,
+        branch: &IntegrationTarget,
+        trunk: &IntegrationTarget,
+        resolves: impl FnOnce(&IntegrationTarget) -> Result<bool, GitError>,
+    ) -> Result<Self, String> {
+        let setting = branch_target_setting(common, branch.short_name())
+            .map_err(|error| format!("Cannot read {}. {error}", common.join("config").display()))?;
+        select_target(
+            Some(branch.reference()),
+            TargetSelectionRequest::AutomaticAcquisition,
+            trunk,
+            setting,
+            |target| resolves(target).map_err(|error| TargetRefusal::Read(error.to_string())),
+        )
+        .map_err(|error| error.message())
+    }
+
     pub(crate) const fn fallback(&self) -> &TargetSelectionOutcome { &self.selection }
 }
 
@@ -249,6 +272,7 @@ pub(crate) enum TargetRefusal {
     OwnBranch(String),
     Unresolved(String),
     InvalidArgument(TargetArgumentRejection),
+    Read(String),
 }
 
 impl TargetRefusal {
@@ -269,15 +293,16 @@ impl TargetRefusal {
                 format!("target `{requested}` does not resolve to a local branch")
             },
             Self::InvalidArgument(reason) => reason.to_string(),
+            Self::Read(error) => return error.clone(),
         };
         format!("{reason}. Run `git branch --list` to select another local branch.")
     }
 }
 
 /// Read the last matching branch setting from the common git configuration file.
-fn branch_target_setting(common_git_directory: &Path, branch: &str) -> Option<String> {
-    let contents = fs::read_to_string(common_git_directory.join("config")).ok()?;
-    branch_target_from_config_text(&contents, branch)
+fn branch_target_setting(common_git_directory: &Path, branch: &str) -> io::Result<Option<String>> {
+    let contents = fs::read_to_string(common_git_directory.join("config"))?;
+    Ok(branch_target_from_config_text(&contents, branch))
 }
 
 fn branch_target_from_config_text(contents: &str, branch: &str) -> Option<String> {
@@ -333,8 +358,26 @@ pub(crate) fn resolve_claim_target(
                 common_git_directory,
                 branch.as_str().trim_start_matches("refs/heads/"),
             )
+            .ok()
+            .flatten()
         }),
     };
+    select_target(
+        claimant_branch,
+        request,
+        repository_trunk,
+        setting,
+        |target| Ok(resolves(target)),
+    )
+}
+
+fn select_target(
+    claimant_branch: Option<&FullRefName>,
+    request: TargetSelectionRequest<'_>,
+    repository_trunk: &IntegrationTarget,
+    setting: Option<String>,
+    resolves: impl FnOnce(&IntegrationTarget) -> Result<bool, TargetRefusal>,
+) -> Result<ClaimTarget, TargetRefusal> {
     let (requested, source) =
         if let TargetSelectionRequest::ExplicitClaimWithArgument(argument) = request {
             (argument.to_owned(), TargetSource::ClaimArgument)
@@ -352,8 +395,7 @@ pub(crate) fn resolve_claim_target(
         Ok(target) if claimant_branch == Some(target.reference()) => {
             Some(TargetFallbackReason::OwnBranch)
         },
-        Ok(target) if !resolves(target) => Some(TargetFallbackReason::Unresolved),
-        Ok(_) => None,
+        Ok(target) => (!resolves(target)?).then_some(TargetFallbackReason::Unresolved),
         Err(_) => Some(TargetFallbackReason::Unresolved),
     };
     match reason {
@@ -383,7 +425,11 @@ pub(crate) fn resolve_claim_target(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io;
+
     use super::ClaimTarget;
+    use super::GitError;
     use super::IntegrationTarget;
     use super::TargetArgumentRejection;
     use super::TargetFallback;
@@ -420,9 +466,8 @@ mod tests {
         )?;
         let claimant = "refs/heads/lane"
             .parse()
-            .map_err(|_| std::io::Error::other("branch ref"))?;
-        let trunk =
-            IntegrationTarget::from_branch_argument("main").map_err(std::io::Error::other)?;
+            .map_err(|_| io::Error::other("branch ref"))?;
+        let trunk = IntegrationTarget::from_branch_argument("main").map_err(io::Error::other)?;
         let Err(refusal) = resolve_claim_target(
             directory.path(),
             Some(&claimant),
@@ -430,7 +475,7 @@ mod tests {
             &trunk,
             |_| false,
         ) else {
-            return Err(std::io::Error::other("explicit claim accepted unresolved target").into());
+            return Err(io::Error::other("explicit claim accepted unresolved target").into());
         };
         assert_eq!(
             refusal.message(),
@@ -443,8 +488,20 @@ mod tests {
             &trunk,
             |_| false,
         )
-        .map_err(|error| std::io::Error::other(error.message()))?;
+        .map_err(|error| io::Error::other(error.message()))?;
         assert_eq!(automatic.target, trunk);
+        let lane = IntegrationTarget::from_branch_argument("lane").map_err(io::Error::other)?;
+        let fallback = ClaimTarget::cover_parent(directory.path(), &lane, &trunk, |_| Ok(false))?;
+        assert_eq!(fallback, automatic);
+        let failed = ClaimTarget::cover_parent(directory.path(), &lane, &trunk, |_| {
+            Err(GitError::RepositoryReadFailed {
+                activity:   "read the parent",
+                diagnostic: "failed".to_owned(),
+            })
+        });
+        assert!(failed.is_err());
+        fs::remove_file(directory.path().join("config"))?;
+        assert!(ClaimTarget::cover_parent(directory.path(), &lane, &trunk, |_| Ok(false)).is_err());
         assert!(matches!(
             automatic.fallback(),
             TargetSelectionOutcome::FellBack(_)

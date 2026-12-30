@@ -9,7 +9,7 @@ use super::PhaseDataFailure;
 use crate::ledger_read::tickets;
 use crate::ledger_read::tickets::PinnedText;
 use crate::next::reply::TicketOrigin;
-use crate::outside_reads;
+use crate::outside_reads::ObservedInputs;
 use crate::rule_snapshot;
 use crate::sites::Catalog;
 
@@ -34,6 +34,7 @@ impl PinnedRuleText {
         id: &str,
         rules: &[String],
         origin: TicketOrigin,
+        inputs: &mut ObservedInputs,
     ) -> Result<Vec<Self>, PhaseDataFailure> {
         let pins = match origin {
             TicketOrigin::New => rules
@@ -54,13 +55,15 @@ impl PinnedRuleText {
                     ticket: id.to_owned(),
                     rule:   rule.clone(),
                 })?;
-                let bytes = match (tickets::rule_text(connection, blob)?, origin) {
-                    (PinnedText::Stored(bytes), _) => bytes,
+                let text = match (tickets::rule_text(connection, blob)?, origin) {
+                    (PinnedText::Stored(bytes), _) => String::from_utf8_lossy(&bytes).into_owned(),
                     (PinnedText::Missing, TicketOrigin::New) => {
-                        let path = catalog.rule(rule_snapshot::base_rule(rule))?.path();
-                        outside_reads::read(path).map_err(|error| PhaseDataFailure::RuleFile {
-                            path: path.to_owned(),
-                            error,
+                        let current = catalog.rule(rule_snapshot::base_rule(rule))?;
+                        current.current_text(inputs).map_err(|error| {
+                            PhaseDataFailure::RuleFile {
+                                path: current.path().to_owned(),
+                                error,
+                            }
                         })?
                     },
                     (PinnedText::Missing, TicketOrigin::Retained) => {
@@ -73,7 +76,7 @@ impl PinnedRuleText {
                 Ok(Self {
                     rule: rule.clone(),
                     blob: blob.clone(),
-                    text: String::from_utf8_lossy(&bytes).into_owned(),
+                    text,
                 })
             })
             .collect()

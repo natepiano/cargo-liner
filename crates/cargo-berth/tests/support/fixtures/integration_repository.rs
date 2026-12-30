@@ -38,6 +38,7 @@ use crate::git::CommandDeadlineExt as _;
 
 /// The linked checkouts within an integration pair build.
 const WORKTREES_DIRECTORY_NAME: &str = "worktrees";
+const RECORDED_WORKTREES: &str = ".git/fixture-worktrees";
 
 /// Variables cleared before git runs, so a hook cannot inherit this process's
 /// coordination run, session, or repository location.
@@ -226,7 +227,7 @@ impl IntegrationRepository {
             cleared_environment: &[],
         };
         for branch in ["holder", "outsider"] {
-            let checkout = root.join(".git/fixture-worktrees").join(branch);
+            let checkout = root.join(RECORDED_WORKTREES).join(branch);
             git.add_worktree_without_hooks(root, &checkout, branch, "main");
         }
     }
@@ -242,7 +243,7 @@ impl IntegrationRepository {
             optional_locks: OptionalLocks::Taken,
             cleared_environment: CLEARED_GIT_ENVIRONMENT,
         };
-        let integration = root.join(".git/fixture-worktrees/integration");
+        let integration = Self::recorded_checkout(root, Self::INTEGRATION_BRANCH);
         git.add_worktree_without_hooks(root, &integration, "integration", "main");
         write_file(&integration, "integration.txt", "integration\n");
         git.run(&integration, ["add", "integration.txt"]);
@@ -287,8 +288,8 @@ impl IntegrationRepository {
             optional_locks: OptionalLocks::Taken,
             cleared_environment: CLEARED_GIT_ENVIRONMENT,
         };
-        let worktrees = root.join(".git/fixture-worktrees");
-        let integration = worktrees.join("integration");
+        let worktrees = root.join(RECORDED_WORKTREES);
+        let integration = worktrees.join(Self::INTEGRATION_BRANCH);
         git.add_worktree_without_hooks(root, &integration, "integration", "main");
         write_file(&integration, "integration.txt", "integration\n");
         git.run(&integration, ["add", "integration.txt"]);
@@ -386,7 +387,7 @@ impl IntegrationRepository {
     #[must_use]
     pub fn cross_target_pair(template: LedgerTemplate) -> CrossTargetPair {
         let repository = template.instantiate();
-        let worktrees = repository.path().join(".git/fixture-worktrees");
+        let worktrees = repository.path().join(RECORDED_WORKTREES);
         let metadata: Value = serde_json::from_slice(
             &fs::read(repository.path().join(".git/cross-target.json"))
                 .expect("pair metadata should read"),
@@ -404,10 +405,19 @@ impl IntegrationRepository {
             repository:     Self {
                 executable: template.repository.executable,
                 repository,
-                integration: worktrees.join("integration"),
+                integration: worktrees.join(Self::INTEGRATION_BRANCH),
                 worktrees: WorktreeDirectory::InRepository(worktrees),
             },
         }
+    }
+
+    /// The target branch of the integration pair.
+    pub const INTEGRATION_BRANCH: &str = "integration";
+
+    /// Locate a linked checkout in a recorded template.
+    #[must_use]
+    pub fn recorded_checkout(root: &Path, branch: &str) -> PathBuf {
+        root.join(RECORDED_WORKTREES).join(branch)
     }
 
     /// Copy a recorded integration history with each linked checkout kept private.
@@ -417,11 +427,11 @@ impl IntegrationRepository {
     #[must_use]
     pub fn from_recorded_template(template: LedgerTemplate) -> Self {
         let repository = template.instantiate();
-        let worktrees = repository.path().join(".git/fixture-worktrees");
+        let worktrees = repository.path().join(RECORDED_WORKTREES);
         Self {
             executable: template.repository.executable,
             repository,
-            integration: worktrees.join("integration"),
+            integration: worktrees.join(Self::INTEGRATION_BRANCH),
             worktrees: WorktreeDirectory::InRepository(worktrees),
         }
     }
@@ -452,7 +462,7 @@ impl IntegrationRepository {
         let source = fs::canonicalize(repository.root()).expect("main root should resolve");
         let linked_source = fs::canonicalize(repository.worktrees.path())
             .expect("linked checkout source should resolve");
-        let destination = root.join(".git/fixture-worktrees");
+        let destination = root.join(RECORDED_WORKTREES);
         let mut main = DirectorySnapshot::capture(repository.root());
         let mut linked = DirectorySnapshot::capture(repository.worktrees.path());
         for snapshot in [&mut main, &mut linked] {
@@ -514,7 +524,7 @@ impl IntegrationRepository {
         let source = fs::canonicalize(repository.root()).expect("main root should resolve");
         let linked_source = fs::canonicalize(repository.worktrees.path())
             .expect("linked checkout source should resolve");
-        let destination = root.join(".git/fixture-worktrees");
+        let destination = root.join(RECORDED_WORKTREES);
         let mut main = DirectorySnapshot::capture(repository.root());
         let mut linked = DirectorySnapshot::capture(repository.worktrees.path());
         for snapshot in [&mut main, &mut linked] {
@@ -544,7 +554,15 @@ impl IntegrationRepository {
     /// # Panics
     /// Panics when git fails.
     pub fn git_without_hooks(&self, checkout: &Path, arguments: &[&str]) {
-        self.git_driver().run_without_hooks(checkout, arguments);
+        Self::git_without_hooks_at(self.executable, checkout, arguments);
+    }
+
+    pub(crate) fn git_without_hooks_at(
+        executable: &'static str,
+        checkout: &Path,
+        arguments: &[&str],
+    ) {
+        Self::driver_for(executable).run_without_hooks(checkout, arguments);
     }
 
     /// Capture the main worktree and every linked worktree, for [`Self::restore`].
@@ -608,10 +626,11 @@ impl IntegrationRepository {
     ///
     /// Panics when the merge fails.
     pub fn merge_by_commit(&self, branch: &str) {
-        self.git(
-            &self.integration,
-            &["merge", "--no-ff", "--no-edit", branch],
-        );
+        self.git(&self.integration, &Self::merge_by_commit_arguments(branch));
+    }
+
+    pub(crate) const fn merge_by_commit_arguments(branch: &str) -> [&str; 4] {
+        ["merge", "--no-ff", "--no-edit", branch]
     }
 
     /// Fast-forward `integration` to `branch`.
@@ -743,8 +762,15 @@ impl IntegrationRepository {
     ///
     /// Panics when `cargo-berth board` fails or writes output that is not JSON.
     #[must_use]
-    pub fn board(&self) -> Value {
-        let output = self.run(self.root(), &["board", "--json"]);
+    pub fn board(&self) -> Value { Self::board_at(self.executable, self.root()) }
+
+    /// Read the board of a template or a test repository.
+    ///
+    /// # Panics
+    /// Panics if the command fails or returns invalid JSON.
+    #[must_use]
+    pub fn board_at(executable: &'static str, root: &Path) -> Value {
+        let output = berth_output(executable, root, &["board", "--json"]);
         exit_code::assert_success(&output);
         json(&output)
     }
@@ -875,10 +901,12 @@ impl IntegrationRepository {
         fs::canonicalize(checkout).expect("canonical lane worktree")
     }
 
-    const fn git_driver(&self) -> GitDriver {
+    const fn git_driver(&self) -> GitDriver { Self::driver_for(self.executable) }
+
+    const fn driver_for(executable: &'static str) -> GitDriver {
         GitDriver {
-            executable:          self.executable,
-            optional_locks:      OptionalLocks::Taken,
+            executable,
+            optional_locks: OptionalLocks::Taken,
             cleared_environment: CLEARED_GIT_ENVIRONMENT,
         }
     }

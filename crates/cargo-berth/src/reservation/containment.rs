@@ -633,7 +633,7 @@ fn committed_path_remains(
             })
 }
 
-fn overlaps_requested(
+pub(super) fn overlaps_requested(
     held: &ReservationScope,
     requested: &ReservationScopeSet,
     path_case: PathCase,

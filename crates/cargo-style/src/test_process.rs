@@ -23,8 +23,8 @@ use tempfile::TempDir;
 use super::child_wait;
 use super::child_wait::ChildWait;
 
-const LIMIT: Duration = Duration::from_secs(30);
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
+pub(super) const LIMIT: Duration = Duration::from_secs(30);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(2);
 static SPAWN: Mutex<()> = Mutex::new(());
 
 struct ProcessGroup {
@@ -85,7 +85,7 @@ impl TestProcess {
         Ok(self.group.child.try_wait()?.is_some())
     }
 
-    fn wait_with_output(self) -> io::Result<Output> { self.collect(LIMIT) }
+    pub(super) fn wait_with_output(self) -> io::Result<Output> { self.collect(LIMIT) }
 
     pub(crate) fn output_with_input(mut self, input: &[u8]) -> io::Result<Output> {
         let mut stdin = self
@@ -100,7 +100,7 @@ impl TestProcess {
         self.wait_with_output()
     }
 
-    fn collect(mut self, limit: Duration) -> io::Result<Output> {
+    pub(super) fn collect(mut self, limit: Duration) -> io::Result<Output> {
         drop(self.group.child.stdin.take());
         let exit = child_wait::wait_for_exit(&mut self.group.child, limit, POLL_INTERVAL)?;
         drop(self.group);
@@ -123,9 +123,7 @@ impl TestProcess {
     }
 }
 
-pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
-    TestProcess::start(command)?.wait_with_output()
-}
+pub(crate) fn output(command: &mut Command) -> io::Result<Output> { output_within(command, LIMIT) }
 
 pub(crate) fn output_within(command: &mut Command, limit: Duration) -> io::Result<Output> {
     TestProcess::start(command)?.collect(limit)

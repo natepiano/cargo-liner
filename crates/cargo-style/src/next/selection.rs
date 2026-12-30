@@ -85,6 +85,7 @@ impl<'a> Refill<'a> {
             match stage_times::during!(Stage::Ledger, || StoredSync::read(connection))? {
                 StoredSync::Absent => (CommitResolution::Unresolved, String::new()),
                 StoredSync::Present { tip, style_branch } => {
+                    source.observe_tip(&tip);
                     (CommitResolution::Resolved(tip), style_branch)
                 },
             };
@@ -264,6 +265,8 @@ impl<'a> Refill<'a> {
                     });
                 },
                 NextOutcome::NoWork { .. } | NextOutcome::StructureWait { .. } => {
+                    // The next board can be unavailable.
+                    source.observations.borrow_mut().begin_selection();
                     self.wait_for_sync();
                 },
                 _ => return Ok(outcome),
@@ -377,7 +380,9 @@ impl<'a> Refill<'a> {
             unclassified,
             turn: Turn::Coverage,
         };
-        selection.take()
+        let outcome = selection.take()?;
+        source.observations.borrow_mut().finish_selection();
+        Ok(outcome)
     }
 
     fn read_decisions(
@@ -463,8 +468,13 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
         NextState::read(&request.state, &request.unit)
     })?;
     source.start_follow_memos(&request.unit);
-    let catalog = stage_times::during!(Stage::Request, || Catalog::read(&request.repo))?;
+    source.start_observations(&request.unit);
+    let catalog = stage_times::during!(Stage::Request, || {
+        Catalog::observed(&request.repo, &mut source.observations.borrow_mut())
+    })?;
     let (reply, code) = source.read_ledger(&request.ledger, |source, connection| {
+        // A new ledger snapshot can change a selection to a resume.
+        source.observations.borrow_mut().begin_selection();
         stage_times::during!(Stage::Selection, || {
             let mut refill = Refill::read(connection, &state, &catalog, source)?;
             let outcome = refill.refill(source, request)?;
@@ -534,14 +544,29 @@ mod tests {
                 result:     id.as_bytes().to_vec(),
             }))?;
         }
-        cache.store_memos("names", &initial);
-        let mut pending = PendingMemos::default();
-        for (id, state) in findings {
-            assert!(cache.lookup_memo("names", id).is_some());
-            if let Some(update) = memo_removal(id, &state) {
-                pending.keep(update)?;
+        let removals = || -> Result<_, Box<dyn Error>> {
+            let mut pending = PendingMemos::default();
+            for (id, state) in &findings {
+                if let Some(update) = memo_removal(id, state) {
+                    pending.keep(update)?;
+                }
             }
+            Ok(pending)
+        };
+        assert!(!removals()?.needs_writer(&mut cache, "names"));
+        // Another request inserts memos after the check. The next request retries the removals.
+        cache.store_memos("names", &initial);
+        for &(id, _) in &findings {
+            assert!(cache.lookup_memo("names", id).is_some());
         }
+        let mut removed = PendingMemos::default();
+        removed.keep(MemoUpdate::Remove("built".to_owned()))?;
+        cache.store_memos("names", &removed);
+        assert!(cache.lookup_memo("names", "built").is_none());
+        let pending = removals()?;
+        assert!(pending.needs_writer(&mut cache, "names"));
+        cache.store_memos("names", &initial);
+        assert!(cache.lookup_memo("names", "built").is_some());
         cache.store_memos("names", &pending);
         for id in ["built", "withdrawn", "waived"] {
             assert!(

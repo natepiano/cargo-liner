@@ -154,7 +154,7 @@ impl SavedMerges {
     }
 
     /// The lock of the `SavedMerges::settings` map ends before `read` starts.
-    fn settings(
+    pub(super) fn settings(
         &self,
         checkout: &Path,
         read: impl FnOnce(&Path) -> Result<MergeSettings, UncertainSetting>,

@@ -66,6 +66,7 @@ pub(crate) use merge_extent::HolderMergeExtentCoverage;
 pub(crate) use merge_extent::LeftClaimBranch;
 pub(crate) use merge_extent::MergeExtent;
 pub(crate) use merge_extent::MergeExtentKey;
+pub(crate) use merge_extent::ReservationProtection;
 pub(crate) use partition::AuthorizedEditingIdentity;
 pub(crate) use partition::DriftBlockingCoverage;
 pub(crate) use partition::WidenScopeBinding;

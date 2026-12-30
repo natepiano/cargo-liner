@@ -54,6 +54,7 @@ mod target_upstreams;
 mod test_work;
 mod told_incursion;
 mod unconfirmed_merge;
+mod uncovered_work;
 mod unread_holder;
 mod verb;
 mod worktree;

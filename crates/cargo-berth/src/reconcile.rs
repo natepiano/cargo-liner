@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::error::Error;
@@ -10,6 +11,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::io::Write;
 use std::iter;
+use std::mem::take;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +24,8 @@ use crate::alert;
 use crate::alert::Alert;
 use crate::alert::AlertHolder;
 use crate::alert::AlertRouting;
+use crate::alert::CoverCause;
+use crate::alert::CoverFailure;
 use crate::alert::OrphanIntegrationEvidence;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -64,6 +68,7 @@ use crate::git::CheckpointRefusal;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::CommitTargetReachabilityObservation;
+use crate::git::EnrollmentMerges;
 use crate::git::FailedGitRead;
 use crate::git::GitError;
 use crate::git::HeldCommits;
@@ -100,6 +105,7 @@ use crate::ledger::BypassOccurrenceTime;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
+use crate::ledger::ClaimTarget;
 use crate::ledger::CommittedActionValidation;
 use crate::ledger::CoordinationEvents;
 use crate::ledger::CoverClaimActor;
@@ -125,7 +131,6 @@ use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ReservationSnapshot;
 use crate::ledger::ScopeKind;
-use crate::ledger::TargetSelectionRequest;
 use crate::ledger::TrunkObservationAtClaim;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
@@ -153,6 +158,7 @@ use crate::reservation::Reservation;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationEvidenceState;
 use crate::reservation::ReservationFacts;
+use crate::reservation::ReservationFreshness;
 use crate::reservation::ReservationIntegrationJudgment;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
@@ -170,6 +176,7 @@ use crate::reservation::SuccessorScopedPatchTargetVerdictAvailability;
 use crate::reservation::phase_boundary::RewrittenCheckpoint;
 use crate::reservation::phase_boundary::RewrittenRange;
 use crate::scope::PathCase;
+use crate::scope::PathCaseError;
 use crate::session::SessionIdentityMappingPublication;
 use crate::slow_call;
 use crate::target_upstreams;
@@ -198,8 +205,16 @@ pub(crate) enum RecoveredBypassReporting {
     Defer,
 }
 
+/// The repository rule for comparing paths in this pass.
+#[derive(Clone, Copy)]
+pub(crate) enum ReconciledPathCase {
+    Known(PathCase),
+    Unavailable,
+}
+
 /// Alerts that remain after one complete reconciliation.
 pub(crate) struct ReconciliationReport {
+    pub(crate) path_case:                     ReconciledPathCase,
     /// Release uses this reader to confirm a missing commit after reconciliation.
     pub(crate) object_reader:                 OperationObjectReader,
     pub(crate) retention_maintenance:         RetentionMaintenance,
@@ -215,11 +230,10 @@ pub(crate) struct ReconciliationReport {
     pub(crate) stale_unlanded:                Vec<StaleUnlandedReservation>,
     /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
-    /// Present integration branches whose checkout carried a fresh cover extent this pass.
-    covered_targets:                          HashSet<IntegrationTarget>,
+    pub(crate) covers:                        TargetCovers,
+    pub(crate) uncovered_paths:               UncoveredPaths,
     /// The holders whose files this pass did not observe.
     pub(crate) unread_holders:                UnreadHolders,
-    cover_creation:                           CoverCreation,
     /// Mapping publication returned by the requesting reconciliation transaction.
     pub(crate) session_mapping_publication:   SessionIdentityMappingPublication,
     /// The one complete repository observation shared by edge and board consumers.
@@ -237,6 +251,38 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
+    pub(crate) const fn warning_path_case(&self) -> PathCase {
+        match self.path_case {
+            ReconciledPathCase::Known(case) => case,
+            ReconciledPathCase::Unavailable => PathCase::Insensitive,
+        }
+    }
+
+    /// Whether this reservation is an empty orphan that waits for a board and holds a refused
+    /// scope.
+    pub(crate) fn can_check_orphan_retirement(
+        &self,
+        reservation: &Reservation,
+        conflicts: &[ReservationConflict],
+    ) -> bool {
+        let ReconciledPathCase::Known(path_case) = self.path_case else {
+            return false;
+        };
+        let id = reservation.id();
+        let snapshot = &self.repository_snapshot;
+        let Ok(holder) = snapshot.reservation(id) else {
+            return false;
+        };
+        let target = snapshot.recorded_target(id);
+        holder.worktree_liveness == WorktreeLiveness::Orphaned
+            && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+            && orphan_retirement_key(reservation.merge_extent()).is_some()
+            && self.covers.decision(target).check().is_err()
+            && conflicts.iter().any(|conflict| {
+                reservation.contributes_to_conflict(conflict, self.invoking_worktree, path_case)
+            })
+    }
+
     /// State each merge that blocks requested files only because the remote did not confirm it.
     pub(crate) fn unconfirmed_merges(&self, conflicts: &[ReservationConflict]) -> Vec<String> {
         conflicts
@@ -329,14 +375,6 @@ impl ReconciliationReport {
             })
             .collect();
         AlertRouting::new(occasion, self.invoking_worktree, holders)
-    }
-
-    pub(crate) fn cover_is_missing(&self, reservation_id: ReservationId) -> bool {
-        cover_is_missing(
-            &self.repository_snapshot,
-            &self.covered_targets,
-            reservation_id,
-        )
     }
 
     /// Return the observation at which this reservation was judged.
@@ -1801,14 +1839,6 @@ struct ReconciliationChanges {
     confirmed_lost_evidence: Vec<ReservationId>,
 }
 
-/// Whether a reconciliation pass created cover reservations; created covers need one more pass
-/// so they are judged in the same reconciliation.
-#[derive(Clone, Copy)]
-enum CoverCreation {
-    NoneCreated,
-    Created,
-}
-
 /// Commits that no record names. Each one needs a ref before this pass ends its reservation.
 #[derive(Default)]
 struct UnrecordedCommits {
@@ -1858,14 +1888,13 @@ impl UnrecordedCommits {
 }
 
 struct ReconciliationAction {
+    path_case:                     ReconciledPathCase,
     journal:                       PathBuf,
     active_holders:                Vec<ActiveHolder>,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
-    cover_creation:                CoverCreation,
-    uncovered_targets:             Vec<(IntegrationTarget, Vec<ReservationId>)>,
-    covered_targets:               HashSet<IntegrationTarget>,
+    covers:                        TargetCovers,
+    uncovered_paths:               UncoveredPaths,
     unread_holders:                UnreadHolders,
-    cover_requirements:            HashMap<IntegrationTarget, (WorktreeId, IntegrationTarget)>,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
     repository_root:               PathBuf,
     object_reader:                 OperationObjectReader,
@@ -1920,12 +1949,16 @@ impl ReconciliationAction {
         Ok(())
     }
 
-    fn cover_is_missing(&self, reservation_id: ReservationId) -> bool {
-        cover_is_missing(
-            &self.repository_snapshot,
-            &self.covered_targets,
-            reservation_id,
-        )
+    /// Record the wait if the target lacks a cover.
+    fn waits_for_cover(&mut self, id: ReservationId) -> bool {
+        let target = self.repository_snapshot.recorded_target(id);
+        self.covers.branches.get_mut(target).is_some_and(|cover| {
+            if cover.state.check().is_ok() {
+                return false;
+            }
+            cover.record_wait(id);
+            true
+        })
     }
 
     /// Ask `TargetUpstreams` whether this merged reservation can end in this pass.
@@ -2052,6 +2085,7 @@ impl Drop for ForeignHolderReadAnswer<'_> {
 }
 
 /// Stale-scope reads run during board maintenance or recovery of a full reservation ledger.
+/// This choice also controls the comparison of an orphan's uncovered target with the trunk.
 #[derive(Clone, Copy)]
 enum StaleScopeReleases {
     Observe,
@@ -2696,7 +2730,12 @@ fn reconcile_with_open_ledger(
         &TargetUpstreams::default(),
         report_reservations,
     )?;
-    if matches!(report.cover_creation, CoverCreation::Created) {
+    if report
+        .covers
+        .branches
+        .values()
+        .any(|cover| matches!(cover.state, CoverState::Pending))
+    {
         let fresh = repository.fresh_observation();
         let covered = reconcile_with_open_ledger_once(
             &fresh,
@@ -4329,9 +4368,63 @@ struct HolderMergeExtentChange {
 
 /// Journal updates and successful holder observations prepared for one journal generation.
 struct MergeExtentReconciliation {
-    operations:         Vec<JournalOperation>,
-    observed_by_holder: HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
-    unread_by_holder:   UnreadHolders,
+    operations:            Vec<JournalOperation>,
+    observed_by_holder:    HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
+    unread_by_holder:      UnreadHolders,
+    unavailable_by_holder: HashMap<(WorktreeId, IntegrationTarget), String>,
+}
+
+impl MergeExtentReconciliation {
+    fn from_observations(
+        operations: Vec<JournalOperation>,
+        observed_by_holder: HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
+        observations: HolderMergeExtentObservations,
+    ) -> Self {
+        let mut result = Self {
+            operations,
+            observed_by_holder,
+            unread_by_holder: BTreeMap::new(),
+            unavailable_by_holder: HashMap::new(),
+        };
+        for (holder, observation) in observations {
+            match observation {
+                Err(HolderReadFailure::NotRead(error)) => {
+                    result.unread_by_holder.insert(holder, error);
+                },
+                Err(HolderReadFailure::NotAvailable(reason)) => {
+                    result.unavailable_by_holder.insert(holder, reason);
+                },
+                Ok(_) => {},
+            }
+        }
+        result
+    }
+
+    fn cover_failure(
+        &self,
+        holder: &(WorktreeId, IntegrationTarget),
+        snapshot: &RepositorySnapshot,
+        objects: &OperationObjectReader,
+    ) -> String {
+        let mut reason = self
+            .unavailable_by_holder
+            .get(holder)
+            .cloned()
+            .or_else(|| self.unread_by_holder.get(holder).map(ToString::to_string))
+            .unwrap_or_else(|| "This pass has no complete observation of the checkout.".to_owned());
+        if matches!(
+            snapshot.extent_target(&holder.1),
+            TargetObservation::ExtentOnly(_)
+        ) {
+            let target = match snapshot.targets().get(&holder.1) {
+                Some(TargetObservation::Missing) | None => snapshot.repository_trunk_target(),
+                Some(_) => &holder.1,
+            };
+            reason.push(' ');
+            reason.push_str(&missing_upstream_step(objects, target));
+        }
+        reason
+    }
 }
 
 /// Share status and net branch reads across every reservation in the same holder checkout.
@@ -4462,12 +4555,7 @@ fn derive_merge_extents_with_observer(
     reject_moved(&mut observed_by_worktree);
     let mut changes: Vec<HolderMergeExtentChange> = Vec::new();
     let mut observed_by_holder = HashMap::new();
-    for reservation in reservations.iter().filter(|reservation| {
-        !matches!(
-            reservation.lifecycle(),
-            ReservationLifecycle::Released { .. }
-        )
-    }) {
+    for reservation in reservations.iter().filter(|item| item.is_unreleased()) {
         let holder = (
             reservation.actor().worktree,
             snapshot.recorded_target(reservation.id()).clone(),
@@ -4540,18 +4628,24 @@ fn derive_merge_extents_with_observer(
             });
         }
     }
-    let unread_by_holder = observed_by_worktree
-        .into_iter()
-        .filter_map(|(key, observation)| match observation {
-            Err(HolderReadFailure::NotRead(failure)) => Some((key, failure)),
-            Ok(_) | Err(HolderReadFailure::NotAvailable(_)) => None,
-        })
-        .collect();
-    Ok(MergeExtentReconciliation {
+    Ok(MergeExtentReconciliation::from_observations(
         operations,
         observed_by_holder,
-        unread_by_holder,
-    })
+        observed_by_worktree,
+    ))
+}
+
+fn missing_upstream_step(objects: &OperationObjectReader, target: &IntegrationTarget) -> String {
+    let Some(upstream) = objects.observed_upstream(target.reference()) else {
+        return format!(
+            "The repository owner must check the upstream setting of {}.",
+            target.short_name()
+        );
+    };
+    let name = upstream.reference().as_str();
+    format!(
+        "The upstream ref {name} is missing. The repository owner must fetch it or correct the upstream setting."
+    )
 }
 
 /// The unreleased reservations sharing one holder worktree and target, the reservation included.
@@ -5024,6 +5118,33 @@ fn build_plan(
     worktree_context: &WorktreeContext,
     reconciliation_evidence_context: &mut ReconciliationEvidenceContext<'_>,
 ) -> Result<ReconciliationPlan, ReconciliationBuildError> {
+    let observations = observe_repository_facts(
+        reservations,
+        ordering_graph,
+        repository_observation_scope,
+        worktree_context,
+        reconciliation_evidence_context,
+    )?;
+    build_plan_from_observations(
+        reservations,
+        ordering_graph,
+        repository_observation_scope,
+        ledger_repository,
+        worktree_context,
+        reconciliation_evidence_context,
+        observations,
+    )
+}
+
+fn build_plan_from_observations(
+    reservations: &RetainedReservationSet,
+    ordering_graph: &OrderingGraph,
+    repository_observation_scope: RepositoryObservationScope,
+    ledger_repository: RepoInstanceId,
+    worktree_context: &WorktreeContext,
+    reconciliation_evidence_context: &mut ReconciliationEvidenceContext<'_>,
+    observations: ObservedRepositoryFacts,
+) -> Result<ReconciliationPlan, ReconciliationBuildError> {
     let common_git_directory = worktree_context.common_git_directory();
     let ObservedRepositoryFacts {
         worktree_registry,
@@ -5035,18 +5156,8 @@ fn build_plan(
         repository_evidence_observations,
         trunk_reachability,
         trunk_resolution_calls,
-    } = observe_repository_facts(
-        reservations,
-        ordering_graph,
-        repository_observation_scope,
-        worktree_context,
-        reconciliation_evidence_context,
-    )?;
-    let ReconciledReservations {
-        changes,
-        alert_subjects,
-        snapshots: reservation_snapshots,
-    } = reconcile_observed_reservations(
+    } = observations;
+    let reconciled = reconcile_observed_reservations(
         reservations,
         ordering_graph,
         LedgerCheckoutIdentity {
@@ -5056,11 +5167,12 @@ fn build_plan(
         &worktree_registry,
         repository_evidence_observations,
     )?;
+    let changes = reconciled.changes;
     let cross_target_predecessors = cross_target_predecessor_evidence(
         ordering_graph,
         repository_observation_scope,
         reservations,
-        &reservation_snapshots,
+        &reconciled.snapshots,
         &JudgedTargetTip::repository_trunk(&targets, &repository_trunk),
         &trunk_reachability,
     );
@@ -5068,7 +5180,7 @@ fn build_plan(
         repository_trunk,
         targets,
         reservation_targets,
-        reservation_snapshots.clone(),
+        reconciled.snapshots.clone(),
         Vec::new(),
         cross_target_predecessors,
     );
@@ -5076,14 +5188,13 @@ fn build_plan(
         operations:   changes.operations,
         cover_actors: HashMap::new(),
         action:       ReconciliationAction {
+            path_case: ReconciledPathCase::Unavailable,
             journal: worktree_context.journal_path(),
             active_holders: active_reservation_holders(reservations),
             cover_marker_publications: Vec::new(),
-            cover_creation: CoverCreation::NoneCreated,
-            uncovered_targets: Vec::new(),
-            covered_targets: HashSet::new(),
+            covers: TargetCovers::default(),
+            uncovered_paths: UncoveredPaths::default(),
             unread_holders: UnreadHolders::new(),
-            cover_requirements: HashMap::new(),
             marker_contexts: worktree_registry.marker_sweep_contexts(common_git_directory),
             repository_root: worktree_context.repository_root().to_path_buf(),
             object_reader: reconciliation_evidence_context.repository.object_reader(),
@@ -5093,7 +5204,7 @@ fn build_plan(
             retention_deletions: changes.retention_deletions,
             landed_kept_work,
             unrecorded_commits: UnrecordedCommits::default(),
-            alert_subjects,
+            alert_subjects: reconciled.alert_subjects,
             settlements: Vec::new(),
             stale_unlanded: Vec::new(),
             target_upstreams: reconciliation_evidence_context
@@ -5118,7 +5229,7 @@ fn build_plan(
         ordering_graph,
         &worktree_registry,
         repository_observation_scope,
-        reservation_snapshots,
+        reconciled.snapshots,
         reconciliation_evidence_context,
         &mut plan,
     )?;
@@ -5161,16 +5272,22 @@ fn complete_reconciliation_plan(
         context.holder_status_read,
         &mut plan.action.merge_extent_git_cost,
     )?;
-    let covered_targets = covered_targets_for_pass(reservations, &extents, plan);
-    plan.action.covered_targets.extend(covered_targets);
-    list_unrecorded_heads(context.repository, reservations, &extents, plan);
+    plan.action.covers.confirm(
+        &extents,
+        &plan.action.repository_snapshot,
+        &plan.action.object_reader,
+    );
+    plan.operations.extend(extents.operations);
+    record_holder_heads(context, reservations, &extents.observed_by_holder, plan);
     list_rewritten_commits(context, &mut plan.action);
     plan.action
         .unrecorded_commits
         .write_refs(&plan.action.repository_root, reservations);
     plan.action.unread_holders = extents.unread_by_holder;
-    plan.operations.extend(extents.operations);
-    let path_case = PathCase::read(context.repository.context().common_git_directory()).ok();
+    let policy = PathCase::read(context.repository.context().common_git_directory());
+    let path_case = policy.as_ref().copied().ok();
+    plan.action.path_case =
+        path_case.map_or(ReconciledPathCase::Unavailable, ReconciledPathCase::Known);
     let settlement_extents = judge_live_integration(reservations, &mut snapshots, plan, path_case)?;
     append_evidence_operations(reservations, plan)?;
     append_settlement_operations(
@@ -5186,7 +5303,12 @@ fn complete_reconciliation_plan(
         },
         MergedRunEndings::Defer => Vec::new(),
     };
-    append_orphan_retirements(context.repository, reservations, plan);
+    let mut uncovered = UncoveredTargetChanges {
+        merges:    EnrollmentMerges::new(context.repository.repository_root()),
+        path_case: policy,
+        paths:     UncoveredPaths::default(),
+    };
+    append_orphan_retirements(context, reservations, plan, &mut uncovered);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
         append_stale_unchanged_releases(
             context.repository,
@@ -5194,8 +5316,10 @@ fn complete_reconciliation_plan(
             ordering_graph,
             &extents.observed_by_holder,
             plan,
+            &mut uncovered,
         )?;
     }
+    plan.action.uncovered_paths = uncovered.paths;
     end_planned_releases(&mut snapshots, &plan.operations, &merged_runs);
     let successors = successor_incorporation_evidence(
         &plan.action.repository_root,
@@ -5267,12 +5391,12 @@ fn end_planned_releases(
     }
 }
 
-/// List the HEAD of each holder whose files gave no answer. The journal then keeps the last HEAD
-/// that gave one, so no record names the new commit. A commit that the target has needs no ref.
-fn list_unrecorded_heads(
-    repository: &git::RepositorySnapshot,
+/// Record waits that drift can prove from an observed HEAD and an empty extent.
+/// Keep a ref for an unobserved holder HEAD unless the target already has that commit.
+fn record_holder_heads(
+    context: &ReconciliationEvidenceContext<'_>,
     reservations: &RetainedReservationSet,
-    extents: &MergeExtentReconciliation,
+    observed_by_holder: &HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
     plan: &mut ReconciliationPlan,
 ) {
     let snapshot = &plan.action.repository_snapshot;
@@ -5286,13 +5410,33 @@ fn list_unrecorded_heads(
             reservation.actor().worktree,
             snapshot.recorded_target(reservation.id()).clone(),
         );
-        if extents.observed_by_holder.contains_key(&holder) {
+        if observed_by_holder.contains_key(&holder) {
+            // Drift defers run endings. Equal tips prove the landing without a history read.
+            if matches!(context.holder_status_read, HolderStatusRead::JudgedFiles(_))
+                && matches!(context.merged_run_endings, MergedRunEndings::Defer)
+                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                && !reservation.is_plan_shrink()
+                && plan.action.covers.decision(&holder.1).check().is_err()
+                && let Some((key, head)) = merged_run_head(
+                    reservation,
+                    reservations,
+                    planned_merge_extent(reservation.id(), &plan.operations)
+                        .unwrap_or_else(|| reservation.merge_extent()),
+                    context,
+                    snapshot,
+                )
+                && head == key.trunk
+                && matches!(snapshot.targets().get(&holder.1), Some(TargetObservation::Resolved(tip)) if *tip == head)
+                && run_did_work(reservation, key)
+            {
+                plan.action.covers.waiting.insert(reservation.id());
+            }
             continue;
         }
         let Ok(head) = observed_holder_head(reservation, snapshot) else {
             continue;
         };
-        if !target_history_has(repository, snapshot, reservation.id(), head) {
+        if !target_history_has(context.repository, snapshot, reservation.id(), head) {
             plan.action
                 .unrecorded_commits
                 .commits
@@ -5588,6 +5732,142 @@ fn replace_completed_repository_snapshot(
     Ok(())
 }
 
+struct BranchCover {
+    waiting:     Vec<ReservationId>,
+    state:       CoverState,
+    comparisons: Vec<Alert>,
+}
+
+impl BranchCover {
+    fn record_wait(&mut self, id: ReservationId) {
+        if !self.waiting.contains(&id) {
+            self.waiting.push(id);
+        }
+    }
+}
+
+pub(crate) enum CoverState {
+    NotRequired,
+    Pending,
+    Confirmed(GitObjectId),
+    Missing(CoverCause),
+    Observe {
+        checkout: String,
+        holder:   (WorktreeId, IntegrationTarget),
+    },
+}
+
+impl CoverState {
+    pub(crate) const fn check(&self) -> Result<(), &CoverCause> {
+        match self {
+            Self::NotRequired | Self::Confirmed(_) => Ok(()),
+            Self::Pending => Err(&CoverCause::NewClaim),
+            Self::Observe { .. } => Err(&CoverCause::TargetChanged),
+            Self::Missing(cause) => Err(cause),
+        }
+    }
+
+    /// A transaction needs a confirmed cover at the commit of its proof.
+    pub(crate) fn at_tip(&self, tip: &GitObjectId) -> Result<(), CoverCause> {
+        match self {
+            Self::Confirmed(checked) if checked == tip => Ok(()),
+            Self::Missing(CoverCause::WrongTip { tip: judged, .. }) if judged != tip => {
+                Err(CoverCause::TargetChanged)
+            },
+            Self::Missing(cause) => Err(cause.clone()),
+            Self::Pending => Err(CoverCause::NewClaim),
+            Self::NotRequired | Self::Confirmed(_) | Self::Observe { .. } => {
+                Err(CoverCause::TargetChanged)
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TargetCovers {
+    /// Include landed orphans even when this pass defers the stale scan and its alerts.
+    pub(crate) waiting: HashSet<ReservationId>,
+    branches:           BTreeMap<IntegrationTarget, BranchCover>,
+}
+
+impl TargetCovers {
+    pub(crate) fn decision(&self, target: &IntegrationTarget) -> &CoverState {
+        self.branches
+            .get(target)
+            .map_or(&CoverState::NotRequired, |cover| &cover.state)
+    }
+
+    fn confirm(
+        &mut self,
+        extents: &MergeExtentReconciliation,
+        snapshot: &RepositorySnapshot,
+        objects: &OperationObjectReader,
+    ) {
+        for (branch, cover) in &mut self.branches {
+            let CoverState::Observe { checkout, holder } = &cover.state else {
+                continue;
+            };
+            cover.state = match extents.observed_by_holder.get(holder) {
+                Some(MergeExtent::Empty { key } | MergeExtent::Protected { key, .. }) => {
+                    cover_at_tip(snapshot, branch, checkout, &key.head)
+                },
+                _ => CoverState::Missing(CoverCause::Claim {
+                    checkout: checkout.clone(),
+                    failure:  CoverFailure::Observation(
+                        extents.cover_failure(holder, snapshot, objects),
+                    ),
+                }),
+            };
+        }
+    }
+
+    fn alerts(&mut self, reservations: &RetainedReservationSet) -> Vec<Alert> {
+        let mut alerts = Vec::new();
+        for (target, cover) in &mut self.branches {
+            let Err(cause) = cover.state.check() else {
+                continue;
+            };
+            let open = |id| {
+                reservations
+                    .reservation(id)
+                    .is_ok_and(Reservation::is_unreleased)
+            };
+            cover.waiting.retain(|id| open(*id));
+            cover
+                .comparisons
+                .retain_mut(|alert| alert.retain_reservations(open));
+            alerts.append(&mut cover.comparisons);
+            if !cover.waiting.is_empty() {
+                self.waiting.extend(&cover.waiting);
+                alerts.push(Alert::TargetUncovered {
+                    target:               target.clone(),
+                    waiting_reservations: take(&mut cover.waiting),
+                    cause:                cause.clone(),
+                });
+            }
+        }
+        alerts
+    }
+}
+
+fn cover_at_tip(
+    snapshot: &RepositorySnapshot,
+    branch: &IntegrationTarget,
+    checkout: &str,
+    head: &GitObjectId,
+) -> CoverState {
+    match snapshot.targets().get(branch) {
+        Some(TargetObservation::Resolved(tip)) if tip == head => {
+            CoverState::Confirmed(head.clone())
+        },
+        Some(TargetObservation::Resolved(tip)) => CoverState::Missing(CoverCause::WrongTip {
+            checkout: checkout.to_owned(),
+            tip:      tip.clone(),
+        }),
+        _ => CoverState::Missing(CoverCause::TargetChanged),
+    }
+}
+
 /// Give each checked-out integration branch a reservation against its own target.
 fn append_cover_claims(
     reservations: &RetainedReservationSet,
@@ -5596,29 +5876,41 @@ fn append_cover_claims(
 ) {
     let snapshot = &plan.action.repository_snapshot;
     let repository_trunk = snapshot.repository_trunk_target().clone();
-    let waiting = waiting_cover_targets(reservations, snapshot);
-    for (branch, reservation_ids) in waiting {
-        let Some(context) = registry.context_for_branch(branch.reference()) else {
-            plan.action
-                .uncovered_targets
-                .push((branch, reservation_ids));
-            continue;
+    for branch in waiting_cover_targets(reservations, snapshot) {
+        let state = match registry.checkout_for_branch(branch.reference()) {
+            Ok(None) => CoverState::Missing(CoverCause::NoCheckout),
+            Err(path) => {
+                CoverState::Missing(CoverCause::UnavailableCheckout(path.display().to_string()))
+            },
+            Ok(Some(context)) => {
+                append_cover_for_branch(reservations, context, &branch, &repository_trunk, plan)
+                    .unwrap_or_else(|failure| {
+                        CoverState::Missing(CoverCause::Claim {
+                            checkout: context.repository_root().display().to_string(),
+                            failure,
+                        })
+                    })
+            },
         };
-        append_cover_for_branch(reservations, context, &branch, &repository_trunk, plan);
+        plan.action.covers.branches.insert(
+            branch,
+            BranchCover {
+                waiting: Vec::new(),
+                state,
+                comparisons: Vec::new(),
+            },
+        );
     }
 }
 
 fn waiting_cover_targets(
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
-) -> BTreeMap<IntegrationTarget, Vec<ReservationId>> {
+) -> BTreeSet<IntegrationTarget> {
     let repository_trunk = snapshot.repository_trunk_target();
-    let mut waiting: BTreeMap<IntegrationTarget, Vec<ReservationId>> = BTreeMap::new();
+    let mut waiting = BTreeSet::new();
     for reservation in reservations.iter() {
-        if matches!(
-            reservation.lifecycle(),
-            ReservationLifecycle::Released { .. }
-        ) {
+        if !reservation.is_unreleased() {
             continue;
         }
         let target = snapshot.recorded_target(reservation.id());
@@ -5628,10 +5920,7 @@ fn waiting_cover_targets(
                 Some(TargetObservation::Resolved(_))
             )
         {
-            waiting
-                .entry(target.clone())
-                .or_default()
-                .push(reservation.id());
+            waiting.insert(target.clone());
         }
     }
     waiting
@@ -5643,48 +5932,41 @@ fn append_cover_for_branch(
     branch: &IntegrationTarget,
     repository_trunk: &IntegrationTarget,
     plan: &mut ReconciliationPlan,
-) {
-    let Ok(identity) =
+) -> Result<CoverState, CoverFailure> {
+    let identity =
         ledger::worktree_identity(context.administrative_directory(), context.worktree_kind())
-    else {
-        return;
-    };
-    let parent = ledger::resolve_claim_target(
+            .map_err(|error| CoverFailure::Identity(error.to_string()))?;
+    let parent = ClaimTarget::cover_parent(
         context.common_git_directory(),
-        Some(branch.reference()),
-        TargetSelectionRequest::AutomaticAcquisition,
+        branch,
         repository_trunk,
-        |candidate| {
-            git::branch_object_id(&plan.action.object_reader, candidate.short_name()).is_ok()
+        |candidate| match git::branch_object_id(&plan.action.object_reader, candidate.short_name())
+        {
+            Ok(_) => Ok(true),
+            Err(GitError::MissingCommitExpression { .. }) => Ok(false),
+            Err(error) => Err(error),
         },
-    );
-    let Ok(parent) = parent else {
-        return;
-    };
-    plan.action
-        .cover_requirements
-        .insert(branch.clone(), (identity.id, parent.target.clone()));
+    )
+    .map_err(CoverFailure::Parent)?;
+    let checkout = context.repository_root().display().to_string();
     let has_cover = reservations.iter().any(|reservation| {
         reservation.actor().worktree == identity.id
-            && !matches!(
-                reservation.lifecycle(),
-                ReservationLifecycle::Released { .. }
-            )
+            && reservation.is_unreleased()
             && reservations
                 .target_of(reservation.id(), repository_trunk)
                 .is_ok_and(|recorded| recorded == parent.target)
     });
     if has_cover {
-        return;
+        return Ok(CoverState::Observe {
+            checkout,
+            holder: (identity.id, parent.target),
+        });
     }
-    let Ok(parent_commit) =
+    let parent_commit =
         git::branch_object_id(&plan.action.object_reader, parent.target.short_name())
-    else {
-        return;
-    };
-    let Ok(path_case) = PathCase::read(context.common_git_directory()) else {
-        return;
-    };
+            .map_err(|error| CoverFailure::ParentCommit(error.to_string()))?;
+    let path_case = PathCase::read(context.common_git_directory())
+        .map_err(|error| CoverFailure::PathCase(error.to_string()))?;
     let operation = match worktree::cover_claim(
         context.clone(),
         identity.id,
@@ -5695,23 +5977,22 @@ fn append_cover_for_branch(
     ) {
         Ok(CoverObservation::Claim(operation)) => *operation,
         Ok(CoverObservation::Empty(head)) => {
-            if matches!(
-                plan.action.repository_snapshot.targets().get(branch),
-                Some(TargetObservation::Resolved(branch_tip)) if *branch_tip == head
-            ) {
-                plan.action.covered_targets.insert(branch.clone());
-            }
-            return;
+            return Ok(cover_at_tip(
+                &plan.action.repository_snapshot,
+                branch,
+                &checkout,
+                &head,
+            ));
         },
-        Err(_) => return,
+        Err(error) => return Err(CoverFailure::Claim(error.diagnostic)),
     };
     let JournalOperation::Claim { reservation_id, .. } = &operation else {
-        return;
+        return Err(CoverFailure::UnexpectedOperation);
     };
     let (run, publish) = match context.existing_coordination_run() {
         Ok(ExistingCoordinationRun::Present(run)) => (run, false),
         Ok(ExistingCoordinationRun::Absent) => (CoordinationRunId::new(), true),
-        Err(_) => return,
+        Err(error) => return Err(CoverFailure::RunMarker(error.to_string())),
     };
     plan.cover_actors.insert(
         *reservation_id,
@@ -5720,7 +6001,6 @@ fn append_cover_for_branch(
             run,
         },
     );
-    plan.action.cover_creation = CoverCreation::Created;
     plan.action.active_holders.push(ActiveHolder {
         worktree_id:         identity.id,
         coordination_run_id: run,
@@ -5733,64 +6013,8 @@ fn append_cover_for_branch(
     // The proof of a new cover reads the released reservations of each worktree.
     reservations.require_complete_history();
     plan.operations.push(operation);
-}
-
-/// A cover counts only when this pass observed its holder against the branch's current tip.
-fn covered_targets_for_pass(
-    reservations: &RetainedReservationSet,
-    extents: &MergeExtentReconciliation,
-    plan: &ReconciliationPlan,
-) -> HashSet<IntegrationTarget> {
-    plan.action
-        .cover_requirements
-        .iter()
-        .filter_map(|(branch, (worktree, parent))| {
-            let Some(TargetObservation::Resolved(branch_tip)) =
-                plan.action.repository_snapshot.targets().get(branch)
-            else {
-                return None;
-            };
-            let extent = extents
-                .observed_by_holder
-                .get(&(*worktree, parent.clone()))?;
-            let key = match extent {
-                MergeExtent::Protected { key, .. } | MergeExtent::Empty { key } => key,
-                MergeExtent::NotDerived { .. } | MergeExtent::Unavailable { .. } => return None,
-            };
-            if key.head != *branch_tip {
-                return None;
-            }
-            reservations
-                .iter()
-                .any(|reservation| {
-                    reservation.actor().worktree == *worktree
-                        && !matches!(
-                            reservation.lifecycle(),
-                            ReservationLifecycle::Released { .. }
-                        )
-                        && plan
-                            .action
-                            .repository_snapshot
-                            .recorded_target(reservation.id())
-                            == parent
-                })
-                .then(|| branch.clone())
-        })
-        .collect()
-}
-
-fn cover_is_missing(
-    repository_snapshot: &RepositorySnapshot,
-    covered_targets: &HashSet<IntegrationTarget>,
-    reservation_id: ReservationId,
-) -> bool {
-    let target = repository_snapshot.recorded_target(reservation_id);
-    target != repository_snapshot.repository_trunk_target()
-        && matches!(
-            repository_snapshot.targets().get(target),
-            Some(TargetObservation::Resolved(_))
-        )
-        && !covered_targets.contains(target)
+    // The next pass observes the new claim before it can end a reservation.
+    Ok(CoverState::Pending)
 }
 
 /// Recorded reservation identities partitioned by their integration branch.
@@ -7601,6 +7825,21 @@ fn integrated_disposition(
     }
 }
 
+fn record_settlement(
+    plan: &mut ReconciliationPlan,
+    reservation_id: ReservationId,
+    disposition: ReleaseDisposition,
+) {
+    plan.operations.push(JournalOperation::Release {
+        reservation_id,
+        release: JournalRelease::reconciled(disposition.clone()),
+    });
+    plan.action.settlements.push(ReconciledSettlement {
+        reservation_id,
+        disposition,
+    });
+}
+
 /// Finish ordinary actual-trunk settlement after fresh merge extents and evidence are planned.
 fn append_settlement_operations(
     reservations: &RetainedReservationSet,
@@ -7611,9 +7850,6 @@ fn append_settlement_operations(
 ) -> Result<(), ReservationReplayError> {
     let mut settled = HashMap::new();
     for reservation in reservations.iter() {
-        if reconciliation.action.cover_is_missing(reservation.id()) {
-            continue;
-        }
         let ReservationEvidenceState::Outstanding {
             integration_status, ..
         } = reservation.evidence_state()?
@@ -7646,6 +7882,9 @@ fn append_settlement_operations(
             continue;
         };
         let status = evidence.clone();
+        if reconciliation.action.waits_for_cover(reservation.id()) {
+            continue;
+        }
         if matches!(
             reconciliation.action.confirm_merge(reservation.id()),
             MergeConfirmation::Withheld
@@ -7668,17 +7907,7 @@ fn append_settlement_operations(
                 status,
                 edit_blocking_status: EditBlockingStatus::Clear,
             });
-        reconciliation.operations.push(JournalOperation::Release {
-            reservation_id: reservation.id(),
-            release:        JournalRelease::reconciled(disposition.clone()),
-        });
-        reconciliation
-            .action
-            .settlements
-            .push(ReconciledSettlement {
-                reservation_id: reservation.id(),
-                disposition:    disposition.clone(),
-            });
+        record_settlement(reconciliation, reservation.id(), disposition.clone());
         settled.insert(reservation.id(), disposition);
     }
     rebuild_settlement_retention(reservations, ordering_graph, &settled, reconciliation)
@@ -7865,9 +8094,6 @@ fn append_merged_run_endings(
 ) -> Vec<MergedRunEnding> {
     let mut merged_runs = Vec::new();
     for reservation in reservations.iter() {
-        if reconciliation.action.cover_is_missing(reservation.id()) {
-            continue;
-        }
         if !matches!(reservation.lifecycle(), ReservationLifecycle::Active) {
             continue;
         }
@@ -7905,6 +8131,9 @@ fn append_merged_run_endings(
         else {
             continue;
         };
+        if reconciliation.action.waits_for_cover(reservation.id()) {
+            continue;
+        }
         if matches!(
             reconciliation.action.confirm_merge(reservation.id()),
             MergeConfirmation::Withheld
@@ -7972,65 +8201,79 @@ fn append_merged_run_endings(
 /// `alert::for_orphaned_outstanding` reports it with a recoverability verdict, so retiring it here
 /// would end the reservation that alert exists to recover.
 fn append_orphan_retirements(
-    repository: &git::RepositorySnapshot,
+    context: &ReconciliationEvidenceContext<'_>,
     reservations: &RetainedReservationSet,
     reconciliation: &mut ReconciliationPlan,
+    uncovered: &mut UncoveredTargetChanges<'_>,
 ) {
+    let repository = context.repository;
     let mut retired = Vec::new();
     let mut retained = Vec::new();
     for reservation in reservations.iter() {
         if !matches!(reservation.lifecycle(), ReservationLifecycle::Active) {
             continue;
         }
-        let Ok(holder) = reconciliation
-            .action
-            .repository_snapshot
-            .reservation(reservation.id())
-        else {
+        let action = &mut reconciliation.action;
+        let snapshot = &action.repository_snapshot;
+        let Ok(holder) = snapshot.reservation(reservation.id()) else {
             continue;
         };
         if holder.worktree_liveness != WorktreeLiveness::Orphaned {
             continue;
         }
-        // `append_merged_run_endings` runs first and releases a holder whose work reached trunk.
-        // That disposition records the integration this one cannot, so never write a second
-        // ending over it.
+        // Keep an integration that an earlier step recorded.
         if has_planned_release(reservation.id(), &reconciliation.operations) {
             continue;
         }
-        // Read the extent this pass will commit rather than the one replay produced: observation
-        // fails for an orphaned holder, and `derive_merge_extents` has already planned the
-        // `MergeExtent::Unavailable` that retains the proof.
+        // The planned unavailable extent retains the last proof for the orphan.
         let extent = planned_merge_extent(reservation.id(), &reconciliation.operations)
             .unwrap_or_else(|| reservation.merge_extent());
-        let Some(key) = extent
-            .proved_empty_key()
-            .filter(|key| key.proves_nothing_outstanding())
-        else {
+        let Some(key) = orphan_retirement_key(extent) else {
+            continue;
+        };
+        let tip = snapshot.target_for(reservation.id());
+        let JudgedTargetTip::Resolved(target) = tip else {
             continue;
         };
         let work = orphan_branch_work(
             repository,
             reservation,
-            reconciliation
-                .action
-                .repository_snapshot
-                .target_for(reservation.id()),
+            target,
             key,
-            &mut reconciliation.action.merge_extent_git_cost,
+            &mut action.merge_extent_git_cost,
         );
         match work {
-            OrphanBranchWork::NoCommit
-                if !run_did_work(reservation, key)
-                    && target_holds_claimed_work(repository, reservation) =>
-            {
-                retired.push(reservation.id());
-            },
             OrphanBranchWork::NoCommit | OrphanBranchWork::Landed => {
-                if matches!(
-                    reconciliation.action.confirm_merge(reservation.id()),
-                    MergeConfirmation::Confirmed
-                ) {
+                let keep_open = match context.stale_scope_releases {
+                    StaleScopeReleases::Defer => {
+                        let branch = snapshot.recorded_target(reservation.id());
+                        let waits = tip != snapshot.repository_trunk()
+                            && action.covers.decision(branch).check().is_err();
+                        if waits && matches!(work, OrphanBranchWork::Landed) {
+                            action.covers.waiting.insert(reservation.id());
+                        }
+                        waits
+                    },
+                    StaleScopeReleases::Observe => uncovered.keeps_open(
+                        &mut action.covers,
+                        &action.object_reader,
+                        snapshot,
+                        target,
+                        reservation,
+                    ),
+                };
+                if keep_open {
+                    continue;
+                }
+                let unchanged = matches!(work, OrphanBranchWork::NoCommit)
+                    && !run_did_work(reservation, key)
+                    && target_holds_claimed_work(repository, reservation);
+                if unchanged
+                    || matches!(
+                        action.confirm_merge(reservation.id()),
+                        MergeConfirmation::Confirmed
+                    )
+                {
                     retired.push(reservation.id());
                 }
             },
@@ -8051,18 +8294,14 @@ fn append_orphan_retirements(
     reconciliation.operations.extend(retained);
     for reservation_id in retired {
         let disposition = ReleaseDisposition::RetiredOrphan(OrphanRetirementReason::derived());
-        reconciliation.operations.push(JournalOperation::Release {
-            reservation_id,
-            release: JournalRelease::reconciled(disposition.clone()),
-        });
-        reconciliation
-            .action
-            .settlements
-            .push(ReconciledSettlement {
-                reservation_id,
-                disposition,
-            });
+        record_settlement(reconciliation, reservation_id, disposition);
     }
+}
+
+fn orphan_retirement_key(extent: &MergeExtent) -> Option<&MergeExtentKey> {
+    extent
+        .proved_empty_key()
+        .filter(|key| key.proves_nothing_outstanding())
 }
 
 /// The work that the claim branch of an orphan holds after its last observation.
@@ -8084,7 +8323,7 @@ enum OrphanBranchWork {
 fn orphan_branch_work(
     repository: &git::RepositorySnapshot,
     reservation: &Reservation,
-    target: &JudgedTargetTip,
+    target: &GitObjectId,
     proved_empty: &MergeExtentKey,
     git_cost: &mut MergeExtentGitCost,
 ) -> OrphanBranchWork {
@@ -8094,17 +8333,14 @@ fn orphan_branch_work(
         Ok(None) => proved_empty.head.clone(),
         Err(_) => return OrphanBranchWork::Unknown,
     };
-    let JudgedTargetTip::Resolved(trunk) = target else {
-        return OrphanBranchWork::Unknown;
-    };
-    let Ok((paths, path_queries)) = repository.unmerged_branch_paths(root, trunk, &tip) else {
+    let Ok((paths, path_queries)) = repository.unmerged_branch_paths(root, target, &tip) else {
         return OrphanBranchWork::Unknown;
     };
     git_cost.path_queries += path_queries;
     let scopes = paths.into_iter().map(ReservationScope::file).collect();
     let at_phase_start = tip == *reservation.phase_start_head().as_ref();
     let key = MergeExtentKey {
-        trunk: trunk.clone(),
+        trunk: target.clone(),
         head: tip,
         ..proved_empty.clone()
     };
@@ -8117,59 +8353,149 @@ fn orphan_branch_work(
     }
 }
 
-/// Release stale declarations only from complete current holder observations.
-/// One diff and the already shared status read serve every reservation in a holder/target. Each
-/// `Outstanding` reservation that passes the earlier conditions adds its own comparison.
-/// A holder without an accepted extent in this pass has no complete current observation.
-/// An `Outstanding` reservation ends only when the target also has the work of its protected
-/// commit.
+/// A pass compares each uncovered tip with the trunk once, including failed reads.
+struct UncoveredTargetChanges<'root> {
+    merges:    EnrollmentMerges<'root>,
+    path_case: Result<PathCase, PathCaseError>,
+    paths:     UncoveredPaths,
+}
+
+/// Keep successful and failed comparisons for requests after the pass.
+#[derive(Default)]
+pub(crate) struct UncoveredPaths(HashMap<GitObjectId, Result<Vec<ReservationScopePath>, String>>);
+
+impl UncoveredPaths {
+    pub(crate) fn compare<E: ToString>(
+        &mut self,
+        target: &GitObjectId,
+        read: impl FnOnce() -> Result<Vec<ReservationScopePath>, E>,
+    ) -> Result<&[ReservationScopePath], &str> {
+        self.0
+            .entry(target.clone())
+            .or_insert_with(|| read().map_err(|error| error.to_string()))
+            .as_deref()
+            .map_err(String::as_str)
+    }
+}
+
+impl UncoveredTargetChanges<'_> {
+    /// The cover protects the files. An outstanding reservation with an empty extent does not.
+    fn keeps_open(
+        &mut self,
+        covers: &mut TargetCovers,
+        objects: &OperationObjectReader,
+        snapshot: &RepositorySnapshot,
+        target: &GitObjectId,
+        reservation: &Reservation,
+    ) -> bool {
+        let branch = snapshot.recorded_target(reservation.id());
+        let Some(cover) = covers.branches.get_mut(branch) else {
+            return false;
+        };
+        if cover.state.check().is_ok() {
+            return false;
+        }
+        let mut failed = |cause| {
+            cover.waiting.retain(|id| *id != reservation.id());
+            alert::add_uncovered(&mut cover.comparisons, branch, reservation.id(), cause);
+            true
+        };
+        let JudgedTargetTip::Resolved(trunk) = snapshot.repository_trunk() else {
+            let name = snapshot.repository_trunk_target();
+            let detail = match snapshot.targets().get(name) {
+                Some(TargetObservation::NotRead(error)) => {
+                    format!(
+                        "{} ({error}). The repository owner must correct the read error.",
+                        name.short_name()
+                    )
+                },
+                Some(TargetObservation::ExtentOnly(_)) => {
+                    format!(
+                        "{}. {}",
+                        name.short_name(),
+                        missing_upstream_step(objects, name)
+                    )
+                },
+                _ => format!(
+                    "{}. The repository owner must restore the trunk.",
+                    name.short_name()
+                ),
+            };
+            return failed(CoverCause::TrunkUnread(detail));
+        };
+        let path_case = match &self.path_case {
+            Ok(policy) => *policy,
+            Err(error) => return failed(CoverCause::Comparison(error.to_string())),
+        };
+        let paths = match self
+            .paths
+            .compare(target, || self.merges.paths(trunk, target))
+        {
+            Ok(paths) => paths,
+            Err(error) => {
+                return failed(CoverCause::Comparison(error.to_string()));
+            },
+        };
+        let scopes = reservation.landing_scopes();
+        let changed = paths
+            .iter()
+            .any(|path| scopes.contains_file_path(path.as_str().as_bytes(), path_case));
+        if changed {
+            cover.record_wait(reservation.id());
+        }
+        changed
+    }
+}
+
+fn stale_release_candidate(
+    reservation: &Reservation,
+    now: &RecordedAt,
+    plan: &ReconciliationPlan,
+) -> bool {
+    reservation.is_unreleased()
+        && matches!(
+            reservation.freshness(now),
+            ReservationFreshness::Stale { .. }
+        )
+        && !has_planned_release(reservation.id(), &plan.operations)
+        && !plan.action.target_upstreams.withholds(reservation.id())
+}
+
+/// Release stale declarations only after a complete observation of the holder.
+/// A saved checkpoint also needs proof that its work reached the target.
 fn append_stale_unchanged_releases(
     repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
     ordering_graph: &OrderingGraph,
     observed_by_holder: &HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
     plan: &mut ReconciliationPlan,
+    uncovered: &mut UncoveredTargetChanges<'_>,
 ) -> Result<(), ReservationReplayError> {
-    let Ok(path_case) = PathCase::read(repository.context().common_git_directory()) else {
+    let Ok(path_case) = uncovered.path_case else {
         return Ok(());
     };
     let now = RecordedAt::now();
     let mut observations = HashMap::new();
     for reservation in reservations.iter() {
-        if matches!(
-            reservation.lifecycle(),
-            ReservationLifecycle::Released { .. }
-        ) || !matches!(
-            reservation.freshness(&now),
-            reservation::ReservationFreshness::Stale { .. }
-        ) || has_planned_release(reservation.id(), &plan.operations)
-            || plan.action.target_upstreams.withholds(reservation.id())
-        {
+        if !stale_release_candidate(reservation, &now, plan) {
             continue;
         }
-        let Ok(holder) = plan
-            .action
-            .repository_snapshot
-            .reservation(reservation.id())
-        else {
+        let snapshot = &plan.action.repository_snapshot;
+        let Ok(holder) = snapshot.reservation(reservation.id()) else {
             continue;
         };
         let observed_holder = (
             reservation.actor().worktree,
-            plan.action
-                .repository_snapshot
-                .recorded_target(reservation.id())
-                .clone(),
+            snapshot.recorded_target(reservation.id()).clone(),
         );
         if holder.worktree_liveness != WorktreeLiveness::Live
             || !observed_by_holder.contains_key(&observed_holder)
         {
             continue;
         }
-        let (WorktreeHead::Resolved(head), JudgedTargetTip::Resolved(target)) = (
-            &holder.worktree_head,
-            plan.action.repository_snapshot.target_for(reservation.id()),
-        ) else {
+        let (WorktreeHead::Resolved(head), JudgedTargetTip::Resolved(target)) =
+            (&holder.worktree_head, snapshot.target_for(reservation.id()))
+        else {
             continue;
         };
         let root = current_worktree_root(reservation, &plan.operations);
@@ -8200,8 +8526,11 @@ fn append_stale_unchanged_releases(
             plan.action.stale_unlanded.push(unlanded);
             continue;
         }
-        // Work that the holder committed in these scopes is unchanged only because the target
-        // contains it, so the target must be confirmed as it is for a merge.
+        let covers = &mut plan.action.covers;
+        let objects = &plan.action.object_reader;
+        if uncovered.keeps_open(covers, objects, snapshot, target, reservation) {
+            continue;
+        }
         if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
             || !target_holds_claimed_work(repository, reservation))
             && matches!(
@@ -8217,15 +8546,11 @@ fn append_stale_unchanged_releases(
         ) {
             continue;
         }
-        let disposition = ReleaseDisposition::UnchangedScopes(evidence);
-        plan.operations.push(JournalOperation::Release {
-            reservation_id: reservation.id(),
-            release:        JournalRelease::reconciled(disposition.clone()),
-        });
-        plan.action.settlements.push(ReconciledSettlement {
-            reservation_id: reservation.id(),
-            disposition,
-        });
+        record_settlement(
+            plan,
+            reservation.id(),
+            ReleaseDisposition::UnchangedScopes(evidence),
+        );
     }
     let settled = plan
         .action
@@ -8852,8 +9177,15 @@ fn merge_extent_failure(
             .reservation(id)
             .is_ok_and(|holder| holder.worktree_liveness == WorktreeLiveness::Orphaned)
     {
+        let merged = if repository_snapshot.recorded_target(id)
+            == repository_snapshot.repository_trunk_target()
+        {
+            format!("If the work is merged, run `cargo-berth release {id}`.")
+        } else {
+            "Before retirement, confirm that the target has all the work or that you no longer need it.".to_owned()
+        };
         return format!(
-            "{failure}. If the work is merged, run `cargo-berth release {id}`. If the work is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`. If the work must continue, run `cargo-berth resolve {id} --recovered` in a new worktree of its branch"
+            "{failure}. {merged} To retire the orphan when you no longer need its protection, run `cargo-berth resolve {id} --retire-orphan --why <reason>`. To continue the work, run `cargo-berth resolve {id} --recovered` in a new worktree of its branch"
         );
     }
     observed_holder_head(reservation, repository_snapshot)
@@ -9023,7 +9355,7 @@ impl ReconciliationAction {
     }
 
     fn finish(
-        self,
+        mut self,
         state: &ReplayedLedgerState<'_>,
         invoking_worktree: WorktreeId,
         report_reservations: ReportReservations<'_>,
@@ -9039,14 +9371,7 @@ impl ReconciliationAction {
             &self.repository_snapshot,
             &self.confirmed_lost_evidence,
         )?;
-        alerts.extend(
-            self.uncovered_targets
-                .into_iter()
-                .map(|(target, waiting_reservations)| Alert::TargetUncovered {
-                    target,
-                    waiting_reservations,
-                }),
-        );
+        alerts.extend(self.covers.alerts(reservations));
         for alert_subject in self.alert_subjects {
             alerts.extend(alert::for_orphaned_outstanding(
                 &self.repository_root,
@@ -9078,6 +9403,7 @@ impl ReconciliationAction {
             RecoveredBypassReporting::Defer => Vec::new(),
         };
         Ok(ReconciliationReport {
+            path_case: self.path_case,
             object_reader: self.object_reader,
             refused_commit_refs: self.unrecorded_commits.refused_reservations(),
             retention_maintenance: self
@@ -9088,9 +9414,9 @@ impl ReconciliationAction {
             settlements: self.settlements,
             stale_unlanded: self.stale_unlanded,
             target_upstreams: self.target_upstreams,
-            covered_targets: self.covered_targets,
+            covers: self.covers,
+            uncovered_paths: self.uncovered_paths,
             unread_holders: self.unread_holders,
-            cover_creation: self.cover_creation,
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,
             journal_snapshot: ReconciledJournalSnapshot {
@@ -9288,6 +9614,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::collections::HashSet;
+    use std::error::Error;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
@@ -9300,6 +9627,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::CONCURRENT_HOLDER_OBSERVATIONS;
+    use super::CoverState;
     use super::ForeignHolderRead;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::HistoricalIntegrationCandidateDiscovery as Discovery;
@@ -9309,10 +9637,12 @@ mod tests {
     use super::ScopedPatchComparisonDestination;
     use super::ScopedPatchEvaluationKey;
     use super::SettlementSelection;
+    use super::UncoveredPaths;
     use super::holder_read_in_worktree;
     use super::later_claim_allows_settlement;
     use super::rewrite_target_judgment;
     use super::rewrite_target_tip;
+    use crate::alert::CoverCause;
     use crate::config::BerthConfig;
     use crate::config::Enrollment;
     use crate::drift::WorkingTreeFingerprint;
@@ -9329,6 +9659,7 @@ mod tests {
     use crate::gate::permit::PendingBranchRewriteMarker;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
+    use crate::git::EnrollmentMerges;
     use crate::git::Reachability;
     use crate::git::ScopedPatchComparison;
     use crate::git::ScopedPatchComparison as Comparison;
@@ -9372,6 +9703,29 @@ mod tests {
     const TIP: &str = "2222222222222222222222222222222222222222";
     /// The requester of the sequence edge whose predecessor is `RESERVATION_ID`.
     const SUCCESSOR_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f";
+
+    #[test]
+    fn a_stored_target_comparison_needs_no_repository() -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let mut merges = EnrollmentMerges::new(directory.path());
+        let trunk = TRUNK.parse()?;
+        let target: GitObjectId = TIP.parse()?;
+        let mut paths = UncoveredPaths::default();
+        paths.0.insert(target.clone(), Ok(Vec::new()));
+        assert!(
+            paths
+                .compare(&target, || merges.paths(&trunk, &target))
+                .is_ok_and(<[_]>::is_empty)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cover_at_the_previous_tip_cannot_authorize_a_release() -> Result<(), Box<dyn Error>> {
+        let cover = CoverState::Confirmed(TRUNK.parse()?);
+        assert_eq!(cover.at_tip(&TIP.parse()?), Err(CoverCause::TargetChanged));
+        Ok(())
+    }
 
     #[test]
     fn replay_failure_keeps_the_original_journal_outside_a_worktree()
@@ -10079,9 +10433,10 @@ mod tests {
         }
         Ok((
             super::MergeExtentReconciliation {
-                operations:         serial_operations,
-                observed_by_holder: serial_observed,
-                unread_by_holder:   serial_unread,
+                operations:            serial_operations,
+                observed_by_holder:    serial_observed,
+                unread_by_holder:      serial_unread,
+                unavailable_by_holder: HashMap::new(),
             },
             serial_cost,
         ))

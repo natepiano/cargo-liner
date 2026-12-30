@@ -43,6 +43,7 @@ use super::error::GitError;
 use super::error::GitOutputSource;
 use super::failed_merge::FailedMerges;
 use super::merge_base::SharedHistory;
+use super::merge_settings::MergeSettings;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -618,6 +619,36 @@ impl RepositorySnapshot {
                 MergeCommitOrigin::Unknown
             },
         })
+    }
+
+    /// Only warnings can reuse a failure. A successful answer takes priority.
+    pub(crate) fn uncovered_paths(
+        &self,
+        base: &GitObjectId,
+        target: &GitObjectId,
+    ) -> Result<Vec<ReservationScopePath>, String> {
+        if base == target {
+            return Ok(Vec::new());
+        }
+        let merge_comparison = MergeComparison::into_trunk(base, target);
+        let failed_merges = FailedMerges::new(&self.context.ledger_directory());
+        let root = canonical_checkout(self.repository_root()).map_err(|error| error.to_string())?;
+        let settings = self.saved_merges.settings(&root, MergeSettings::present);
+        if let Ok(settings) = settings
+            && let Some(error) = failed_merges.diagnostic(&merge_comparison, settings)
+            && !self.saved_merges.contains(&root, &merge_comparison)
+        {
+            return Err(error);
+        }
+        self.merge_paths(&root, &merge_comparison)
+            .map(|answer| answer.paths)
+            .map_err(|error| {
+                let error = error.to_string();
+                if let Ok(settings) = settings {
+                    failed_merges.record(merge_comparison, Some((settings, error.clone())));
+                }
+                error
+            })
     }
 
     /// Take the saved answer of an earlier call, or merge in this checkout.

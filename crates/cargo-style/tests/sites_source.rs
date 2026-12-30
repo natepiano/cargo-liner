@@ -9,5 +9,5 @@ use support::TestResult;
 
 #[test]
 fn source_sites_match_the_python_ledger() -> TestResult<()> {
-    run_sites_parity("sites/source_oracle", "cargo-style-source-sites-")
+    run_sites_parity("sites/source_oracle", "cargo-style-source-sites-", |_| true)
 }
