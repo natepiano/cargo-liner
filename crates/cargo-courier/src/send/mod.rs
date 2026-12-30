@@ -333,8 +333,8 @@ impl Draft<'_> {
         from: Sender,
         options: &ReadArguments,
     ) -> Result<(Outcome, String), Problem> {
-        let (priority, pause_suffix) =
-            self.delivery_priority(recipient, options.flag(DURING_PAUSE));
+        let during_pause = options.flag(DURING_PAUSE);
+        let (priority, pause_suffix) = self.delivery_priority(recipient, during_pause);
         let delay = match priority {
             Priority::Routine if !recipient.is_worker() => recipient.delay_ms(settings),
             _ => 0,
@@ -349,9 +349,11 @@ impl Draft<'_> {
                 },
             ),
             RepeatPolicy::Standard => {
+                let permit_repeat =
+                    during_pause == Flag::Present || options.flag(HUMAN) == Flag::Present;
                 let delivery = match priority {
                     Priority::Routine => Delivery::Routine(delay),
-                    Priority::Urgent if options.flag(HUMAN) == Flag::Present => Delivery::Immediate,
+                    Priority::Urgent if permit_repeat => Delivery::Immediate,
                     Priority::Urgent => Delivery::Guarded(settings),
                 };
                 (None, delivery)

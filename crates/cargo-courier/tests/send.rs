@@ -462,7 +462,7 @@ fn a_closed_output_pipe_preserves_the_store_and_reports_the_id() -> io::Result<(
 }
 
 #[test]
-fn only_a_human_can_send_the_third_recent_urgent_copy() -> io::Result<()> {
+fn human_and_during_pause_permit_repeated_urgent_mail_without_a_pause() -> io::Result<()> {
     for archive in [false, true] {
         let machine = Machine::new(&[("window_seconds=1800", "window_seconds=86400")])?;
         let urgent = |body: &str| {
@@ -487,7 +487,9 @@ fn only_a_human_can_send_the_third_recent_urgent_copy() -> io::Result<()> {
         } else {
             vec![first, second]
         };
-        ids.push(saved(&urgent("same").arg("--human").output()?)?);
+        for flag in ["--human", "--during-pause"] {
+            ids.push(saved(&urgent("same").arg(flag).output()?)?);
+        }
         ids.push(saved(&urgent("different").output()?)?);
         ids.push(saved(
             &urgent("same").env_remove("CODEX_THREAD_ID").output()?,

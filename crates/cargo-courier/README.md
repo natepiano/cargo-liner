@@ -98,8 +98,8 @@ Mail to workers, service notices and earlier messages keep their priority.
 
 Use `--during-pause` for a message about the pause itself or an announcement from the user.
 For a paused agent, this option makes mail urgent and due immediately, with or without `--program`.
-Urgent mailbox limits and repeat checks apply. The input limit and failure notices use the original priority.
-The option has no effect for workers or agents without a pause.
+Urgent mailbox limits and key checks still apply. The input limit and failure notices use the original priority.
+The option skips the urgent repeat guard. This is its only effect for workers and agents without a pause.
 
 Urgent mail and all worker mail are due immediately.
 Routine mail for other recipients waits for their quiet period.
@@ -138,14 +138,15 @@ For a match, the command prints the following line with the smallest matching ID
 HELD: <message ID> for <recipient> has the same key
 ```
 
-This check precedes mailbox limits and applies even with `--human`.
+This check precedes mailbox limits and applies even with `--human` or `--during-pause`.
 A match saves nothing, sends no signal or notice and leaves full mailbox marks unchanged.
 
 Without a key, the repeat guard counts urgent copies from the same sender with the same body in the configured window.
 The guard counts each program by name across all conversations. It counts the starting agent separately.
 The count includes archived copies and the proposed message.
 At `repeat_count`, the command prints `HELD`, saves no message and returns 3.
-Use `--human` to permit this copy. All other checks still apply.
+Use `--human` or `--during-pause` to permit this copy. All other checks still apply.
+The guard counts the saved copy on later sends.
 
 For agent mail, a full mailbox causes a refusal and one urgent notice per priority to the alert duty holder.
 The notice identifies the recipient, priority and limit.

@@ -45,7 +45,7 @@ A director can use a bare name for its own worker. A worker can use one for a wo
 A program has no unit, even when an agent starts it. A bare worker name causes a refusal with the address hint.
 Use `worker:<unit>/<worker>` for another unit. Staff and conversation addresses also select workers.
 A worker must still have a staff row. The machine check uses the director row.
-All worker mail is due immediately. Mailbox limits still apply. The urgent repeat guard applies to sends without a key.
+All worker mail is due immediately. Mailbox limits still apply. The urgent repeat guard applies to urgent mail without a key unless the sender uses `--human` or `--during-pause`.
 Workers use hook output without a waiter or a direct signal.
 
 After publication, `send` checks the process ID in `turn`.
@@ -105,8 +105,8 @@ This rule overrides `--urgent`, urgent prefixes and `--human`. It leaves key che
 The input limit and failure notices use the original priority.
 For a paused agent, `send` appends `, waits for the end of the pause` to the `SAVED` answer.
 With `--during-pause`, `send` makes mail for a paused agent urgent and due immediately.
-It omits the pause from the answer. Urgent mailbox limits, key checks and the urgent repeat guard apply.
-The option has no effect for workers or agents without a pause.
+It omits the pause from the answer. Urgent mailbox limits and key checks still apply.
+The option skips the urgent repeat guard. This is its only effect for workers and agents without a pause.
 Mail to workers, service notices and earlier messages keep their priority.
 
 Urgent mail uses the send time.
@@ -131,7 +131,7 @@ The starting conversation and the body do not affect the match.
 The smallest matching ID wins, even in a full mailbox.
 The command prints `HELD: <ID> for <recipient> has the same key` and returns 0.
 It saves nothing, sends no notice or signal and leaves the full mailbox marks unchanged.
-`--human` cannot bypass the key check.
+Neither `--human` nor `--during-pause` skips the key check.
 
 For sends without a key, the urgent repeat guard uses `window_seconds` and `repeat_count` from `send_repeat_guard.conf`.
 The minimum values are one second and three copies.
@@ -142,7 +142,8 @@ It compares bodies. For two agents, it compares staff IDs if both have one. Othe
 For programs, it compares only the names before the first `, started by `. An agent never matches a program.
 If the next copy reaches the limit, the command prints `HELD`, saves no message and returns 3.
 Valid settings can still cause the command to empty the settings mark.
-An urgent send bypasses this guard with `--human` or a key.
+An urgent send skips this guard with `--human`, `--during-pause` or a key.
+The guard counts saved urgent copies on later sends.
 Two writers cannot both reserve the last place.
 The program never replaces the lock file. A replacement would permit two separate locks.
 The mailbox and `new/` can exist before the first send.

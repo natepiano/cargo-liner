@@ -122,12 +122,12 @@ fn a_program_key_survives_read_and_changes_of_conversation() -> io::Result<()> {
 }
 
 #[test]
-fn during_pause_keeps_key_and_urgent_repeat_checks() -> io::Result<()> {
-    let machine = Machine::new(&[])?;
+fn during_pause_keeps_key_checks_and_skips_the_urgent_repeat_guard() -> io::Result<()> {
+    let machine = Machine::new(&[("urgent_messages=8", "urgent_messages=10")])?;
     let path = machine.0.path().join("staff.json");
     let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
     staff["rows"][1]["paused"] = json!({});
-    fs::write(path, staff.to_string())?;
+    fs::write(&path, staff.to_string())?;
 
     let keyed = || send(&machine, "batch").arg("--during-pause").output();
     let id = support::saved(&keyed()?)?;
@@ -135,16 +135,25 @@ fn during_pause_keeps_key_and_urgent_repeat_checks() -> io::Result<()> {
     held(&keyed()?, &id);
     assert_eq!(machine.snapshot()?, before);
 
-    let urgent = || {
-        machine
-            .send("reader", "another report")
-            .args(["--program=check", "--during-pause"])
-            .output()
-    };
-    support::saved(&urgent()?)?;
-    support::saved(&urgent()?)?;
+    for flags in [&["--program=check"][..], &[]] {
+        for _ in 0..3 {
+            support::saved(
+                &machine
+                    .send("reader", "another report")
+                    .args(flags)
+                    .arg("--during-pause")
+                    .output()?,
+            )?;
+        }
+    }
+    let urgent = || machine.send("reader", "pause update");
+    for _ in 0..2 {
+        support::saved(&urgent().arg("--during-pause").output()?)?;
+    }
+    staff["rows"][1]["paused"] = Value::Null;
+    fs::write(path, staff.to_string())?;
     let before = machine.snapshot()?;
-    let third = urgent()?;
+    let third = urgent().arg("--urgent").output()?;
     assert_eq!(third.status.code(), Some(3), "{third:?}");
     assert!(third.stdout.starts_with(b"HELD: "), "{third:?}");
     assert_eq!(machine.snapshot()?, before);
