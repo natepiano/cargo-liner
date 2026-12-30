@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
+use std::thread;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -28,6 +29,7 @@ use super::merge_settings::MergeSettings;
 use super::merge_settings::UncertainSetting;
 use super::reachability::MergeComparison;
 use super::reachability::UnmergedBranchPaths;
+use crate::constants::CONCURRENT_HOLDER_OBSERVATIONS;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::publication;
@@ -319,30 +321,19 @@ impl SavedMerges {
             .clone();
         *settings_cell.get_or_init(|| read(checkout))
     }
-}
 
-impl Drop for SavedMerges {
-    /// Save the merges of the operation. A setting that changed since the first question leaves
-    /// the answers of its checkout uncertain, so they are not saved.
-    fn drop(&mut self) {
+    /// Read each checkout with new answers once more. Keep the order of the added answers.
+    fn save_certain(&self, read: impl Fn(&Path) -> Result<MergeSettings, UncertainSetting> + Sync) {
         let OperationMerges {
-            added,
+            mut added,
             saved,
             used_compared,
             ..
         } = std::mem::take(&mut *self.operation_merges());
-        let mut settings = HashMap::new();
-        let certain = added
-            .into_iter()
-            .filter(|(checkout, merge)| {
-                *settings
-                    .entry(checkout.clone())
-                    .or_insert_with(|| MergeSettings::present(checkout))
-                    == Ok(merge.settings)
-            })
-            .map(|(_, merge)| merge)
-            .collect::<Vec<_>>();
-        if !certain.is_empty() {
+        let settings = current_settings(&added, read);
+        added.retain(|(checkout, merge)| settings.get(checkout) == Some(&merge.settings));
+        if !added.is_empty() {
+            let certain = added.into_iter().map(|(_, merge)| merge).collect();
             save(
                 &self.file,
                 certain,
@@ -351,6 +342,57 @@ impl Drop for SavedMerges {
             );
         }
     }
+}
+
+impl Drop for SavedMerges {
+    fn drop(&mut self) { self.save_certain(MergeSettings::present); }
+}
+
+/// The queue lock ends before each read. Only workers that finish return their answers.
+fn current_settings(
+    added: &[(PathBuf, SavedMerge)],
+    read: impl Fn(&Path) -> Result<MergeSettings, UncertainSetting> + Sync,
+) -> HashMap<PathBuf, MergeSettings> {
+    let checkouts = added
+        .iter()
+        .map(|(checkout, _)| checkout.as_path())
+        .collect::<HashSet<_>>();
+    let workers = checkouts.len().min(CONCURRENT_HOLDER_OBSERVATIONS);
+    let mut settings = HashMap::with_capacity(checkouts.len());
+    let remaining = Mutex::new(checkouts.into_iter());
+    let next = || {
+        remaining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next()
+    };
+    let observe = || {
+        let mut answers = Vec::new();
+        while let Some(checkout) = next() {
+            if let Ok(value) = read(checkout) {
+                answers.push((checkout.to_owned(), value));
+            }
+        }
+        answers
+    };
+    if workers <= 1 {
+        settings.extend(observe());
+    } else {
+        thread::scope(|scope| {
+            let mut readers = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                if let Ok(reader) = thread::Builder::new().spawn_scoped(scope, observe) {
+                    readers.push(reader);
+                }
+            }
+            for reader in readers {
+                if let Ok(answers) = reader.join() {
+                    settings.extend(answers);
+                }
+            }
+        });
+    }
+    settings
 }
 
 /// Only a missing file permits a read of the old format.
@@ -443,6 +485,7 @@ mod tests {
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
+    use crate::test_work::ReaderStart;
     use crate::test_work::WorkCounter;
 
     fn save(file: &Path, added: Vec<SavedMerge>, used: &HashSet<GitObjectId>) {
@@ -678,6 +721,44 @@ mod tests {
             Ok(slow),
             "one read for each checkout"
         );
+        Ok(())
+    }
+
+    fn two_checkouts(directory: &Path) -> FixtureResult<SavedMerges> {
+        let saved = SavedMerges::new(directory);
+        saved.operation_merges().added = vec![
+            (directory.join("first"), merge(OLD_TARGET, FIRST_HEAD, 1)?),
+            (directory.join("second"), merge(TARGET, FIRST_HEAD, 1)?),
+        ];
+        Ok(saved)
+    }
+
+    #[test]
+    fn only_the_checkout_with_unchanged_settings_saves_its_answer() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let saved = two_checkouts(directory.path())?;
+        saved.save_certain(|checkout| {
+            Ok(if checkout.ends_with("first") {
+                MergeSettings([1; 32])
+            } else {
+                MergeSettings([0; 32])
+            })
+        });
+        assert_eq!(heads_into(&saved.file, OLD_TARGET)?, 0);
+        assert_eq!(heads_into(&saved.file, TARGET)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn second_settings_reads_run_together() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let saved = two_checkouts(directory.path())?;
+        let start = ReaderStart::new(2);
+        saved.save_certain(|_| {
+            start.wait();
+            Ok(MergeSettings([0; 32]))
+        });
+        assert_eq!(super::read_saved(&saved.file).len(), 2);
         Ok(())
     }
 

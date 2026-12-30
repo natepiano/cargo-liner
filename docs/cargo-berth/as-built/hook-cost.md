@@ -114,7 +114,13 @@ The limit of one read applies only to `SharedHistory`. The test excludes these r
 
 - The fast search starts again for each holder. If the holder branch has a merge commit near its tip, the search can read a long linear history of the acting branch each time. A merge commit in the acting branch has the same effect on the history of the holder.
 - When `SharedHistory` finds no single base, `unmerged_branch_paths` checks ancestry before it reads saved merges.
-  The snapshot shares this history for the same checkout and acting commit during the call.
+  For N checkouts with the same common Git folder, object folder and target commit, the snapshot makes N local checks and one history walk.
+  Shallow history, grafts, replacement objects or uncertain folder identities keep reads local.
+  If the walk fails or needs Git, each checkout reads independently.
+  These checks start no Git process.
+  Two measurements on natedev on December 31, 2026, release build, each with both programs in one run:
+  With one linked checkout (6 groups of 5 calls, against `157296314`), a call takes 12.3 ms, before 12.0 ms, when the target is at rest. After the target moved, it takes 45.4 ms, before 45.8 ms: no clear difference.
+  With 12 checkouts and a moved target (3 groups of 5 calls, against `aa4ee262a`), the median falls from 174 ms to 133 ms.
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
@@ -210,7 +216,8 @@ The key of an answer is `MergeComparison` (the two merged commits, in order, and
 
 A folder attribute file has its name relative to the checkout, so two checkouts with equal settings share an answer, also in one call.
 Raise `ANSWER_VERSION` when cargo-berth can make other paths from the same merge output.
-A command reads the settings one time for each checkout. Each checkout has its own cell, so a slow read does not stop the threads that read other checkouts.
+Each `SavedMerges` value reads the settings once for each of N checkouts that need them.
+A command can create another `SavedMerges` value after an upstream update.
 
 The merge has no merge base argument, so the key has none. The two commits decide the merge base.
 
@@ -229,7 +236,10 @@ A search for it must read each folder of the worktree in each command, so this c
 
 A `git merge-tree --stdin` process reads its settings one time, when it starts.
 All merges in a checkout come through `SavedMerges::paths`, so the settings of the key are read before the process starts.
-The last step reads them again and saves no answer after a change.
+If M checkouts add answers, `SavedMerges::drop` schedules M second reads, for N + M reads per value when all reads finish.
+One checkout needs no worker. Up to eight workers take checkouts from one queue (`CONCURRENT_HOLDER_OBSERVATIONS`).
+With two or more checkouts, the queue stays unread if no worker starts. A worker panic discards that worker’s results.
+Only unchanged, certain settings permit a save.
 
 The file stores each settings digest, path and ordered path list once.
 Each list contains path numbers. Each answer contains a settings number, the comparison and a list number.
@@ -240,7 +250,7 @@ Only when the new file is absent does a command read `merge-answers.json` for it
 The first save writes only the new file. Older programs continue to use the old file.
 If the old file is nearly full and shares few paths, the first save can discard its oldest answers and cause repeated merges.
 A failed merge saves nothing.
-A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
+Each `SavedMerges` value writes the file at most once, when its observations end.
 It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
 No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
 When two commands write at one moment, the answers of one of them can be absent. The next request to `SavedMerges::paths` for a missing answer repeats the merge.

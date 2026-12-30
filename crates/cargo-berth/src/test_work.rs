@@ -1,6 +1,44 @@
 //! Per-test observations of expensive scope and history work at the operations themselves.
 
 use std::cell::Cell;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
+
+/// Start the reads together. Fail the test if a worker cannot start.
+pub(crate) struct ReaderStart {
+    remaining: Mutex<usize>,
+    ready:     Condvar,
+}
+
+impl ReaderStart {
+    /// Only a worker that never starts reaches this limit.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    pub(crate) fn new(readers: usize) -> Self {
+        Self {
+            remaining: Mutex::new(readers),
+            ready:     Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wait(&self) {
+        let wait = {
+            let mut remaining = self
+                .remaining
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *remaining -= 1;
+            self.ready.notify_all();
+            self.ready
+                .wait_timeout_while(remaining, Self::LIMIT, |count| *count != 0)
+                .unwrap_or_else(PoisonError::into_inner)
+                .1
+        };
+        assert!(!wait.timed_out(), "some readers did not start");
+    }
+}
 
 /// Work that must stay bounded as retained holders, paths and history grow.
 #[derive(Clone, Copy)]
