@@ -180,7 +180,7 @@ fn a_paused_worker_gets_routine_mail_from_read_and_the_hook() -> IoResult<()> {
     let path = machine.0.path().join("staff.json");
     let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
     staff["rows"][2]["paused"] = json!({});
-    fs::write(path, staff.to_string())?;
+    fs::write(&path, staff.to_string())?;
     let output = machine
         .send(ADDRESS, "routine")
         .env_remove("CODEX_THREAD_ID")
@@ -207,6 +207,25 @@ fn a_paused_worker_gets_routine_mail_from_read_and_the_hook() -> IoResult<()> {
     assert!(text.contains(&first) && text.contains(&second), "{text}");
     assert!(!text.contains("end of the pause"), "{text}");
     assert_eq!(worker.new_mail(WORKER)?, [] as [PathBuf; 0]);
+
+    for (pause, text) in [(json!({}), "paused worker"), (Value::Null, "active worker")] {
+        staff["rows"][2]["paused"] = pause;
+        fs::write(&path, staff.to_string())?;
+        let urgent = || {
+            machine
+                .send(ADDRESS, text)
+                .env_remove("CODEX_THREAD_ID")
+                .args(["--urgent", "--during-pause"])
+                .output()
+        };
+        support::saved(&urgent()?)?;
+        support::saved(&urgent()?)?;
+        let before = machine.snapshot()?;
+        let third = urgent()?;
+        assert_eq!(third.status.code(), Some(3), "{third:?}");
+        assert!(third.stdout.starts_with(b"HELD: "), "{third:?}");
+        assert_eq!(machine.snapshot()?, before);
+    }
     Ok(())
 }
 

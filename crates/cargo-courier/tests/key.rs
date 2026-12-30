@@ -123,7 +123,7 @@ fn a_program_key_survives_read_and_changes_of_conversation() -> io::Result<()> {
 
 #[test]
 fn during_pause_keeps_key_checks_and_skips_the_urgent_repeat_guard() -> io::Result<()> {
-    let machine = Machine::new(&[("urgent_messages=8", "urgent_messages=10")])?;
+    let machine = Machine::new(&[("urgent_messages=8", "urgent_messages=12")])?;
     let path = machine.0.path().join("staff.json");
     let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
     staff["rows"][1]["paused"] = json!({});
@@ -136,7 +136,7 @@ fn during_pause_keeps_key_checks_and_skips_the_urgent_repeat_guard() -> io::Resu
     assert_eq!(machine.snapshot()?, before);
 
     for flags in [&["--program=check"][..], &[]] {
-        for _ in 0..3 {
+        for _ in 0..4 {
             support::saved(
                 &machine
                     .send("reader", "another report")

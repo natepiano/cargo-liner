@@ -462,7 +462,7 @@ fn a_closed_output_pipe_preserves_the_store_and_reports_the_id() -> io::Result<(
 }
 
 #[test]
-fn human_and_during_pause_permit_repeated_urgent_mail_without_a_pause() -> io::Result<()> {
+fn only_human_permits_the_third_urgent_copy_without_a_pause() -> io::Result<()> {
     for archive in [false, true] {
         let machine = Machine::new(&[("window_seconds=1800", "window_seconds=86400")])?;
         let urgent = |body: &str| {
@@ -478,18 +478,18 @@ fn human_and_during_pause_permit_repeated_urgent_mail_without_a_pause() -> io::R
             check_saved_ids(&machine, Vec::new())?;
         }
         let before = machine.snapshot()?;
-        let output = urgent("same").output()?;
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
-        assert!(output.stdout.starts_with(b"HELD: "), "{output:?}");
-        assert_eq!(machine.snapshot()?, before);
+        for flags in [&["--during-pause"][..], &[]] {
+            let output = urgent("same").args(flags).output()?;
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert!(output.stdout.starts_with(b"HELD: "), "{output:?}");
+            assert_eq!(machine.snapshot()?, before);
+        }
         let mut ids = if archive {
             Vec::new()
         } else {
             vec![first, second]
         };
-        for flag in ["--human", "--during-pause"] {
-            ids.push(saved(&urgent("same").arg(flag).output()?)?);
-        }
+        ids.push(saved(&urgent("same").arg("--human").output()?)?);
         ids.push(saved(&urgent("different").output()?)?);
         ids.push(saved(
             &urgent("same").env_remove("CODEX_THREAD_ID").output()?,

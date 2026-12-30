@@ -98,6 +98,12 @@ pub(crate) fn agent(
     draft.deliver(&staff, recipient, settings, from, options)
 }
 
+enum DeliveryPriority {
+    Usual(Priority),
+    AfterPause,
+    DuringPause,
+}
+
 struct Draft<'a> {
     to:       &'a str,
     socket:   &'a Path,
@@ -311,17 +317,13 @@ impl Draft<'_> {
         journal::report(self.socket, sender, self.to, problem, &text)
     }
 
-    fn delivery_priority(
-        &self,
-        recipient: &StaffRow,
-        during_pause: Flag,
-    ) -> (Priority, &'static str) {
+    fn delivery_priority(&self, recipient: &StaffRow, during_pause: Flag) -> DeliveryPriority {
         if recipient.paused != Pause::Active || recipient.is_worker() {
-            return (self.priority, "");
+            return DeliveryPriority::Usual(self.priority);
         }
         match during_pause {
-            Flag::Present => (Priority::Urgent, ""),
-            Flag::Absent => (Priority::Routine, ", waits for the end of the pause"),
+            Flag::Present => DeliveryPriority::DuringPause,
+            Flag::Absent => DeliveryPriority::AfterPause,
         }
     }
 
@@ -333,8 +335,12 @@ impl Draft<'_> {
         from: Sender,
         options: &ReadArguments,
     ) -> Result<(Outcome, String), Problem> {
-        let during_pause = options.flag(DURING_PAUSE);
-        let (priority, pause_suffix) = self.delivery_priority(recipient, during_pause);
+        let decision = self.delivery_priority(recipient, options.flag(DURING_PAUSE));
+        let (priority, pause_suffix) = match decision {
+            DeliveryPriority::Usual(priority) => (priority, ""),
+            DeliveryPriority::AfterPause => (Priority::Routine, ", waits for the end of the pause"),
+            DeliveryPriority::DuringPause => (Priority::Urgent, ""),
+        };
         let delay = match priority {
             Priority::Routine if !recipient.is_worker() => recipient.delay_ms(settings),
             _ => 0,
@@ -349,8 +355,8 @@ impl Draft<'_> {
                 },
             ),
             RepeatPolicy::Standard => {
-                let permit_repeat =
-                    during_pause == Flag::Present || options.flag(HUMAN) == Flag::Present;
+                let permit_repeat = matches!(decision, DeliveryPriority::DuringPause)
+                    || options.flag(HUMAN) == Flag::Present;
                 let delivery = match priority {
                     Priority::Routine => Delivery::Routine(delay),
                     Priority::Urgent if permit_repeat => Delivery::Immediate,

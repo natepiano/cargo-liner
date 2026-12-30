@@ -6,7 +6,8 @@
   This rule includes urgent prefixes, `--urgent` and `--human`.
   The answer reports the pause. The waiter waits for the pause and the usual delay to end.
   Use `--during-pause` to make mail for a paused agent urgent and due immediately.
-  The option skips the urgent repeat guard. This is its only effect for workers and agents without a pause.
+  For a paused agent, the option also skips the urgent repeat guard.
+  The option has no effect for workers or agents without a pause.
   Key checks and mailbox limits still apply. The guard counts saved copies on later sends.
   During a pause, `read` prints only due urgent mail or `No due mail.`
   It adds the count of routine messages if any wait. The waiter can signal them again after the pause.

@@ -50,11 +50,12 @@ fn usage() -> String {
 
 Give {PROGRAM_OPTION} a program name or a file path.
 Use {STATUS} {KEY} KEY {PROGRAM_OPTION} VALUE {TO} MEMBER to find the newest matching message without changing files.
-For a paused agent, {SEND} saves mail as routine. {DURING_PAUSE} makes it urgent.
+For a paused agent, {SEND} saves mail as routine.
+For a paused agent, {DURING_PAUSE} makes mail urgent and due immediately.
+It also skips the urgent repeat guard. The option has no effect for workers or agents without a pause.
 During a pause, {READ} prints only due urgent mail and counts routine mail.
 Routine mail waits for the quiet period.
-Use {HUMAN} or {DURING_PAUSE} to permit repeated urgent mail without a key.
-For workers and agents without a pause, {DURING_PAUSE} only skips the urgent repeat guard.
+Use {HUMAN} to permit repeated urgent mail without a key.
 With valid settings, {STATUS} ID clears the settings-notice mark."
     )
 }
