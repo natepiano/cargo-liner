@@ -323,10 +323,7 @@ impl SavedMerges {
     }
 
     /// Read each checkout with new answers once more. Keep the order of the added answers.
-    fn save_certain(
-        &mut self,
-        read: impl Fn(&Path) -> Result<MergeSettings, UncertainSetting> + Sync,
-    ) {
+    fn save_certain(&self, read: impl Fn(&Path) -> Result<MergeSettings, UncertainSetting> + Sync) {
         let OperationMerges {
             mut added,
             saved,
@@ -739,7 +736,7 @@ mod tests {
     #[test]
     fn only_the_checkout_with_unchanged_settings_saves_its_answer() -> FixtureResult {
         let directory = tempfile::tempdir()?;
-        let mut saved = two_checkouts(directory.path())?;
+        let saved = two_checkouts(directory.path())?;
         saved.save_certain(|checkout| {
             Ok(if checkout.ends_with("first") {
                 MergeSettings([1; 32])
@@ -755,7 +752,7 @@ mod tests {
     #[test]
     fn second_settings_reads_run_together() -> FixtureResult {
         let directory = tempfile::tempdir()?;
-        let mut saved = two_checkouts(directory.path())?;
+        let saved = two_checkouts(directory.path())?;
         let start = ReaderStart::new(2);
         saved.save_certain(|_| {
             start.wait();

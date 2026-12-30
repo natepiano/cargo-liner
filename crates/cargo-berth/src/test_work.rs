@@ -24,20 +24,19 @@ impl ReaderStart {
     }
 
     pub(crate) fn wait(&self) {
-        let mut remaining = self
-            .remaining
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *remaining -= 1;
-        if *remaining == 0 {
+        let wait = {
+            let mut remaining = self
+                .remaining
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *remaining -= 1;
             self.ready.notify_all();
-            return;
-        }
-        let (remaining, _) = self
-            .ready
-            .wait_timeout_while(remaining, Self::LIMIT, |count| *count != 0)
-            .unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(*remaining, 0, "some readers did not start");
+            self.ready
+                .wait_timeout_while(remaining, Self::LIMIT, |count| *count != 0)
+                .unwrap_or_else(PoisonError::into_inner)
+                .1
+        };
+        assert!(!wait.timed_out(), "some readers did not start");
     }
 }
 
