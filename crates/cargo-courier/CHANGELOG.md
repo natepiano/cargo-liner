@@ -26,6 +26,7 @@
 
 - Add `courier.alert.phone_command` to `send.conf` before installation.
   If both mailboxes fail, start one phone alert.
+  The phone reason omits file and folder paths. The answer and the journal keep the full reason.
   Check the mark after saving program mail or a failure notice.
   Clear it only if the holder has room for both priorities.
   A command failure permits a retry. A timeout keeps the mark.

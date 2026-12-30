@@ -169,7 +169,7 @@ pub(crate) fn program(
         Err(error) => {
             let problem = conversation
                 .err()
-                .unwrap_or_else(|| settings.err().map_or(error, Problem::refuse));
+                .unwrap_or_else(|| settings.err().map_or(error, Problem::from));
             let (draft, _) = draft_for(RecipientRole::Director);
             return draft.report(caller.unresolved_kind(), &problem);
         },
@@ -182,7 +182,7 @@ pub(crate) fn program(
     );
     let attempt = || {
         conversation?;
-        let config = settings.map_err(Problem::refuse)?;
+        let config = settings.map_err(Problem::from)?;
         let from = caller.sender(&staff, AmbiguousAgent::Refuse)?;
         let recipient = recipient?;
         staff.check_recipient(recipient, config)?;

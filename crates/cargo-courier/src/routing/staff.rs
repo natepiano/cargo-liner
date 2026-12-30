@@ -32,27 +32,32 @@ pub(crate) struct Staff {
 fn worker_hint(error: Problem) -> Problem {
     match error {
         Problem::Refused(detail) => Problem::Refused(format!("{detail}. {WORKER_HINT}")),
-        failure @ Problem::Failed(_) => failure,
+        other => other,
     }
 }
 
 impl Staff {
     pub(crate) fn load() -> Result<Self, Problem> {
         let path = constants::staff_record().map_err(Problem::refuse)?;
+        let refused = |detail: String| Problem::FileRefusal {
+            detail: format!("{}{detail}", path.display()),
+            short:  format!("staff.json{detail}"),
+        };
         let file = regular_file::open(&path)?;
         let bytes = limited_read::file(&path, file, RECORD_BYTES).map_err(|error| match error {
             ReadError::Io(error) => Problem::Failed(error),
-            ReadError::TooLarge => {
-                Problem::Refused(format!("{} exceeds {RECORD_BYTES} bytes", path.display()))
-            },
+            ReadError::TooLarge => refused(format!(" exceeds {RECORD_BYTES} bytes")),
         })?;
-        let staff: Self = serde_json::from_slice(&bytes)
-            .map_err(|error| Problem::Refused(format!("{}: {error}", path.display())))?;
+        let staff: Self = serde_json::from_slice(&bytes).map_err(|error| Problem::FileRefusal {
+            detail: format!("{}: {error}", path.display()),
+            short:  format!(
+                "staff.json: invalid data at line {} column {}",
+                error.line(),
+                error.column()
+            ),
+        })?;
         if staff.schema != 2 {
-            return Err(Problem::Refused(format!(
-                "{} needs schema 2",
-                path.display()
-            )));
+            return Err(refused(" needs schema 2".to_owned()));
         }
         Ok(staff)
     }

@@ -425,6 +425,7 @@ The program starts the command without a shell. It appends these arguments.
 ```
 
 Each value occupies one argument with its key. Each value uses one line of at most 200 characters.
+The phone reason omits file and folder paths. The answer and the journal keep the full reason.
 The command receives no message body. It uses null streams for input, output and errors.
 
 The first fault sets `cargo-courier-phone-alert` in the runtime folder.

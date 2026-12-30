@@ -10,7 +10,7 @@ use super::MailName;
 use crate::outcome;
 
 pub(crate) fn entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<DirEntry>> + '_> {
-    let entries = match outcome::at("list", path, fs::read_dir(path)) {
+    let entries = match outcome::at_folder("list", path, fs::read_dir(path)) {
         Ok(list) => Some(list),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error),
@@ -18,7 +18,7 @@ pub(crate) fn entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result
     Ok(entries
         .into_iter()
         .flatten()
-        .map(move |entry| outcome::at("list", path, entry)))
+        .map(move |entry| outcome::at_folder("list", path, entry)))
 }
 
 pub(crate) fn archive_date(entry: &DirEntry) -> Option<Date> {

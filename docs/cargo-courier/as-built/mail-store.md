@@ -374,6 +374,7 @@ The alert reads that line independently. An unreadable file or a missing or empt
 The command splits at spaces without a shell. A leading `~/` in the first word uses `HOME`.
 The program appends `--value` before each of `program=NAME`, `recipient=ADDRESS` and `reason=TEXT`.
 Each pair uses two arguments. Each value has at most 200 Unicode characters on one line.
+The phone reason omits file and folder paths. The answer and the journal keep the full reason.
 The program uses the original address and the delivery error. It excludes the message body.
 If the staff lookup fails or the name remains in use, the command uses the program name before the staff check.
 

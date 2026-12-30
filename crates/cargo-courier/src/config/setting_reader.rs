@@ -1,13 +1,37 @@
+use std::error::Error;
 use std::path::Path;
 
 use super::conf_file::ConfFile;
+use super::conf_file::ConfFileError;
 use super::rule;
+use crate::outcome;
+use crate::support::limited_read::ReadError;
+use crate::zone::ZoneError;
+use crate::zone::ZoneFileError;
 
 #[derive(Debug, thiserror::Error)]
-#[error("{file}: {detail}")]
+#[error("{context}: {cause}")]
 pub(crate) struct SettingFault {
-    pub(super) file:   &'static str,
-    pub(super) detail: String,
+    pub(super) context: String,
+    pub(super) cause:   Box<dyn Error + Send + Sync>,
+}
+
+impl SettingFault {
+    pub(crate) fn short_reason(&self) -> String {
+        let conf = self.cause.downcast_ref::<ConfFileError>();
+        let zone = self.cause.downcast_ref::<ZoneError>();
+        match (conf, zone) {
+            (Some(ConfFileError::Unreadable(ReadError::Io(error))), _)
+            | (
+                _,
+                Some(ZoneError::Unusable {
+                    reason: ZoneFileError::Read(ReadError::Io(error)),
+                    ..
+                }),
+            ) => format!("{}: {}", self.context, outcome::short_io_reason(error)),
+            _ => format!("{}: the setting is not valid", self.context),
+        }
+    }
 }
 
 pub(super) struct SettingReader<'a> {
@@ -23,27 +47,27 @@ impl<'a> SettingReader<'a> {
         host: &'a str,
     ) -> Result<Self, SettingFault> {
         let source = ConfFile::read(&folder.join(file)).map_err(|error| SettingFault {
-            file,
-            detail: error.to_string(),
+            context: file.to_owned(),
+            cause:   error.into(),
         })?;
         Ok(Self { file, host, source })
     }
 
-    pub(super) fn parse<T>(
+    pub(super) fn parse<T, E: Into<Box<dyn Error + Send + Sync>>>(
         &self,
         key: &str,
-        rule: impl FnOnce(&str) -> Result<T, String>,
+        rule: impl FnOnce(&str) -> Result<T, E>,
     ) -> Result<T, SettingFault> {
         let line = self
             .source
             .line(key, self.host)
             .ok_or_else(|| SettingFault {
-                file:   self.file,
-                detail: format!("missing line {key}"),
+                context: self.file.to_owned(),
+                cause:   format!("missing line {key}").into(),
             })?;
         rule(line.value).map_err(|reason| SettingFault {
-            file:   self.file,
-            detail: format!("{}: {reason}", line.name),
+            context: format!("{}: {}", self.file, line.name),
+            cause:   reason.into(),
         })
     }
 

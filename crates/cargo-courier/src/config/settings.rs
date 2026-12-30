@@ -63,8 +63,8 @@ pub(crate) fn notice_delay(key: &str) -> u64 {
 
 fn directory() -> Result<PathBuf, SettingFault> {
     constants::settings_directory().map_err(|error| SettingFault {
-        file:   SEND,
-        detail: error.to_string(),
+        context: SEND.to_owned(),
+        cause:   Box::new(error),
     })
 }
 
@@ -107,9 +107,7 @@ impl Settings {
         })?;
         let signal_seconds = command_seconds()?;
         let zone = SettingReader::open(&folder, "user_zone.conf", &host)?
-            .parse("zone", |name| {
-                Zone::read(name, &constants::zone_folders()).map_err(|error| error.to_string())
-            })?;
+            .parse("zone", |name| Zone::read(name, &constants::zone_folders()))?;
         let machines = SettingReader::open(&folder, "machines.conf", &host)?;
         let mut aliases = HashMap::new();
         let mut local_hosts = Vec::new();

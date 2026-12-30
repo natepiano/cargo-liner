@@ -478,6 +478,97 @@ mod tests {
         Ok(())
     }
 
+    fn check_file_alerts(
+        root: &Path,
+        boxes: &Path,
+        check: &impl Fn(&str, &str, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        reset_alert()?;
+        let blocked = io::Error::from(rustix::io::Errno::EXIST);
+        check(
+            "reader",
+            "report",
+            &format!("cannot create {}: {blocked}", boxes.display()),
+        )?;
+        check_alert("reader", "cannot create a folder: file exists")?;
+        assert!(!fs::read_to_string("alerts")?.contains(boxes.to_string_lossy().as_ref()));
+
+        let zone = "conf/user_zone.conf";
+        let settings_problem = || {
+            Settings::load()
+                .err()
+                .map(|fault| Problem::from(&fault))
+                .ok_or_else(|| io::Error::other("accepted invalid settings"))
+        };
+        for (file, key, value) in [
+            ("user_zone.conf", "zone", "/missing/zone"),
+            ("machines.conf", "aliases", "/other"),
+        ] {
+            let path = Path::new("conf").join(file);
+            let original = fs::read(&path)?;
+            fs::write(&path, format!("{key}={value}\n"))?;
+            let problem = settings_problem()?;
+            assert!(problem.to_string().contains(value));
+            assert_eq!(
+                problem.short_reason(),
+                format!("{file}: {key}: the setting is not valid")
+            );
+            assert!(!problem.short_reason().contains('/'));
+            fs::write(path, original)?;
+        }
+
+        fs::write(zone, "zone=conf\n")?;
+        let problem = settings_problem()?;
+        assert!(
+            problem
+                .to_string()
+                .contains(root.join("conf").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            problem.short_reason(),
+            "user_zone.conf: zone: cannot open a file: invalid input parameter"
+        );
+        assert!(!problem.short_reason().contains('/'));
+        fs::rename(zone, "bad-zone.conf")?;
+        let problem = settings_problem()?;
+        assert!(problem.to_string().contains("./conf/user_zone.conf"));
+        assert!(!problem.short_reason().contains('/'));
+        fs::write(zone, "zone=UTC\n")?;
+
+        let staff = root.join("staff.json");
+        fs::rename(&staff, root.join("unavailable"))?;
+        let reason = format!(
+            "cannot open {}: {}",
+            staff.display(),
+            io::Error::from(rustix::io::Errno::NOENT)
+        );
+        reset_alert()?;
+        check("reader", &format!("first\n{}", "é".repeat(8189)), &reason)?;
+        check_alert("reader", "cannot open a file: no such file or directory")?;
+        for (data, damage, column) in [
+            ("{", "EOF while parsing an object at line 1 column 1", 1),
+            (
+                r#"{"rows":[{"worktree":"/folder/data"}]}"#,
+                "/folder/data",
+                35,
+            ),
+        ] {
+            fs::write(&staff, data)?;
+            let Err(problem) = Staff::load() else {
+                return Err(io::Error::other("accepted damaged staff data"));
+            };
+            let full = problem.to_string();
+            assert!(full.starts_with(&format!("{}: ", staff.display())));
+            assert!(full.contains(damage), "{full}");
+            assert_eq!(
+                problem.short_reason(),
+                format!("staff.json: invalid data at line 1 column {column}")
+            );
+            assert!(!problem.short_reason().contains('/'));
+        }
+        Ok(())
+    }
+
     #[test]
     fn failed_sends_use_the_journal() -> io::Result<()> {
         let long = format!("first\n{}\r\n", "é".repeat(8192));
@@ -493,6 +584,7 @@ mod tests {
                     "cli::command::tests::failed_sends_use_the_journal",
                 ])
                 .env("CONF_DIR", "./conf")
+                .env("TZDIR", machine.0.path())
                 .output()?;
             assert!(output.status.success(), "{output:?}");
             let start = "Not delivered to missing: unknown address missing\n\n";
@@ -542,7 +634,7 @@ mod tests {
         check_holder_recovery(&receiver, journal, &first)?;
         let boxes = root.join("state/cargo-courier/mailboxes");
         fs::rename(&boxes, root.join("saved"))?;
-        fs::write(boxes, "blocked")?;
+        fs::write(&boxes, "blocked")?;
         reset_alert()?;
         check("missing", "report", "unknown address missing")?;
         check_alert("missing", "unknown address missing")?;
@@ -556,16 +648,7 @@ mod tests {
                 "unknown address missing. The text is on standard error"
             );
         }
-        let staff = root.join("staff.json");
-        fs::rename(&staff, root.join("unavailable"))?;
-        let reason = format!(
-            "cannot open {}: {}",
-            staff.display(),
-            io::Error::from(rustix::io::Errno::NOENT)
-        );
-        reset_alert()?;
-        check("reader", &format!("first\n{}", "é".repeat(8189)), &reason)?;
-        check_alert("reader", &reason)?;
+        check_file_alerts(&root, &boxes, &check)?;
         check_phone_faults(&receiver, journal)
     }
 }

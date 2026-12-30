@@ -131,7 +131,7 @@ fn alert(
     if matches!(claimed, Ok(false)) {
         return;
     }
-    if let Err(error) = run(socket, line, program, to, &problem.to_string(), limit) {
+    if let Err(error) = run(socket, line, program, to, &problem.short_reason(), limit) {
         if claimed.is_ok()
             && let Err(fault) = clear_matching(mark, id.as_bytes())
         {
