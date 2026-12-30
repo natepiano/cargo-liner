@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::constants::LEDGER_DIRECTORY_NAME;
+use super::error::LedgerError;
 use super::identity;
 use super::publication;
 use super::worktree_context::WorktreeContext;
@@ -26,13 +27,8 @@ pub(crate) struct CheckoutEntry(PathBuf);
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) enum BirthMark {
-    #[serde(skip)]
-    Missing,
     Main,
-    Linked {
-        seconds:     i64,
-        nanoseconds: u32,
-    },
+    Linked { seconds: i64, nanoseconds: u32 },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,24 +39,23 @@ struct CheckoutIdentity {
 }
 
 impl BirthMark {
-    const fn usable(self) -> bool {
-        !matches!(self, Self::Missing | Self::Linked { nanoseconds: 0, .. })
-    }
+    const fn usable(self) -> bool { !matches!(self, Self::Linked { nanoseconds: 0, .. }) }
 
-    pub(super) fn read(directory: &Path, kind: WorktreeKind) -> io::Result<Self> {
+    pub(super) fn read(directory: &Path, kind: WorktreeKind) -> Result<Self, LedgerError> {
         if kind == WorktreeKind::Main {
             return Ok(Self::Main);
         }
-        let metadata = match fs::metadata(directory.join("commondir")) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::Missing),
-            result => result?,
-        };
+        let path = directory.join("commondir");
+        let failure = |error| LedgerError::io("read the checkout birth mark", &path, error);
+        let metadata = fs::metadata(&path).map_err(failure)?;
         if !metadata.is_file() {
-            return Err(io::Error::other("commondir must be a file"));
+            return Err(failure(io::Error::other("commondir must be a file")));
         }
         Ok(Self::Linked {
             seconds:     metadata.mtime(),
-            nanoseconds: u32::try_from(metadata.mtime_nsec()).map_err(io::Error::other)?,
+            nanoseconds: u32::try_from(metadata.mtime_nsec())
+                .map_err(io::Error::other)
+                .map_err(failure)?,
         })
     }
 }
@@ -104,26 +99,41 @@ impl CheckoutEntry {
         }
     }
 
+    /// The registry can use a saved identity without creating the Git file.
+    pub(crate) fn saved_identity(
+        directory: &Path,
+        kind: WorktreeKind,
+    ) -> Result<Option<WorktreeId>, LedgerError> {
+        Self::recover(directory, kind, BirthMark::read(directory, kind)?)
+    }
+
     pub(super) fn recover(
         directory: &Path,
         kind: WorktreeKind,
         mark: BirthMark,
-    ) -> io::Result<WorktreeId> {
+    ) -> Result<Option<WorktreeId>, LedgerError> {
         if !mark.usable() {
-            return Ok(WorktreeId::new());
+            return Ok(None);
         }
         let common = match kind {
             WorktreeKind::Main => directory,
-            WorktreeKind::Linked => directory
-                .ancestors()
-                .nth(2)
-                .ok_or_else(|| io::Error::other("missing common Git directory"))?,
+            WorktreeKind::Linked => directory.ancestors().nth(2).ok_or_else(|| {
+                LedgerError::io(
+                    "locate the checkout entry",
+                    directory,
+                    io::Error::other("missing common Git directory"),
+                )
+            })?,
         };
         let entry = Self::new(&common.join(LEDGER_DIRECTORY_NAME), directory, kind);
         match entry.read(kind) {
-            Ok(saved) if saved.mark == mark => Ok(saved.id),
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => Ok(WorktreeId::new()),
+            Ok(saved) if saved.mark == mark => Ok(Some(saved.id)),
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(LedgerError::io(
+                "read the checkout entry",
+                &entry.0.join(IDENTITY),
+                error,
+            )),
+            _ => Ok(None),
         }
     }
 
@@ -152,16 +162,23 @@ impl CheckoutEntry {
             return;
         }
         let baseline = entry.baseline(id);
-        if let Ok(files) = fs::read_dir(&entry.0) {
-            for file in files.flatten() {
-                let name = file.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("bash-") && name.ends_with(".json") && file.path() != baseline {
-                    drop(fs::remove_file(file.path()));
-                }
-            }
+        for path in entry.baselines().filter(|path| path != &baseline) {
+            drop(fs::remove_file(path));
         }
         publication::publish_record(&entry.0.join(IDENTITY), &CheckoutIdentity { id, mark });
+    }
+
+    pub(crate) fn baselines(&self) -> impl Iterator<Item = PathBuf> {
+        fs::read_dir(&self.0)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|file| {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("bash-") && name.ends_with(".json")
+            })
+            .map(|file| file.path())
     }
 
     pub(crate) fn sweep(common: &Path) {

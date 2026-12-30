@@ -9,6 +9,7 @@ use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
 use crate::ledger;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::CheckoutEntry;
 use crate::ledger::LedgerError;
 use crate::ledger::WorktreeAdministrativeLocator;
 use crate::ledger::WorktreeContext;
@@ -16,42 +17,43 @@ use crate::ledger::WorktreeContext;
 /// The opaque identity observed with one registered-worktree snapshot.
 #[derive(Clone, Copy)]
 pub(super) enum RegisteredWorktreeIdentity {
-    /// The administrative directory contained a valid worktree identity.
+    /// The Git file or the matching entry gives the identity.
     Resolved(WorktreeId),
-    /// The administrative directory has no identity file.
+    /// Neither source gives an identity.
     Missing,
-    /// The identity file was unreadable or invalid.
+    /// The registry cannot verify the identity.
     Unavailable,
 }
 
 impl RegisteredWorktreeIdentity {
     /// Read the identity once for every consumer of one registry snapshot.
     pub(super) fn observe(candidate: &WorktreeContext) -> Self {
-        Self::read(candidate.administrative_directory())
+        Self::read(
+            candidate.administrative_directory(),
+            candidate.worktree_kind(),
+        )
     }
 
-    /// A broken link or a lost Git directory also gives `NotFound`.
-    pub(super) fn prunable(directory: &Path) -> Self {
-        let identity = Self::read(directory);
-        if matches!(identity, Self::Missing) {
-            let file = directory.join(ledger::WORKTREE_ID_FILE_NAME);
-            if !file
-                .symlink_metadata()
-                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-                || !directory.is_dir()
-            {
-                return Self::Unavailable;
-            }
-        }
-        identity
-    }
+    pub(super) fn prunable(directory: &Path) -> Self { Self::read(directory, WorktreeKind::Linked) }
 
-    fn read(directory: &Path) -> Self {
+    fn read(directory: &Path, kind: WorktreeKind) -> Self {
         match ledger::read_worktree_identity(directory) {
-            Ok(identity) => Self::Resolved(identity),
-            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
-                Self::Missing
-            },
+            Ok(identity) => return Self::Resolved(identity),
+            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {},
+            Err(_) => return Self::Unavailable,
+        }
+        // A broken link or a lost Git directory also gives NotFound.
+        let file = directory.join(ledger::WORKTREE_ID_FILE_NAME);
+        if !file
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            || !directory.is_dir()
+        {
+            return Self::Unavailable;
+        }
+        match CheckoutEntry::saved_identity(directory, kind) {
+            Ok(Some(id)) => Self::Resolved(id),
+            Ok(None) => Self::Missing,
             Err(_) => Self::Unavailable,
         }
     }

@@ -709,6 +709,23 @@ Old reservations can remain open under the previous identity.
 2. Confirm that the work landed or that you no longer need it.
 3. Run `cargo-berth resolve <id> --retire-orphan --why <reason>` for each such orphan.
 
+### First Bash call after a way back
+
+After a way back to a program without checkout entries, the first Bash call of each checkout has no baseline.
+This call can miss one rewrite of a file that was released with `--keep-work`.
+After the return to the new program, the first Bash call can compare with an old baseline.
+Then it can miss a rewrite or report a rewrite that did not occur.
+Later calls are correct.
+
+### Damaged checkout entry
+
+The error names `<entry>/identity.json`.
+
+1. If Git's `cargo-berth-worktree-id` is readable, take no action. The next complete pass repairs the entry.
+2. Otherwise, remove only the named `identity.json`.
+3. Run `cargo-berth board` in that checkout. It assigns a new identity when the Git identity file is absent.
+4. Follow the steps above for repository copies that change file times. Reservations of the old identity stay open.
+
 ### Saved work without a cover
 
 A claim, a widening, an edit check or a Bash hook can warn about work on a target without a confirmed cover.

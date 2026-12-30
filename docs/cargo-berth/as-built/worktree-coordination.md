@@ -38,7 +38,10 @@ A zero nanosecond part means the mark is unknown.
 For such a checkout the pass saves no identity, and an older record gives no recovery.
 The main checkout needs no mark.
 
-If the Git identity file disappears, creation restores the saved identity when the mark matches.
+If the Git identity file disappears, the registry uses the saved identity when the mark matches.
+The registry writes nothing.
+A call in that checkout can restore the Git file with the same identity.
+A missing `commondir` stops recovery for a linked checkout.
 A different mark or a missing entry gives a new identity.
 An invalid entry or a read error stops recovery.
 Creation checks the mark again after publication.
@@ -555,11 +558,15 @@ The hook emits nothing for background launches with `tool_input.run_in_backgroun
 Drift keeps the commit comparisons from `f828a9c82`.
 For foreground Bash calls, the hook filters only the dirty paths.
 The hook reads `cargo-berth-worktree-id` first.
-Without a readable identity, it leaves both baseline paths alone.
+Without a readable identity, the hook skips the comparison.
 The old Git file `cargo-berth-bash.json` is newer when it exists: an older program wrote it, or a rename failed.
 The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.
 After a failed rename, the hook uses the old file if it is still there.
-After a successful rename and a way back to an older program, the first Bash call of a checkout has no baseline there. That call can miss a rewrite of a file that was released with `--keep-work`.
+After a successful rename, the first Bash call with an older program has no Git baseline.
+That call can miss a rewrite after `--keep-work`.
+The older program does not update `<entry>/bash-<identity>.json`.
+When you return to the new program, the first Bash call can compare against stale contents if the Git baseline is absent.
+It can report a rewrite that did not occur or miss a rewrite.
 The hook locks the baseline file directly.
 This file can exist before the first complete pass writes `identity.json`.
 Without a baseline, drift can miss a rewrite of a path that its fingerprint already lists.
@@ -604,7 +611,10 @@ Without a prior baseline, the hook marks each match as `Unknown`. This entry nei
 The hook restores earlier Edit marks. Later marks take precedence.
 It never restores files that left the saved list because they became clean or vanished.
 It can bring back the Edit mark of such a file. Without the fingerprint, a later shell write to that file then gives no collision stop.
-If the lock, read or write fails during the restore, the hook removes `<entry>/bash-<identity>.json` without waiting.
+If the hook saved no baseline, a retry changes no files.
+If an update or restore fails, the hook discards all baselines for that checkout.
+This rule also applies when the update cannot read the Git identity.
+The hook removes `cargo-berth-bash.json` and each `<entry>/bash-*.json` without waiting.
 If removal fails, the hook tries to empty the file.
 A hook widening selects a reservation only if the session owns it or maps to its run.
 

@@ -250,13 +250,15 @@ pub(super) fn has_baseline(context: &WorktreeContext) -> bool {
         .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
-/// Remove the baseline after a failed update, so no later call trusts it.
-///
-/// The removal needs no lock, so it also succeeds while another hook holds the baseline. That hook
-/// then saves its marks or files in the removed file, and the next call finds no baseline.
-///
-/// If the removal fails, the function empties the file, and an empty file is no baseline. If that
-/// also fails, the old baseline stays, and the next call can miss the files of this call.
+/// A failed update must not leave another baseline for the next call.
+fn discard_baselines(context: &WorktreeContext) {
+    discard_saved_baseline(&context.administrative_directory().join(BASELINE_FILE));
+    for path in CheckoutEntry::for_context(context).baselines() {
+        discard_saved_baseline(&path);
+    }
+}
+
+/// Removal needs no lock. If removal fails, try to empty the file.
 fn discard_saved_baseline(path: &Path) {
     if fs::remove_file(path).is_err() {
         std::mem::drop(File::options().write(true).truncate(true).open(path));
@@ -372,21 +374,20 @@ pub(crate) fn refresh_baseline(repository: &RepositorySnapshot, current: &Workin
     });
 }
 
-/// Update the saved `Observation`. If the update fails, call `discard_saved_baseline`.
+/// Update the saved `Observation`. If the update fails, call `discard_baselines`.
 ///
 /// Old contents in `Observation::files` can hide an identical write after `WorkingTreeFingerprint`
 /// drops a path.
 fn update_baseline(repository: &RepositorySnapshot, update: impl FnOnce(&mut Observation)) {
-    let Some(path) = baseline_path(repository.context()) else {
-        return;
-    };
-    let result = Storage::open(&path, false).and_then(|mut storage| {
+    let context = repository.context();
+    let result = baseline_path(context).and_then(|path| {
+        let mut storage = Storage::open(&path, false)?;
         let mut saved = storage.read()?;
         update(&mut saved);
         storage.save(&saved)
     });
     if result.is_none() {
-        discard_saved_baseline(&path);
+        discard_baselines(context);
     }
 }
 
@@ -432,6 +433,10 @@ mod tests {
     use super::Storage;
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationScopePath;
+    use crate::ids::WorktreeId;
+    use crate::ledger;
+    use crate::ledger::CheckoutEntry;
+    use crate::ledger::WorktreeContext;
 
     #[test]
     fn retry_restores_only_remaining_files_and_keeps_both_edit_marks() {
@@ -472,6 +477,40 @@ mod tests {
             saved.hooked,
             HashMap::from([(path("earlier.rs"), earlier), (path("later.rs"), later),])
         );
+    }
+
+    #[test]
+    fn retry_discards_all_baselines_when_the_identity_becomes_invalid() {
+        let directory = ledger::scratch_repository();
+        let root = directory.path();
+        let context = WorktreeContext::discover(root).expect("discover the checkout");
+        let admin = context.administrative_directory();
+        ledger::worktree_identity(admin, context.worktree_kind()).expect("create the identity");
+        let current = super::baseline_path(&context).expect("resolve the baseline");
+        let mut storage = Storage::open(&current, true).expect("open the baseline");
+        let mut prior = PriorBaseline::default();
+        prior.observe(storage.read());
+        storage
+            .save(&Observation {
+                hooked: HashMap::new(),
+                files:  Files::new(),
+            })
+            .expect("save the baseline");
+        drop(storage);
+        let other = CheckoutEntry::for_context(&context).baseline(WorktreeId::new());
+        let old = admin.join(super::BASELINE_FILE);
+        fs::copy(&current, &other).expect("save another identity's baseline");
+        fs::copy(&current, &old).expect("save the old Git baseline");
+        fs::write(admin.join(ledger::WORKTREE_ID_FILE_NAME), "invalid")
+            .expect("damage the identity");
+        prior.restore_for_retry(root);
+        for path in [old, current, other] {
+            assert!(
+                !path.try_exists().expect("check the baseline"),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]

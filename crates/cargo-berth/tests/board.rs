@@ -2376,8 +2376,11 @@ fn unconstrained_holders_show_all_liveness_states_and_distinct_history_failures(
     fs::remove_dir_all(&orphaned_root).expect("orphaned root should remove");
     fs::remove_dir_all(orphaned_administrative_directory)
         .expect("orphaned registration should remove");
-    fs::remove_file(unknown_administrative_directory.join("cargo-berth-worktree-id"))
-        .expect("unknown holder identity should remove");
+    fs::write(
+        unknown_administrative_directory.join("cargo-berth-worktree-id"),
+        "invalid",
+    )
+    .expect("invalidate the holder identity");
 
     git(
         &unrelated_root,

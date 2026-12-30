@@ -138,12 +138,8 @@ fn create_or_read_worktree_id(
         other => return other,
     }
     let path = directory.join(WORKTREE_ID_FILE_NAME);
-    let mark = BirthMark::read(directory, kind).map_err(LedgerError::io_at(
-        "read the checkout birth mark",
-        directory,
-    ))?;
-    let id = CheckoutEntry::recover(directory, kind, mark)
-        .map_err(LedgerError::io_at("read the checkout entry", directory))?;
+    let mark = BirthMark::read(directory, kind)?;
+    let id = CheckoutEntry::recover(directory, kind, mark)?.unwrap_or_else(WorktreeId::new);
     let temporary = path.with_extension(format!("{}.tmp", Uuid::now_v7()));
     let file = File::create_new(&temporary).map_err(LedgerError::io_at(
         "create the worktree identity",
@@ -159,12 +155,18 @@ fn create_or_read_worktree_id(
         },
         Err(error) => return Err(LedgerError::io("write the worktree identity", &path, error)),
     }
-    if BirthMark::read(directory, kind).ok() != Some(mark) {
+    let current_mark = BirthMark::read(directory, kind);
+    if current_mark.as_ref().ok() != Some(&mark) {
         if read_worktree_identity(directory).is_ok_and(|current| current == id) {
             drop(fs::remove_file(&path));
         }
+        current_mark?;
         let error = io::Error::other("checkout birth mark changed");
-        return Err(LedgerError::io("verify the identity", &path, error));
+        return Err(LedgerError::io(
+            "verify the identity",
+            &directory.join("commondir"),
+            error,
+        ));
     }
     Ok(id)
 }
@@ -270,6 +272,7 @@ mod tests {
         let administrative_directory = temporary_directory.path().join("worktrees").join("phase");
         fs::create_dir_all(&administrative_directory)
             .expect("administrative directory should exist");
+        fs::write(administrative_directory.join("commondir"), "../..\n").expect("write commondir");
         let first_identity = worktree_identity(&administrative_directory, WorktreeKind::Linked)
             .expect("first identity should be created");
 
@@ -277,6 +280,7 @@ mod tests {
             .expect("administrative directory should prune");
         fs::create_dir_all(&administrative_directory)
             .expect("administrative directory should recreate");
+        fs::write(administrative_directory.join("commondir"), "../..\n").expect("write commondir");
         let second_identity = worktree_identity(&administrative_directory, WorktreeKind::Linked)
             .expect("second identity should be created");
 

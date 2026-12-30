@@ -3468,6 +3468,22 @@ fn release_keeps_the_live_holder_message() {
             history.holder.display()
         )
     );
+
+    complete_pass(root);
+    let admin = linked_worktree_administrative_directory(&history.holder);
+    let name = admin.file_name().expect("read the registration name");
+    let record = root
+        .join(".git/cargo-berth/worktrees")
+        .join(name)
+        .join("identity.json");
+    fs::remove_file(admin.join(WORKTREE_ID_FILE_NAME)).expect("lose the Git identity");
+    fs::write(record, "{").expect("damage the entry");
+    let refused = run_berth(root, &["release", &id, "--json"]);
+    assert_eq!(refused.status.code(), Some(USAGE_ERROR_EXIT_CODE));
+    let response = json_output(&refused);
+    assert_eq!(response["status"], "invalid_input");
+    PrunableIdentity::Invalid
+        .assert_reason(response["message"].as_str().expect("read the refusal"));
 }
 
 #[test]
@@ -4636,12 +4652,24 @@ fn lost_identity_requires_a_readable_matching_mark() {
     let record = entry.join("identity.json");
     let original = entry_id(&entry);
     fs::remove_file(&old).expect("lose the identity");
-    let saved = fs::read(&record).expect("read the identity");
     fs::write(&record, "{").expect("damage the entry");
-    assert!(!run_berth(&checkout, &["board", "--json"]).status.success());
+    let failed = run_berth(&checkout, &["board", "--json"]);
+    assert!(!failed.status.success());
+    let response = json_output(&failed);
+    let message = response["message"].as_str().expect("read the failure");
+    let damaged = record.canonicalize().expect("resolve the damaged record");
+    assert!(
+        message.contains(&damaged.display().to_string()),
+        "{message}"
+    );
     assert!(!old.exists());
     assert_eq!(fs::read(&record).expect("keep the entry"), b"{");
-    fs::write(&record, &saved).expect("restore the entry");
+    fs::remove_file(&record).expect("remove only the damaged record");
+    complete_pass(&checkout);
+    let recovered = entry_id(&entry);
+    assert_ne!(recovered, original);
+    let saved = fs::read(&record).expect("read the new record");
+    fs::remove_file(&old).expect("lose the new identity");
     let mark = admin.join("commondir");
     fs::rename(&mark, admin.join("saved")).expect("save commondir");
     fs::create_dir(&mark).expect("prevent a file read");
@@ -4657,6 +4685,7 @@ fn lost_identity_requires_a_readable_matching_mark() {
     complete_pass(&checkout);
     let replacement = entry_id(&entry);
     assert_ne!(replacement, original);
+    assert_ne!(replacement, recovered);
 
     // A whole-second time cannot identify a registration, even on two consecutive calls.
     // The older record stays, and no call uses it.
@@ -4699,11 +4728,29 @@ fn old_files_survive_entry_repair_and_marker_retirement() {
     fs::remove_file(entry.join("identity.json")).expect("simulate a stop before publication");
     complete_pass(root);
     assert_eq!(entry_id(&entry), id);
+    let initial = fs::read_to_string(&old).expect("read the original Git identity");
+    assert_eq!(initial.trim(), id);
+    let reservation = reservation_id(&claim);
+    fs::remove_file(&old).expect("lose the Git identity");
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    assert!(!old.exists());
+    assert_eq!(
+        fs::read_to_string(&marker).expect("keep the marker").trim(),
+        FIRST_RUN
+    );
+    let response = json_output(&board);
+    let snapshot = board_reservation_snapshot(&response["payload"]["data"], &reservation);
+    assert_eq!(snapshot["holder"]["liveness"], "live");
+    assert_eq!(snapshot["holder"]["worktree_id"], id);
+    assert_eq!(snapshot["lifecycle"]["stage"], "active");
+
+    complete_pass(&checkout);
     let saved_id = fs::read_to_string(old).expect("read the old identity");
     let saved_run = fs::read_to_string(&marker).expect("read the old marker");
     assert_eq!(saved_id.trim(), id);
     assert_eq!(saved_run.trim(), FIRST_RUN);
-    release_kept_work(&checkout, &reservation_id(&claim));
+    release_kept_work(&checkout, &reservation);
     assert!(!marker.exists());
 }
 
