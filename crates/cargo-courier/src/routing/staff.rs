@@ -142,13 +142,40 @@ impl Staff {
         )))
     }
 
+    pub(crate) fn mailbox_owner(
+        &self,
+        text: &str,
+        settings: &Settings,
+        caller: &Caller,
+    ) -> Result<StaffId, Problem> {
+        let address = Destination::try_from(text).map_err(Problem::refuse)?;
+        if let Destination::Individual(Address::Staff(id)) = &address
+            && !self.rows.iter().any(|row| row.id == *id)
+        {
+            return Ok(id.clone());
+        }
+        self.resolve(text, address, settings, caller)
+            .map(|row| row.id.clone())
+    }
+
     pub(crate) fn recipient(
         &self,
         text: &str,
         settings: &Settings,
         caller: &Caller,
     ) -> Result<&StaffRow, Problem> {
-        let member = match Destination::try_from(text).map_err(Problem::refuse)? {
+        let address = Destination::try_from(text).map_err(Problem::refuse)?;
+        self.resolve(text, address, settings, caller)
+    }
+
+    fn resolve(
+        &self,
+        text: &str,
+        address: Destination<'_>,
+        settings: &Settings,
+        caller: &Caller,
+    ) -> Result<&StaffRow, Problem> {
+        let member = match address {
             Destination::Individual(Address::Name(name)) => self.by_name(&name, caller)?,
             Destination::Individual(Address::Staff(id)) => self.unique(text, |row| row.id == id)?,
             Destination::Individual(Address::Conversation(id)) => self.conversation(&id)?,

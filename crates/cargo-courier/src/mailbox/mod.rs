@@ -27,7 +27,9 @@ pub(crate) use name::MailName;
 #[cfg(target_os = "linux")]
 pub(crate) use quiet::QUIET_UNTIL;
 pub(crate) use quiet::QuietPeriod;
+pub(crate) use repeat_key::KeyMatch;
 pub(crate) use repeat_key::KeyWindow;
+pub(crate) use repeat_key::MailFolder;
 pub(crate) use store::Delivery;
 use store::MailError;
 pub(crate) use store::StoreResult;
@@ -80,6 +82,14 @@ impl Mailbox {
 
     pub(crate) fn full_mark(&self, priority: Priority) -> PathBuf {
         self.root.join(format!("full-notice-{priority}"))
+    }
+
+    pub(crate) fn for_status(owner: StaffId) -> Result<Self, Problem> {
+        let root = state_root()
+            .map_err(Problem::refuse)?
+            .join(MAILBOXES_FOLDER)
+            .join(owner.to_string());
+        Ok(Self { root, owner })
     }
 
     pub(crate) fn open(owner: &StaffId) -> Result<Self, Problem> {

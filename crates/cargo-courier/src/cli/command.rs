@@ -45,8 +45,9 @@ fn usage() -> String {
   {HOOK}   Only for the hook entries: saves the prompt time and starts the waiter.
   {WAIT}   Only for hook: waits beside the agent and wakes it when mail is due.
 
+Use {STATUS} {KEY} KEY {PROGRAM_OPTION} NAME {TO} MEMBER to find the newest matching message without changing files.
 Routine mail waits for the quiet period. {HUMAN} permits repeated urgent mail without a key.
-With valid settings, {STATUS} clears the settings-notice mark."
+With valid settings, {STATUS} ID clears the settings-notice mark."
     )
 }
 
@@ -78,6 +79,9 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
         },
     };
     let args = Arguments::new(words);
+    if matches!(command, Command::Status) && args.has_options() {
+        return report(status::by_key(&args));
+    }
     let settings = load_settings().map_err(|fault| {
         if !matches!(command, Command::Status) {
             notice::settings(&fault, Caller::for_read());

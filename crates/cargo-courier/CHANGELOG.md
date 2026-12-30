@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Use `status --key KEY --program NAME --to MEMBER` to find the newest matching delivery without changing files.
+  A match gives `WAITS` or `READ` and exit code 0. No match gives `UNKNOWN` and exit code 2.
+
 - Use `send --program NAME --key KEY` to hold repeats in the same mailbox.
   The search checks both priorities in `new/` and `read/`. Use `--repeat-minutes N` to limit the age of a match.
   A match prints `HELD: <ID> for <recipient> has the same key` with the smallest matching ID and returns 0.

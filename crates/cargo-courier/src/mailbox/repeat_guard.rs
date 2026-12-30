@@ -64,7 +64,8 @@ impl<'a> RepeatGuard<'a> {
         let zone = &self.settings.zone;
         let dates = zone.date(self.start)..=zone.date(self.end);
         for folder in listing::archives(&mailbox.root.join(READ), |date| dates.contains(&date))? {
-            for item in listing::files(&folder?.path())? {
+            let (_, folder) = folder?;
+            for item in listing::files(&folder.path())? {
                 let (name, file) = item?;
                 if self.candidate(&name) && file.file_type().is_ok_and(|kind| kind.is_file()) {
                     self.count(mailbox, &name, &file.path());

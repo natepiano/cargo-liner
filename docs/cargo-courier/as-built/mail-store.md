@@ -251,6 +251,19 @@ Waiting and archived mail give `WAITS` with the due time and `READ` with the arc
 Both return 0. Missing and damaged mail give `UNKNOWN` and return 2.
 The damaged result names the damage. A malformed ID gives `REFUSED`.
 
+`status --key KEY --program NAME --to MEMBER` requires all three options and valid settings.
+It accepts no ID or time limit. It uses the key, program and recipient checks from `send`.
+A staff ID can identify a mailbox even if the staff file no longer lists the member.
+An unknown name gives `REFUSED` and exit code 2.
+The command creates no folder or lock file. It leaves the settings notice unchanged.
+
+The key search checks only the recipient's mailbox.
+It scans `new/` first and then all date folders in `read/` to find mail that moves during the search.
+It opens only files with the same mark and compares the full program name and key.
+The highest matching ID wins. For equal IDs, the archive takes precedence.
+A match gives the same `WAITS` or `READ` line as an ID query and returns 0.
+The search ignores damaged mail. Without a match, it prints `UNKNOWN: no message with this key` and returns 2.
+
 ## Settings faults
 
 The first settings error stops `send`, `read` and `status`.
@@ -277,7 +290,7 @@ The notice has independent limits because the mailbox settings can contain the f
 The program writes the message ID to the mark after publication.
 A failure before publication leaves the mark empty for the next attempt.
 A stop between publication and the mark write can cause a duplicate notice.
-With valid settings, the next `send`, `read`, `status` or hook event that reads settings empties an existing mark under its lock.
+With valid settings, the next `send`, `read`, `status ID` or hook event that reads settings empties an existing mark under its lock.
 This includes tool events with mail for a worker. `wait` leaves the mark unchanged.
 Helper events and tool events without worker mail send no notice and leave the mark unchanged.
 
@@ -292,7 +305,7 @@ Paths in this table start at `crates/cargo-courier/`.
 | Stored program, single message and group | `tests/send.rs` · `a_program_without_a_conversation_has_no_reply_address` |
 | Starting agent with and without a staff row | `tests/send.rs` · `a_program_keeps_the_conversation_of_the_starting_agent` |
 | Program names and sender forms | `src/message/mod.rs` · `program_names_preserve_the_caller_and_identify_the_outer_program` |
-| Program keys, time limits and concurrent delivery | `tests/key.rs` |
+| Program keys, status by key, time limits and concurrent delivery | `tests/key.rs` |
 | Program repeat counts | `tests/send.rs` · `urgent_copies_count_by_program_across_conversations` |
 | Full mailbox after program mail | `tests/notices.rs` · `a_full_mailbox_notice_names_the_program` |
 | Settings faults and name conflicts | `tests/settings.rs` · `settings_notices_name_only_valid_programs` |

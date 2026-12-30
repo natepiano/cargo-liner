@@ -4,6 +4,7 @@ mod staff_row;
 
 pub(crate) use sender::AmbiguousAgent;
 pub(crate) use sender::Caller;
+pub(crate) use sender::ProgramName;
 pub(crate) use staff::Staff;
 pub(crate) use staff::StaffMatch;
 #[cfg(target_os = "linux")]

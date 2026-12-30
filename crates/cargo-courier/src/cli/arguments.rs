@@ -13,6 +13,11 @@ pub(crate) const TEXT: &str = "--text";
 pub(crate) const HUMAN: &str = "--human";
 pub(crate) const KEY: &str = "--key";
 pub(crate) const REPEAT_MINUTES: &str = "--repeat-minutes";
+pub(crate) const STATUS_OPTIONS: [(&str, OptionForm); 3] = [
+    (KEY, OptionForm::Value),
+    (PROGRAM_OPTION, OptionForm::Value),
+    (TO, OptionForm::Value),
+];
 pub(super) const SEND_OPTIONS: [(&str, OptionForm); 7] = [
     (KEY, OptionForm::Value),
     (REPEAT_MINUTES, OptionForm::Value),
@@ -72,6 +77,13 @@ impl Arguments {
         Self {
             words: words.collect(),
         }
+    }
+
+    pub(super) fn has_options(&self) -> bool {
+        self.words.iter().any(|word| {
+            word.to_str()
+                .is_some_and(|text| text.starts_with(OPTION_PREFIX))
+        })
     }
 
     /// Reads each word against `options`, the full list of option names with their dashes.

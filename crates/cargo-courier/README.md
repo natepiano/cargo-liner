@@ -10,6 +10,7 @@ The program does not start a session or send mail to another machine.
 cargo-courier send --to NAME [--program NAME [--key KEY [--repeat-minutes N]]] [--urgent] [--human] [--text TEXT]
 cargo-courier read
 cargo-courier status ID
+cargo-courier status --key KEY --program NAME --to MEMBER
 cargo-courier --help
 cargo-courier --version
 ```
@@ -190,6 +191,18 @@ It changes no mailbox. With valid settings, it empties the existing `settings-no
 | `UNKNOWN: <ID>, damaged` | The reader moved the message to `damaged/`. |
 
 A malformed ID gives `REFUSED`.
+
+Use `cargo-courier status --key KEY --program NAME --to MEMBER` to find the newest delivery of a program key.
+Supply all three options. Omit the ID and `--repeat-minutes`.
+The command uses the same key, program and address rules as `send`.
+A `staff:<id>` address still works after the member leaves the staff file.
+An unknown name gives `REFUSED` and exit code 2.
+
+The command checks only this mailbox. It changes no file or folder.
+It returns `WAITS` or `READ` with the highest matching ID and exit code 0.
+If both folders contain this ID, it returns `READ`.
+Without a match, it prints `UNKNOWN: no message with this key` and returns 2.
+This includes missing mailboxes and mail in `damaged/`.
 
 ### Hook
 
@@ -375,7 +388,7 @@ The program writes `settings-notice` after it stores the notice.
 A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
 The next `send`, `read` or hook that reads settings tries again.
 `status` never sends a settings notice.
-With valid settings, `send`, `read`, `status` and hook events that read settings empty the mark under its lock.
+With valid settings, `send`, `read`, `status ID` and hook events that read settings empty the mark under its lock.
 `wait` leaves the mark unchanged.
 Helper events and tool events without worker mail skip the settings check.
 They send no notice and leave the mark unchanged.

@@ -83,8 +83,10 @@ impl Mailbox {
                 window,
                 zone,
             } => {
-                if let KeyMatch::First(id) = repeat_key::find(self, message, mark, window, zone)? {
-                    return Ok(StoreResult::SameKey(id));
+                if let KeyMatch::Found(name, _) =
+                    repeat_key::first(self, message, mark, window, zone)?
+                {
+                    return Ok(StoreResult::SameKey(name.id));
                 }
                 due = now.saturating_add(delay);
                 RepeatCheck::Bypassed

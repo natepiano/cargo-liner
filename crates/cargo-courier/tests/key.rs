@@ -14,6 +14,8 @@ use serde_json::json;
 use support::machine::INBOX;
 use support::machine::Machine;
 
+const QUERY: [&str; 6] = ["--key", "batch", "--program", "check", "--to", "reader"];
+const UNKNOWN: &str = "UNKNOWN: no message with this key";
 const OLD: &str = "01900000-0000-7000-8000-000000000001";
 const MARK: &str = "90cde3e33360139b";
 
@@ -21,6 +23,17 @@ fn send(machine: &Machine, key: &str) -> Command {
     let mut command = machine.send("reader", "report");
     command.args(["--program", "check", "--key", key]);
     command
+}
+
+fn status(machine: &Machine, options: &[&str], code: i32) -> io::Result<String> {
+    let before = machine.snapshot()?;
+    let output = machine.command(&["status"]).args(options).output()?;
+    assert_eq!(machine.snapshot()?, before);
+    assert_eq!(output.status.code(), Some(code), "{options:?}: {output:?}");
+    assert_eq!(output.stderr, [] as [u8; 0]);
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned())
 }
 
 fn held(output: &Output, id: &str) {
@@ -52,9 +65,11 @@ fn a_program_key_survives_read_and_changes_of_conversation() -> io::Result<()> {
             assert!(String::from_utf8_lossy(&read.stdout).contains(&id));
         }
         let before = machine.snapshot()?;
-        let status = machine.command(&["status", &id]).output()?;
-        assert!(status.status.success(), "{status:?}");
-        assert!(String::from_utf8_lossy(&status.stdout).starts_with(&format!("{state}: {id},")));
+        let by_id = machine.command(&["status", &id]).output()?;
+        assert!(by_id.status.success(), "{by_id:?}");
+        let line = String::from_utf8_lossy(&by_id.stdout);
+        assert!(line.starts_with(&format!("{state}: {id},")));
+        assert_eq!(status(&machine, &QUERY, 0)?, line.trim_end());
         let repeat = machine
             .command(&["send", "--to", "reader", "--program=check", "--key=batch"])
             .env_remove("CODEX_THREAD_ID")
@@ -159,6 +174,7 @@ fn the_window_uses_the_id_in_both_mailbox_folders() -> io::Result<()> {
                 .output()?,
         )?;
         held(&urgent("batch")?, OLD);
+        assert!(status(&machine, &QUERY, 0)?.starts_with(&format!("WAITS: {recent}, due ")));
         let bounded = || {
             send(&machine, "batch")
                 .arg("--repeat-minutes=1440")
@@ -173,6 +189,10 @@ fn the_window_uses_the_id_in_both_mailbox_folders() -> io::Result<()> {
                     .ok_or_else(|| io::Error::other("missing name"))?;
                 fs::rename(&file, path.join(name))?;
             }
+            assert_eq!(
+                status(&machine, &QUERY, 0)?,
+                format!("READ: {recent}, 2024-06-10")
+            );
             support::saved(&bounded()?)?;
         }
     }
@@ -243,6 +263,7 @@ fn legacy_mail_and_damaged_keys_do_not_hold_a_delivery() -> io::Result<()> {
             format!("1-urgent-{OLD}-{MARK}")
         };
         fs::write(new.join(&name), serde_json::to_vec(&record)?)?;
+        assert_eq!(status(&machine, &QUERY, 2)?, UNKNOWN);
         let id = support::saved(&send(&machine, "batch").arg("--urgent").output()?)?;
         let read = machine.command(&["read"]).output()?;
         assert!(read.status.success(), "{read:?}");
@@ -277,5 +298,70 @@ fn invalid_key_options_leave_the_store_unchanged() -> io::Result<()> {
         assert_eq!(machine.snapshot()?, before);
     }
     support::saved(&send(&machine, &"é".repeat(256)).output()?)?;
+    Ok(())
+}
+
+#[test]
+fn key_status_checks_one_mailbox_without_creating_files() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    assert_eq!(status(&machine, &QUERY, 2)?, UNKNOWN);
+    let mailbox = machine.mailbox(INBOX);
+    fs::create_dir_all(mailbox.join("new"))?;
+    assert_eq!(status(&machine, &QUERY, 2)?, UNKNOWN);
+    let id = support::saved(&send(&machine, "batch").output()?)?;
+    fs::write(machine.state().join("settings-notice"), "prior")?;
+    for (index, value) in [
+        (1, "other"),
+        (3, "other"),
+        (5, "monitor"),
+        (5, "staff:s00000000099"),
+    ] {
+        let mut query = QUERY;
+        query[index] = value;
+        assert_eq!(status(&machine, &query, 2)?, UNKNOWN);
+    }
+    let date = "2024-06-10";
+    let archive = mailbox.join("read").join(date);
+    fs::create_dir_all(&archive)?;
+    let files = support::entries(&mailbox.join("new"))?;
+    let name = files[0]
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing name"))?;
+    let damaged = mailbox.join("damaged");
+    fs::create_dir_all(&damaged)?;
+    fs::rename(&files[0], damaged.join(name))?;
+    assert_eq!(status(&machine, &QUERY, 2)?, UNKNOWN);
+    fs::rename(damaged.join(name), &files[0])?;
+    fs::copy(&files[0], archive.join(name))?;
+    assert_eq!(status(&machine, &QUERY, 0)?, format!("READ: {id}, {date}"));
+    fs::write(
+        machine.0.path().join("staff.json"),
+        r#"{"schema":2,"rows":[]}"#,
+    )?;
+    let address = format!("staff:{INBOX}");
+    let mut query = QUERY;
+    query[5] = &address;
+    assert_eq!(status(&machine, &query, 0)?, format!("READ: {id}, {date}"));
+    assert!(status(&machine, &QUERY, 2)?.starts_with("REFUSED: "));
+    Ok(())
+}
+
+#[test]
+fn key_status_requires_all_three_options_and_no_id() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    for options in [
+        &["--program", "check", "--to", "reader"][..],
+        &["--key", "batch", "--to", "reader"],
+        &["--program", "check", "--key", "batch"],
+        &[OLD, "--key=batch", "--program=check", "--to=reader"],
+        &[
+            "--key=batch",
+            "--program=check",
+            "--to=reader",
+            "--repeat-minutes=1",
+        ],
+    ] {
+        assert!(status(&machine, options, 2)?.starts_with("REFUSED: "));
+    }
     Ok(())
 }
