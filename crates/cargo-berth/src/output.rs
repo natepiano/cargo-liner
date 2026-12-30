@@ -175,7 +175,7 @@ const AMBIGUOUS_RESERVATION_RECOVERY_COMMAND: &str =
     "cargo-berth check --reservation <reservation-id> --path <path>";
 
 /// The one sentence a fail-open edit decision states, wherever it is rendered.
-pub(crate) const LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
+const LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
 const CHECK_REJECTED_REQUEST_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
 const CHECK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";

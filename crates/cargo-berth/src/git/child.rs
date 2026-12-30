@@ -1,8 +1,5 @@
 // Deadlines and process-group ownership shared by Git and fixture commands.
 
-#[path = "timing.rs"]
-pub(super) mod timing;
-
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -46,6 +43,7 @@ use super::constants::PIPE_EOF_DEADLINE;
 use super::constants::REAP_CHECK_INTERVAL;
 use super::constants::REAP_DEADLINE;
 use super::constants::TERMINATION_DEADLINE;
+use super::timing;
 use super::with_spawn_lock;
 
 pub(crate) static GIT_PROCESSES: AtomicU64 = AtomicU64::new(0);
