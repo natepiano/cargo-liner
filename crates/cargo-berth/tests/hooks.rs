@@ -15,6 +15,7 @@ use hook_evidence_templates::ACTIVE_LANE;
 use hook_evidence_templates::ACTIVE_READER;
 use hook_evidence_templates::BUSY_SPARE;
 use hook_evidence_templates::CLAIM_ID;
+use hook_evidence_templates::HELD_BASELINE;
 use hook_evidence_templates::HELD_BASH;
 use hook_evidence_templates::HELD_BEFORE_CHECKPOINT;
 use hook_evidence_templates::HELD_FINGERPRINT;
@@ -11302,12 +11303,9 @@ fn table_original_reader_without_either_baseline_matches_f828() -> TestResult {
     let root = repository.path();
     fs::write(root.join("README.md"), "existing tracked edit")?;
     fs::write(root.join("other.rs"), "existing untracked edit")?;
-    let previous = root.join(".git/cargo-berth-bash.json");
-    fs::write(&previous, "{}")?;
     assert!(!support::bash_baseline(root)?.exists());
     let output = run_post_tool_use(root, &bash_payload(root, "reader"))?;
     require_success(&output, "read without either baseline")?;
-    assert!(!previous.try_exists()?);
     assert!(bash_fingerprint(root)?["files"]["other.rs"].is_object());
     let events = read_journal(root);
     let widen = events
@@ -13468,16 +13466,42 @@ fn baseline_existing_repository_after_upgrade() -> TestResult {
     assert_first_bash_claim(root, root)
 }
 
-#[test]
-fn bash_migrates_the_old_baseline_before_a_rewrite() -> TestResult {
+/// Give the content record of `a.rs` to the file of an older program, then rewrite `a.rs`.
+/// Return whether that file is still there after the hook found the rewrite.
+fn old_baseline_after_a_rewrite(
+    replace_current: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> TestResult<bool> {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();
+    let current = support::bash_baseline(root)?;
     let old = root.join(".git/cargo-berth-bash.json");
     assert!(bash_fingerprint(root)?["files"]["a.rs"].is_object());
-    fs::rename(support::bash_baseline(root)?, &old)?;
+    fs::rename(&current, &old)?;
+    replace_current(&current)?;
     fs::write(root.join("a.rs"), "second shell write")?;
     assert_second_shell_claim(root, &payload)?;
-    assert!(!old.try_exists()?);
+    Ok(old.try_exists()?)
+}
+
+#[test]
+fn bash_migrates_the_old_baseline_before_a_rewrite() -> TestResult {
+    assert!(!old_baseline_after_a_rewrite(|_| Ok(()))?);
+    Ok(())
+}
+
+#[test]
+fn bash_prefers_the_baseline_that_an_older_program_wrote_later() -> TestResult {
+    let stale = |current: &Path| fs::write(current, r#"{"hooked":{},"files":{}}"#);
+    assert!(!old_baseline_after_a_rewrite(stale)?);
+    Ok(())
+}
+
+#[test]
+fn bash_uses_the_old_baseline_after_a_failed_move() -> TestResult {
+    // A folder at the new path makes the rename fail.
+    assert!(old_baseline_after_a_rewrite(|current| fs::create_dir(
+        current
+    ))?);
     Ok(())
 }
 
@@ -15399,6 +15423,7 @@ impl SavedLane {
         let root = lane.root();
         let fingerprint = hook_evidence_templates::reader_fingerprint(root)?;
         fs::rename(root.join(HELD_FINGERPRINT), &fingerprint)?;
+        fs::rename(root.join(HELD_BASELINE), support::bash_baseline(root)?)?;
         let baseline: Value = from_slice(&fs::read(fingerprint)?)?;
         assert_eq!(baseline["tracked_paths"], json!([]));
         assert_eq!(baseline["untracked_paths"], json!([]));

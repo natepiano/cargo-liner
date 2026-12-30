@@ -4659,6 +4659,7 @@ fn lost_identity_requires_a_readable_matching_mark() {
     assert_ne!(replacement, original);
 
     // A whole-second time cannot identify a registration, even on two consecutive calls.
+    // The older record stays, and no call uses it.
     commondir
         .set_modified(std::time::UNIX_EPOCH)
         .expect("set a whole second");

@@ -174,10 +174,16 @@ fn write_identity(mut file: File, id: WorktreeId) -> io::Result<()> {
     file.sync_all()
 }
 
-/// A hard link exposes the complete file at once. Some file systems require exclusive creation.
+/// A hard link exposes the complete file at once. A file system without hard links needs exclusive
+/// creation.
 fn publish_identity(link: io::Result<()>, path: &Path, id: WorktreeId) -> io::Result<()> {
     match link {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Unsupported | ErrorKind::PermissionDenied
+            ) =>
+        {
             write_identity(File::create_new(path)?, id)
         },
         result => result,

@@ -190,20 +190,23 @@ impl Content {
     }
 }
 
-/// Migrate the old file before the first comparison. Its lock stays on the same file.
-fn baseline_path(context: &WorktreeContext, create: bool) -> Option<PathBuf> {
+/// The baseline file of this checkout identity.
+///
+/// Only an older program writes the old file, so that file is newer and replaces the baseline.
+/// After a failed move, the old file stays in use.
+fn baseline_path(context: &WorktreeContext) -> Option<PathBuf> {
     let directory = context.administrative_directory();
     let id = ledger::read_worktree_identity(directory).ok()?;
     let entry = CheckoutEntry::for_context(context);
     let path = entry.baseline(id);
-    if !path.try_exists().ok()? {
-        let old = directory.join(BASELINE_FILE);
-        if old.is_file() {
-            entry.prepare().ok()?;
-            drop(fs::rename(old, &path));
-        } else if create {
-            entry.prepare().ok()?;
-        }
+    let old = directory.join(BASELINE_FILE);
+    if old.is_file()
+        && entry
+            .prepare()
+            .and_then(|()| fs::rename(&old, &path))
+            .is_err()
+    {
+        return Some(old);
     }
     Some(path)
 }
@@ -213,6 +216,9 @@ struct Storage(File);
 
 impl Storage {
     fn open(path: &Path, create: bool) -> Option<Self> {
+        if create {
+            fs::create_dir_all(path.parent()?).ok()?;
+        }
         let file = fs::File::options()
             .read(true)
             .write(true)
@@ -237,7 +243,7 @@ impl Storage {
 /// Check for a nonempty baseline file. A failure before comparison can leave an old file.
 /// The caller checks for a pending retry.
 pub(super) fn has_baseline(context: &WorktreeContext) -> bool {
-    baseline_path(context, false)
+    baseline_path(context)
         .and_then(|path| fs::metadata(path).ok())
         .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
@@ -261,7 +267,7 @@ pub(crate) fn mark_hooked(
     scopes: DeclaredReservationScopeSet,
     run: CoordinationRunId,
 ) {
-    let Some(path) = baseline_path(repository.context(), false) else {
+    let Some(path) = baseline_path(repository.context()) else {
         return;
     };
     let Some(mut storage) = Storage::open(&path, false) else {
@@ -302,7 +308,7 @@ pub(crate) fn compare_bash_writes(
     prior_baseline: &mut PriorBaseline,
     checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
 ) -> Option<BashWriteComparison> {
-    let mut storage = Storage::open(&baseline_path(repository.context(), true)?, true)?;
+    let mut storage = Storage::open(&baseline_path(repository.context())?, true)?;
     let saved = storage.read();
     let next = snapshot(repository, current, saved.as_ref());
     prior_baseline.observe(saved);
@@ -369,7 +375,7 @@ pub(crate) fn refresh_baseline(repository: &RepositorySnapshot, current: &Workin
 /// Old contents in `Observation::files` can hide an identical write after `WorkingTreeFingerprint`
 /// drops a path.
 fn update_baseline(repository: &RepositorySnapshot, update: impl FnOnce(&mut Observation)) {
-    let Some(path) = baseline_path(repository.context(), false) else {
+    let Some(path) = baseline_path(repository.context()) else {
         return;
     };
     let result = Storage::open(&path, false).and_then(|mut storage| {
@@ -422,9 +428,6 @@ mod tests {
     use super::Observation;
     use super::PriorBaseline;
     use super::Storage;
-    use crate::fixtures;
-    use crate::git::CommandDeadlineExt as _;
-    use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationScopePath;
 
@@ -471,22 +474,8 @@ mod tests {
 
     #[test]
     fn a_discard_succeeds_while_another_hook_holds_the_baseline() {
-        let directory = tempfile::tempdir().expect("a scratch repository");
-        let git_init = fixtures::fixture_git_command()
-            .args(["init", "--quiet"])
-            .current_dir(directory.path())
-            .bounded_status()
-            .expect("git should initialize a scratch repository");
-        assert!(git_init.success());
-        let repository =
-            RepositorySnapshot::discover(directory.path()).expect("discover the repository");
-        let context = repository.context();
-        crate::ledger::worktree_identity(
-            context.administrative_directory(),
-            context.worktree_kind(),
-        )
-        .expect("create the identity");
-        let baseline = super::baseline_path(context, true).expect("prepare the baseline");
+        let directory = tempfile::tempdir().expect("create a directory");
+        let baseline = directory.path().join("bash.json");
         fs::write(&baseline, "{}").expect("write the baseline");
         let mut other_hook = Storage::open(&baseline, false).expect("hold the baseline");
 

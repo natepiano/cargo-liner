@@ -34,6 +34,7 @@ pub(super) const INCURSION_SESSION: &str = "incursion-session";
 pub(super) const HOLDER_SESSION: &str = "holder-session";
 pub(super) const CLAIM_ID: &str = ".git/hook-claim-id";
 pub(super) const HELD_FINGERPRINT: &str = ".git/held-bash-fingerprint.json";
+pub(super) const HELD_BASELINE: &str = ".git/held-bash-baseline.json";
 pub(super) const STATE: &str = ".git/hook-evidence-state.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -115,9 +116,13 @@ pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |ro
     SAVED_LANE_WITH_HELD_FILE.restore_into(root);
     let baseline = hook_repository::begin_bash(root, "reader").and_then(|_| {
         // IdentityRenewal::apply uses DirectorySnapshot::replace_text to renew IDs
-        // in file contents. File names keep the old ID. Use HELD_FINGERPRINT
-        // so the fixture can restore the file under the new ID.
+        // in file contents. File names keep the old ID. Use HELD_FINGERPRINT and
+        // HELD_BASELINE so the fixture can restore both files under the new ID.
         fs::rename(reader_fingerprint(root)?, root.join(HELD_FINGERPRINT))?;
+        fs::rename(
+            super::support::bash_baseline(root)?,
+            root.join(HELD_BASELINE),
+        )?;
         Ok(())
     });
     assert!(baseline.is_ok(), "held file baseline failed: {baseline:?}");

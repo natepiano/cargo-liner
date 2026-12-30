@@ -35,7 +35,7 @@ Its modification time gives the birth mark in seconds and nanoseconds.
 The mark needs nanosecond precision.
 Checks on both machines confirmed this precision on ext4 (natedev) and APFS (the Mac).
 A zero nanosecond part means the mark is unknown.
-Such a checkout gets no saved identity and no recovery.
+For such a checkout the pass saves no identity, and an older record gives no recovery.
 The main checkout needs no mark.
 
 If the Git identity file disappears, creation restores the saved identity when the mark matches.
@@ -556,9 +556,10 @@ Drift keeps the commit comparisons from `f828a9c82`.
 For foreground Bash calls, the hook filters only the dirty paths.
 The hook reads `cargo-berth-worktree-id` first.
 Without a readable identity, it leaves both baseline paths alone.
-If the new file is absent, the hook tries to rename the old Git file `cargo-berth-bash.json` before comparison.
-A failed rename does not stop the hook.
-The hook locks `<entry>/bash-<identity>.json` directly.
+Only an older program writes the old Git file `cargo-berth-bash.json`, so that file is newer when it exists.
+The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.
+After a failed rename, the hook uses the old file.
+The hook locks the baseline file directly.
 This file can exist before the first complete pass writes `identity.json`.
 Without a baseline, drift can miss a rewrite of a path that its fingerprint already lists.
 The hook records a missing file, unknown content or a Git blob hash of the file contents or symbolic link target.
