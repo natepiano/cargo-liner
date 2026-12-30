@@ -501,15 +501,16 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-Each board call repeats the scope checks for a stale reservation that still protects committed work.
-Each pass can start two Git processes for these checks.
+Each direct `board` call and each screen refresh repeats the scope checks for a stale reservation that still protects committed work. Hook calls skip this scan.
+Each pass can start three Git processes for these checks.
 
 1. The scan runs `git diff <target>...<HEAD>` once per checkout, target commit and holder commit.
 2. It runs `git diff <phase-start>...<HEAD>` for each reservation that reaches the phase check, unless the phase start equals `HEAD`.
+3. It runs `git merge-base --is-ancestor` if the reserved paths have no commit and the phase start differs from the target commit of the claim.
 
 The scan checks the cover before the phase check.
 A commit in the reserved paths or work from before the claim can require remote confirmation.
-The board reads each awaited remote branch once. A successful read starts another pass, which can repeat both comparisons.
+A direct `board` call reads each awaited remote branch once. A screen refresh reads no remote branch. A successful read starts another pass, which can repeat both comparisons.
 
 The scan then checks whether the reservation alone protects committed work.
 One other open ordinary reservation for the checkout and target ends this check for all files.

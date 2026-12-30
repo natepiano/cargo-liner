@@ -6681,7 +6681,10 @@ pub(crate) fn stale_unlanded_notices(reservations: &[StaleUnlandedReservation]) 
                     );
                 },
                 StaleProtection::Committed(path) => {
-                    format!("It is the last reservation that protects committed work that {target} lacks, for example in {path}.")
+                    format!(
+                        "It is the last reservation that protects committed work that {target} lacks, for example in {}.",
+                        path.to_string().escape_debug()
+                    )
                 },
                 StaleProtection::Undecided => {
                     format!("The comparison could not determine whether {target} has the committed work.")
