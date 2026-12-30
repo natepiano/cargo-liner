@@ -208,13 +208,9 @@ impl SharedTrunk {
         else {
             return None;
         };
-        let objects = repository.objects.store_ref();
-        if objects.replacements().next().is_some() {
-            return None;
-        }
         Some(Self {
             common:  repository.common_dir().canonicalize().ok()?,
-            objects: objects.path().canonicalize().ok()?,
+            objects: repository.objects.store_ref().path().canonicalize().ok()?,
             trunk:   trunk.clone(),
         })
     }

@@ -118,6 +118,8 @@ The limit of one read applies only to `SharedHistory`. The test excludes these r
   Shallow history, grafts, replacement objects or uncertain folder identities keep reads local.
   If the walk fails or needs Git, each checkout reads independently.
   These checks start no Git process.
+  Measured with one linked checkout on natedev on December 31, 2026 (release build, median of 6 groups of 5 calls, before and after in one run): 12.0 ms before and 12.3 ms now when the target is at rest, 45.8 ms before and 45.4 ms now after the target moved.
+  With 12 checkouts and a moved target, the median falls from 174 ms to 133 ms.
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
