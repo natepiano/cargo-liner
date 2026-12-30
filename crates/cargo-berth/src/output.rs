@@ -5702,6 +5702,30 @@ impl OutputEnvelope {
         }
     }
 
+    /// Show each summary once in block order. Keep the full warnings in the agent context.
+    pub(crate) fn edit_system_message(&self, blocks: &[RenderedOutputBlock]) -> String {
+        let saved_work = self
+            .payload
+            .alerts
+            .iter()
+            .filter(|alert| matches!(alert, Alert::UncoveredWork { .. }))
+            .map(Alert::summary)
+            .collect::<HashSet<_>>();
+        let mut seen = HashSet::new();
+        blocks
+            .iter()
+            .map(|block| {
+                if saved_work.contains(&block.summary) {
+                    "cargo-berth found a possible conflict with saved work."
+                } else {
+                    block.summary.as_str()
+                }
+            })
+            .filter(|summary| seen.insert(*summary))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub(crate) fn caller_alert_text(&self) -> Option<String> {
         let texts = self
             .payload

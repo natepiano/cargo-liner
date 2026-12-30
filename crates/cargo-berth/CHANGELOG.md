@@ -224,7 +224,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Edit notices give no permission decision. Saved work warnings record only named files (List 7368).
+- Edit notices give no permission decision, even with `CARGO_BERTH_BYPASS=1` (List 7368).
+  The user sees each distinct summary once. Saved work warnings record only named files.
 - Automatic orphan retirement and plain `release` wait for a cover at the judged target tip (List 7124).
   The board explains how to restore the cover. The stale scan also checks accepted files.
   A release keeps the diagnostic when a reservation ends between passes. It removes that reservation from the alerts.
@@ -505,9 +506,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A linked worktree added after `cargo-berth init` reads the main worktree's
   untracked `.claude/config/berth.toml` when it has none of its own, rather than
   reporting `unconfigured` and letting the edit hook allow every write in silence.
-- The pre-edit hook honors `CARGO_BERTH_BYPASS=1`: it allows the edit before any
-  engine invocation and leaves a pending-bypass marker, so a hung engine no longer
-  blocks every write with no escape hatch.
+- With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine and leaves a pending marker.
+  The wrapper gives no permission decision.
 - A post-commit drift check names only the paths the commit introduced or the
   working tree holds open, rather than re-reporting a path left unclaimed at every
   later commit on the branch.

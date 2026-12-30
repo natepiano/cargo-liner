@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Value;
 
 use super::constants::SAVED_STATE_PREPARATION_MESSAGE;
@@ -35,9 +34,9 @@ use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
 use crate::ledger::engine;
 use crate::ledger::engine::HookPreparation;
-use crate::output::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
 use crate::output::OutputEnvelope;
 use crate::presentation::EnvelopePresentation;
+use crate::presentation::RenderedOutputBlock;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::verb::check;
 use crate::verb::check::CheckRequest;
@@ -46,12 +45,8 @@ use crate::verb::claim::CheckReservationSelection;
 
 const BLOCKING_EXIT_CODE: u8 = 2;
 const HOOK_EVENT_NAME: &str = "PreToolUse";
-const AUTHORIZED_SYSTEM_MESSAGE: &str =
-    "cargo-berth authorized this edit and stated the detail below itself.";
 const FAIL_OPEN_SYSTEM_MESSAGE: &str =
-    "cargo-berth could not establish edit safety and stated the detail below itself.";
-const BYPASSED_SYSTEM_MESSAGE: &str =
-    "cargo-berth was bypassed for this edit and stated the detail below itself.";
+    "cargo-berth could not establish edit safety. It did not check this edit.";
 
 /// Serde-only representation of one raw harness payload.
 #[derive(Deserialize)]
@@ -574,31 +569,20 @@ fn render_environment_bypass() -> ExitCode {
             "Cargo-berth could not record the bypass. {cause}. Restore repository write access, then rerun cargo-berth init."
         ),
     };
-    write_environment_bypass(&format!(
-        "CARGO_BERTH_BYPASS=1 allowed this write without a check. {audit}"
-    ))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvironmentBypass<'detail> {
-    system_message:       &'static str,
-    hook_specific_output: EnvironmentBypassDetail<'detail>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvironmentBypassDetail<'detail> {
-    hook_event_name:            &'static str,
-    permission_decision:        &'static str,
-    permission_decision_reason: &'detail str,
+    context_notice::write_context_notice(
+        HOOK_EVENT_NAME,
+        &HarnessContinuationStatement::Omitted,
+        "CARGO_BERTH_BYPASS=1 skipped cargo-berth for this edit.",
+        &format!("CARGO_BERTH_BYPASS=1 skipped the check of this write. {audit}"),
+    );
+    ExitCode::SUCCESS
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum EditNotice {
     Silent,
     Context {
-        system_message:     &'static str,
+        system_message:     String,
         additional_context: String,
     },
 }
@@ -606,12 +590,12 @@ enum EditNotice {
 impl EditNotice {
     fn for_presentation(
         presentation: &EnvelopePresentation,
-        system_message: &'static str,
+        system_message: impl FnOnce(&[RenderedOutputBlock]) -> String,
         fallback: impl FnOnce() -> Self,
     ) -> Self {
         match presentation {
             EnvelopePresentation::RenderedBlocks { blocks } => Self::Context {
-                system_message,
+                system_message:     system_message(blocks.as_slice()),
                 additional_context: context_notice::render_blocks(blocks.as_slice()),
             },
             EnvelopePresentation::NothingToShow => Self::Silent,
@@ -622,9 +606,9 @@ impl EditNotice {
     fn fail_open(output_envelope: &OutputEnvelope) -> Self {
         Self::for_presentation(
             &output_envelope.presentation(),
-            FAIL_OPEN_SYSTEM_MESSAGE,
+            |_| FAIL_OPEN_SYSTEM_MESSAGE.to_owned(),
             || Self::Context {
-                system_message:     LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE,
+                system_message:     FAIL_OPEN_SYSTEM_MESSAGE.to_owned(),
                 additional_context: output_envelope.render_text(),
             },
         )
@@ -635,7 +619,7 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
     let notice = match output_envelope.exit_code() {
         BerthExit::Clear => EditNotice::for_presentation(
             &output_envelope.presentation(),
-            AUTHORIZED_SYSTEM_MESSAGE,
+            |blocks| output_envelope.edit_system_message(blocks),
             || EditNotice::Silent,
         ),
         BerthExit::LedgerUnreadable => EditNotice::fail_open(output_envelope),
@@ -662,7 +646,7 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
         context_notice::write_context_notice(
             HOOK_EVENT_NAME,
             &HarnessContinuationStatement::Omitted,
-            system_message,
+            &system_message,
             &additional_context,
         );
     }
@@ -684,19 +668,6 @@ fn render_refusal(presentation: &EnvelopePresentation) -> ExitCode {
     ExitCode::from(BLOCKING_EXIT_CODE)
 }
 
-fn write_environment_bypass(detail: &str) -> ExitCode {
-    let notice = EnvironmentBypass {
-        system_message:       BYPASSED_SYSTEM_MESSAGE,
-        hook_specific_output: EnvironmentBypassDetail {
-            hook_event_name:            HOOK_EVENT_NAME,
-            permission_decision:        "allow",
-            permission_decision_reason: detail,
-        },
-    };
-    context_notice::publish(&notice);
-    ExitCode::SUCCESS
-}
-
 fn refuse_hook_request(reason: &str) {
     write_stderr_line(&format!(
         "cargo-berth refused this edit hook request: {}. Correct the hook request. Run `cargo-berth hook pre-tool-use` with the corrected JSON on standard input.",
@@ -716,10 +687,10 @@ mod tests {
     use std::path::Path;
 
     use super::EditNotice;
+    use super::FAIL_OPEN_SYSTEM_MESSAGE;
     use super::edit_ancestor_failure;
     use crate::ledger::AncestorCanonicalizationError;
     use crate::output::CommandVerb;
-    use crate::output::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
     use crate::output::OutputEnvelope;
 
     #[test]
@@ -730,7 +701,7 @@ mod tests {
         assert_eq!(
             EditNotice::fail_open(&envelope),
             EditNotice::Context {
-                system_message:     LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE,
+                system_message:     FAIL_OPEN_SYSTEM_MESSAGE.to_owned(),
                 additional_context: envelope.render_text(),
             }
         );

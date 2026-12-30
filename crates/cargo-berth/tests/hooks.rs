@@ -302,6 +302,9 @@ const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HO
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
 const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
 const EARLIER_CLAIMS_LOCK_PATH: &str = ".git/cargo-berth/earlier-claims.lock";
+const MAPPING_SUMMARY: &str =
+    "cargo-berth protected this edit, but later commands cannot reuse its session mapping.";
+const SAVED_WORK_SUMMARY: &str = "cargo-berth found a possible conflict with saved work.";
 const MAPPING_FAILURE: &str = "The harness session mapping could not be published";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const STALE_SESSION_RECOVERY_ENTRY: &str =
@@ -576,14 +579,9 @@ fn allow_with_notice_emits_the_engine_presentation_object() -> TestResult {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stderr, [] as [u8; 0]);
     let notice: Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(
-        notice["systemMessage"],
-        "cargo-berth authorized this edit and stated the detail below itself."
-    );
+    assert_eq!(notice["systemMessage"], MAPPING_SUMMARY);
     let context = edit_context(&notice)?;
-    assert!(context.starts_with(
-        "cargo-berth protected this edit, but later commands cannot reuse its session mapping."
-    ));
+    assert!(context.starts_with(MAPPING_SUMMARY));
     assert!(context.contains(MAPPING_FAILURE));
     assert!(context.contains("Name the coordination run and reservation explicitly"));
     Ok(())
@@ -617,11 +615,14 @@ fn an_unread_holder_alert_reaches_the_agent_one_time() -> TestResult {
     let first = edit("first.rs")?;
     assert_eq!(first.status.code(), Some(0));
     let notice: Value = serde_json::from_slice(&first.stdout)?;
-    let context = required_string(
-        &notice,
-        "/hookSpecificOutput/additionalContext",
-        "unread holder notice",
-    )?;
+    let context = edit_context(&notice)?;
+    assert_eq!(
+        notice["systemMessage"],
+        format!(
+            "cargo-berth could not read the work of the worktree {}",
+            holder.canonicalize()?.display()
+        )
+    );
     assert!(
         context.contains("cargo-berth cannot read the work of the worktree")
             && context.contains("Send this alert to your showrunner."),
@@ -1535,7 +1536,7 @@ fn replay_failure_emits_a_fail_open_object() -> TestResult {
     let notice: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         notice["systemMessage"],
-        "cargo-berth could not establish edit safety and stated the detail below itself."
+        "cargo-berth could not establish edit safety. It did not check this edit."
     );
     let context = edit_context(&notice)?;
     let corpus_detail = corpus_expected_permission_reason(
@@ -4675,7 +4676,7 @@ fn run_pre_tool_use(repository_root: &Path, payload: &Value) -> TestResult<Outpu
     spawn_pre_tool_use(repository_root, payload, &AmbientHarnessSession::Absent)
 }
 
-/// `CARGO_BERTH_BYPASS=1` allows the edit before any ledger access and is still audited.
+/// The hook skips the edit check and records the bypass in the journal.
 #[test]
 fn pre_tool_use_honors_the_environment_bypass_and_records_it() -> TestResult<()> {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -4694,13 +4695,7 @@ fn pre_tool_use_honors_the_environment_bypass_and_records_it() -> TestResult<()>
 
     assert!(output.status.success(), "{output:?}");
     let notice: Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(notice["hookSpecificOutput"]["permissionDecision"], "allow");
-    assert!(
-        notice["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("CARGO_BERTH_BYPASS=1")),
-        "{notice}"
-    );
+    assert_bypass_notice(&notice, "The journal records the bypass.")?;
     let bypass = journal_events(repository.path(), "bypass")
         .into_iter()
         .next()
@@ -15638,7 +15633,7 @@ fn an_edit_in_an_unheld_file_warns_after_the_target_moves() -> TestResult {
     let notice: Value = from_slice(&edit.stdout)?;
     let context = edit_context(&notice)?;
     assert!(context.contains(&lane.id), "{context}");
-    assert!(notice["systemMessage"].is_string(), "{notice}");
+    assert_eq!(notice["systemMessage"], SAVED_WORK_SUMMARY);
     for words in [
         "WARNING",
         &format!("{TRUNK_BRANCH} does not have it"),
@@ -15662,6 +15657,10 @@ fn an_edit_reports_saved_work_and_a_mapping_failure_once_each() -> TestResult {
     require_success(&edit, "edit with two notices")?;
     let notice = json_output(&edit)?;
     let context = edit_context(&notice)?;
+    assert_eq!(
+        notice["systemMessage"],
+        format!("{MAPPING_SUMMARY}\n{SAVED_WORK_SUMMARY}")
+    );
     for text in [
         &format!("WARNING: src/a.rs also changed in reservation {}", lane.id),
         MAPPING_FAILURE,
@@ -16314,6 +16313,36 @@ fn capacity_recovery_keeps_the_wait_of_a_fresh_active_holder() -> TestResult {
             .any(|event| event["reservation_id"] == stale)
     );
     assert_run_still_active(root, &id);
+    Ok(())
+}
+
+#[test]
+fn an_edit_summarizes_two_automatic_releases_once() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_first_directory, first) = add_worktree(&repository, "first")?;
+    let (_second_directory, second) = add_worktree(&repository, "second")?;
+    let first_id = claim_path(&first, "first.rs", "first")?;
+    let second_id = claim_path(&second, "second.rs", "second")?;
+    age_reservations(root, &[&first_id, &second_id])?;
+    fs::write(
+        root.join(CONFIGURATION_PATH),
+        format!("trunk = \"{TRUNK_BRANCH}\"\nmaximum_reservations = 2\n"),
+    )?;
+    let edit = run_pre_tool_use(root, &edit_payload(root, "free.rs", Some("reader")))?;
+    require_success(&edit, "edit at capacity")?;
+    let notice = json_output(&edit)?;
+    let context = edit_context(&notice)?;
+    assert_eq!(
+        notice["systemMessage"],
+        "cargo-berth released a reservation automatically."
+    );
+    for id in [first_id, second_id] {
+        assert!(
+            context.contains(&format!("Automatically released reservation {id}:")),
+            "{notice}"
+        );
+    }
     Ok(())
 }
 
@@ -17322,7 +17351,7 @@ fn a_bypassed_edit_does_not_prepare_the_ledger() -> TestResult {
     let state = UnsavedState::new()?;
     let root = state.repository.path();
     let update = state.hold_update_lock()?;
-    require_bypassed_edit(root)?;
+    require_bypassed_edit(root, "The journal records the bypass.")?;
     drop(update);
     let version = fs::read_to_string(root.join(ENGINE_VERSION_PATH))?;
     assert_eq!(version, "previous");
@@ -17336,7 +17365,10 @@ fn a_bypassed_edit_during_a_rebuild_is_allowed_and_leaves_a_marker() -> TestResu
     let root = state.repository.path();
     let before = state.recorded_state()?;
     let rebuild = state.hold_rebuild_lock()?;
-    require_bypassed_edit(root)?;
+    require_bypassed_edit(
+        root,
+        "A pending-bypass marker records it for the next journal write.",
+    )?;
     drop(rebuild);
 
     let after = state.recorded_state()?;
@@ -17353,8 +17385,7 @@ fn a_bypassed_edit_during_a_rebuild_is_allowed_and_leaves_a_marker() -> TestResu
     Ok(())
 }
 
-/// Run an edit hook with `CARGO_BERTH_BYPASS=1`, and require that it allows the edit.
-fn require_bypassed_edit(root: &Path) -> TestResult {
+fn require_bypassed_edit(root: &Path, audit: &str) -> TestResult {
     let output = berth_command(BERTH_EXECUTABLE)
         .args(["hook", "pre-tool-use"])
         .current_dir(root)
@@ -17365,7 +17396,18 @@ fn require_bypassed_edit(root: &Path) -> TestResult {
         .output()?;
     require_success(&output, "the bypassed edit")?;
     let notice = json_output(&output)?;
-    assert_eq!(notice["hookSpecificOutput"]["permissionDecision"], "allow");
+    assert_bypass_notice(&notice, audit)
+}
+
+fn assert_bypass_notice(notice: &Value, audit: &str) -> TestResult {
+    assert_eq!(
+        notice["systemMessage"],
+        "CARGO_BERTH_BYPASS=1 skipped cargo-berth for this edit."
+    );
+    assert_eq!(
+        edit_context(notice)?,
+        format!("CARGO_BERTH_BYPASS=1 skipped the check of this write. {audit}")
+    );
     Ok(())
 }
 
