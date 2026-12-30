@@ -592,6 +592,7 @@ mod tests {
     use std::io;
     use std::io::ErrorKind;
     use std::io::Read as _;
+    use std::io::Write as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::fs::symlink;
@@ -887,87 +888,123 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn unchanged_next_skips_observation_reads_and_writes() -> Result<(), Box<dyn Error>> {
-        if let Some(unit) = env::var_os("CARGO_STYLE_TEST_OBSERVATION_ROOT") {
-            let state = env::var_os(STATE_DIRECTORY).ok_or("missing fixture state")?;
-            let state = Path::new(&state);
-            if let Some(objects) = env::var_os("GIT_OBJECT_DIRECTORY") {
-                return check_history(Some(Path::new(&objects)));
-            }
-            if env::var_os("GIT_DIR").is_some() {
-                check_stamps(&state.with_file_name("inputs"))?;
-                let _ = LOADS.take();
-            }
-            READ_START.set(Some(later()));
-            let request = || {
-                crate::next::run(
-                    [
-                        "--repo".into(),
-                        "repo".into(),
-                        "--ledger".into(),
-                        "ledger.sqlite".into(),
-                        "--unit".into(),
-                        unit.clone(),
-                        "--state".into(),
-                        "state.json".into(),
-                    ]
-                    .into_iter(),
-                )
-            };
-            let database = state.join("repo/selection.sqlite");
-            if env::var_os("STAFF_FILE").is_none() {
-                return check_owner(&database, &request);
-            }
-            assert_eq!(request(), ExitCode::SUCCESS);
-            let first = LOADS.take();
-            for kind in [
-                "decision",
-                "registry",
-                "production",
-                "folder",
-                "global_rule",
-                "local_rule",
-                "committed_workspace",
-            ] {
-                assert!(first.iter().any(|name| name == kind), "{first:?}");
-            }
-            let saves = SAVES.get();
-            assert!(WRITERS.take() > 0);
-            let _ = GIT_COMMANDS.take();
-            let held = HELD_CHECKS.get();
-            assert_eq!(request(), ExitCode::SUCCESS);
-            assert!(HELD_CHECKS.get() > held);
-            assert_eq!(LOADS.take(), [] as [std::string::String; 0]);
-            assert_eq!(SAVES.get(), saves);
-            assert_eq!(WRITERS.take(), 0);
-            let commands = GIT_COMMANDS.take();
-            assert!(!state.join("other/selection.sqlite").exists());
-            check_damaged_decision(&Connection::open(&database)?, &request)?;
-            if env::var_os("GIT_DIR").is_none() {
-                assert!(
-                    !commands.contains(&"diff") && !commands.contains(&"log"),
-                    "{commands:?}"
-                );
-                check_resume(&database, &unit, &request)?;
-                check_history(None)?;
-                check_observation_commits(&database, &request)?;
-                check_missing_proposals(&database, &request)?;
-            }
-            return check_changes(&database, &request);
-        }
-        check_git_directory_cases()?;
-        check_remote_owner_change()
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ObservationCase {
+        GitDirectory,
+        StateDirectory,
+        RemoteOwner,
     }
 
-    fn check_git_directory_cases() -> Result<(), Box<dyn Error>> {
-        const CASE: &str = "decision-in-former-store";
-        for override_dir in [true, false] {
-            let directory = test_process::private_directory("style-next-count-");
-            let root = directory.path();
-            let mut child = fixture_child(root, "next/decision-stores", CASE)?;
-            let folder = root.join(CASE);
-            Connection::open(folder.join("ledger.sqlite"))?.execute_batch(
+    #[test]
+    fn unchanged_next_skips_observation_reads_and_writes() -> Result<(), Box<dyn Error>> {
+        observations(ObservationCase::StateDirectory)
+    }
+
+    #[test]
+    fn next_observes_changes_with_git_dir() -> Result<(), Box<dyn Error>> {
+        observations(ObservationCase::GitDirectory)
+    }
+
+    #[test]
+    fn next_observes_remote_owner_change() -> Result<(), Box<dyn Error>> {
+        observations(ObservationCase::RemoteOwner)
+    }
+
+    fn observations(case: ObservationCase) -> Result<(), Box<dyn Error>> {
+        if let Some(unit) = env::var_os("CARGO_STYLE_TEST_OBSERVATION_ROOT") {
+            let state = env::var_os(STATE_DIRECTORY).ok_or("missing fixture state")?;
+            if let Some(objects) = env::var_os("GIT_OBJECT_DIRECTORY") {
+                assert_eq!(case, ObservationCase::StateDirectory);
+                check_history(Some(Path::new(&objects)))?;
+                writeln!(io::stderr().lock(), "checked alternate objects")?;
+            } else {
+                check_observations(case, &unit, Path::new(&state))?;
+                writeln!(io::stderr().lock(), "checked {case:?}")?;
+            }
+            return Ok(());
+        }
+        match case {
+            ObservationCase::RemoteOwner => check_remote_owner_change(),
+            ObservationCase::GitDirectory | ObservationCase::StateDirectory => {
+                check_directories(case)
+            },
+        }
+    }
+
+    fn check_observations(
+        case: ObservationCase,
+        unit: &OsStr,
+        state: &Path,
+    ) -> Result<(), Box<dyn Error>> {
+        if case == ObservationCase::GitDirectory {
+            check_stamps(&state.with_file_name("inputs"))?;
+            let _ = LOADS.take();
+        }
+        READ_START.set(Some(later()));
+        let request = || {
+            crate::next::run(
+                [
+                    "--repo".into(),
+                    "repo".into(),
+                    "--ledger".into(),
+                    "ledger.sqlite".into(),
+                    "--unit".into(),
+                    unit.to_owned(),
+                    "--state".into(),
+                    "state.json".into(),
+                ]
+                .into_iter(),
+            )
+        };
+        let database = state.join("repo/selection.sqlite");
+        if case == ObservationCase::RemoteOwner {
+            return check_owner(&database, &request);
+        }
+        assert_eq!(request(), ExitCode::SUCCESS);
+        let first = LOADS.take();
+        for kind in [
+            "decision",
+            "registry",
+            "production",
+            "folder",
+            "global_rule",
+            "local_rule",
+            "committed_workspace",
+        ] {
+            assert!(first.iter().any(|name| name == kind), "{first:?}");
+        }
+        let saves = SAVES.get();
+        assert!(WRITERS.take() > 0);
+        let _ = GIT_COMMANDS.take();
+        let held = HELD_CHECKS.get();
+        assert_eq!(request(), ExitCode::SUCCESS);
+        assert!(HELD_CHECKS.get() > held);
+        assert_eq!(LOADS.take(), [] as [std::string::String; 0]);
+        assert_eq!(SAVES.get(), saves);
+        assert_eq!(WRITERS.take(), 0);
+        let commands = GIT_COMMANDS.take();
+        assert!(!state.join("other/selection.sqlite").exists());
+        check_damaged_decision(&Connection::open(&database)?, &request)?;
+        if case == ObservationCase::StateDirectory {
+            assert!(
+                !commands.contains(&"diff") && !commands.contains(&"log"),
+                "{commands:?}"
+            );
+            check_resume(&database, unit, &request)?;
+            check_history(None)?;
+            check_observation_commits(&database, &request)?;
+            check_missing_proposals(&database, &request)?;
+        }
+        check_changes(&database, &request)
+    }
+
+    fn check_directories(case: ObservationCase) -> Result<(), Box<dyn Error>> {
+        const FIXTURE_NAME: &str = "decision-in-former-store";
+        let directory = test_process::private_directory("style-next-count-");
+        let root = directory.path();
+        let mut child = fixture_child(root, "next/decision-stores", FIXTURE_NAME)?;
+        let folder = root.join(FIXTURE_NAME);
+        Connection::open(folder.join("ledger.sqlite"))?.execute_batch(
                 r#"INSERT INTO judgments (rule,rule_blob,input_scope,input_fingerprint,path,"commit",
                      verdict,verdict_detail,ticket,worker,recorded_at)
                    SELECT rule,rule_blob,'file','prior',path,(SELECT tip FROM sync),
@@ -977,24 +1014,28 @@ mod tests {
                    SELECT 'closed',rule,path,line,text,kind,before,after,rule_blob,ticket,
                         'waived',proposal,created_at,updated_at,anchor_commit FROM held_findings"#,
             )?;
-            let other = root.join("other");
+        let _ = child.env("STAFF_FILE", root.join("staff.json"));
+        let repo = folder.join("repo");
+        if case == ObservationCase::GitDirectory {
             // Keep all local branches, including refs/heads/style/main.
-            let _ = successful(
-                Command::new("cp")
-                    .arg("-R")
-                    .arg(folder.join("repo"))
-                    .arg(&other),
-            )?;
-            let _ = child.env("STAFF_FILE", root.join("staff.json"));
-            if override_dir {
-                check_replies(child.env("GIT_DIR", other.join(".git")))?;
-            } else {
-                let state = folder.join("repo/state");
-                fs::create_dir_all(state.join("repo"))?;
-                check_replies(child.env(STATE_DIRECTORY, state))?;
-                let _ = successful(child.env("GIT_OBJECT_DIRECTORY", other.join(".git/objects")))?;
-            }
+            let other = root.join("other");
+            let _ = successful(Command::new("cp").arg("-R").arg(repo).arg(&other))?;
+            return check_replies(child.env("GIT_DIR", other.join(".git")), case);
         }
+        let state = repo.join("state");
+        fs::create_dir_all(state.join("repo"))?;
+        let objects = root.join("objects");
+        let _ = successful(
+            Command::new("cp")
+                .arg("-R")
+                .arg(repo.join(".git/objects"))
+                .arg(&objects),
+        )?;
+        check_replies(child.env(STATE_DIRECTORY, state), case)?;
+        let _ = checked_child(
+            child.env("GIT_OBJECT_DIRECTORY", objects),
+            "checked alternate objects",
+        )?;
         Ok(())
     }
 
@@ -1014,6 +1055,7 @@ mod tests {
                 .env("PATH", path)
                 .env("HOME", folder.join("home"))
                 .env("CONF_DIR", folder.join("config")),
+            ObservationCase::RemoteOwner,
         )
     }
 
@@ -1029,10 +1071,8 @@ mod tests {
         let _ = child
             .env_remove("GIT_DIR")
             .env_remove("GIT_OBJECT_DIRECTORY")
-            .args([
-                "--exact",
-                "outside_reads::tests::unchanged_next_skips_observation_reads_and_writes",
-            ])
+            .args(["--quiet", "--exact"])
+            .arg(std::thread::current().name().ok_or("missing test name")?)
             .current_dir(&folder)
             .env(
                 "CARGO_STYLE_TEST_OBSERVATION_ROOT",
@@ -1062,8 +1102,21 @@ mod tests {
         Ok(output)
     }
 
-    fn check_replies(child: &mut Command) -> Result<(), Box<dyn Error>> {
+    // The test harness also reports success when --exact selects zero tests.
+    fn checked_child(child: &mut Command, marker: &str) -> io::Result<Output> {
         let output = successful(child)?;
+        assert!(
+            output
+                .stderr
+                .split(|byte| *byte == b'\n')
+                .any(|line| line == marker.as_bytes()),
+            "missing {marker}"
+        );
+        Ok(output)
+    }
+
+    fn check_replies(child: &mut Command, case: ObservationCase) -> Result<(), Box<dyn Error>> {
+        let output = checked_child(child, &format!("checked {case:?}"))?;
         let replies: Vec<_> = output
             .stdout
             .split(|byte| *byte == b'\n')
@@ -1072,10 +1125,7 @@ mod tests {
         let [cold, warm, repaired, changes @ ..] = replies.as_slice() else {
             return Err("expected the initial, warm and repaired replies".into());
         };
-        if child
-            .get_envs()
-            .any(|(key, value)| key == "STAFF_FILE" && value.is_none())
-        {
+        if case == ObservationCase::RemoteOwner {
             let starts = |reply: &[u8]| -> Result<bool, Box<dyn Error>> {
                 let reply: Value = serde_json::from_slice(reply)?;
                 Ok(reply["effects"]
@@ -1091,10 +1141,7 @@ mod tests {
         }
         assert_eq!(cold, warm);
         assert_eq!(cold, repaired);
-        let changes = if child
-            .get_envs()
-            .any(|(key, value)| key == "GIT_DIR" && value.is_some())
-        {
+        let changes = if case == ObservationCase::GitDirectory {
             changes
         } else {
             let [
@@ -1516,12 +1563,15 @@ mod tests {
         fs::remove_file(&link)?;
         symlink(&target, &link)?;
         // Use the same rule changes with supplied proposals and with files.
-        let original = fs::read("state.json")?;
-        if env::var_os("GIT_DIR").is_none() {
+        let original = if env::var_os("GIT_DIR").is_none() {
+            let original = fs::read("state.json")?;
             let mut state: Value = serde_json::from_slice(&original)?;
             state["proposals"] = serde_json::json!({});
             fs::write("state.json", serde_json::to_vec(&state)?)?;
-        }
+            Some(original)
+        } else {
+            None
+        };
         compare(&member)?;
         assert_eq!(
             catalog()?.rule("local:docs/redirect.md")?.catalog_entry()["directory"],
@@ -1540,13 +1590,13 @@ mod tests {
         assert!(catalog()?.rule("local:docs/style/extra.md").is_err());
         fs::remove_file(database)?;
         assert_eq!(request(), ExitCode::SUCCESS);
-        if env::var_os("GIT_DIR").is_none() {
+        if let Some(original) = original {
             fs::write(&extra, "---\ntier: E\n---\n# Extra rule\n")?;
             compare(&rules)?;
             positive(&extra)?;
             fs::remove_file(&extra)?;
+            fs::write("state.json", original)?;
         }
-        fs::write("state.json", original)?;
         Ok(())
     }
 
