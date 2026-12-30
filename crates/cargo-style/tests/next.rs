@@ -1816,66 +1816,72 @@ fn follow_memo_reuses_unaffected_synced_tip_reads() -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
+fn follow_memo_rejects_a_changed_recorded_source() -> TestResult<()> {
     with_follow_memo(|answers| {
-        let changed_path = answers.memo_path()?;
-        let source = answers.directory.join("repo").join(&changed_path);
-        let changed_text = fs::read_to_string(source)? + "\n// Change a recorded source.\n";
-        let changes = [
-            (changed_path.as_str(), changed_text.as_str()),
-            (
-                "crates/alpha/src/extra.md",
-                "New crate file.
-",
-            ),
-            (
-                "new-probe.rs",
-                "struct Parent;
-",
-            ),
-            (
-                "crates/alpha/src/dependency.rs",
-                "fn dependency() {}
-",
-            ),
-            (
-                "rustfmt.toml",
-                "max_width = 95
-",
-            ),
-        ];
-        let recorded = [
-            json!({"read": "path", "path": changed_path}),
-            json!({"read": "folder", "folder": "crates/alpha/src"}),
-            json!({"read": "name", "name": "Parent", "files": "rust"}),
-            json!({"read": "path", "path": "crates/alpha/src/dependency.rs"}),
-            json!({"read": "path", "path": "unrelated.md"}),
-        ];
-        let baseline = answers.memo_tip()?;
-        for (change, read) in changes.into_iter().zip(recorded) {
-            answers.sync_to(&baseline)?;
-            let _ = answers.next(answers.unit)?;
-            answers.mark_follow_memo()?;
-            answers.add_memo_read(read)?;
-            check_stored_workspace(&answers.database()?)?;
-            let tip = answers.commit_after(&baseline, "Change a memo input", &[change])?;
-            answers.sync_to(&tip)?;
-            answers.check_follow_memo(FollowMemoResult::Replaced)?;
-        }
-        answers.sync_to(&baseline)?;
-        let _ = answers.next(answers.unit)?;
-        answers.mark_follow_memo()?;
-        check_stored_workspace(&answers.database()?)?;
+        let path = answers.memo_path()?;
+        let source = answers.directory.join("repo").join(&path);
+        let text = fs::read_to_string(source)? + "\n// Change a recorded source.\n";
+        answers.check_changed_tip_read(&path, &text, Some(json!({"read": "path", "path": path})))
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_new_file_in_the_crate_folder() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        answers.check_changed_tip_read(
+            "crates/alpha/src/extra.md",
+            "New crate file.\n",
+            Some(json!({"read": "folder", "folder": "crates/alpha/src"})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_new_occurrence_of_the_recorded_name() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        answers.check_changed_tip_read(
+            "new-probe.rs",
+            "struct Parent;\n",
+            Some(json!({"read": "name", "name": "Parent", "files": "rust"})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_new_file_at_a_recorded_path() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let path = "crates/alpha/src/dependency.rs";
+        answers.check_changed_tip_read(
+            path,
+            "fn dependency() {}\n",
+            Some(json!({"read": "path", "path": path})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_changed_rustfmt_toml() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        answers.check_changed_tip_read(
+            "rustfmt.toml",
+            "max_width = 95\n",
+            Some(json!({"read": "path", "path": "unrelated.md"})),
+        )
+    })
+}
+
+#[test]
+fn follow_memo_rejects_a_changed_manifest() -> TestResult<()> {
+    with_follow_memo(|answers| {
         let manifest = answers.directory.join("repo/Cargo.toml");
-        let manifest = fs::read_to_string(manifest)? + "\n# Change the manifest.\n";
-        let tip = answers.commit_after(
-            &baseline,
-            "Change the manifest",
-            &[("Cargo.toml", &manifest)],
-        )?;
-        answers.sync_to(&tip)?;
-        answers.check_follow_memo(FollowMemoResult::Replaced)?;
-        Ok(())
+        let text = fs::read_to_string(manifest)? + "\n# Change the manifest.\n";
+        let baseline = answers.memo_tip()?;
+        answers.check_changed_tip_read("Cargo.toml", &text, None)?;
+
+        // After sync_to returns to the older tip, next leaves one memo and a populated workspace.
+        answers.sync_to(&baseline)?;
+        answers.run_next_and_mark_follow_memo()?;
+        check_stored_workspace(&answers.database()?)
     })
 }
 
@@ -2507,13 +2513,7 @@ fn with_follow_memo_case(
     check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
     with_next_fixture(group, |answers| {
-        let output = answers.next(answers.unit)?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        answers.mark_follow_memo()?;
+        answers.run_next_and_mark_follow_memo()?;
         check(answers)
     })
 }
@@ -2634,6 +2634,17 @@ impl NextFixture<'_> {
         Ok(())
     }
 
+    #[track_caller]
+    fn run_next_and_mark_follow_memo(&self) -> TestResult<()> {
+        let output = self.next(self.unit)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.mark_follow_memo()
+    }
+
     fn mark_follow_memo(&self) -> TestResult<()> {
         let changed = self.database()?.execute(
             "UPDATE follow_memos SET result = CAST(json_set(CAST(result AS TEXT), '$.memo_probe', 1) AS BLOB)",
@@ -2641,6 +2652,23 @@ impl NextFixture<'_> {
         )?;
         assert_eq!(changed, 1, "one memo for the followed finding");
         Ok(())
+    }
+
+    #[track_caller]
+    fn check_changed_tip_read(
+        &self,
+        path: &str,
+        text: &str,
+        read: Option<Value>,
+    ) -> TestResult<()> {
+        let baseline = self.memo_tip()?;
+        if let Some(read) = read {
+            self.add_memo_read(read)?;
+        }
+        check_stored_workspace(&self.database()?)?;
+        let tip = self.commit_after(&baseline, "Change a memo input", &[(path, text)])?;
+        self.sync_to(&tip)?;
+        self.check_follow_memo(FollowMemoResult::Replaced)
     }
 
     #[track_caller]
