@@ -16296,7 +16296,7 @@ fn check_new_reader_commits(lane: &SavedLane) -> TestResult {
     let root = lane.root();
     commit_nothing(root);
     let claim = run_berth_with_session(root, &["claim", "active.rs", "--json"], "reader")?;
-    assert!(saved_warnings(&claim)?.is_empty());
+    assert_eq!(saved_warnings(&claim)?, [] as [Value; 0]);
     for change in ["second", "third"] {
         commit_nothing(root);
         fs::write(root.join("active.rs"), change)?;

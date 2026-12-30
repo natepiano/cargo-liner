@@ -378,7 +378,7 @@ mod tests {
             let paths = snapshot.uncovered_paths(&branches.trunk, target, || {
                 history.contains(&branches.trunk, target)
             })?;
-            assert!(paths.is_empty());
+            assert_eq!(paths, Vec::<ReservationScopePath>::new());
             assert_eq!(work.finish().history_reads, reads);
         }
         Ok(())
