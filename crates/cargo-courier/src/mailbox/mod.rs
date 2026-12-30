@@ -27,6 +27,7 @@ pub(crate) use name::MailName;
 #[cfg(target_os = "linux")]
 pub(crate) use quiet::QUIET_UNTIL;
 pub(crate) use quiet::QuietPeriod;
+pub(crate) use repeat_key::ArchiveDates;
 pub(crate) use repeat_key::KeyMatch;
 pub(crate) use repeat_key::KeyWindow;
 pub(crate) use repeat_key::MailFolder;

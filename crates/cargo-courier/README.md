@@ -71,8 +71,8 @@ Mail, notices, repeat checks and key searches use the final name.
 
 `send` checks `CODEX_THREAD_ID` first. If it is absent or empty, the command checks `CLAUDE_CODE_SESSION_ID`.
 An invalid ID causes `REFUSED` even with `--program`. Without an ID, only a program can send mail.
-The command checks the conversation ID and the program name format before it writes any files.
-It also refuses a missing, repeated or reserved program value before any write.
+For a valid program with an invalid ID, the holder receives a failure notice without a conversation.
+The command refuses a missing, repeated or reserved program value before any write.
 After a successful settings load, it clears the settings mark before it reads the staff record.
 A second staff name conflict stops the send without a mailbox change.
 
@@ -117,13 +117,30 @@ The count includes archived copies and the proposed message.
 At `repeat_count`, the command prints `HELD`, saves no message and returns 3.
 Use `--human` to permit this copy. All other checks still apply.
 
-A full mailbox causes a refusal and one urgent notice per priority to the alert duty holder.
+For agent mail, a full mailbox causes a refusal and one urgent notice per priority to the alert duty holder.
 The notice identifies the recipient, priority and limit.
 A successful store empties only the mark for its priority in that mailbox.
 If a store and a refusal overlap, there can be one extra notice or no notice for that refusal.
 A full mailbox of the duty holder causes no notice. A notice never causes another notice.
 
-When the command saves mail, it prints one line.
+For a valid program send, `REFUSED` or `FAILED` sends the reason and text to the alert duty holder.
+Older versions with key support move failure notices with a key to `damaged/`.
+The notice keeps the priority, key and repeat time. It replaces the full mailbox notice.
+The separate settings notice still applies. Neither notice mark blocks the program failure notice.
+The command cuts oversized text at a complete character within the limit and adds a warning.
+The limit during a settings fault is 16,384 bytes.
+
+The answer keeps its exit code and adds `. The text is in the mail of <holder>: <ID>`.
+A repeat with the same program and key gives the first notice ID within the repeat window.
+Without a key, each failure gives a notice. A `HELD` send gives none.
+
+If the holder cannot receive the notice, Linux uses the system journal.
+The answer adds `. The text is in the system journal`. Nobody receives an alert about a journal entry.
+Other systems and Linux journal errors send the reason and text to standard error.
+If this write fails, the answer adds `. The text is lost`.
+A program that never runs, a stopped program and a wrong command line give no failure notice.
+
+When the command saves the original mail, it prints one line.
 
 ```text
 SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>[, not live]
@@ -321,6 +338,7 @@ The due time counts milliseconds since the Unix epoch.
 The priority is `routine` or `urgent`. The message ID is a version 7 UUID with the RFC 4122 variant.
 Only messages with a key have a mark. It has 16 lowercase hexadecimal digits.
 The mark uses 64-bit FNV-1a over the UTF-8 program name, one zero byte and the UTF-8 key.
+For a failure notice, the program name includes `cargo-courier, started by ` before the original program name.
 Older versions ignore this file name and cannot read the message.
 The archive date uses the time zone of the reader at the time of the read.
 Files with other names in `new/` do not count as mail.
@@ -392,10 +410,10 @@ The same rule applies to tool events with mail for a worker.
 Duty selection skips rows with `worktree.state` equal to `removed` or `doc.state` equal to `wrapped`.
 Other state values and missing states do not exclude a row.
 If it cannot read that duty, it uses `message-owner-notices`.
-Only this notice uses built-in limits of 8 urgent messages and 262,144 bytes.
+During a settings fault, both notices use built-in limits of 8 messages and 262,144 bytes per priority.
 
 The program writes `settings-notice` after it stores the notice.
-A nonempty mark prevents another notice. A failed store leaves the mark empty and reports the error.
+A nonempty mark prevents another settings notice. A failed store leaves the mark empty and reports the error.
 The next `send`, `read` or hook that reads settings tries again.
 `status` never sends a settings notice.
 With valid settings, `send`, `read`, `status ID` and hook events that read settings empty the mark under its lock.

@@ -260,7 +260,6 @@ fn check_program_address(address: &str, body: &str) -> io::Result<()> {
         (READER, "night-check, started by reader"),
     ] {
         let machine = Machine::new(&[])?;
-        let before = machine.snapshot()?;
         let output = machine
             .send(address, body)
             .arg("--program=night-check")
@@ -274,7 +273,11 @@ fn check_program_address(address: &str, body: &str) -> io::Result<()> {
                 reason.contains("helper is a worker. Use worker:<unit>/<worker>."),
                 "{reason}"
             );
-            assert_eq!(machine.snapshot()?, before);
+            assert!(!machine.mailbox(worker).try_exists()?);
+            assert_eq!(
+                entries(&machine.mailbox("s00000000005").join("new"))?.len(),
+                1
+            );
             continue;
         }
         let id = saved(&output)?;
@@ -751,6 +754,33 @@ fn program_files_give_sender_names() -> io::Result<()> {
     Ok(())
 }
 
+fn check_invalid_starter(machine: &Machine, output: &Output) -> io::Result<()> {
+    let paths = entries(&machine.mailbox("s00000000005").join("new"))?;
+    assert_eq!(paths.len(), 1);
+    let notice: Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
+    let reason = "CODEX_THREAD_ID has an invalid ID.";
+    assert_eq!(
+        notice["body"],
+        format!("Not delivered to reader: {reason}\n\nreport")
+    );
+    assert_eq!(
+        notice["from"],
+        json!({
+            "name": "cargo-courier, started by one",
+            "identity": {"kind": "unavailable", "reason": "service_notice"}
+        })
+    );
+    let id = notice["id"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing ID"))?;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("REFUSED: {reason} The text is in the mail of monitor: {id}\n")
+    );
+    assert!(!machine.mailbox(INBOX).try_exists()?, "{output:?}");
+    Ok(())
+}
+
 #[test]
 fn invalid_program_calls_save_no_mail() -> io::Result<()> {
     let machine = Machine::new(&[])?;
@@ -802,10 +832,6 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
         send()
             .args(["--program", "one", "--program", "two"])
             .output()?,
-        send()
-            .env("CODEX_THREAD_ID", "bad id")
-            .arg("--program=one")
-            .output()?,
     ] {
         refused(&output);
         for bytes in [&output.stdout, &output.stderr] {
@@ -826,6 +852,12 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
         fs::metadata(machine.state().join("settings-notice"))?.len(),
         0
     );
+    let output = send()
+        .env("CODEX_THREAD_ID", "bad id")
+        .arg("--program=one")
+        .output()?;
+    refused(&output);
+    check_invalid_starter(&machine, &output)?;
     for name in ["check_1", &"a".repeat(48)] {
         saved(&send().args(["--program", name]).output()?)?;
     }

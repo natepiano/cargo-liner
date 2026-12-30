@@ -36,6 +36,7 @@ fn conversation(family: Family) -> Result<NativeId, ConversationError> {
     NativeId::new(family, &value.to_string_lossy()).map_err(|_| ConversationError::Invalid(key))
 }
 
+#[derive(Clone)]
 pub(crate) struct ProgramName(String);
 
 impl TryFrom<&str> for ProgramName {
@@ -96,10 +97,12 @@ impl ProgramName {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Caller {
     Agent(NativeId),
     Program(ProgramName),
     StartedProgram(ProgramName, NativeId),
+    InvalidStarter(ProgramName, &'static str),
 }
 
 impl From<NativeId> for Caller {
@@ -109,7 +112,10 @@ impl From<NativeId> for Caller {
 impl Caller {
     pub(crate) fn for_send(options: &ReadArguments) -> Result<Self, Problem> {
         match (current_conversation(), options.value(PROGRAM_OPTION)?) {
-            (Err(ConversationError::Invalid(key)), _) => {
+            (Err(ConversationError::Invalid(key)), Some(name)) => {
+                Ok(Self::InvalidStarter(ProgramName::try_from(name)?, key))
+            },
+            (Err(ConversationError::Invalid(key)), None) => {
                 Err(Problem::Refused(format!("{key} has an invalid ID.")))
             },
             (Ok(id), None) => Ok(Self::Agent(id)),
@@ -142,7 +148,9 @@ impl Caller {
         };
         match self {
             Self::Agent(id) => agent(id),
-            Self::Program(name) => Ok(Sender::program(name.sender_name(staff)?)),
+            Self::Program(name) | Self::InvalidStarter(name, _) => {
+                Ok(Sender::program(name.sender_name(staff)?))
+            },
             Self::StartedProgram(name, id) => {
                 let program = name.sender_name(staff)?;
                 Ok(Sender::started_by(&program, agent(id)?))

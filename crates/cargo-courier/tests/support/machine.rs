@@ -133,7 +133,9 @@ session_batch_minutes=15
     }
 
     pub(crate) fn command(&self, words: &[&str]) -> Command {
-        let mut command = self.program(Path::new(env!("CARGO_BIN_EXE_cargo-courier")));
+        // The Linux unit test runs its own test executable in the private home.
+        let binary = option_env!("CARGO_BIN_EXE_cargo-courier").unwrap_or("/proc/self/exe");
+        let mut command = self.program(Path::new(binary));
         command.args(words);
         if words.first() == Some(&"send") {
             command.env("CODEX_THREAD_ID", SENDER);

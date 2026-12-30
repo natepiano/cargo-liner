@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::ExitCode;
 
 use super::arguments::Arguments;
@@ -21,6 +22,7 @@ use crate::constants::VERSION_OPTION;
 use crate::constants::WAIT;
 #[cfg(target_os = "linux")]
 use crate::hook;
+use crate::journal;
 use crate::notice;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
@@ -59,7 +61,12 @@ pub(crate) fn run(mut words: impl Iterator<Item = OsString>) -> ExitCode {
         Some(VERSION_OPTION) => {
             return output::information(format_args!("{PROGRAM} {}", env!("CARGO_PKG_VERSION")));
         },
-        Some(SEND) => return report(send_mail(&Arguments::new(words))),
+        Some(SEND) => {
+            return report(send_mail(
+                &Arguments::new(words),
+                Path::new(journal::SOCKET),
+            ));
+        },
         Some(STATUS) => Command::Status,
         #[cfg(target_os = "linux")]
         Some(HOOK) => return hook::run(&Arguments::new(words), load_settings),
@@ -109,11 +116,28 @@ fn report(result: Result<(Outcome, String), Problem>) -> ExitCode {
     )
 }
 
-fn send_mail(args: &Arguments) -> Result<(Outcome, String), Problem> {
+fn send_mail(args: &Arguments, socket: &Path) -> Result<(Outcome, String), Problem> {
     let options = args.read(&SEND_OPTIONS)?;
     options.no_words()?;
     let caller = Caller::for_send(&options)?;
     let repeat = send::RepeatPolicy::read(&options, &caller)?;
+    if !matches!(caller, Caller::Agent(_)) {
+        let to = options.required(TO)?;
+        let input = send::ProgramInput::read(&options)?;
+        let settings = load_settings();
+        if let Err(fault) = &settings {
+            notice::settings(fault, Ok(caller.clone()));
+        }
+        return send::program(
+            &options,
+            &caller,
+            repeat,
+            to,
+            input,
+            settings.as_ref(),
+            socket,
+        );
+    }
     let settings = match load_settings() {
         Ok(settings) => settings,
         Err(fault) => {
@@ -121,7 +145,7 @@ fn send_mail(args: &Arguments) -> Result<(Outcome, String), Problem> {
             return Err(Problem::refuse(fault));
         },
     };
-    send::run(&options, &settings, &caller, repeat)
+    send::agent(&options, &settings, &caller, socket)
 }
 
 fn load_settings() -> Result<Settings, SettingFault> {
@@ -130,4 +154,112 @@ fn load_settings() -> Result<Settings, SettingFault> {
         output::error(format_args!("cannot clear the settings notice: {error}"));
     }
     Ok(settings)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::env;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::os::unix::net::UnixDatagram;
+    use std::path::Path;
+
+    use super::Arguments;
+    use super::send_mail;
+    use crate::config::MAX_BODY_BYTES;
+    use crate::machine::Machine;
+    use crate::outcome::Outcome;
+
+    #[test]
+    fn failed_sends_use_the_journal() -> io::Result<()> {
+        // Only the child has the private settings, staff and mailboxes.
+        if env::var_os("CONF_DIR") != Some(OsString::from("./conf")) {
+            let machine = Machine::new(&[
+                ("body_bytes=4096", &format!("body_bytes={MAX_BODY_BYTES}")),
+                ("routine_messages=16", "routine_messages=1"),
+            ])?;
+            let output = machine
+                .command(&[
+                    "--exact",
+                    "cli::command::tests::failed_sends_use_the_journal",
+                ])
+                .env("CONF_DIR", "./conf")
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Not delivered to missing: unknown address missing\n\nreport"),
+                "{output:?}"
+            );
+            return Ok(());
+        }
+        let root = env::current_dir()?;
+        assert_eq!(
+            env::var_os("XDG_STATE_HOME"),
+            Some(root.join("state").into_os_string())
+        );
+        assert_eq!(
+            env::var_os("STAFF_FILE"),
+            Some(root.join("staff.json").into_os_string())
+        );
+        let journal = Path::new("journal");
+        let receiver = UnixDatagram::bind(journal)?;
+        receiver.set_nonblocking(true)?;
+        let send = |to: &str, text: &str, socket: &Path| {
+            let args = Arguments::new(
+                ["--program=check", "--to", to, "--text", text]
+                    .into_iter()
+                    .map(OsString::from),
+            );
+            send_mail(&args, socket).map_err(io::Error::other)
+        };
+        let check = |to: &str, body: &str, reason: &str| -> io::Result<()> {
+            let (outcome, detail) = send(to, body, journal)?;
+            assert_eq!(
+                detail,
+                format!("{reason}. The text is in the system journal")
+            );
+            assert!(matches!(
+                (to, outcome),
+                ("reader", Outcome::Failed) | ("monitor" | "missing", Outcome::Refused)
+            ));
+            let mut data = vec![0; 20_000];
+            let size = receiver.recv(&mut data)?;
+            let text = format!("Not delivered to {to}: {reason}\n\n{body}");
+            let message = data[..size]
+                .strip_prefix(b"PRIORITY=3\nSYSLOG_IDENTIFIER=cargo-courier\nMESSAGE\n")
+                .ok_or_else(|| io::Error::other("missing fields"))?;
+            assert_eq!(&message[..8], &(text.len() as u64).to_le_bytes());
+            assert_eq!(&message[8..], format!("{text}\n").as_bytes());
+            Ok(())
+        };
+        assert!(matches!(
+            send("monitor", "first", journal)?.0,
+            Outcome::Saved
+        ));
+        check(
+            "monitor",
+            "report",
+            "the routine mailbox for monitor (s00000000005) is full (1 messages)",
+        )?;
+        let boxes = root.join("state/cargo-courier/mailboxes");
+        fs::rename(&boxes, root.join("saved"))?;
+        fs::write(boxes, "blocked")?;
+        check("missing", "report", "unknown address missing")?;
+        let (outcome, detail) = send("missing", "report", Path::new("absent"))?;
+        assert!(matches!(outcome, Outcome::Refused));
+        assert_eq!(
+            detail,
+            "unknown address missing. The text is on standard error"
+        );
+        let staff = root.join("staff.json");
+        fs::rename(&staff, root.join("unavailable"))?;
+        let reason = format!(
+            "cannot open {}: {}",
+            staff.display(),
+            io::Error::from(rustix::io::Errno::NOENT)
+        );
+        check("reader", &format!("first\n{}", "é".repeat(8189)), &reason)
+    }
 }

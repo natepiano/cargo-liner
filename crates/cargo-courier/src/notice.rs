@@ -17,6 +17,7 @@ use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::identity::StaffId;
 use crate::mailbox;
+use crate::mailbox::ArchiveDates;
 use crate::mailbox::Delivery;
 use crate::mailbox::LockMode;
 use crate::mailbox::Mailbox;
@@ -34,6 +35,7 @@ use crate::routing::Caller;
 use crate::routing::Staff;
 use crate::routing::StaffMatch;
 use crate::routing::StaffRow;
+use crate::send::RepeatPolicy;
 
 #[cfg(target_os = "linux")]
 const SIGNAL_MARK: &str = "signal-notice";
@@ -55,7 +57,7 @@ pub(crate) fn settings(fault: &SettingFault, caller: Result<impl Into<Caller>, P
 fn store_settings(fault: &SettingFault, caller: Result<Caller, Problem>) -> Result<(), Problem> {
     let root = constants::state_root().map_err(Problem::refuse)?;
     mailbox::folder(&root)?;
-    let duty = config::notice_duty().unwrap_or_else(|_| DUTY.to_owned());
+    let duty = fallback_duty();
     store(&root.join(MARK), || {
         let staff = Staff::load()?;
         let holder = staff.duty(&duty)?;
@@ -65,15 +67,69 @@ fn store_settings(fault: &SettingFault, caller: Result<Caller, Problem>) -> Resu
             |sender| Sender::started_by(PROGRAM, sender),
         );
         Ok((
-            urgent(
+            service_mail(
                 from,
                 duty,
                 holder.id.clone(),
+                Priority::Urgent,
                 format!("Settings error: {fault}"),
             ),
             LIMITS,
         ))
     })
+}
+
+fn fallback_duty() -> String { config::notice_duty().unwrap_or_else(|_| DUTY.to_owned()) }
+
+pub(crate) fn undelivered(
+    staff: &Staff,
+    settings: Result<&Settings, &SettingFault>,
+    sender: Sender,
+    priority: Priority,
+    text: &str,
+    repeat: RepeatPolicy,
+) -> Result<String, Problem> {
+    let duty = settings.map_or_else(|_| fallback_duty(), |config| config.duty.clone());
+    let holder = staff.duty(&duty)?;
+    let delay = if priority == Priority::Urgent || holder.is_worker() {
+        0
+    } else {
+        settings.map_or_else(|_| holder.notice_delay(), |config| holder.delay_ms(config))
+    };
+    let mut message = service_mail(
+        Sender::started_by(PROGRAM, sender),
+        duty,
+        holder.id.clone(),
+        priority,
+        text.to_owned(),
+    );
+    let delivery = match repeat {
+        RepeatPolicy::Standard if delay == 0 => Delivery::Immediate,
+        RepeatPolicy::Standard => Delivery::Routine(delay),
+        RepeatPolicy::Keyed(key, window) => {
+            message.key = Some(key);
+            let zone = settings.map_or(ArchiveDates::All, |config| {
+                ArchiveDates::Local(&config.zone)
+            });
+            Delivery::Keyed {
+                delay,
+                window,
+                zone,
+            }
+        },
+    };
+    let limits = settings.map_or(LIMITS, |config| config.limits(priority));
+    let mailbox = Mailbox::open(&holder.id)?;
+    let id = match mailbox.store(&message, delivery, limits)? {
+        StoreResult::Saved(_) => {
+            clear_full(&mailbox, priority);
+            message.id
+        },
+        StoreResult::SameKey(id) => id,
+        StoreResult::Full(limit) => return Err(Problem::Refused(limit)),
+        StoreResult::Held => return Err(Problem::refuse("the notice was held")),
+    };
+    Ok(format!("the mail of {}: {id}", holder.name))
 }
 
 pub(crate) fn full(
@@ -89,10 +145,11 @@ pub(crate) fn full(
     }
     store(&mailbox.full_mark(original.priority), || {
         Ok((
-            urgent(
+            service_mail(
                 Sender::started_by(PROGRAM, original.from.clone()),
                 settings.duty.clone(),
                 holder.id.clone(),
+                Priority::Urgent,
                 detail.to_owned(),
             ),
             settings.limits(Priority::Urgent),
@@ -118,10 +175,11 @@ pub(crate) fn signal(folder: &Path, id: &str, name: &str, detail: &str) -> Resul
     }
     store(&path, || {
         Ok((
-            urgent(
+            service_mail(
                 Sender::delivery_service(),
                 settings.duty.clone(),
                 holder.id.clone(),
+                Priority::Urgent,
                 outcome::one_line(&format!("cannot signal Codex agent {name}: {detail}")),
             ),
             settings.limits(Priority::Urgent),
@@ -136,14 +194,20 @@ pub(crate) fn clear_signal(folder: &Path) {
     }
 }
 
-fn urgent(from: Sender, to: String, recipient: StaffId, body: String) -> StoredMessage {
+fn service_mail(
+    from: Sender,
+    to: String,
+    recipient: StaffId,
+    priority: Priority,
+    body: String,
+) -> StoredMessage {
     StoredMessage {
         id: MessageId::new(),
         key: None,
         from,
         to,
         recipient,
-        priority: Priority::Urgent,
+        priority,
         body,
         sent_at: Timestamp::now(),
     }

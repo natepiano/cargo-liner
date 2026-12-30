@@ -36,13 +36,19 @@ pub(crate) enum KeyMatch {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum ArchiveDates<'a> {
+    Local(&'a Zone),
+    All,
+}
+
+#[derive(Clone, Copy)]
 enum Selection<'a> {
-    First(KeyWindow, &'a Zone),
+    First(KeyWindow, ArchiveDates<'a>),
     Newest,
 }
 
 fn same_program_key(program: &str, key: &MessageKey, copy: &StoredMessage) -> bool {
-    copy.key.as_ref() == Some(key) && copy.from.kind() == SenderKind::Program(program)
+    copy.key.as_ref() == Some(key) && copy.from.key_owner() == SenderKind::Program(program)
 }
 
 pub(super) fn first(
@@ -50,9 +56,9 @@ pub(super) fn first(
     message: &StoredMessage,
     mark: KeyMark,
     window: KeyWindow,
-    zone: &Zone,
+    zone: ArchiveDates<'_>,
 ) -> Result<KeyMatch, Problem> {
-    let (SenderKind::Program(program), Some(key)) = (message.from.kind(), &message.key) else {
+    let (SenderKind::Program(program), Some(key)) = (message.from.key_owner(), &message.key) else {
         return Err(Problem::refuse("expected a program and key"));
     };
     find(mailbox, program, key, mark, Selection::First(window, zone))
@@ -74,11 +80,11 @@ fn find(
 ) -> Result<KeyMatch, Problem> {
     let now = Timestamp::now().unix_millis();
     let oldest = match selection {
-        Selection::First(KeyWindow::LastMillis(delay), zone) => zone
+        Selection::First(KeyWindow::LastMillis(delay), ArchiveDates::Local(zone)) => zone
             .date(now.saturating_sub(delay))
             .yesterday()
             .map_err(Problem::refuse)?,
-        Selection::First(KeyWindow::All, _) | Selection::Newest => Date::MIN,
+        _ => Date::MIN,
     };
     let mut found = KeyMatch::NoMatch;
     let mut scan = |folder: &Path, location: MailFolder| -> io::Result<()> {

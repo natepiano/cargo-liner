@@ -10,6 +10,7 @@ use crate::identity::MachineName;
 use crate::identity::Priority;
 use crate::zone::Zone;
 
+pub(crate) const MAX_BODY_BYTES: u64 = 16_384;
 const SEND: &str = "send.conf";
 
 #[derive(Clone, Copy)]
@@ -42,6 +43,15 @@ pub(crate) fn notice_duty() -> Result<String, SettingFault> {
     SettingReader::open(&directory()?, SEND, &host_name())?.duty()
 }
 
+// A fault in another setting must not cancel the delay of the alert holder.
+pub(crate) fn notice_delay(key: &str) -> u64 {
+    directory()
+        .and_then(|folder| {
+            SettingReader::open(&folder, SEND, &host_name())?.parse(key, rule::delay_ms)
+        })
+        .unwrap_or_default()
+}
+
 fn directory() -> Result<PathBuf, SettingFault> {
     constants::settings_directory().map_err(|error| SettingFault {
         file:   SEND,
@@ -54,7 +64,7 @@ impl Settings {
         let folder = directory()?;
         let host = host_name();
         let send = SettingReader::open(&folder, SEND, &host)?;
-        let body_bytes = send.count("courier.message.body_bytes", 16_384)?;
+        let body_bytes = send.count("courier.message.body_bytes", MAX_BODY_BYTES)?;
         let batch = Limits {
             messages: send.count("courier.batch.messages", 32)?,
             bytes:    send.parse("courier.batch.bytes", |text| {

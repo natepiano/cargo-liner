@@ -234,19 +234,21 @@ fn settings_notices_name_only_valid_programs() -> io::Result<()> {
             )?;
         }
         let mut command = machine.send("reader", "report");
-        command.args(["--program", program]);
+        command.args(["--program", program, "--urgent"]);
         fault(
             &machine,
             command,
             "user_zone.conf",
             ExpectedFault::Key("zone"),
         )?;
-        let paths = notices(&machine, DUTY, 1)?;
-        let mail: serde_json::Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
-        assert_eq!(
-            mail["from"]["name"],
-            format!("cargo-courier, started by {caller}")
-        );
+        let count = if program == "previous" { 1 } else { 2 };
+        for path in notices(&machine, DUTY, count)? {
+            let mail: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            assert_eq!(
+                mail["from"]["name"],
+                format!("cargo-courier, started by {caller}")
+            );
+        }
     }
     Ok(())
 }

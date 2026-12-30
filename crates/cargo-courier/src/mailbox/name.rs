@@ -18,7 +18,7 @@ impl KeyMark {
         let Some(key) = &message.key else {
             return Ok(Self::Unkeyed);
         };
-        let SenderKind::Program(program) = message.from.kind() else {
+        let SenderKind::Program(program) = message.from.key_owner() else {
             return Err("only program mail can have a key");
         };
         Ok(Self::Hash(key.mark(program)))

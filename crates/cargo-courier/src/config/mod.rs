@@ -7,5 +7,7 @@ mod settings;
 pub(crate) use rule::delay_ms;
 pub(crate) use setting_reader::SettingFault;
 pub(crate) use settings::Limits;
+pub(crate) use settings::MAX_BODY_BYTES;
 pub(crate) use settings::Settings;
+pub(crate) use settings::notice_delay;
 pub(crate) use settings::notice_duty;

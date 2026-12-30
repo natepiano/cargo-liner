@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::config;
 use crate::config::Settings;
 use crate::constants::SEND_HINT;
 use crate::identity::Family;
@@ -146,6 +147,15 @@ impl StaffRow {
         } else {
             settings.session_delay_ms
         }
+    }
+
+    pub(crate) fn notice_delay(&self) -> u64 {
+        let key = if self.base_kind() == "producer" {
+            "producer_batch_minutes"
+        } else {
+            "session_batch_minutes"
+        };
+        config::notice_delay(key)
     }
 
     pub(crate) fn role(&self) -> RecipientRole {

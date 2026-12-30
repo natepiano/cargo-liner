@@ -25,6 +25,14 @@ use crate::identity::NativeId;
 use crate::identity::Priority;
 use crate::identity::StaffId;
 
+pub(crate) fn priority_prefix_bytes() -> u64 {
+    constants::DIRECTOR_URGENT_PREFIXES
+        .iter()
+        .map(|word| word.len() as u64)
+        .max()
+        .unwrap_or_default()
+}
+
 /// One message for one recipient, as the mailbox keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +101,21 @@ impl Sender {
 
     pub(crate) fn delivery_service() -> Self {
         Self::started_by(PROGRAM, Self::program("an unknown caller".to_owned()))
+    }
+
+    // Include the original program in a service notice key. Exclude the starting agent.
+    pub(crate) fn key_owner(&self) -> SenderKind<'_> {
+        match self.kind() {
+            SenderKind::Program(PROGRAM) => {
+                let owner = self
+                    .name
+                    .match_indices(STARTED_BY)
+                    .nth(1)
+                    .map_or(self.name.as_str(), |(end, _)| &self.name[..end]);
+                SenderKind::Program(owner)
+            },
+            kind => kind,
+        }
     }
 
     pub(crate) fn kind(&self) -> SenderKind<'_> {

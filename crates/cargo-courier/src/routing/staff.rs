@@ -154,8 +154,9 @@ impl Staff {
         {
             return Ok(id.clone());
         }
-        self.resolve(text, address, settings, caller)
-            .map(|row| row.id.clone())
+        let row = self.resolve(text, address, caller)?;
+        self.check_recipient(row, settings)?;
+        Ok(row.id.clone())
     }
 
     pub(crate) fn recipient(
@@ -164,15 +165,24 @@ impl Staff {
         settings: &Settings,
         caller: &Caller,
     ) -> Result<&StaffRow, Problem> {
+        let row = self.intended_recipient(text, caller)?;
+        self.check_recipient(row, settings)?;
+        Ok(row)
+    }
+
+    pub(crate) fn intended_recipient(
+        &self,
+        text: &str,
+        caller: &Caller,
+    ) -> Result<&StaffRow, Problem> {
         let address = Destination::try_from(text).map_err(Problem::refuse)?;
-        self.resolve(text, address, settings, caller)
+        self.resolve(text, address, caller)
     }
 
     fn resolve(
         &self,
         text: &str,
         address: Destination<'_>,
-        settings: &Settings,
         caller: &Caller,
     ) -> Result<&StaffRow, Problem> {
         let member = match address {
@@ -197,6 +207,14 @@ impl Staff {
         let StaffMatch::Unique(row) = member else {
             return Err(Problem::Refused(format!("unknown address {text}")));
         };
+        Ok(row)
+    }
+
+    pub(crate) fn check_recipient(
+        &self,
+        row: &StaffRow,
+        settings: &Settings,
+    ) -> Result<(), Problem> {
         if row.is_worker() {
             if let StaffMatch::Unique(director) = self.director(row)? {
                 director.check_local(settings)?;
@@ -204,7 +222,7 @@ impl Staff {
         } else {
             row.check_local(settings)?;
         }
-        Ok(row)
+        Ok(())
     }
 }
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Send the reason and text of a failed or refused program send to the alert duty holder.
+  A key limits repeat notices from the same program.
+  Older versions with key support move failure notices with a key to `damaged/`.
+  If the notice fails, use the Linux journal or standard error. Nobody receives an alert about a journal entry.
+  Absent programs, stopped programs and invalid command lines give no failure notice.
+
 - Give `--program` a name or a file path in `send` and `status`.
   Both commands derive a lowercase name and add `-program` for a current or former staff name.
   They refuse reserved names and a second staff name conflict.
@@ -45,7 +51,7 @@
 - Schedule routine mail with the quiet period of the recipient.
 - Require both batch periods and the settings in `send_repeat_guard.conf`.
 - Hold repeated urgent mail without a key with exit code 3. Permit a repeat with `--human`.
-- Report a full mailbox to the alert duty holder. Later refusals of the same priority send no notice until a store succeeds, unless a store and a refusal overlap.
+- For agent mail, report a full mailbox to the alert duty holder. Later refusals of the same priority send no notice until a store succeeds, unless a store and a refusal overlap.
 - Name the caller in notices and empty each mark under its lock.
 - Move damaged mail to `damaged/`. Keep unreadable files in `new/`.
 - Add `status ID` to report waiting, read, damaged or missing mail.

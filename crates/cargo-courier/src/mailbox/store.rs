@@ -1,5 +1,6 @@
 use std::io::Error;
 
+use super::ArchiveDates;
 use super::KeyMark;
 use super::KeyWindow;
 use super::LockMode;
@@ -21,7 +22,6 @@ use crate::identity::Priority;
 use crate::message::StoredMessage;
 use crate::outcome;
 use crate::outcome::Problem;
-use crate::zone::Zone;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Delivery<'a> {
@@ -31,7 +31,7 @@ pub(crate) enum Delivery<'a> {
     Keyed {
         delay:  u64,
         window: KeyWindow,
-        zone:   &'a Zone,
+        zone:   ArchiveDates<'a>,
     },
 }
 

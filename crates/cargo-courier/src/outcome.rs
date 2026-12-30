@@ -72,6 +72,15 @@ impl From<ArgumentError> for Problem {
 impl Problem {
     pub(crate) fn refuse(reason: impl Display) -> Self { Self::Refused(reason.to_string()) }
 
+    pub(crate) fn undelivered(&self, destination: impl Display) -> (Outcome, String) {
+        let reason = self.to_string();
+        let stop = if reason.ends_with('.') { "" } else { "." };
+        (
+            self.outcome(),
+            format!("{reason}{stop} The text is {destination}"),
+        )
+    }
+
     pub(crate) const fn outcome(&self) -> Outcome {
         match self {
             Self::Refused(_) => Outcome::Refused,

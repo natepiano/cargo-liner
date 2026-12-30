@@ -4,7 +4,7 @@ The program uses one mailbox per staff ID.
 A new conversation for the same member can read mail that arrived during the previous conversation.
 Agents and programs can send mail. The command checks `CODEX_THREAD_ID` first.
 It uses `CLAUDE_CODE_SESSION_ID` only when `CODEX_THREAD_ID` is absent or empty.
-An invalid ID always stops the send before any write. A missing ID requires `--program VALUE`.
+An invalid ID causes `REFUSED`. A missing ID requires `--program VALUE`.
 The option takes one value and can occur once.
 Both `send` and `status` use `ProgramName` to derive the name from the value.
 They do not open the program file, check its existence, follow links, store the path or print it.
@@ -17,15 +17,15 @@ They do not open the program file, check its existence, follow links, store the 
 6. Require 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
 7. Refuse the reserved names `nate`, `user` and `cargo-courier`.
 
-The command checks the conversation ID and the program name format before it writes any files.
-It also refuses a missing, repeated or reserved program value before any write.
+For a valid program with an invalid ID, the notice names the program without a conversation.
+The command refuses a missing, repeated or reserved program value before any write.
 After a successful settings load, it clears the settings mark before it reads the staff record.
 The command compares the name with current and former staff names without regard to letter case.
 This check includes workers, removed members and members on other machines.
 On a match, the command adds `-program` once. The suffix can extend the name beyond 48 characters.
 A second match stops the send without a mailbox change.
 Mail, group headings, notices, the repeat guard and key marks use the final name.
-The sender reads the schema 2 staff record once to resolve the address and identify the sender.
+The sender uses the schema 2 staff record to resolve the address and identify the sender.
 It uses the staff name for a known sender and the conversation address for a sender without a staff row.
 A program without a conversation uses its own name and the identity kind `unavailable` with reason `service_notice`.
 A program that an agent starts uses `<program>, started by <agent>` and the `session` identity with the conversation ID.
@@ -120,7 +120,7 @@ The priority selects a separate count and byte limit.
 Routine mail cannot consume urgent capacity.
 Future messages count because they already occupy space.
 The program never removes a file.
-A capacity refusal releases the mailbox lock before the program sends an urgent notice.
+For agent mail, a capacity refusal releases the mailbox lock before the command sends an urgent notice.
 The notice names the mailbox, priority and limit. It uses the configured urgent limits.
 The program never sends this notice for the duty holder or in response to another notice.
 A failure to store the notice adds one error line and preserves `REFUSED`.
@@ -208,6 +208,7 @@ For a message with a key, it uses `<due>-<priority>-<id>-<mark>`.
 The mark contains exactly 16 lowercase hexadecimal digits.
 It uses 64-bit FNV-1a over the UTF-8 program name, one zero byte and the UTF-8 key.
 The name excludes the suffix `, started by <agent>`.
+For failure notices, the mark and key comparison use `cargo-courier, started by <program>`.
 The JSON record includes `key` only for messages with a key.
 The reader checks the key and program against the mark. A mismatch indicates damage.
 Older versions ignore the marked file name and cannot read the message.
@@ -275,9 +276,38 @@ The highest matching ID wins. For equal IDs, the archive takes precedence.
 A match gives the same `WAITS` or `READ` line as an ID query and returns 0.
 The search ignores damaged mail. Without a match, it prints `UNKNOWN: no message with this key` and returns 2.
 
+## Failed program sends
+
+A valid program send reads the body once before it looks for the recipient.
+The command uses the configured body limit or 16,384 bytes during a settings fault.
+The command checks the priority before it cuts the text.
+It replaces invalid bytes and keeps readable characters within the limit.
+It omits an incomplete last character and adds a sentence about the cut.
+For an unknown recipient, it uses the urgent prefixes for a director.
+
+On `REFUSED` or `FAILED`, the alert duty holder receives mail from `cargo-courier, started by <sender>`.
+The body starts with `Not delivered to <address>: <reason>`, a blank line and the text.
+The notice keeps the original priority, key and repeat window. Routine notices use the delay of the holder.
+A settings fault selects the limits of 8 messages and 262,144 bytes for each priority.
+An invalid delay gives immediate delivery. With invalid settings, the key search checks all archive dates and still checks the ID time.
+Older versions with key support move failure notices with a key to `damaged/`.
+Each program has separate keys. Without a key, each failure gives one notice.
+The notice replaces the full mailbox notice. The settings notice still applies.
+Neither mark blocks the failure notice. A `HELD` send gives no failure notice.
+
+The answer keeps the reason and exit code. It adds `. The text is in the mail of <holder>: <ID>`.
+For a repeated notice, the ID identifies the first match.
+If the staff file is unreadable, the command cannot identify the holder.
+This fault, a full holder mailbox or any failure to save the notice selects the journal.
+Linux sends one native datagram to `/run/systemd/journal/socket` with binary `MESSAGE`, `PRIORITY=3` and `SYSLOG_IDENTIFIER=cargo-courier`.
+The answer adds `. The text is in the system journal`. Nobody receives an alert about the entry.
+On a socket error or another operating system, the command writes the reason and text to standard error.
+If the write succeeds, the answer names standard error. Otherwise it adds `. The text is lost`.
+A program that never runs, a stopped program and an invalid command line give no failure notice.
+
 ## Settings faults
 
-The first settings error stops `send`, `read` and `status`.
+The first settings error stops delivery of the original mail, reading and status queries.
 `send` and `status` report the fault once on standard output. `read` reports it once on standard error.
 `send`, `read` and hooks for a main prompt, start or stop send fault notices.
 Tool events with mail for a worker also send fault notices.
@@ -311,6 +341,7 @@ Paths in this table start at `crates/cargo-courier/`.
 
 | Invariant | Check |
 | --- | --- |
+| Failed program sends and journal fallback | `tests/failed_send.rs` · `src/cli/command.rs` |
 | Program paths, wrappers and staff names | `tests/send.rs` · `program_files_give_sender_names` |
 | Program option, invalid ID, name limits and staff conflicts | `tests/send.rs` · `invalid_program_calls_save_no_mail` |
 | Missing ID without the option | `tests/send.rs` · `invalid_send_arguments_and_missing_identity_leave_no_mailbox` |
