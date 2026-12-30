@@ -1214,6 +1214,26 @@ mod tests {
     }
 
     #[test]
+    fn linked_checkouts_share_a_separate_walk_for_each_trunk() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = linked_checkout(&fixture, directory.path().join("linked"))?;
+        let first = &fixture.phase_start_head;
+        fixture.write("middle", "middle")?;
+        let middle = fixture.commit("middle")?;
+        fixture.write("last", "last")?;
+        let last = fixture.commit("last")?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let work = WorkCounter::start();
+        for checkout in [fixture.root(), linked.as_path()] {
+            assert!(!snapshot.trunk_history_has(checkout, first, &middle)?);
+            assert!(snapshot.trunk_history_has(checkout, &last, &middle)?);
+        }
+        assert_eq!(work.finish().history_reads, 2);
+        Ok(())
+    }
+
+    #[test]
     fn four_parallel_checkouts_share_one_trunk_walk() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         let directory = tempfile::tempdir()?;
@@ -1290,6 +1310,45 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    fn check_override_after_shared_walk(
+        install: impl FnOnce(&PatchEquivalenceFixture, &str) -> std::io::Result<()>,
+    ) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = linked_checkout(&fixture, directory.path().join("linked"))?;
+        let parent = &fixture.phase_start_head;
+        fixture.write("trunk", "trunk")?;
+        let trunk = fixture.commit("trunk")?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let work = WorkCounter::start();
+        assert!(snapshot.trunk_history_has(fixture.root(), &trunk, parent)?);
+        install(&fixture, &trunk.to_string())?;
+        assert!(!snapshot.trunk_history_has(&linked, &trunk, parent)?);
+        assert_eq!(work.finish().history_reads, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_graft_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            fixture.write(".git/info/grafts", &format!("{trunk}\n"))
+        })
+    }
+
+    #[test]
+    fn a_new_replacement_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            fixture.git(&["replace", "--graft", trunk])
+        })
+    }
+
+    #[test]
+    fn a_new_shallow_boundary_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            fixture.write(".git/shallow", &format!("{trunk}\n"))
+        })
     }
 
     #[test]
