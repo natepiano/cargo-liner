@@ -419,7 +419,10 @@ impl PostToolUseAnswer {
     /// Add caller alerts after the hook removes repeated lines and before it saves a quiet answer.
     fn with_holder_notice(self, output: &OutputEnvelope) -> Self {
         let answer = if let Some(text) = output.caller_alert_text() {
-            self.with_notice(UNCOVERED_WORK_NOTICE_HEADING, &text)
+            self.with_notice(
+                output.caller_alert_heading(UNCOVERED_WORK_NOTICE_HEADING),
+                &text,
+            )
         } else {
             self
         };

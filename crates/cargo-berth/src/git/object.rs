@@ -120,6 +120,7 @@ impl CommitObjectReader {
                 .stdin(Stdio::piped()),
         )
         .map_err(GitError::Io)?;
+        child.start_requests();
         // These streams were piped above. Convert the standard library's optional
         // handles at this boundary, before publishing the running reader.
         let streams = {

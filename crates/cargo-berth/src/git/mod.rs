@@ -96,6 +96,7 @@ pub(crate) use fixture_commands::CommandDeadlineExt;
 pub(crate) use fixture_commands::command_output;
 pub(crate) use history::HolderTipPaths;
 pub(crate) use history::RewritePhaseRange;
+pub(crate) use history::WarningHistory;
 pub(crate) use history::kept_holder_paths;
 pub(crate) use history::matching_holder_paths;
 pub(crate) use history::merge_details;

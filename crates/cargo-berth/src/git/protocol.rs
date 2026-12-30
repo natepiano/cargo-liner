@@ -65,12 +65,13 @@ impl ChildProcess {
         line: &str,
         duration: Duration,
     ) -> io::Result<String> {
-        let deadline = ChildDeadline::new(self.command(), "protocol reply", duration);
-        let result = pipes
-            .requests
-            .send(line.to_owned())
-            .map_err(io::Error::other)
-            .and_then(|()| deadline.receive(&pipes.responses));
+        let result = self.request(
+            &pipes.requests,
+            line.to_owned(),
+            &pipes.responses,
+            "protocol reply",
+            duration,
+        );
         if result.is_err() {
             self.stop();
         }

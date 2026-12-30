@@ -31,7 +31,6 @@ use serde::Serialize;
 
 use super::ancestor_set::AncestorSet;
 use super::child;
-use super::child::ChildDeadline;
 use super::child::ChildProcess;
 use super::command;
 use super::command::GitReply;
@@ -1336,6 +1335,7 @@ impl MergeTreeProcess {
     }
 
     fn start(mut child: ChildProcess, messages: MergeTreeMessages) -> Result<Self, GitError> {
+        child.start_requests();
         let pipes = child.child_mut();
         let (Some(mut input), Some(output), Some(diagnostics)) =
             (pipes.stdin.take(), pipes.stdout.take(), pipes.stderr.take())
@@ -1391,13 +1391,13 @@ impl MergeTreeProcess {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<MergeTreeReply, GitError> {
-        let deadline =
-            ChildDeadline::new(self.child.command(), "batch reply", GIT_COMMAND_DEADLINE);
-        let response = self
-            .requests
-            .send(format!("{trunk} {head}"))
-            .map_err(io::Error::other)
-            .and_then(|()| deadline.receive(&self.responses));
+        let response = self.child.request(
+            &self.requests,
+            format!("{trunk} {head}"),
+            &self.responses,
+            "batch reply",
+            GIT_COMMAND_DEADLINE,
+        );
         let records = match response {
             Ok(records) => records,
             Err(error)
