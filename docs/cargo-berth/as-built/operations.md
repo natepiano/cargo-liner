@@ -434,12 +434,11 @@ The committed `reference-transaction` hook also writes pending markers of
 `kind = "branch_rewrite"` under the same file naming to carry a rewrite map to
 the next reconciliation; those never count or report as bypasses.
 
-The same variable is the escape hatch for the edit gate. The pre-edit wrapper
-honors `CARGO_BERTH_BYPASS=1` before it reaches the engine, so an engine that
-hangs or crashes, or is missing, never stands between a user and a write. The
-wrapper allows the edit, leaves a pending marker whose `action` is `editing`,
-and the next journal write imports it. The engine honors the variable the same
-way when it is invoked directly.
+With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine.
+It tries to write a pending marker with `action` set to `editing`.
+If the write succeeds, a later reconciliation tries to import the marker into the journal.
+When you run the edit hook directly, it skips the check and reports the audit result in `additionalContext`.
+The direct hook gives no permission decision or reason.
 
 Without a bypass, `hook pre-tool-use` allows writes to Git metadata such as
 `.git/info/exclude` without a reservation or a journal entry. Inside the
@@ -666,7 +665,9 @@ This includes a merged holder whose checkout no longer exists.
 Drift and Bash can identify a live active holder from an empty extent when its HEAD equals the target tip.
 If the tips differ, the next claim or complete check must verify that the target contains the holder commit.
 The warning changes no decision. The edit hook puts the full notice in `additionalContext`.
-It puts a short message in `systemMessage`. The notice gives no permission decision.
+For a clear result, `systemMessage` lists each distinct summary once, in order, with one summary per line.
+Each saved work warning uses the same summary, “cargo-berth found a possible conflict with saved work.”
+The notice gives no permission decision.
 
 The check finds unprotected files that a merge of the target into the trunk would change.
 It then keeps only files that a merge of the target into your HEAD would change or put in conflict.

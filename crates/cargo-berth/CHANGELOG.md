@@ -13,9 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
 - `check --accept-held` can skip conflict checks for files that the selected active reservation declares. A local plan hold on a requested file requires the ordinary check.
 - Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
-  The file `cargo-berth/slow-calls.jsonl` in the common Git directory gives step times, Git process times and status reads.
+  The common Git directory holds `cargo-berth/slow-calls.jsonl`.
+  It gives step times, Git process times and status reads.
+  `slowest_git` names the slowest finished Git operation and gives its time in milliseconds.
+  If a line would exceed 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
+  It then adds the new line.
   The interactive board, argument errors and calls that end before ledger discovery produce no line.
-  A missing directory, a failed write, the 1 MiB limit or an interrupted call can prevent a record.
+  A missing directory, a failed write or an interrupted call can prevent a record.
   Debug builds require `CARGO_BERTH_SLOW_CALL_MS` to enable the recorder.
 - An open `release` with the status `evidence_revalidated` and the evidence
   `not_integrated` has `pending_paths`: the reserved or accepted files that the
@@ -220,7 +224,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Edit notices give no permission decision. Saved work warnings record only named files (List 7368).
+- Edit notices give no permission decision, even with `CARGO_BERTH_BYPASS=1` (List 7368).
+  The user sees each distinct summary once. Saved work warnings record only named files.
 - Automatic orphan retirement and plain `release` wait for a cover at the judged target tip (List 7124).
   The board explains how to restore the cover. The stale scan also checks accepted files.
   A release keeps the diagnostic when a reservation ends between passes. It removes that reservation from the alerts.
@@ -501,9 +506,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A linked worktree added after `cargo-berth init` reads the main worktree's
   untracked `.claude/config/berth.toml` when it has none of its own, rather than
   reporting `unconfigured` and letting the edit hook allow every write in silence.
-- The pre-edit hook honors `CARGO_BERTH_BYPASS=1`: it allows the edit before any
-  engine invocation and leaves a pending-bypass marker, so a hung engine no longer
-  blocks every write with no escape hatch.
+- With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine and tries to write a pending marker.
+  If the write succeeds, a later reconciliation tries to import the marker into the journal.
 - A post-commit drift check names only the paths the commit introduced or the
   working tree holds open, rather than re-reporting a path left unclaimed at every
   later commit on the branch.

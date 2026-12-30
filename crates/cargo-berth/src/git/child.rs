@@ -8,6 +8,8 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+use std::mem;
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
@@ -41,10 +43,10 @@ use super::constants::PIPE_EOF_DEADLINE;
 use super::constants::REAP_CHECK_INTERVAL;
 use super::constants::REAP_DEADLINE;
 use super::constants::TERMINATION_DEADLINE;
+use super::timing;
 use super::with_spawn_lock;
 
 pub(crate) static GIT_PROCESSES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static GIT_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 enum DrainScheduling {
@@ -62,30 +64,69 @@ thread_local! {
     };
 }
 
+enum ChildDescription {
+    Untimed(String),
+    Git {
+        text:      String,
+        operation: Range<usize>,
+    },
+}
+
+impl ChildDescription {
+    fn text(&self) -> &str {
+        match self {
+            Self::Untimed(text) | Self::Git { text, .. } => text,
+        }
+    }
+
+    fn record_spawn(&self) {
+        if matches!(self, Self::Git { .. }) {
+            GIT_PROCESSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_exit(&mut self, started: Instant) {
+        if let Self::Git { text, operation } = self {
+            timing::record_exit(&text[operation.clone()], started.elapsed());
+            *self = Self::Untimed(mem::take(text));
+        }
+    }
+}
+
+impl From<&Command> for ChildDescription {
+    fn from(command: &Command) -> Self {
+        if command.get_program() != GIT_BINARY {
+            let description = std::iter::once(command.get_program())
+                .chain(command.get_args())
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Self::Untimed(description);
+        }
+        let operation = command
+            .get_args()
+            .find(|argument| {
+                *argument != GIT_NO_OPTIONAL_LOCKS_ARG
+                    && !argument
+                        .as_encoded_bytes()
+                        .starts_with(GIT_DIR_PREFIX.as_bytes())
+            })
+            .unwrap_or_default()
+            .to_string_lossy();
+        let directory = command.get_current_dir().unwrap_or_else(|| Path::new("."));
+        let start = GIT_BINARY.len() + 1;
+        Self::Git {
+            text:      format!("{GIT_BINARY} {operation} at {}", directory.display()),
+            operation: start..start + operation.len(),
+        }
+    }
+}
+
 /// Omit revisions and path arguments from Git diagnostics.
 pub(super) fn description(command: &Command) -> String {
-    if command.get_program() != GIT_BINARY {
-        return std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
+    match ChildDescription::from(command) {
+        ChildDescription::Untimed(text) | ChildDescription::Git { text, .. } => text,
     }
-    let operation = command
-        .get_args()
-        .find(|argument| {
-            *argument != GIT_NO_OPTIONAL_LOCKS_ARG
-                && !argument
-                    .as_encoded_bytes()
-                    .starts_with(GIT_DIR_PREFIX.as_bytes())
-        })
-        .unwrap_or_default();
-    let directory = command.get_current_dir().unwrap_or_else(|| Path::new("."));
-    format!(
-        "git {} at {}",
-        operation.to_string_lossy(),
-        directory.display()
-    )
 }
 
 /// A failure that already identifies the child and its working directory.
@@ -156,12 +197,12 @@ impl ChildDeadline {
 
 /// An owned child and process group, stopped and reaped on every exit path.
 pub(super) struct ChildProcess<Cleanup: DescendantCleanup = OwnedProcessGroup> {
-    git_started: Option<Instant>,
-    child:       Child,
-    command:     String,
-    cleanup:     GroupCleanup,
-    group:       Cleanup,
-    output_eof:  Vec<OwnedFd>,
+    child:             Child,
+    child_description: ChildDescription,
+    started:           Instant,
+    cleanup:           GroupCleanup,
+    group:             Cleanup,
+    output_eof:        Vec<OwnedFd>,
 }
 
 /// The descendants an owner may terminate when its child exits or times out.
@@ -240,14 +281,11 @@ impl ChildProcess<OwnedProcessGroup> {
     /// # Errors
     /// Returns the operating system's spawn error.
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
-        let description = description(command);
+        let child_description = ChildDescription::from(&*command);
         let started = Instant::now();
         let child = command.process_group(0).spawn()?;
-        let mut process = Self::from_child(child, description, OwnedProcessGroup);
-        if command.get_program() == GIT_BINARY {
-            GIT_PROCESSES.fetch_add(1, Ordering::Relaxed);
-            process.git_started = Some(started);
-        }
+        child_description.record_spawn();
+        let mut process = Self::new(child, child_description, started, OwnedProcessGroup);
         // Keep close-on-exec read handles even when a drain or protocol worker
         // owns the original streams. EOF is a kernel fact, not worker progress.
         for pipe in process
@@ -265,12 +303,27 @@ impl ChildProcess<OwnedProcessGroup> {
 
 impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// Adopt a child with its command description and explicit group ownership.
+    #[cfg(test)]
     #[must_use]
-    pub(super) const fn from_child(child: Child, command: String, group: Cleanup) -> Self {
+    pub(super) fn from_child(child: Child, command: String, group: Cleanup) -> Self {
+        Self::new(
+            child,
+            ChildDescription::Untimed(command),
+            Instant::now(),
+            group,
+        )
+    }
+
+    const fn new(
+        child: Child,
+        child_description: ChildDescription,
+        started: Instant,
+        group: Cleanup,
+    ) -> Self {
         Self {
             child,
-            command,
-            git_started: None,
+            child_description,
+            started,
             cleanup: GroupCleanup::Required,
             group,
             output_eof: Vec::new(),
@@ -282,13 +335,13 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
 
     /// Describe the command in a timeout diagnostic.
     #[must_use]
-    pub(super) fn command(&self) -> &str { &self.command }
+    pub(super) fn command(&self) -> &str { self.child_description.text() }
 
     /// Limit the collection of this command's output. Create it before the wait for the exit,
     /// so that the exit and the output share one time limit.
     #[must_use]
     pub(super) fn output_deadline(&self, duration: Duration) -> ChildDeadline {
-        ChildDeadline::new(&self.command, OUTPUT_END, duration)
+        ChildDeadline::new(self.command(), OUTPUT_END, duration)
     }
 
     /// Wait for exit without letting a stalled child block the caller indefinitely.
@@ -296,20 +349,14 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// # Errors
     /// Returns a named timeout or an operating system wait error.
     pub(super) fn wait(&mut self, duration: Duration) -> io::Result<ExitStatus> {
-        let result = wait_for_exit(&mut self.child, &self.command, duration);
+        let result = wait_for_exit(&mut self.child, self.child_description.text(), duration);
         if result.is_err() {
             self.terminate(TERMINATION_DEADLINE);
             self.stop();
         } else {
-            self.record_git_exit();
+            self.child_description.record_exit(self.started);
         }
         result
-    }
-
-    fn record_git_exit(&mut self) {
-        if let Some(started) = self.git_started.take() {
-            add_microseconds(&GIT_MICROSECONDS, started.elapsed());
-        }
     }
 
     /// Let a late child remove its lock files before `stop` kills it. A stopped child handles
@@ -318,7 +365,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         if self.group.owns_process_group() {
             signal_group(self.child.id(), Signal::TERM);
             signal_group(self.child.id(), Signal::CONT);
-            let _ = wait_for_exit(&mut self.child, &self.command, duration);
+            let _ = wait_for_exit(&mut self.child, self.child_description.text(), duration);
         }
     }
 
@@ -416,7 +463,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         self.group.stop_descendants(self.child.id());
         let end = Instant::now() + REAP_DEADLINE;
         if matches!(check_exit_until(&mut self.child, end), Ok(Some(_))) {
-            self.record_git_exit();
+            self.child_description.record_exit(self.started);
             self.cleanup = GroupCleanup::Completed;
             #[cfg(test)]
             for continued in DRAINS_AFTER_CLEANUP.take() {
@@ -431,8 +478,7 @@ impl<Cleanup: DescendantCleanup> Drop for ChildProcess<Cleanup> {
 }
 
 pub(super) fn add_microseconds(total: &AtomicU64, elapsed: Duration) {
-    let microseconds = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    total.fetch_add(microseconds, Ordering::Relaxed);
+    total.fetch_add(timing::microseconds(elapsed), Ordering::Relaxed);
 }
 
 fn signal_group(group: u32, signal: Signal) {
@@ -563,7 +609,7 @@ impl OutputPipe {
                 Err(error) => return Err(error.into()),
             }
         }
-        let bytes = std::mem::take(bytes);
+        let bytes = mem::take(bytes);
         *self = Self::Complete(bytes);
         Ok(())
     }

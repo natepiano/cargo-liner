@@ -825,8 +825,8 @@ impl RepositorySnapshot {
     pub(crate) fn object_reader(&self) -> OperationObjectReader { self.objects.clone() }
 }
 
-/// Count one successful `RepositoryRead::InProcess`. `GIT_MICROSECONDS` has the time of a Git
-/// fallback.
+/// Count one successful `RepositoryRead::InProcess`.
+/// `FinishedGit` includes the time of a Git fallback.
 fn measure_status(
     read: impl FnOnce() -> Result<RepositoryRead<CheckoutStatus>, GitError>,
 ) -> Result<RepositoryRead<CheckoutStatus>, GitError> {

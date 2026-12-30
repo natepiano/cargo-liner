@@ -80,6 +80,7 @@ pub use git_driver::OptionalLocks;
 pub use git_driver::fixture_git_command;
 pub(crate) use git_driver::fixture_git_command_with_program;
 pub use git_driver::git_command;
+pub use git_trace::capture_git_events;
 pub use git_trace::capture_git_trace;
 pub use hook_command::AmbientHarnessSession;
 pub use hook_command::spawn_hook_verb;

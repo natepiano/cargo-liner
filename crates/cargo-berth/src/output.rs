@@ -50,6 +50,7 @@ use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
 use crate::constants::REVIEW_JOURNAL;
 use crate::constants::REVIEW_ORDER;
+use crate::constants::SAVED_WORK_SYSTEM_MESSAGE;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::drift::DriftEffect;
@@ -174,7 +175,7 @@ const AMBIGUOUS_RESERVATION_RECOVERY_COMMAND: &str =
     "cargo-berth check --reservation <reservation-id> --path <path>";
 
 /// The one sentence a fail-open edit decision states, wherever it is rendered.
-pub(crate) const LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
+const LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
 const CHECK_REJECTED_REQUEST_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
 const CHECK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
@@ -5700,6 +5701,32 @@ impl OutputEnvelope {
             CommandVerb::Drift => matches!(alert, Alert::UncoveredWork { .. }),
             _ => alert.for_caller(),
         }
+    }
+
+    /// Show each summary once in block order in `systemMessage`.
+    /// Keep the full warnings in `additionalContext`.
+    pub(crate) fn edit_system_message(&self, blocks: &[RenderedOutputBlock]) -> String {
+        let saved_work = self
+            .payload
+            .alerts
+            .iter()
+            .filter(|alert| matches!(alert, Alert::UncoveredWork { .. }))
+            .map(Alert::summary)
+            .collect::<HashSet<_>>();
+        let mut seen = HashSet::new();
+        blocks
+            .iter()
+            .map(|block| {
+                if saved_work.contains(&block.summary) {
+                    SAVED_WORK_SYSTEM_MESSAGE
+                } else {
+                    block.summary.as_str()
+                }
+            })
+            .map(|summary| summary.replace(['\r', '\n'], " "))
+            .filter(|summary| seen.insert(summary.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub(crate) fn caller_alert_text(&self) -> Option<String> {

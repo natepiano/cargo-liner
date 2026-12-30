@@ -332,7 +332,7 @@ Payload parts are domain types with named absent cases, never a bare `Option<T>`
 
 **`hook pre-tool-use`** is the only blocking event. A silent check produces no output.
 The hook writes notices to stdout. A notice gives no permission decision or reason.
-Only `CARGO_BERTH_BYPASS=1` returns `permissionDecision: "allow"` with a reason.
+With `CARGO_BERTH_BYPASS=1`, the hook skips the check and includes the audit result in `additionalContext`.
 The hook writes refusals to stderr and exits with code 2.
 An overlap refusal lists each holder's reservation ID, branch and activity on one line.
 It includes shared scopes only when they differ from the requested scopes.

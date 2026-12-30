@@ -12,6 +12,8 @@ use support::git;
 
 #[path = "support/answers_fixtures.rs"]
 mod answers_fixtures;
+#[path = "support/edit_notice.rs"]
+mod edit_notice;
 #[path = "support/pause_pipe.rs"]
 mod pause_pipe;
 #[path = "support/recorded_history.rs"]
@@ -38,6 +40,7 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use answers_fixtures::set_default_answer;
 use answers_fixtures::two_holders_of_the_library;
+use edit_notice::edit_context;
 
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::FIRST_RUN;
@@ -1742,9 +1745,16 @@ fn assert_edit_authorized(root: &Path, path: &str, session: &str) {
     assert!(edit.status.success(), "{edit:?}");
     assert!(edit.stderr.is_empty(), "{edit:?}");
     if !edit.stdout.is_empty() {
-        assert_eq!(
-            json_output(&edit)["systemMessage"],
-            "cargo-berth authorized this edit and stated the detail below itself."
+        let notice = json_output(&edit);
+        edit_context(&notice).expect("read the edit notice");
+        let message = notice["systemMessage"].as_str().expect("read the summary");
+        assert_ne!(
+            message, "cargo-berth could not establish edit safety.",
+            "{notice}"
+        );
+        assert!(
+            !message.is_empty() && !message.contains("authorized"),
+            "{notice}"
         );
     }
 }
@@ -5086,6 +5096,20 @@ fn a_default_answer_lets_an_overlapping_first_touch_edit_proceed() {
         checked_json["payload"]["data"]["answered"],
         serde_json::json!(holders)
     );
+
+    // A new worktree has no overlap answer from the earlier check.
+    let (_directory, fourth) = foreign_worktree(&repository, "fourth");
+    let edit = run_edit_hook(&fourth, "src/lib.rs", "fourth");
+    assert!(edit.status.success(), "{edit:?}");
+    let notice = json_output(&edit);
+    let context = edit_context(&notice).expect("read the default overlap answer");
+    assert_eq!(
+        notice["systemMessage"],
+        "cargo-berth recorded the repository's default overlap answer."
+    );
+    for holder in holders {
+        assert!(context.contains(&holder), "{notice}");
+    }
 }
 
 #[test]

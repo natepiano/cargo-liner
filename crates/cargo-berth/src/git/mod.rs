@@ -36,6 +36,7 @@ mod saved_merge;
 mod snapshot;
 mod spawn_lock;
 mod target_introductions;
+mod timing;
 mod trunk_merge_index;
 mod work;
 mod worktree;
@@ -62,7 +63,6 @@ pub(crate) use accepted_files::path_differences;
 pub(crate) use accepted_files::replayed_change;
 pub(crate) use accepted_files::rewritten_accepted_files;
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
-pub(crate) use child::GIT_MICROSECONDS;
 pub(crate) use child::GIT_PROCESSES;
 pub(crate) use command::GitReply;
 #[cfg(test)]
@@ -231,6 +231,7 @@ use spawn_observation::SpawnContention;
 use spawn_observation::observe_spawn_contention;
 #[cfg(test)]
 pub(crate) use test_process_group::TestProcessGroup;
+pub(crate) use timing::FinishedGit;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
 pub(crate) use worktree::ObservedWorktreeHead;
 pub(crate) use worktree::WorktreeHeadComparison;

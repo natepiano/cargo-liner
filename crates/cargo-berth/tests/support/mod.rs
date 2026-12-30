@@ -10,6 +10,7 @@ pub(crate) mod fixtures;
 pub(crate) mod git {
     mod child;
     mod spawn_lock;
+    mod timing;
 
     mod constants {
         use std::time::Duration;
