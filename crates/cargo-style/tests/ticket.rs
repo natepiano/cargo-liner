@@ -31,7 +31,6 @@ mod yield_couplings;
 mod yield_decisions;
 
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
@@ -46,11 +45,9 @@ use test_process::private_directory;
 use test_result::TestResult;
 use ticket_fixture::draft;
 use ticket_writer::call;
+use ticket_writer::checked_extension;
 use ticket_writer::fixture_ledger;
 use ticket_writer::successful;
-
-/// nextest sets this variable to the path of the checked ticket library.
-const TICKET_LIBRARY_ENV: &str = "CARGO_STYLE_TICKET_LIBRARY";
 
 const PYTHON_DEADLINE: Duration = Duration::from_secs(60);
 const RESERVE_ID_ARGS: [&str; 5] = ["ticket", "reserve-id", "--repo", ".", "--ledger"];
@@ -133,27 +130,6 @@ enum InstallPart {
     Empty,
     Previous,
     Success,
-}
-
-fn checked_extension() -> TestResult<PathBuf> {
-    let library =
-        PathBuf::from(std::env::var_os(TICKET_LIBRARY_ENV).ok_or_else(|| {
-            format!("setup-ticket-extension.sh did not set {TICKET_LIBRARY_ENV}")
-        })?);
-    let bytes = std::fs::read(&library).map_err(|error| {
-        format!(
-            "Cannot read {} from setup-ticket-extension.sh. {error}",
-            library.display()
-        )
-    })?;
-    let build = env!("CARGO_STYLE_PROGRAM_VERSION");
-    let pattern = regex::bytes::Regex::new(&regex::escape(build))?;
-    assert!(
-        pattern.is_match(&bytes),
-        "{} lacks the cargo-style build ID {build}",
-        library.display()
-    );
-    Ok(library)
 }
 
 #[test]

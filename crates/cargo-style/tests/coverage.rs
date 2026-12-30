@@ -264,10 +264,47 @@ fn check_cases(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SummaryGroup {
+    LegacyMarkers,
+    SchemaAndRules,
+    OtherRequests,
+}
+
+impl CoverageCase {
+    // Each group starts with a projection that fills membership_summaries.
+    fn summary_group(&self) -> SummaryGroup {
+        match self.name.as_str() {
+            "repository coverage"
+            | "complete empty legacy markers yield zero B cells"
+            | "legacy WAL supplies an ignored Rust path"
+            | "legacy D path that equals its crate uses crate scope" => SummaryGroup::LegacyMarkers,
+            "schema 47 coverage" | "tier A rule request" | "tier C rule request" => {
+                SummaryGroup::SchemaAndRules
+            },
+            _ => SummaryGroup::OtherRequests,
+        }
+    }
+}
+
+#[test]
+fn coverage_summaries_for_legacy_markers() -> TestResult<()> {
+    check_stored_replies(SummaryGroup::LegacyMarkers)
+}
+
+#[test]
+fn coverage_summaries_for_schema_and_rule_requests() -> TestResult<()> {
+    check_stored_replies(SummaryGroup::SchemaAndRules)
+}
+
+#[test]
+fn coverage_summaries_for_other_requests() -> TestResult<()> {
+    check_stored_replies(SummaryGroup::OtherRequests)
+}
+
 /// Coverage serves a stored reply on a hit and replaces it after damage or an input change.
 /// A ledger without `ledger_revision` stores no reply.
-#[test]
-fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
+fn check_stored_replies(group: SummaryGroup) -> TestResult<()> {
     let fixture = private_directory("cargo-style-coverage-summary-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
@@ -275,10 +312,11 @@ fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
     let names: Vec<_> = cases
         .iter()
         .filter(|case| matches!(case.result, ExpectedCoverage::Reply { .. }))
+        .filter(|case| case.summary_group() == group)
         .map(|case| case.name.as_str())
         .collect();
     if names.is_empty() {
-        return Err("no saved coverage replies".into());
+        return Err(format!("no saved coverage replies for {group:?}").into());
     }
     let mut replies = oracle_cases(root, CoverageFixture::Judgments, &names)?;
     assert!(!replies.is_empty(), "the oracle returned no coverage reply");
