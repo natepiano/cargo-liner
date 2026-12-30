@@ -962,6 +962,37 @@ mod tests {
     }
 
     #[test]
+    fn eviction_preserves_each_answer_and_its_order() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join(SAVED_MERGES_FILE);
+        let half = MAXIMUM_SAVED_BYTES / 2;
+        let mut answers = [
+            merge(1, 10, half + 1)?,
+            merge(1, 11, half)?,
+            merge(1, 12, 1)?,
+            merge(1, 13, half)?,
+            merge(1, 14, 1)?,
+        ];
+        for index in [0, 2, 3] {
+            answers[index].settings = MergeSettings([1; 32]);
+        }
+
+        let record = super::encode(&answers);
+        assert_eq!(record.lists.len(), 2);
+        assert_eq!(record.paths.len(), 2);
+        fs::write(&file, serde_json::to_vec(&record)?)?;
+        let saved = super::read_saved(&file);
+        let kept = &answers[1..];
+        assert_eq!(saved.len(), kept.len());
+        for (actual, expected) in saved.iter().zip(kept) {
+            assert_eq!(actual.settings, expected.settings);
+            assert!(actual.merge_comparison == expected.merge_comparison);
+            assert_eq!(actual.paths, expected.paths);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Set BERTH_OLD_MERGES to the old file for the timing run"]
     fn measure_saved_merges() -> FixtureResult {
         fn median(mut operation: impl FnMut() -> FixtureResult) -> FixtureResult<Duration> {
@@ -985,33 +1016,60 @@ mod tests {
         let directory = tempfile::tempdir_in(source.parent().ok_or("missing directory")?)?;
         let file = directory.path().join("answers");
         let temporary = directory.path().join("temporary");
+        let measure =
+            |old: bool, input: &[SavedMerge], kept: usize| -> FixtureResult<(Duration, Duration)> {
+                let write = median(|| {
+                    let bytes = if old {
+                        serde_json::to_vec(&original)?
+                    } else {
+                        serde_json::to_vec(&super::encode(input))?
+                    };
+                    fs::write(&temporary, bytes)?;
+                    fs::rename(&temporary, &file)?;
+                    Ok(())
+                })?;
+                let read = median(|| {
+                    let bytes = fs::read(&file)?;
+                    if old {
+                        let saved: Vec<OldMerge> = serde_json::from_slice(&bytes)?;
+                        assert_eq!(saved.len(), kept);
+                    } else {
+                        let saved = super::decode(serde_json::from_slice(&bytes)?)
+                            .ok_or("invalid number")?;
+                        assert_eq!(saved.len(), kept);
+                        std::hint::black_box(super::merge_index(&saved));
+                    }
+                    Ok(())
+                })?;
+                Ok((read, write))
+            };
         for old in [true, false] {
-            let write = median(|| {
-                let bytes = if old {
-                    serde_json::to_vec(&original)?
-                } else {
-                    serde_json::to_vec(&super::encode(&answers))?
-                };
-                fs::write(&temporary, bytes)?;
-                fs::rename(&temporary, &file)?;
-                Ok(())
-            })?;
-            let read = median(|| {
-                let bytes = fs::read(&file)?;
-                if old {
-                    let saved: Vec<OldMerge> = serde_json::from_slice(&bytes)?;
-                    assert_eq!(saved.len(), answers.len());
-                } else {
-                    let saved =
-                        super::decode(serde_json::from_slice(&bytes)?).ok_or("invalid number")?;
-                    assert_eq!(saved.len(), answers.len());
-                    std::hint::black_box(super::merge_index(&saved));
-                }
-                Ok(())
-            })?;
+            let (read, write) = measure(old, &answers, answers.len())?;
             let format = if old { "old" } else { "new" };
             println!("{format} read {read:?}, write {write:?}");
         }
+
+        // One extra answer guarantees eviction even if the byte limit permits all the rows.
+        let mut full = Vec::with_capacity(MAXIMUM_SAVED_MERGES + 1);
+        for (number, answer) in answers
+            .iter()
+            .cycle()
+            .take(MAXIMUM_SAVED_MERGES + 1)
+            .enumerate()
+        {
+            let mut comparison = answer.merge_comparison.clone();
+            comparison.compared = commit(FIRST_HEAD + number)?;
+            full.push(SavedMerge {
+                settings:         answer.settings,
+                merge_comparison: comparison,
+                paths:            Arc::clone(&answer.paths),
+            });
+        }
+        let kept = super::encode(&full).answers.len();
+        assert!(kept > 0 && kept < full.len());
+        let (read, write) = measure(false, &full, kept)?;
+        let bytes = size(&file)?;
+        println!("full {kept} answers, {bytes} bytes, read {read:?}, write {write:?}");
         Ok(())
     }
 

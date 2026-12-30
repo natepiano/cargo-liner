@@ -238,6 +238,7 @@ Only a request for paths copies the selected list.
 An invalid number or an unreadable file gives no answers. The next successful save replaces the file.
 Only when the new file is absent does a command read `merge-answers.json` for its initial answers.
 The first save writes only the new file. Older programs continue to use the old file.
+If the old file is nearly full and shares few paths, the first save can discard its oldest answers and cause repeated merges.
 A failed merge saves nothing.
 A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
 It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
@@ -251,6 +252,8 @@ It keeps the newest answers first and counts each shared row once.
 An answer that exceeds the byte limit alone removes no other answer.
 A complete check uses the present target, so its answers stay longer than those for an old target.
 `SessionStart` removes each file and each temporary file 24 hours after its last write.
+
+FULL_FILE_TIMES
 
 ### Status of the other worktrees
 
