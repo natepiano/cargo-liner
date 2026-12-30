@@ -15511,8 +15511,7 @@ fn a_claim_warns_about_an_active_run_merged_without_a_checkpoint() -> TestResult
     for remove in [false, true] {
         let (lane, active, _directory, id) = active_lane()?;
         let root = lane.root();
-        commit_fixture_file(&active, "active.rs")?;
-        GIT.run_without_hooks(root, ["branch", "-f", "integration", "active"]);
+        land_active(root, &active)?;
         if remove {
             lane.refresh_extents()?;
             let checkout = active
@@ -15540,6 +15539,44 @@ fn active_lane() -> TestResult<(SavedLane, PathBuf, TempDir, String)> {
     GIT.run_without_hooks(&active, ["merge", "--ff-only", "integration"]);
     let id = hook_evidence_templates::claim_for_integration(&active, "active.rs", "active")?;
     Ok((lane, active, directory, id))
+}
+
+fn land_active(root: &Path, active: &Path) -> TestResult {
+    commit_fixture_file(active, "active.rs")?;
+    GIT.run_without_hooks(root, ["branch", "-f", "integration", "active"]);
+    Ok(())
+}
+
+fn assert_run_still_active(root: &Path, id: &str) {
+    assert!(read_journal(root).iter().all(|event| {
+        event["reservation_id"] != id || (event["op"] != "checkpoint" && event["op"] != "release")
+    }));
+}
+
+#[test]
+fn bash_warns_when_an_active_holder_lands_without_a_cover() -> TestResult {
+    let (lane, active, _directory, id) = active_lane()?;
+    let root = lane.root();
+    claim_path(root, "active.rs", "reader")?;
+    let payload = begin_bash(root, "reader")?;
+    land_active(root, &active)?;
+    fs::write(root.join("active.rs"), "reader change\n")?;
+    assert_saved_notice(&run_post_tool_use(root, &payload)?, &id, "active holder")?;
+    assert_run_still_active(root, &id);
+    Ok(())
+}
+
+#[test]
+fn full_drift_warns_when_an_active_holder_lands_without_a_cover() -> TestResult {
+    let (lane, active, _directory, id) = active_lane()?;
+    let root = lane.root();
+    claim_path(root, "active.rs", "reader")?;
+    land_active(root, &active)?;
+    fs::write(root.join("active.rs"), "reader change\n")?;
+    let drift = run_berth_with_session(root, &["drift", "--full", "--json"], "reader")?;
+    assert_eq!(saved_warnings(&drift)?[0]["reservation_id"], id);
+    assert_run_still_active(root, &id);
+    Ok(())
 }
 
 #[test]
@@ -15817,13 +15854,122 @@ fn a_confirmed_cover_protects_the_file_without_a_warning() -> TestResult {
     Ok(())
 }
 
+fn switch_to_unrelated_trunk(root: &Path) {
+    let unrelated = GIT.stdout(root, ["commit-tree", "HEAD^{tree}", "-m", "unrelated"]);
+    GIT.run_without_hooks(root, ["branch", "-f", TRUNK_BRANCH, unrelated.trim()]);
+    GIT.run_without_hooks(root, ["reset", "--hard", TRUNK_BRANCH]);
+}
+
+#[test]
+fn a_stale_scan_repeats_a_failed_warning_comparison() -> TestResult {
+    let lane = SavedLane::new()?;
+    let root = lane.root();
+    switch_to_unrelated_trunk(root);
+    let first = saved_warnings(&claim_incoming(root, "reader")?)?;
+    assert_eq!(first[0]["comparison"]["status"], "failed");
+    age_reservations(root, &[&lane.id])?;
+    clear_saved_merges(root)?;
+    let failures: Vec<Value> = from_slice(&fs::read(
+        root.join(".git/cargo-berth/merge-failures.json"),
+    )?)?;
+    let trunk = git_revision(root, TRUNK_BRANCH)?;
+    let target = git_revision(root, "integration")?;
+    assert!(
+        failures.iter().any(|entry| {
+            entry["comparison"]["ours"] == trunk
+                && entry["comparison"]["theirs"] == target
+                && entry["warning"].is_array()
+        }),
+        "{failures:?}"
+    );
+    let traces = TempDir::new()?;
+    let trace = traces.path().join("commands");
+    let board = capture_git_trace(
+        berth_command(BERTH_EXECUTABLE)
+            .current_dir(root)
+            .args(["board", "--json"])
+            .env_remove("CARGO_BERTH_RUN")
+            .env_remove(SESSION_ENVIRONMENT),
+        &trace,
+    )?;
+    require_success(&board, "stale scan")?;
+    assert_target_comparisons(&fs::read_to_string(trace)?, 1);
+    let answer = json_output(&board)?;
+    let entries = required_array(&answer, "/payload/data/alerts/entries", "stale scan")?;
+    assert!(
+        entries.iter().any(
+            |entry| entry["kind"] == "target_uncovered" && entry.to_string().contains(&lane.id)
+        ),
+        "{answer}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() -> TestResult {
+    let lane = SavedLane::new()?;
+    let root = lane.root();
+    let (_directory, second) = add_worktree(&lane.repository, "second-holder")?;
+    GIT.run_without_hooks(root, ["branch", "other-target", TRUNK_BRANCH]);
+    let claim = run_berth_with_session(
+        &second,
+        &["claim", "incoming.rs", "--target", "other-target", "--json"],
+        "second",
+    )?;
+    let id = claimed_reservation_id(&claim)?;
+    GIT.run_without_hooks(&second, ["merge", "--ff-only", "peer"]);
+    assert_reservation_open(&run_berth_with_session(
+        &second,
+        &["release", &id, "--json"],
+        "second",
+    )?);
+    let checkpoints = journal_events(root, "checkpoint");
+    assert_eq!(checkpoints.len(), 2, "{checkpoints:?}");
+    assert_eq!(
+        checkpoints[1]["protected_tip"],
+        checkpoints[0]["protected_tip"]
+    );
+    switch_to_unrelated_trunk(root);
+    // Only the second target joins the two histories. The reader has the shared checkpoint.
+    let joined = GIT.stdout(
+        root,
+        [
+            "commit-tree",
+            "peer^{tree}",
+            "-p",
+            TRUNK_BRANCH,
+            "-p",
+            "peer",
+            "-m",
+            "joined",
+        ],
+    );
+    GIT.run_without_hooks(root, ["branch", "-f", "other-target", joined.trim()]);
+    GIT.run_without_hooks(root, ["reset", "--hard", "other-target"]);
+    clear_saved_merges(root)?;
+    let (warnings, commands) = trace_saved_work(root, &["claim", "incoming.rs", "--json"])?;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["reservation_id"], lane.id);
+    assert_eq!(warnings[0]["comparison"]["status"], "failed");
+    let saved: Vec<Value> =
+        from_slice(&fs::read(root.join(".git/cargo-berth/merge-answers.json"))?)?;
+    let trunk = git_revision(root, TRUNK_BRANCH)?;
+    assert!(
+        saved.iter().any(|entry| {
+            entry["comparison"]["ours"] == trunk
+                && entry["comparison"]["theirs"] == joined.trim()
+                && entry["paths"] == json!(["incoming.rs"])
+        }),
+        "{saved:?} {commands}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_failed_target_comparison_warns_with_its_error() -> TestResult {
     let lane = SavedLane::new()?;
     let root = lane.root();
-    let unrelated = GIT.stdout(root, ["commit-tree", "HEAD^{tree}", "-m", "unrelated"]);
-    GIT.run_without_hooks(root, ["branch", "-f", TRUNK_BRANCH, unrelated.trim()]);
-    GIT.run_without_hooks(root, ["reset", "--hard", TRUNK_BRANCH]);
+    switch_to_unrelated_trunk(root);
     let output = claim_incoming(root, "reader")?;
     let answer = json_output(&output)?;
     let blocks = required_array(&answer, "/presentation/blocks", "failed comparison")?;
@@ -15973,18 +16119,57 @@ fn identical_work_after_a_squash_needs_no_warning_or_second_merge() -> TestResul
     assert_repeated_saved_check(root)
 }
 
+fn rename_incoming(root: &Path) {
+    GIT.run_without_hooks(root, ["mv", "incoming.rs", "intermediate.rs"]);
+    GIT.run_without_hooks(root, ["mv", "intermediate.rs", "Incoming.rs"]);
+    GIT.run_without_hooks(root, ["commit", "-qm", "change case"]);
+}
+
+#[test]
+fn a_case_only_trunk_rename_keeps_the_conflict_with_the_reader() -> TestResult {
+    let lane = SavedLane::new()?;
+    let root = lane.root();
+    GIT.run_without_hooks(root, ["config", "core.ignorecase", "true"]);
+    GIT.run_without_hooks(root, ["merge", "--ff-only", "peer"]);
+    let (_directory, renamed) = add_worktree(&lane.repository, "renamed")?;
+    rename_incoming(&renamed);
+    GIT.run_without_hooks(root, ["branch", "-f", TRUNK_BRANCH, "renamed"]);
+    for (checkout, text) in [(root, "reader\n"), (lane.peer.as_path(), "holder\n")] {
+        fs::write(checkout.join("incoming.rs"), text)?;
+        GIT.run_without_hooks(checkout, ["commit", "-qam", "edit incoming"]);
+    }
+    hook_evidence_templates::advance_integration(root);
+    let claim = claim_incoming(root, "reader")?;
+    let warnings = saved_warnings(&claim)?;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["comparison"]["files"], json!(["Incoming.rs"]));
+    Ok(())
+}
+
 #[test]
 fn a_told_file_skips_the_merge_with_uncertain_settings() -> TestResult {
-    let lane = SavedLane::with_held_file()?;
-    let root = lane.root();
-    fs::write(root.join("incoming.rs"), "reader change\n")?;
-    let args = ["drift", "--full", "--json"];
-    let first = run_berth_with_session(root, &args, "reader")?;
-    assert_eq!(saved_warnings(&first)?[0]["reservation_id"], lane.id);
-    clear_saved_merges(root)?;
-    let (warnings, commands) = trace_saved_work_with(root, &args, &[("GIT_ATTR_NOSYSTEM", "1")])?;
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_target_comparisons(&commands, 0);
+    for changed_case in [false, true] {
+        let lane = SavedLane::with_held_file()?;
+        let root = lane.root();
+        if changed_case {
+            GIT.run_without_hooks(root, ["config", "core.ignorecase", "true"]);
+            rename_incoming(&lane.peer);
+            hook_evidence_templates::advance_integration(root);
+        }
+        fs::write(root.join("incoming.rs"), "reader change\n")?;
+        let args = ["drift", "--full", "--json"];
+        let first = run_berth_with_session(root, &args, "reader")?;
+        let warnings = saved_warnings(&first)?;
+        assert_eq!(warnings[0]["reservation_id"], lane.id);
+        if changed_case {
+            assert_eq!(warnings[0]["comparison"]["files"], json!(["Incoming.rs"]));
+        }
+        clear_saved_merges(root)?;
+        let (warnings, commands) =
+            trace_saved_work_with(root, &args, &[("GIT_ATTR_NOSYSTEM", "1")])?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_target_comparisons(&commands, 0);
+    }
     Ok(())
 }
 
@@ -16054,16 +16239,13 @@ fn two_saved_reservations_share_one_target_comparison() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_claim_reuses_the_comparison_that_kept_a_stale_checkpoint_open() -> TestResult {
-    let lane = SavedLane::new()?;
-    let root = lane.root();
-    let (_directory, spare) = add_worktree(&lane.repository, "spare")?;
-    let stale = claim_path(&spare, "spare.rs", "spare")?;
+fn age_reservations(root: &Path, ids: &[&str]) -> TestResult {
     let events = read_journal(root);
     let mut journal = File::create(root.join(JOURNAL_PATH))?;
     for mut event in events {
-        if event["op"] == "claim" || event["op"] == "checkpoint" {
+        if (event["op"] == "claim" || event["op"] == "checkpoint")
+            && ids.iter().any(|id| event["reservation_id"] == *id)
+        {
             event["at"] = json!("2020-01-01T00:00:00.000Z");
         }
         writeln!(journal, "{event}")?;
@@ -16075,6 +16257,39 @@ fn a_claim_reuses_the_comparison_that_kept_a_stale_checkpoint_open() -> TestResu
             fs::remove_file(path)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn capacity_recovery_keeps_the_wait_of_a_fresh_active_holder() -> TestResult {
+    let (lane, active, _directory, id) = active_lane()?;
+    let root = lane.root();
+    let (_spare_directory, spare) = add_worktree(&lane.repository, "spare")?;
+    let stale = claim_path(&spare, "spare.rs", "spare")?;
+    age_reservations(root, &[&stale])?;
+    land_active(root, &active)?;
+    fs::write(
+        root.join(CONFIGURATION_PATH),
+        format!("trunk = \"{TRUNK_BRANCH}\"\nmaximum_reservations = 2\n"),
+    )?;
+    let claim = run_berth_with_session(root, &["claim", "active.rs", "--json"], "reader")?;
+    assert_eq!(saved_warnings(&claim)?[0]["reservation_id"], id);
+    assert!(
+        journal_events(root, "release")
+            .iter()
+            .any(|event| event["reservation_id"] == stale)
+    );
+    assert_run_still_active(root, &id);
+    Ok(())
+}
+
+#[test]
+fn a_claim_reuses_the_comparison_that_kept_a_stale_checkpoint_open() -> TestResult {
+    let lane = SavedLane::new()?;
+    let root = lane.root();
+    let (_directory, spare) = add_worktree(&lane.repository, "spare")?;
+    let stale = claim_path(&spare, "spare.rs", "spare")?;
+    age_reservations(root, &[&lane.id, &stale])?;
     fs::write(
         root.join(CONFIGURATION_PATH),
         format!("trunk = \"{TRUNK_BRANCH}\"\nmaximum_reservations = 1\n"),

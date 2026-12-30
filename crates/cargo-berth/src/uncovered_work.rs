@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 use std::cell::LazyCell;
+use std::collections::HashSet;
 
+use crate::alert;
 use crate::alert::Alert;
 use crate::alert::UncoveredComparison;
 use crate::edge::TargetObservation;
@@ -69,12 +71,11 @@ fn pending<'a, 'files>(
                         asked
                     };
                     narrower.kind == ScopeKind::Tree
-                        || !told(holder, target, &narrower.path)
-                            && !holder.protects_path_in_worktree(
-                                acting,
-                                narrower.path.as_str().as_bytes(),
-                                case,
-                            )
+                        || !holder.protects_path_in_worktree(
+                            acting,
+                            narrower.path.as_str().as_bytes(),
+                            case,
+                        ) && !told(holder, target, &narrower.path)
                 })
             })
             .cloned()
@@ -111,7 +112,7 @@ pub(crate) fn judge_drift(
     })
 }
 
-const fn path_case(report: &ReconciliationReport) -> PathCase {
+pub(crate) const fn path_case(report: &ReconciliationReport) -> PathCase {
     match report.path_case {
         ReconciledPathCase::Known(case) => case,
         ReconciledPathCase::Unavailable => PathCase::Insensitive,
@@ -131,7 +132,7 @@ pub(crate) fn judge<'files>(
     let known = LazyCell::new(|| hook::repository_lines(&repository.context().ledger_directory()));
     let acting = report.invoking_worktree();
     let told = |holder: &Reservation, target: &IntegrationTarget, path: &ReservationScopePath| {
-        known.contains(&Alert::file_key(acting, holder.id(), target, path))
+        known.contains(&Alert::file_key(acting, holder.id(), target, path, case))
     };
     let work = pending(report, case, told, || requested.as_ref());
     let Ok(mut uncovered_paths) = report.uncovered_paths.try_borrow_mut() else {
@@ -179,8 +180,8 @@ pub(crate) fn judge<'files>(
                             && requested
                                 .iter()
                                 .any(|scope| scope.contains_file_path(bytes, case))
-                            && !told(holder, target, path)
                             && !holder.protects_path_in_worktree(acting, bytes, case)
+                            && !told(holder, target, path)
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -191,12 +192,7 @@ pub(crate) fn judge<'files>(
                     && let Ok(changes) =
                         head_paths.compare(branch, || repository.uncovered_paths(head, branch))
                 {
-                    // The merge returns sorted paths, including conflicts.
-                    files.retain(|file| {
-                        changes
-                            .binary_search_by(|path| path.as_str().cmp(file.as_str()))
-                            .is_ok()
-                    });
+                    retain_changes(&mut files, changes, case);
                 }
                 if files.is_empty() {
                     continue;
@@ -217,4 +213,25 @@ pub(crate) fn judge<'files>(
         });
     }
     alerts
+}
+
+fn retain_changes(
+    files: &mut Vec<ReservationScopePath>,
+    changes: &[ReservationScopePath],
+    case: PathCase,
+) {
+    if case == PathCase::Sensitive {
+        // Git returns sorted paths, including conflicts.
+        files.retain(|file| {
+            changes
+                .binary_search_by(|path| path.as_str().cmp(file.as_str()))
+                .is_ok()
+        });
+    } else {
+        let keys = changes
+            .iter()
+            .map(|path| alert::file_identity(path, case))
+            .collect::<HashSet<_>>();
+        files.retain(|file| keys.contains(alert::file_identity(file, case).as_ref()));
+    }
 }

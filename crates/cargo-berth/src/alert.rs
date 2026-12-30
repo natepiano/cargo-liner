@@ -1,5 +1,6 @@
 //! Durable alerts derived from retained journal state and current git evidence.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt;
@@ -38,6 +39,7 @@ use crate::reservation::ReservationEvidenceState;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
+use crate::scope::PathCase;
 use crate::worktree::WorktreeLiveness;
 
 /// The JSON gives the target and the reservations only.
@@ -213,17 +215,29 @@ pub(crate) enum Alert {
     OrphanedOutstanding(OrphanedOutstandingAlert),
 }
 
+pub(crate) fn file_identity(path: &ReservationScopePath, case: PathCase) -> Cow<'_, str> {
+    match case {
+        PathCase::Sensitive => Cow::Borrowed(path.as_str()),
+        PathCase::Insensitive => Cow::Owned(
+            ReservationScope::file(path.clone())
+                .component_keys(case)
+                .join("/"),
+        ),
+    }
+}
+
 impl Alert {
     pub(crate) fn file_key(
         acting: WorktreeId,
         id: ReservationId,
         target: &IntegrationTarget,
         file: &ReservationScopePath,
+        case: PathCase,
     ) -> String {
         format!(
             "uncovered_work {acting} {id} {} file {:?}",
             target.reference(),
-            file.as_str()
+            file_identity(file, case)
         )
     }
 
@@ -231,6 +245,7 @@ impl Alert {
     pub(crate) fn retain_untold(
         &mut self,
         acting: WorktreeId,
+        case: PathCase,
         tell: impl FnOnce(&str) -> UntoldDetail,
     ) -> bool {
         let Self::UncoveredWork {
@@ -249,8 +264,9 @@ impl Alert {
             );
             return matches!(tell(&key), UntoldDetail::Untold(_));
         };
-        let key =
-            |file: &ReservationScopePath| Self::file_key(acting, *reservation_id, target, file);
+        let key = |file: &ReservationScopePath| {
+            Self::file_key(acting, *reservation_id, target, file, case)
+        };
         let keys = files.iter().map(&key).collect::<Vec<_>>().join("\n");
         let UntoldDetail::Untold(untold) = tell(&keys) else {
             return false;

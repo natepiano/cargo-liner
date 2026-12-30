@@ -663,6 +663,8 @@ Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-be
 A claim, a widening, an edit check or a Bash hook can warn about a file that another worktree saved.
 The check considers saved checkpoints and active reservations that remain open because the target has no cover.
 This includes a merged holder whose checkout no longer exists.
+Drift and Bash can identify a live active holder from an empty extent when its HEAD equals the target tip.
+If the tips differ, the next claim or complete check must verify that the target contains the holder commit.
 The warning changes no decision. An edit hook with only this warning sends context and a system message.
 
 The check finds unprotected files that a merge of the target into the trunk would change.
@@ -677,6 +679,7 @@ That warning does not suppress a later warning about files.
 If the HEAD comparison fails, the warning lists the files from the trunk comparison.
 
 If the holder reserved a folder, the warning can name that holder for a file that another commit changed in the folder.
+After an empty commit and checkout removal, the warning can name that holder for a file that only another branch changed.
 
 An edit check on a file you already hold can warn at once if it must settle a recorded conflict.
 Otherwise, the next Bash check can warn about an earlier change.

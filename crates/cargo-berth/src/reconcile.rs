@@ -5271,7 +5271,7 @@ fn complete_reconciliation_plan(
         &plan.action.repository_snapshot,
         &plan.action.object_reader,
     );
-    list_unrecorded_heads(context.repository, reservations, &extents, plan);
+    record_holder_heads(context, reservations, &extents, plan);
     list_rewritten_commits(context, &mut plan.action);
     plan.action
         .unrecorded_commits
@@ -5385,10 +5385,10 @@ fn end_planned_releases(
     }
 }
 
-/// List the HEAD of each holder whose files gave no answer. The journal then keeps the last HEAD
-/// that gave one, so no record names the new commit. A commit that the target has needs no ref.
-fn list_unrecorded_heads(
-    repository: &git::RepositorySnapshot,
+/// Record waits that drift can prove from an observed HEAD and an empty extent.
+/// Keep a ref for an unobserved holder HEAD unless the target already has that commit.
+fn record_holder_heads(
+    context: &ReconciliationEvidenceContext<'_>,
     reservations: &RetainedReservationSet,
     extents: &MergeExtentReconciliation,
     plan: &mut ReconciliationPlan,
@@ -5404,13 +5404,27 @@ fn list_unrecorded_heads(
             reservation.actor().worktree,
             snapshot.recorded_target(reservation.id()).clone(),
         );
-        if extents.observed_by_holder.contains_key(&holder) {
+        if let Some(extent) = extents.observed_by_holder.get(&holder) {
+            // Drift defers run endings. Equal tips prove the landing without a history read.
+            if matches!(context.holder_status_read, HolderStatusRead::JudgedFiles(_))
+                && matches!(context.merged_run_endings, MergedRunEndings::Defer)
+                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                && !reservation.is_plan_shrink()
+                && plan.action.covers.decision(&holder.1).check().is_err()
+                && let Some((key, head)) =
+                    merged_run_head(reservation, reservations, extent, context, snapshot)
+                && head == key.trunk
+                && matches!(snapshot.targets().get(&holder.1), Some(TargetObservation::Resolved(tip)) if *tip == head)
+                && run_did_work(reservation, key)
+            {
+                plan.action.covers.waiting.insert(reservation.id());
+            }
             continue;
         }
         let Ok(head) = observed_holder_head(reservation, snapshot) else {
             continue;
         };
-        if !target_history_has(repository, snapshot, reservation.id(), head) {
+        if !target_history_has(context.repository, snapshot, reservation.id(), head) {
             plan.action
                 .unrecorded_commits
                 .commits

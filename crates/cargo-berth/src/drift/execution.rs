@@ -883,7 +883,7 @@ fn judge_drift_files(
 fn finish_drift_output(
     mut output_envelope: OutputEnvelope,
     reconciliation_report: ReconciliationReport,
-    capacity_recovery: ClaimCapacityRecovery,
+    mut capacity_recovery: ClaimCapacityRecovery,
     repository: &RepositorySnapshot,
     selection: DriftReservationSelection,
 ) -> OutputEnvelope {

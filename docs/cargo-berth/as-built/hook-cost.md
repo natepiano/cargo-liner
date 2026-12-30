@@ -495,7 +495,9 @@ Without an eligible overlap, it starts no Git process.
 
 Only a matching file needs a second comparison of the target with the acting HEAD.
 If HEAD equals the trunk tip, the first comparison suffices.
-The warning uses one merge batch for both comparisons. Equal tips need no process.
+When the warning makes both comparisons, they share one merge batch.
+The stale scan uses its own batch. If it supplies the trunk comparison, a different acting HEAD can require another batch.
+Equal tips need no process.
 A fatal error can start a new batch. Each pair can need one `git diff` if the internal read fails.
 
 The warning uses `merge-answers.json` when both tips and the merge settings match.
