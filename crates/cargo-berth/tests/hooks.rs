@@ -14168,9 +14168,8 @@ fn parallel_bash_writes(order: FinishOrder, results: HookResults) -> TestResult 
     };
     let holder = claim_path(&fixture.other, "w.rs", HOLDER_SESSION)?;
     dirty_source(&fixture.other, "w.rs")?;
-    // The recorded holder extent makes the reconciliation of a paused hook wait for its comparison.
-    // Without it, the reconciliation can open `MUTATION_LOCK_PATH` while `fail_paused_mutation`
-    // blocks that path.
+    // Record the holder extent so reconciliation waits for each hook's comparison.
+    // Neither paused hook can open the lock while we replace it.
     require_success(
         &run_berth(root, &["board", "--json"])?,
         "record the holder extent",
@@ -14210,7 +14209,8 @@ fn parallel_bash_writes(order: FinishOrder, results: HookResults) -> TestResult 
                 assert_only_new_claim(root, claims, path);
             },
             _ => {
-                fail_paused_mutation(root, call)?;
+                let output = with_blocked_mutation_lock(root, || call.continue_and_wait())?;
+                require_success(&output, "mutation lock open failure")?;
                 continue;
             },
         }
@@ -14288,32 +14288,39 @@ fn fail_mutation_after_comparison(
 ) -> TestResult {
     let notes = quiet_note_contents(root)?;
     fs::write(root.join("short.tmp"), "temporary")?;
-    let call = pause_after_status(
-        root,
-        payload,
-        "first-write-status",
-        HookRun::Unspecified,
-        &status_signal()?,
-    )?;
-    fs::remove_file(root.join("short.tmp"))?;
-    let observed = bash_fingerprint(root)?;
-    assert!(observed["files"]["short.tmp"].is_object());
-    check(&observed);
-    fail_paused_mutation(root, call)?;
+    let output = with_blocked_mutation_lock(root, || {
+        let call = pause_after_status(
+            root,
+            payload,
+            "first-write-status",
+            HookRun::Unspecified,
+            &status_signal()?,
+        )?;
+        fs::remove_file(root.join("short.tmp"))?;
+        let observed = bash_fingerprint(root)?;
+        assert!(observed["files"]["short.tmp"].is_object());
+        check(&observed);
+        call.continue_and_wait()
+    })?;
+    require_success(&output, "mutation lock open failure")?;
     assert_eq!(quiet_note_contents(root)?, notes);
     Ok(())
 }
 
-fn fail_paused_mutation(root: &Path, call: PausedHookCall) -> TestResult {
+/// No running hook may be able to open the lock when this call starts.
+/// A hook can recreate the file between the rename and the creation of the directory.
+fn with_blocked_mutation_lock(
+    root: &Path,
+    run: impl FnOnce() -> TestResult<Output>,
+) -> TestResult<Output> {
     let lock = root.join(MUTATION_LOCK_PATH);
     let saved = lock.with_extension("saved");
     fs::rename(&lock, &saved)?;
     fs::create_dir(&lock)?;
-    let result = call.continue_and_wait();
+    let result = run();
     fs::remove_dir(&lock)?;
     fs::rename(saved, lock)?;
-    require_success(&result?, "mutation lock open failure")?;
-    Ok(())
+    result
 }
 
 fn assert_second_shell_claim(root: &Path, payload: &Value) -> TestResult {
