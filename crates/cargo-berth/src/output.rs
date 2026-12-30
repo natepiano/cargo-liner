@@ -132,6 +132,7 @@ use crate::presentation::NonEmptyRenderedBlocks;
 use crate::presentation::RenderedOutputBlock;
 use crate::reconcile::ReconciledSettlement;
 use crate::reconcile::ReconciliationReport;
+use crate::reconcile::StaleProtection;
 use crate::reconcile::StaleUnlandedReservation;
 use crate::reservation::EffectiveMergeExtent;
 use crate::reservation::IncursionIncidentStatus;
@@ -5564,15 +5565,20 @@ impl OutputEnvelope {
         self
     }
 
-    /// Name each stale reservation that stays for its released work, and its commands.
+    /// Explain why each stale reservation stays open and how the owner can end it.
     pub(crate) fn with_stale_unlanded_work(
         self,
         reservations: &[StaleUnlandedReservation],
     ) -> Self {
-        self.with_notices(
-            "A stale reservation still protects released work.",
-            stale_unlanded_notices(reservations),
-        )
+        let heading = if reservations
+            .iter()
+            .all(|item| matches!(item.protection, StaleProtection::Released(_)))
+        {
+            "A stale reservation still protects released work."
+        } else {
+            "A stale reservation stays open."
+        };
+        self.with_notices(heading, stale_unlanded_notices(reservations))
     }
 
     /// State the commits of ended reservations that only a cargo-berth ref keeps.
@@ -6664,13 +6670,28 @@ pub(crate) fn stale_unlanded_notices(reservations: &[StaleUnlandedReservation]) 
         .map(|reservation| {
             let StaleUnlandedReservation {
                 reservation_id,
-                protected_tip,
+                protection,
                 target,
             } = reservation;
+            let reason = match protection {
+                StaleProtection::Released(tip) => {
+                    return format!(
+                        "Reservation {reservation_id} had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that {target} has the work of its protected commit {tip}. When the work is there, run `cargo-berth release {reservation_id}`. {}",
+                        unproved_work_exits(*reservation_id)
+                    );
+                },
+                StaleProtection::Committed(path) => {
+                    format!(
+                        "It is the last reservation that protects committed work that {target} lacks, for example in {}.",
+                        path.to_string().escape_debug()
+                    )
+                },
+                StaleProtection::Undecided => {
+                    format!("The comparison could not determine whether {target} has the committed work.")
+                },
+            };
             format!(
-                "Reservation {reservation_id} had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that {} has the work of its protected commit {protected_tip}. When the work is there, run `cargo-berth release {reservation_id}`. {}",
-                target.reference(),
-                unproved_work_exits(*reservation_id)
+                "Reservation {reservation_id} is stale. {reason} To end it and keep the commit, run `cargo-berth release {reservation_id} --keep-work --why deferred` in the holder checkout."
             )
         })
         .collect()

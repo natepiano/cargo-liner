@@ -501,9 +501,22 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-The stale scan checks the last reservation that can protect each file in a checkout for its target.
-A plan hold protects only its plan files. Each reservation also protects its work on a claim branch that the holder left.
-If every remaining protected file has a local change, `read::dirty_file_changes` compares the committed entries in the process.
+Each direct `board` call and each screen refresh repeats the scope checks for a stale reservation that still protects committed work. Hook calls skip this scan.
+Each pass can start three Git processes for these checks.
+
+1. The scan runs `git diff <target>...<HEAD>` once per checkout, target commit and holder commit.
+2. It runs `git diff <phase-start>...<HEAD>` for each reservation that reaches the phase check, unless the phase start equals `HEAD`.
+3. It runs `git merge-base --is-ancestor` if the reserved paths have no commit and the phase start differs from the target commit of the claim.
+
+The scan checks the cover before the phase check.
+A commit in the reserved paths or work from before the claim can require remote confirmation.
+A direct `board` call reads each awaited remote branch once. A screen refresh reads no remote branch. A successful read starts another pass, which can repeat both comparisons.
+
+The scan then checks whether the reservation alone protects committed work.
+One other open ordinary reservation for the checkout and target ends this check for all files.
+A plan hold protects only its plan files. The scan ignores reservations that this pass will end.
+The check stops at the first file that only this reservation protects and that has no local edits.
+If only dirty files remain and the commits differ, `read::dirty_file_changes` compares committed entries in the process.
 This check uses no saved merge answer. A failed read or a need for Git keeps the reservation open.
 Shallow repositories and replaced commits can require Git for history reads.
 When history reads need Git, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.

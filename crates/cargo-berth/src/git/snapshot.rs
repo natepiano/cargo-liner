@@ -223,6 +223,9 @@ impl<T> RepositoryFact<T> {
     }
 }
 
+/// The in-process comparison could not identify the committed changes.
+pub(crate) struct UndecidedDirtyFiles;
+
 /// One operation's repository paths and first observations. A new pass after a
 /// mutation owns a new snapshot; sharing this value never starts a fact twice.
 #[derive(Clone)]
@@ -732,23 +735,25 @@ impl RepositorySnapshot {
             .clone()
     }
 
-    /// Keep the reservation if the comparison needs Git or fails.
-    pub(crate) fn dirty_files_need_protection(
+    /// Return the dirty files with committed changes that the target lacks.
+    /// An empty list permits release. A failed read or a need for Git leaves the result undecided.
+    pub(crate) fn dirty_files_to_protect(
         &self,
         trunk: &GitObjectId,
         head: &GitObjectId,
         requested: &[&ReservationScopePath],
-    ) -> bool {
-        !requested.is_empty()
-            && trunk != head
-            && !read::dirty_file_changes(
-                self.repository_root(),
-                trunk,
-                head,
-                requested,
-                &self.merge_base_history,
-            )
-            .is_ok_and(|paths| paths.is_empty())
+    ) -> Result<Vec<ReservationScopePath>, UndecidedDirtyFiles> {
+        if requested.is_empty() || trunk == head {
+            return Ok(Vec::new());
+        }
+        read::dirty_file_changes(
+            self.repository_root(),
+            trunk,
+            head,
+            requested,
+            &self.merge_base_history,
+        )
+        .map_err(|_| UndecidedDirtyFiles)
     }
 
     /// Return the requested dirty paths that remain after the merge and the Git query count.
@@ -758,16 +763,7 @@ impl RepositorySnapshot {
         holder: &GitObjectId,
         requested: &[&ReservationScopePath],
     ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
-        if requested.is_empty() || acting == holder {
-            return Ok((Vec::new(), 0));
-        }
-        if let Ok(paths) = read::dirty_file_changes(
-            self.repository_root(),
-            acting,
-            holder,
-            requested,
-            &self.merge_base_history,
-        ) {
+        if let Ok(paths) = self.dirty_files_to_protect(acting, holder, requested) {
             return Ok((paths, 0));
         }
         let (mut paths, queries) =
@@ -930,6 +926,7 @@ mod tests {
         let mut direct_queries = Vec::new();
         for (acting, tip, name, direct) in [
             (&unchanged, &holder, file, true),
+            (&holder, &unchanged, file, true),
             (&same, &holder, file, true),
             (&different, &holder, file, false),
             (&unchanged, &addition, "added.rs", false),
@@ -948,7 +945,7 @@ mod tests {
                 direct_queries.push(queries);
             }
         }
-        assert_eq!(direct_queries, [0, 0]);
+        assert_eq!(direct_queries, [0, 0, 0]);
         Ok(())
     }
 

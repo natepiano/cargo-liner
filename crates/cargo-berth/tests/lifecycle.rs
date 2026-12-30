@@ -13613,6 +13613,31 @@ mod merge_extent {
             BTreeSet::from(stages),
             BTreeSet::from(["active", "released"])
         );
+        let kept = if stages[0] == "active" {
+            &ids[0]
+        } else {
+            &ids[1]
+        };
+        let again = assert_board_stage(&fixture, kept, "active");
+        let tip = GIT.stdout(fixture.trunk(), ["rev-parse", "refs/heads/holder"]);
+        release_from_notice(&fixture, &again, kept);
+        assert_board_stage(&fixture, kept, "released");
+        assert_eq!(
+            GIT.stdout(fixture.trunk(), ["rev-parse", "refs/heads/holder"]),
+            tip
+        );
+    }
+
+    fn release_from_notice(fixture: &Repository, board: &Value, id: &str) {
+        let message = board["message"].as_str().expect("board message");
+        let prefix = format!("cargo-berth release {id} ");
+        let commands = message
+            .split('`')
+            .filter(|part| part.starts_with(&prefix))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 1, "{message}");
+        let arguments = commands[0].split_whitespace().skip(1).collect::<Vec<_>>();
+        succeed(&berth(&fixture.holder, &arguments, FIRST_RUN));
     }
 
     fn stale_cover_with_committed_work(fixture: &Repository) -> String {
@@ -13654,21 +13679,16 @@ mod merge_extent {
         let id = stale_cover_with_committed_work(&fixture);
         GIT.run_without_hooks(&fixture.holder, ["switch", "--detach"]);
         GIT.run_without_hooks(&fixture.holder, ["branch", "-D", "holder"]);
-        let release = berth(
-            &fixture.holder,
-            &[
-                "release",
-                &id,
-                "--keep-work",
-                "--why",
-                "continue later",
-                "--json",
-            ],
-            FIRST_RUN,
-        );
-        succeed(&release);
+        let tip = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        let held = assert_board_stage(&fixture, &id, "active");
+        release_from_notice(&fixture, &held, &id);
         assert_eq!(
-            json(&release)["payload"]["data"]["disposition"]["kind"],
+            GIT.stdout(fixture.trunk(), ["rev-parse", &kept_work_ref(&id)]),
+            tip
+        );
+        let ended = assert_board_stage(&fixture, &id, "released");
+        assert_eq!(
+            snapshot(&ended, &id)["lifecycle"]["disposition"]["kind"],
             "kept_on_branch"
         );
     }
@@ -13699,6 +13719,34 @@ mod merge_extent {
     }
 
     #[test]
+    fn a_local_edit_after_a_squash_does_not_keep_the_last_stale_cover() {
+        let fixture = Repository::with_trunk_requester();
+        let id = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
+        save_cover_files(&fixture.holder, &["a.rs"]);
+        GIT.run_without_hooks(fixture.trunk(), ["merge", "--squash", "holder"]);
+        GIT.run_without_hooks(fixture.trunk(), ["commit", "-qm", "squash"]);
+        commit(fixture.trunk(), "tracked.rs", "later work on main\n");
+        write(&fixture.holder, "tracked.rs", "local edit\n");
+        age_claims(fixture.trunk());
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
+    fn shallow_history_keeps_the_last_stale_cover_for_a_dirty_file() {
+        let fixture = Repository::with_trunk_requester();
+        let id = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
+        let base = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        commit(fixture.trunk(), "main.rs", "later work on main\n");
+        write(&fixture.holder, "tracked.rs", "local edit\n");
+        age_claims(fixture.trunk());
+        let shallow = fixture.trunk().join(".git/shallow");
+        fs::write(&shallow, format!("{}\n", base.trim())).expect("mark the shallow boundary");
+        assert_board_stage(&fixture, &id, "active");
+        fs::remove_file(shallow).expect("restore full history");
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
     fn an_untracked_file_outside_the_scope_does_not_keep_a_stale_cover() {
         let fixture = Repository::new();
         let id = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
@@ -13713,7 +13761,7 @@ mod merge_extent {
         );
     }
 
-    fn board_command_counts(fixture: &Repository, name: &str, id: &str) -> BTreeMap<String, usize> {
+    fn board_command_counts(fixture: &Repository, name: &str) -> (Value, BTreeMap<String, usize>) {
         let (output, events) = fixtures::capture_git_events(
             berth_command(BERTH)
                 .args(["board", "--json"])
@@ -13723,7 +13771,6 @@ mod merge_extent {
         )
         .expect("trace board");
         succeed(&output);
-        assert_eq!(snapshot(&json(&output), id)["lifecycle"]["stage"], "active");
         let mut counts = BTreeMap::new();
         for line in events.lines() {
             let event = serde_json::from_str::<Value>(line).expect("Git event");
@@ -13739,32 +13786,53 @@ mod merge_extent {
                 *counts.entry(command.to_owned()).or_default() += 1;
             }
         }
-        counts
+        (json(&output), counts)
     }
 
     #[test]
-    fn two_scans_of_a_dirty_committed_file_add_no_git_processes() {
+    fn two_stale_scans_add_only_the_target_and_phase_diffs() {
         let fixture = Repository::new();
         let cover = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
         save_cover_files(&fixture.holder, &["tracked.rs"]);
         write(&fixture.holder, "tracked.rs", "later edit\n");
         assert_board_stage(&fixture, &cover, "active");
-        let baseline = board_command_counts(&fixture, "baseline", &cover);
-        assert!(!baseline.is_empty());
+        let (fresh, baseline) = board_command_counts(&fixture, "baseline");
+        assert_eq!(snapshot(&fresh, &cover)["lifecycle"]["stage"], "active");
+        assert_ne!(baseline.len(), 0);
+        let mut limits = baseline;
+        // Only the stale scan compares HEAD with the target and with the phase start.
+        assert_eq!(limits.insert("diff".to_owned(), 2), None);
         age_claims(fixture.trunk());
         for name in ["first", "second"] {
-            let mut counts = board_command_counts(&fixture, name, &cover);
+            let (board, counts) = board_command_counts(&fixture, name);
+            assert_eq!(snapshot(&board, &cover)["lifecycle"]["stage"], "active");
             assert!(!counts.contains_key("merge-tree"), "{name}: {counts:?}");
-            // HolderScopeChanges compares HEAD with the target and with the phase start.
-            let comparisons = counts.remove("diff").expect("stale scope comparisons");
-            assert_eq!(comparisons, 2, "{name}");
+            assert_eq!(counts.get("diff"), Some(&2), "{name}: {counts:?}");
             for (command, count) in &counts {
                 assert!(
-                    baseline.get(command).is_some_and(|limit| count <= limit),
-                    "{name}: {counts:?} against {baseline:?}"
+                    limits.get(command).is_some_and(|limit| count <= limit),
+                    "{name}: {counts:?} against {limits:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_fresh_sibling_protects_the_work_when_the_stale_reservation_ends() {
+        let fixture = Repository::with_trunk_requester();
+        let cover = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
+        save_cover_files(&fixture.holder, &["b.rs"]);
+        age_claims(fixture.trunk());
+        let sibling = claim(&fixture.holder, "file:d.rs", FIRST_RUN);
+        let observed = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&observed, &cover)["lifecycle"]["stage"],
+            "released"
+        );
+        assert_eq!(
+            snapshot(&observed, &sibling)["lifecycle"]["stage"],
+            "active"
+        );
     }
 
     #[test]
@@ -14314,6 +14382,18 @@ mod merge_extent {
         assert_waiting_for_cover(&assert_board_stage(fixture, id, "outstanding"), id);
         save_cover_files(fixture.trunk(), &[last]);
         assert_board_stage(fixture, id, "released");
+    }
+
+    #[test]
+    fn the_stale_notice_names_main_after_target_deletion() {
+        let fixture = Repository::with_trunk_requester();
+        GIT.run_without_hooks(fixture.trunk(), ["branch", "integration"]);
+        let id = claim_integration_scope(&fixture.holder, FIRST_RUN, "file:c.rs");
+        save_cover_files(&fixture.holder, &["b.rs"]);
+        GIT.run_without_hooks(fixture.trunk(), ["branch", "-D", "integration"]);
+        age_claims(fixture.trunk());
+        let held = assert_board_stage(&fixture, &id, "active");
+        assert_message_names(&held, &["refs/heads/main lacks, for example in b.rs"]);
     }
 
     #[test]

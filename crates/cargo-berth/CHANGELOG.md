@@ -224,6 +224,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a squash, a local edit to a regular file that only the target changed no longer keeps the last stale reservation open. The board explains why a reservation stays open and how to end it (List 7343).
 - The stale scan keeps the last reservation for a checkout and target while the target lacks committed changes outside the reserved files (List 7343).
 - Bash hooks reuse saved orphan comparisons when both tips and the merge settings match (List 7315).
 - Saved work checks compare active files with the phase start before they compare them with HEAD.
