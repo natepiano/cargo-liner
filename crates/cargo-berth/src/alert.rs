@@ -20,6 +20,7 @@ use crate::git::GitError;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::ReferenceLookup;
+use crate::hook::UntoldDetail;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -213,11 +214,24 @@ pub(crate) enum Alert {
 }
 
 impl Alert {
+    pub(crate) fn file_key(
+        acting: WorktreeId,
+        id: ReservationId,
+        target: &IntegrationTarget,
+        file: &ReservationScopePath,
+    ) -> String {
+        format!(
+            "uncovered_work {acting} {id} {} file {:?}",
+            target.reference(),
+            file.as_str()
+        )
+    }
+
     /// Give each file its own clock. The failure key cannot match a file named `failed`.
     pub(crate) fn retain_untold(
         &mut self,
         acting: WorktreeId,
-        tell: impl FnOnce(&str) -> Option<String>,
+        tell: impl FnOnce(&str) -> UntoldDetail,
     ) -> bool {
         let Self::UncoveredWork {
             reservation_id,
@@ -226,22 +240,23 @@ impl Alert {
             ..
         } = self
         else {
-            return tell(&self.to_string()).is_some();
+            return matches!(tell(&self.to_string()), UntoldDetail::Untold(_));
         };
-        let key = format!(
-            "uncovered_work {acting} {reservation_id} {}",
-            target.reference()
-        );
         let UncoveredComparison::Changed { files } = comparison else {
-            return tell(&format!("{key} failed")).is_some();
+            let key = format!(
+                "uncovered_work {acting} {reservation_id} {} failed",
+                target.reference()
+            );
+            return matches!(tell(&key), UntoldDetail::Untold(_));
         };
-        let file_key = |path: &ReservationScopePath| format!("{key} file {:?}", path.as_str());
-        let keys = files.iter().map(file_key).collect::<Vec<_>>().join("\n");
-        let Some(untold) = tell(&keys) else {
+        let key =
+            |file: &ReservationScopePath| Self::file_key(acting, *reservation_id, target, file);
+        let keys = files.iter().map(&key).collect::<Vec<_>>().join("\n");
+        let UntoldDetail::Untold(untold) = tell(&keys) else {
             return false;
         };
-        let remaining = untold.lines().collect::<BTreeSet<_>>();
-        files.retain(|file| remaining.contains(file_key(file).as_str()));
+        let remaining = untold.text.lines().collect::<BTreeSet<_>>();
+        files.retain(|file| remaining.contains(key(file).as_str()));
         !files.is_empty()
     }
 

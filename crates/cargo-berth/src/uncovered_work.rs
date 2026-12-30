@@ -2,25 +2,20 @@
 
 use std::borrow::Cow;
 use std::cell::LazyCell;
-use std::collections::HashSet;
 
 use crate::alert::Alert;
 use crate::alert::UncoveredComparison;
 use crate::edge::TargetObservation;
-use crate::git;
-use crate::git::CommitCandidateReachability;
-use crate::git::CommitTargetReachability;
 use crate::git::RepositorySnapshot;
 use crate::hook;
-use crate::ids::GitObjectId;
+use crate::ids::ReservationScopePath;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationScope;
 use crate::ledger::ScopeKind;
-use crate::reconcile;
 use crate::reconcile::CoverState;
 use crate::reconcile::ReconciledPathCase;
 use crate::reconcile::ReconciliationReport;
-use crate::reservation::MergeExtent;
+use crate::reconcile::UncoveredPaths;
 use crate::reservation::Reservation;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationProtection;
@@ -30,7 +25,6 @@ use crate::unread_holder;
 struct UncoveredWork<'a> {
     holder:   &'a Reservation,
     target:   &'a IntegrationTarget,
-    commit:   &'a GitObjectId,
     overlaps: Vec<ReservationScope>,
 }
 
@@ -38,6 +32,7 @@ struct UncoveredWork<'a> {
 fn pending<'a, 'files>(
     report: &'a ReconciliationReport,
     case: PathCase,
+    told: impl Fn(&Reservation, &IntegrationTarget, &ReservationScopePath) -> bool,
     requested: impl Fn() -> &'files [ReservationScope],
 ) -> Vec<UncoveredWork<'a>> {
     let acting = report.invoking_worktree();
@@ -45,23 +40,17 @@ fn pending<'a, 'files>(
     let mut work = Vec::new();
     for holder in report.journal_snapshot.reservations().iter() {
         let target = snapshot.recorded_target(holder.id());
-        let commit = match holder.lifecycle() {
-            ReservationLifecycle::Outstanding { protected_tip } => protected_tip.as_ref(),
-            ReservationLifecycle::Active => {
-                let MergeExtent::Empty { key } = holder.merge_extent() else {
-                    continue;
-                };
-                if !reconcile::run_did_work(holder, key)
-                    || !matches!(snapshot.targets().get(target),
-                        Some(TargetObservation::Resolved(tip) | TargetObservation::ExtentOnly(tip)) if *tip == key.trunk)
-                {
-                    continue;
-                }
-                &key.head
-            },
-            ReservationLifecycle::Released { .. } => continue,
-        };
-        if holder.actor().worktree == acting || target == snapshot.repository_trunk_target() {
+        if holder.actor().worktree == acting
+            || target == snapshot.repository_trunk_target()
+            || !holder.is_unreleased()
+            || (matches!(holder.lifecycle(), ReservationLifecycle::Active)
+                && !report.covers.waiting.contains(&holder.id()))
+            || matches!(
+                snapshot.targets().get(target),
+                Some(TargetObservation::Missing)
+            )
+            || matches!(report.covers.decision(target), CoverState::Confirmed(_))
+        {
             continue;
         }
         let overlaps = holder
@@ -80,30 +69,23 @@ fn pending<'a, 'files>(
                         asked
                     };
                     narrower.kind == ScopeKind::Tree
-                        || !holder.protects_path_in_worktree(
-                            acting,
-                            narrower.path.as_str().as_bytes(),
-                            case,
-                        )
+                        || !told(holder, target, &narrower.path)
+                            && !holder.protects_path_in_worktree(
+                                acting,
+                                narrower.path.as_str().as_bytes(),
+                                case,
+                            )
                 })
             })
             .cloned()
             .collect::<Vec<_>>();
-        if overlaps.is_empty()
-            || matches!(
-                snapshot.targets().get(target),
-                Some(TargetObservation::Missing)
-            )
-            || matches!(report.covers.decision(target), CoverState::Confirmed(_))
-        {
-            continue;
+        if !overlaps.is_empty() {
+            work.push(UncoveredWork {
+                holder,
+                target,
+                overlaps,
+            });
         }
-        work.push(UncoveredWork {
-            holder,
-            target,
-            commit,
-            overlaps,
-        });
     }
     work
 }
@@ -136,59 +118,7 @@ const fn path_case(report: &ReconciliationReport) -> PathCase {
     }
 }
 
-/// Keep both answers for a pair of commits. A failed read gives no proof of containment.
-fn contained_commits(
-    repository: &RepositorySnapshot,
-    commits: HashSet<GitObjectId>,
-) -> HashSet<GitObjectId> {
-    let mut contained = HashSet::new();
-    if commits.is_empty() {
-        return contained;
-    }
-    let Ok(head) = repository.head_object_id() else {
-        return contained;
-    };
-    let directory = repository.context().ledger_directory();
-    let known = hook::repository_lines(&directory);
-    let mut unknown = Vec::new();
-    for commit in commits {
-        if known.contains(&format!("contains {head} {commit}")) {
-            contained.insert(commit);
-        } else if !known.contains(&format!("lacks {head} {commit}")) {
-            unknown.push(commit);
-        }
-    }
-    if unknown.is_empty() {
-        return contained;
-    }
-    let Ok(CommitTargetReachability::Resolved { target, candidates }) =
-        git::head_commit_reachability(repository, &unknown).map(|read| read.reachability)
-    else {
-        return contained;
-    };
-    if &target != head {
-        return contained;
-    }
-    let mut answers = Vec::new();
-    for (commit, result) in unknown.into_iter().zip(candidates) {
-        match result {
-            CommitCandidateReachability::Ancestor => {
-                answers.push(format!("contains {head} {commit}"));
-                contained.insert(commit);
-            },
-            CommitCandidateReachability::NotAncestor => {
-                answers.push(format!("lacks {head} {commit}"));
-            },
-            _ => {},
-        }
-    }
-    if !answers.is_empty() {
-        drop(hook::tell_repository_once(&directory, &answers.join("\n")));
-    }
-    contained
-}
-
-/// Compare each target once. Only matching files need the history of the acting worktree.
+/// Only files that the target would change on the trunk need a comparison with HEAD.
 pub(crate) fn judge<'files>(
     report: &ReconciliationReport,
     repository: &RepositorySnapshot,
@@ -198,10 +128,12 @@ pub(crate) fn judge<'files>(
     let trunk = snapshot.repository_trunk_target();
     let case = path_case(report);
     let requested = LazyCell::new(requested);
-    let work = pending(report, case, || requested.as_ref());
-    if work.is_empty() {
-        return Vec::new();
-    }
+    let known = LazyCell::new(|| hook::repository_lines(&repository.context().ledger_directory()));
+    let acting = report.invoking_worktree();
+    let told = |holder: &Reservation, target: &IntegrationTarget, path: &ReservationScopePath| {
+        known.contains(&Alert::file_key(acting, holder.id(), target, path))
+    };
+    let work = pending(report, case, told, || requested.as_ref());
     let Ok(mut uncovered_paths) = report.uncovered_paths.try_borrow_mut() else {
         return Vec::new();
     };
@@ -221,23 +153,23 @@ pub(crate) fn judge<'files>(
         },
     };
     let mut alerts = Vec::new();
-    let mut commits = HashSet::new();
+    let mut head_paths = UncoveredPaths::default();
     for UncoveredWork {
         holder,
         target,
         overlaps,
-        commit,
     } in work
     {
         let result = tip(trunk).and_then(|base| {
-            let tip = tip(target)?;
+            let branch = tip(target)?;
             uncovered_paths
-                .compare(tip, || repository.uncovered_paths(base, tip))
-                .map_err(ToString::to_string)
+                .compare(branch, || repository.uncovered_paths(base, branch))
+                .map(|paths| (base, branch, paths))
+                .map_err(str::to_owned)
         });
         let comparison = match result {
-            Ok(paths) => {
-                let files = paths
+            Ok((base, branch, paths)) => {
+                let mut files = paths
                     .iter()
                     .filter(|path| {
                         let bytes = path.as_str().as_bytes();
@@ -247,18 +179,28 @@ pub(crate) fn judge<'files>(
                             && requested
                                 .iter()
                                 .any(|scope| scope.contains_file_path(bytes, case))
-                            && !holder.protects_path_in_worktree(
-                                report.invoking_worktree(),
-                                bytes,
-                                case,
-                            )
+                            && !told(holder, target, path)
+                            && !holder.protects_path_in_worktree(acting, bytes, case)
                     })
                     .cloned()
                     .collect::<Vec<_>>();
+                // A failed read cannot prove that the agent already has a file.
+                if !files.is_empty()
+                    && let Ok(head) = repository.head_object_id()
+                    && head != base
+                    && let Ok(changes) =
+                        head_paths.compare(branch, || repository.uncovered_paths(head, branch))
+                {
+                    // The merge returns sorted paths, including conflicts.
+                    files.retain(|file| {
+                        changes
+                            .binary_search_by(|path| path.as_str().cmp(file.as_str()))
+                            .is_ok()
+                    });
+                }
                 if files.is_empty() {
                     continue;
                 }
-                commits.insert(commit.clone());
                 UncoveredComparison::Changed { files }
             },
             Err(error) => UncoveredComparison::Failed {
@@ -266,20 +208,13 @@ pub(crate) fn judge<'files>(
                 error:  unread_holder::one_line(&error),
             },
         };
-        alerts.push((
-            commit,
-            Alert::UncoveredWork {
-                reservation_id: holder.id(),
-                worktree: holder.worktree_root().clone(),
-                target: target.clone(),
-                trunk: trunk.clone(),
-                comparison,
-            },
-        ));
+        alerts.push(Alert::UncoveredWork {
+            reservation_id: holder.id(),
+            worktree: holder.worktree_root().clone(),
+            target: target.clone(),
+            trunk: trunk.clone(),
+            comparison,
+        });
     }
-    let contained = contained_commits(repository, commits);
     alerts
-        .into_iter()
-        .filter_map(|(commit, alert)| (!contained.contains(commit)).then_some(alert))
-        .collect()
 }

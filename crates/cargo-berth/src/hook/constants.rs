@@ -13,6 +13,8 @@ pub(super) const REFERENCE_FILES: [&str; 2] = ["packed-refs", REFERENCE_TABLE_LI
 pub(super) const REFERENCE_TABLE_LIST: &str = "reftable/tables.list";
 
 // holder notices
+pub(super) const SAVED_WORK_SYSTEM_MESSAGE: &str =
+    "cargo-berth found a possible conflict with saved work.";
 pub(super) const HOLDER_UNREAD_NOTICE_HEADING: &str =
     "cargo-berth could not check another worktree.";
 pub(super) const UNCOVERED_WORK_NOTICE_HEADING: &str =

@@ -43,6 +43,7 @@ use super::error::GitError;
 use super::error::GitOutputSource;
 use super::failed_merge::FailedMerges;
 use super::merge_base::SharedHistory;
+use super::merge_settings::MergeSettings;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -620,31 +621,37 @@ impl RepositorySnapshot {
         })
     }
 
-    /// Reuse the merge of the target into the trunk. A later success replaces a recent failure.
+    /// Only warnings can reuse a failure. A successful answer takes priority.
     pub(crate) fn uncovered_paths(
         &self,
-        trunk: &GitObjectId,
+        base: &GitObjectId,
         target: &GitObjectId,
-    ) -> Result<Vec<ReservationScopePath>, GitError> {
-        if trunk == target {
+    ) -> Result<Vec<ReservationScopePath>, String> {
+        if base == target {
             return Ok(Vec::new());
         }
-        let comparison = MergeComparison::into_trunk(trunk, target);
+        let comparison = MergeComparison::into_trunk(base, target);
         let failed = FailedMerges::new(&self.context.ledger_directory());
-        let root = self.repository_root();
-        if let Some(diagnostic) = failed.diagnostic(&comparison)
-            && !self
-                .saved_merges
-                .contains(&canonical_checkout(root)?, &comparison)
+        let root = canonical_checkout(self.repository_root()).map_err(|error| error.to_string())?;
+        let settings = self
+            .saved_merges
+            .settings(&root, MergeSettings::present)
+            .ok();
+        if let Some(settings) = settings
+            && let Some(error) = failed.diagnostic(&comparison, settings)
+            && !self.saved_merges.contains(&root, &comparison)
         {
-            return Err(GitError::RepositoryReadFailed {
-                activity: "compare the uncovered target with the trunk",
-                diagnostic,
-            });
+            return Err(error);
         }
-        self.merge_paths(root, &comparison)
+        self.merge_paths(&root, &comparison)
             .map(|answer| answer.paths)
-            .inspect_err(|error| failed.record(comparison, Some(error.to_string())))
+            .map_err(|error| {
+                let error = error.to_string();
+                if let Some(settings) = settings {
+                    failed.record(comparison, Some((settings, error.clone())));
+                }
+                error
+            })
     }
 
     /// Take the saved answer of an earlier call, or merge in this checkout.

@@ -8,6 +8,7 @@ use std::process::Output;
 
 use super::hook_repository;
 use super::hook_repository::CONFIGURED_REPOSITORY;
+use super::hook_repository::TRUNK_BRANCH;
 use crate::fixtures;
 use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::GitDriver;
@@ -154,10 +155,7 @@ pub(super) fn prepare_saved_lane(
     let peer = saved_peer(root);
     fs::create_dir_all(root.join(".git/fixture-worktrees"))?;
     hook_repository::add_named_worktree(root, "peer", &peer)?;
-    GIT.run_without_hooks(
-        root,
-        ["branch", "integration", hook_repository::TRUNK_BRANCH],
-    );
+    GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
     GIT.run_without_hooks(root, ["switch", "-qc", "reader"]);
     before_save(root)?;
     if let Some(parent) = peer.join(file).parent() {

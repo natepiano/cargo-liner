@@ -259,9 +259,8 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LARGE_JOURNAL_BYTES: usize = 300 * 1_024;
 const LOCK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 const MUTATION_LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
-/// One day, which is much longer than a quiet note stays valid. A unit test of `NOTE_LIFETIME`
-/// covers the exact limit.
-const OLD_NOTE_SECONDS: i64 = 24 * 60 * 60;
+/// The warning lasts one day. The quiet note expires earlier.
+const ONE_DAY_SECONDS: i64 = 24 * 60 * 60;
 const PAUSED_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 /// The summary `hook post-tool-use` states for a payload it cannot read.
@@ -5748,7 +5747,7 @@ fn a_quiet_note_without_file_holders_requires_a_complete_check() -> TestResult {
 #[test]
 fn an_old_quiet_note_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
-    worktree.move_quiet_note_time(-OLD_NOTE_SECONDS)?;
+    worktree.move_quiet_note_time(-ONE_DAY_SECONDS)?;
 
     worktree.assert_checked_again()
 }
@@ -5757,7 +5756,7 @@ fn an_old_quiet_note_leads_to_a_complete_check() -> TestResult {
 #[test]
 fn a_quiet_note_with_a_later_time_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
-    worktree.move_quiet_note_time(OLD_NOTE_SECONDS)?;
+    worktree.move_quiet_note_time(ONE_DAY_SECONDS)?;
 
     worktree.assert_checked_again()
 }
@@ -6006,9 +6005,7 @@ fn a_repeated_worktree_mismatch_stays_quiet_without_a_journal_read() -> TestResu
 #[test]
 fn the_old_note_of_a_worktree_mismatch_leads_to_a_complete_check() -> TestResult {
     let mismatched = MismatchedWorktree::new()?;
-    mismatched
-        .worktree
-        .move_quiet_note_time(-OLD_NOTE_SECONDS)?;
+    mismatched.worktree.move_quiet_note_time(-ONE_DAY_SECONDS)?;
 
     mismatched.worktree.assert_checked_again()
 }
@@ -15351,7 +15348,43 @@ fn claim_incoming(root: &Path, session: &str) -> TestResult<Output> {
     run_berth_with_session(root, &["claim", "incoming.rs", "--json"], session)
 }
 
+fn expire_saved_notice(root: &Path, id: &str) -> TestResult {
+    let path = root.join(REPOSITORY_TOLD_RECORD_PATH);
+    let mut record: Value = from_slice(&fs::read(&path)?)?;
+    let times = record["stated_at"]
+        .as_object_mut()
+        .ok_or_else(|| failure("missing times"))?;
+    let (_, time) = times
+        .iter_mut()
+        .find(|(key, _)| key.starts_with("uncovered_work ") && key.contains(id))
+        .ok_or_else(|| failure("missing saved file time"))?;
+    *time = json!(
+        SystemTime::now()
+            - Duration::from_secs(ONE_DAY_SECONDS.unsigned_abs())
+            - Duration::from_secs(1)
+    );
+    fs::write(path, to_vec(&record)?)?;
+    Ok(())
+}
+
+fn clear_saved_merges(root: &Path) -> TestResult {
+    let file = root.join(".git/cargo-berth/merge-answers.json");
+    if file.try_exists()? {
+        fs::remove_file(&file)?;
+    }
+    assert!(!file.try_exists()?);
+    Ok(())
+}
+
 fn trace_saved_work(root: &Path, args: &[&str]) -> TestResult<(Vec<Value>, String)> {
+    trace_saved_work_with(root, args, &[])
+}
+
+fn trace_saved_work_with(
+    root: &Path,
+    args: &[&str],
+    environment: &[(&str, &str)],
+) -> TestResult<(Vec<Value>, String)> {
     let traces = TempDir::new()?;
     let trace = traces.path().join("commands");
     let mut command = berth_command(BERTH_EXECUTABLE);
@@ -15360,6 +15393,9 @@ fn trace_saved_work(root: &Path, args: &[&str]) -> TestResult<(Vec<Value>, Strin
         .args(args)
         .env_remove("CARGO_BERTH_RUN")
         .env(SESSION_ENVIRONMENT, "reader");
+    for &(key, value) in environment {
+        command.env(key, value);
+    }
     let output = capture_git_trace(&mut command, &trace)?;
     Ok((saved_warnings(&output)?, fs::read_to_string(trace)?))
 }
@@ -15411,23 +15447,33 @@ fn a_claim_warns_once_per_file_and_acting_worktree() -> TestResult {
 
 #[test]
 fn a_later_commit_warns_only_for_new_files_in_the_saved_folder() -> TestResult {
-    let lane = SavedLane::from_template(SAVED_FOLDER)?;
-    let root = lane.root();
-    let first = run_berth_with_session(root, &["claim", "tree:src", "--json"], "reader")?;
-    assert_eq!(
-        saved_warnings(&first)?[0]["comparison"]["files"],
-        json!(["src/a.rs", "src/b.rs"])
-    );
-    commit_fixture_file(&lane.peer, "src/c.rs")?;
-    hook_evidence_templates::advance_integration(root);
-    fs::create_dir_all(root.join("src"))?;
-    fs::write(root.join("src/a.rs"), "old match\n")?;
-    fs::write(root.join("src/c.rs"), "new match\n")?;
-    let next = run_berth_with_session(root, &["drift", "--full", "--json"], "reader")?;
-    let warnings = saved_warnings(&next)?;
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert_eq!(warnings[0]["reservation_id"], lane.id);
-    assert_eq!(warnings[0]["comparison"]["files"], json!(["src/c.rs"]));
+    for has_checkpoint in [false, true] {
+        let lane = SavedLane::from_template(SAVED_FOLDER)?;
+        let root = lane.root();
+        if has_checkpoint {
+            GIT.run_without_hooks(root, ["merge", "--ff-only", "peer"]);
+        }
+        let first = run_berth_with_session(root, &["claim", "tree:src", "--json"], "reader")?;
+        let warnings = saved_warnings(&first)?;
+        if has_checkpoint {
+            assert!(warnings.is_empty(), "{warnings:?}");
+        } else {
+            assert_eq!(
+                warnings[0]["comparison"]["files"],
+                json!(["src/a.rs", "src/b.rs"])
+            );
+        }
+        commit_fixture_file(&lane.peer, "src/c.rs")?;
+        hook_evidence_templates::advance_integration(root);
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/a.rs"), "old match\n")?;
+        fs::write(root.join("src/c.rs"), "new match\n")?;
+        let next = run_berth_with_session(root, &["drift", "--full", "--json"], "reader")?;
+        let warnings = saved_warnings(&next)?;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["reservation_id"], lane.id);
+        assert_eq!(warnings[0]["comparison"]["files"], json!(["src/c.rs"]));
+    }
     Ok(())
 }
 
@@ -15462,23 +15508,48 @@ fn a_folder_claim_names_only_the_changed_files_of_the_holder() -> TestResult {
 
 #[test]
 fn a_claim_warns_about_an_active_run_merged_without_a_checkpoint() -> TestResult {
+    for remove in [false, true] {
+        let (lane, active, _directory, id) = active_lane()?;
+        let root = lane.root();
+        commit_fixture_file(&active, "active.rs")?;
+        GIT.run_without_hooks(root, ["branch", "-f", "integration", "active"]);
+        if remove {
+            lane.refresh_extents()?;
+            let checkout = active
+                .to_str()
+                .ok_or_else(|| failure("invalid checkout path"))?;
+            GIT.run_without_hooks(root, ["worktree", "remove", "--force", checkout]);
+        }
+        let output = run_berth_with_session(root, &["claim", "active.rs", "--json"], "reader")?;
+        let warnings = saved_warnings(&output)?;
+        assert!(
+            journal_events(root, "checkpoint")
+                .iter()
+                .all(|event| event["reservation_id"] != id)
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["reservation_id"], id);
+        assert_eq!(warnings[0]["comparison"]["files"], json!(["active.rs"]));
+    }
+    Ok(())
+}
+
+fn active_lane() -> TestResult<(SavedLane, PathBuf, TempDir, String)> {
     let lane = SavedLane::new()?;
-    let root = lane.root();
-    let (_directory, active) = add_worktree(&lane.repository, "active")?;
+    let (directory, active) = add_worktree(&lane.repository, "active")?;
     GIT.run_without_hooks(&active, ["merge", "--ff-only", "integration"]);
     let id = hook_evidence_templates::claim_for_integration(&active, "active.rs", "active")?;
-    commit_fixture_file(&active, "active.rs")?;
-    GIT.run_without_hooks(root, ["branch", "-f", "integration", "active"]);
-    let output = run_berth_with_session(root, &["claim", "active.rs", "--json"], "reader")?;
-    let warnings = saved_warnings(&output)?;
-    assert!(
-        journal_events(root, "checkpoint")
-            .iter()
-            .all(|event| event["reservation_id"] != id)
-    );
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert_eq!(warnings[0]["reservation_id"], id);
-    assert_eq!(warnings[0]["comparison"]["files"], json!(["active.rs"]));
+    Ok((lane, active, directory, id))
+}
+
+#[test]
+fn an_empty_commit_does_not_make_the_holder_the_source_of_another_change() -> TestResult {
+    let (lane, active, _directory, _) = active_lane()?;
+    commit_nothing(&active);
+    commit_fixture_file(&lane.peer, "active.rs")?;
+    hook_evidence_templates::advance_integration(lane.root());
+    let claim = run_berth_with_session(lane.root(), &["claim", "active.rs", "--json"], "reader")?;
+    assert!(saved_warnings(&claim)?.is_empty(), "{claim:?}");
     Ok(())
 }
 
@@ -15627,17 +15698,7 @@ fn full_drift_keeps_the_warning_in_the_payload_and_the_presentation() -> TestRes
     );
     let repeat = || run_berth_with_session(root, &["drift", "--full", "--json"], "reader");
     assert!(saved_warnings(&repeat()?)?.is_empty());
-    let path = root.join(REPOSITORY_TOLD_RECORD_PATH);
-    let mut record: Value = from_slice(&fs::read(&path)?)?;
-    let times = record["stated_at"]
-        .as_object_mut()
-        .ok_or_else(|| failure("missing times"))?;
-    let (_, time) = times
-        .iter_mut()
-        .find(|(key, _)| key.starts_with("uncovered_work ") && key.contains(&lane.id))
-        .ok_or_else(|| failure("missing saved file time"))?;
-    *time = json!(SystemTime::now() - Duration::from_hours(24) - Duration::from_secs(1));
-    fs::write(path, to_vec(&record)?)?;
+    expire_saved_notice(root, &lane.id)?;
     assert_eq!(saved_warnings(&repeat()?)?[0]["reservation_id"], lane.id);
     Ok(())
 }
@@ -15668,6 +15729,8 @@ fn the_holder_gets_no_warning_for_its_own_saved_work() -> TestResult {
         [] as [Value; 0]
     );
     let lane = reset_holder()?;
+    // The foreign claim requires observation. The local checkpoint prevents a disjoint edit proof.
+    claim_path(lane.root(), "seed.rs", "reader")?;
     let edit = edit_payload(&lane.peer, "incoming.rs", Some("next"));
     let answer = run_pre_tool_use(&lane.peer, &edit)?;
     require_success(&answer, "holder edit")?;
@@ -15793,6 +15856,18 @@ fn a_failed_target_comparison_warns_with_its_error() -> TestResult {
     let (again, commands) = trace_saved_work(root, &["drift", "--full", "--json"])?;
     assert!(again.is_empty(), "{again:?}");
     assert_target_comparisons(&commands, 0);
+    expire_saved_notice(root, &lane.id)?;
+    let (repeated, commands) = trace_saved_work(root, &["drift", "--full", "--json"])?;
+    assert_target_comparisons(&commands, 0);
+    assert_eq!(repeated[0]["comparison"]["error"], error);
+    clear_saved_merges(root)?;
+    let (uncertain, commands) = trace_saved_work_with(
+        root,
+        &["drift", "--full", "--json"],
+        &[("GIT_ATTR_NOSYSTEM", "1")],
+    )?;
+    assert!(uncertain.is_empty(), "{uncertain:?}");
+    assert_target_comparisons(&commands, 1);
     GIT.run_without_hooks(root, ["branch", "-f", TRUNK_BRANCH, "peer^"]);
     GIT.run_without_hooks(root, ["reset", "--mixed", TRUNK_BRANCH]);
     let recovered = run_berth_with_session(root, &["drift", "--full", "--json"], "reader")?;
@@ -15875,12 +15950,6 @@ fn assert_repeated_saved_check(root: &Path) -> TestResult {
     let (again, commands) = trace_saved_work(root, &args)?;
     assert!(again.is_empty(), "{again:?}");
     assert_target_comparisons(&commands, 0);
-    assert!(
-        !commands
-            .lines()
-            .any(|line| line == "rev-list --parents HEAD"),
-        "{commands}"
-    );
     Ok(())
 }
 
@@ -15891,29 +15960,31 @@ fn an_unchanged_file_in_a_saved_folder_needs_no_second_comparison() -> TestResul
     claim_path(root, "src/c.rs", "reader")?;
     fs::create_dir_all(root.join("src"))?;
     fs::write(root.join("src/c.rs"), "reader change\n")?;
-    assert_repeated_saved_check(root)?;
-    let record = root.join(REPOSITORY_TOLD_RECORD_PATH);
-    if record.try_exists()? {
-        assert!(!fs::read_to_string(record)?.contains(&git_revision(root, "peer")?));
-    }
-    Ok(())
+    assert_repeated_saved_check(root)
 }
 
 #[test]
-fn a_head_with_the_saved_commit_needs_no_second_history_read() -> TestResult {
+fn identical_work_after_a_squash_needs_no_warning_or_second_merge() -> TestResult {
     let lane = SavedLane::with_held_file()?;
     let root = lane.root();
-    GIT.run_without_hooks(root, ["merge", "--ff-only", "peer"]);
-    commit_nothing(root);
+    GIT.run_without_hooks(root, ["merge", "--squash", "peer"]);
+    GIT.run_without_hooks(root, ["commit", "-qm", "squashed work"]);
     fs::write(root.join("incoming.rs"), "reader change\n")?;
-    assert_repeated_saved_check(root)?;
-    let key = format!(
-        "contains {} {}",
-        git_revision(root, "HEAD")?,
-        git_revision(root, "peer")?
-    );
-    let record = fs::read_to_string(root.join(REPOSITORY_TOLD_RECORD_PATH))?;
-    assert!(record.contains(&key), "{record}");
+    assert_repeated_saved_check(root)
+}
+
+#[test]
+fn a_told_file_skips_the_merge_with_uncertain_settings() -> TestResult {
+    let lane = SavedLane::with_held_file()?;
+    let root = lane.root();
+    fs::write(root.join("incoming.rs"), "reader change\n")?;
+    let args = ["drift", "--full", "--json"];
+    let first = run_berth_with_session(root, &args, "reader")?;
+    assert_eq!(saved_warnings(&first)?[0]["reservation_id"], lane.id);
+    clear_saved_merges(root)?;
+    let (warnings, commands) = trace_saved_work_with(root, &args, &[("GIT_ATTR_NOSYSTEM", "1")])?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_target_comparisons(&commands, 0);
     Ok(())
 }
 
@@ -15937,6 +16008,7 @@ fn a_held_rewrite_warns_only_in_the_worktree_that_just_claimed_the_file() -> Tes
     lane.refresh_extents()?;
     let payload = begin_bash(root, "reader")?;
     fs::write(root.join("incoming.rs"), "first write\n")?;
+    clear_saved_merges(root)?;
     let (first, commands) = trace_saved_hook(root, "post-tool-use", &payload)?;
     assert_target_comparisons(&commands, 1);
     assert_saved_notice(&first, &lane.id, "first write")?;
@@ -15966,6 +16038,7 @@ fn two_saved_reservations_share_one_target_comparison() -> TestResult {
     let lane = SavedLane::from_template(TWO_SAVED_RESERVATIONS)?;
     let root = lane.root();
     let second = SavedLane::checkpoint_id(root, 1)?;
+    clear_saved_merges(root)?;
     let (warnings, commands) =
         trace_saved_work(root, &["claim", "incoming.rs", "other.rs", "--json"])?;
     assert_eq!(warnings.len(), 2, "{warnings:?}");
@@ -16006,6 +16079,7 @@ fn a_claim_reuses_the_comparison_that_kept_a_stale_checkpoint_open() -> TestResu
         root.join(CONFIGURATION_PATH),
         format!("trunk = \"{TRUNK_BRANCH}\"\nmaximum_reservations = 1\n"),
     )?;
+    clear_saved_merges(root)?;
     let (warnings, commands) = trace_saved_work(root, &["claim", "incoming.rs", "--json"])?;
     assert!(
         journal_events(root, "release")

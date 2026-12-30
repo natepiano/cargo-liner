@@ -69,6 +69,7 @@ use crate::git::CheckpointRefusal;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::CommitTargetReachabilityObservation;
+use crate::git::EnrollmentMerges;
 use crate::git::FailedGitRead;
 use crate::git::GitError;
 use crate::git::HeldCommits;
@@ -5297,9 +5298,9 @@ fn complete_reconciliation_plan(
         MergedRunEndings::Defer => Vec::new(),
     };
     let mut uncovered = UncoveredTargetChanges {
-        repository: context.repository,
-        path_case:  policy,
-        paths:      UncoveredPaths::default(),
+        merges:    EnrollmentMerges::new(context.repository.repository_root()),
+        path_case: policy,
+        paths:     UncoveredPaths::default(),
     };
     append_orphan_retirements(context, reservations, plan, &mut uncovered);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
@@ -5758,7 +5759,9 @@ impl CoverState {
 
 #[derive(Default)]
 pub(crate) struct TargetCovers {
-    branches: BTreeMap<IntegrationTarget, BranchCover>,
+    /// Include landed orphans even when this pass defers the stale scan and its alerts.
+    pub(crate) waiting: HashSet<ReservationId>,
+    branches:           BTreeMap<IntegrationTarget, BranchCover>,
 }
 
 impl TargetCovers {
@@ -5809,6 +5812,7 @@ impl TargetCovers {
                 .retain_mut(|alert| alert.retain_reservations(open));
             alerts.append(&mut cover.comparisons);
             if !cover.waiting.is_empty() {
+                self.waiting.extend(&cover.waiting);
                 alerts.push(Alert::TargetUncovered {
                     target:               target.clone(),
                     waiting_reservations: take(&mut cover.waiting),
@@ -8046,7 +8050,7 @@ fn merged_run_head<'head>(
 }
 
 /// Whether an active run made work that a merge could contain.
-pub(crate) fn run_did_work(reservation: &Reservation, key: &MergeExtentKey) -> bool {
+fn run_did_work(reservation: &Reservation, key: &MergeExtentKey) -> bool {
     // Enrollment requires a nonempty observed footprint. Its immutable source preserves
     // that evidence even if a preceding drift or gate already recorded an empty extent.
     matches!(
@@ -8217,8 +8221,12 @@ fn append_orphan_retirements(
                 let keep_open = match context.stale_scope_releases {
                     StaleScopeReleases::Defer => {
                         let branch = snapshot.recorded_target(reservation.id());
-                        tip != snapshot.repository_trunk()
-                            && action.covers.decision(branch).check().is_err()
+                        let waits = tip != snapshot.repository_trunk()
+                            && action.covers.decision(branch).check().is_err();
+                        if waits && matches!(work, OrphanBranchWork::Landed) {
+                            action.covers.waiting.insert(reservation.id());
+                        }
+                        waits
                     },
                     StaleScopeReleases::Observe => uncovered.keeps_open(
                         &mut action.covers,
@@ -8321,22 +8329,26 @@ fn orphan_branch_work(
 
 /// A pass compares each uncovered tip with the trunk once, including failed reads.
 struct UncoveredTargetChanges<'root> {
-    repository: &'root git::RepositorySnapshot,
-    path_case:  Result<PathCase, PathCaseError>,
-    paths:      UncoveredPaths,
+    merges:    EnrollmentMerges<'root>,
+    path_case: Result<PathCase, PathCaseError>,
+    paths:     UncoveredPaths,
 }
 
 /// Keep successful and failed comparisons for requests after the pass.
 #[derive(Default)]
-pub(crate) struct UncoveredPaths(HashMap<GitObjectId, Result<Vec<ReservationScopePath>, GitError>>);
+pub(crate) struct UncoveredPaths(HashMap<GitObjectId, Result<Vec<ReservationScopePath>, String>>);
 
 impl UncoveredPaths {
-    pub(crate) fn compare(
+    pub(crate) fn compare<E: ToString>(
         &mut self,
         target: &GitObjectId,
-        read: impl FnOnce() -> Result<Vec<ReservationScopePath>, GitError>,
-    ) -> Result<&[ReservationScopePath], &GitError> {
-        self.0.entry(target.clone()).or_insert_with(read).as_deref()
+        read: impl FnOnce() -> Result<Vec<ReservationScopePath>, E>,
+    ) -> Result<&[ReservationScopePath], &str> {
+        self.0
+            .entry(target.clone())
+            .or_insert_with(|| read().map_err(|error| error.to_string()))
+            .as_deref()
+            .map_err(String::as_str)
     }
 }
 
@@ -8391,7 +8403,7 @@ impl UncoveredTargetChanges<'_> {
         };
         let paths = match self
             .paths
-            .compare(target, || self.repository.uncovered_paths(trunk, target))
+            .compare(target, || self.merges.paths(trunk, target))
         {
             Ok(paths) => paths,
             Err(error) => {

@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::constants::SAVED_STATE_PREPARATION_MESSAGE;
+use super::constants::SAVED_WORK_SYSTEM_MESSAGE;
 use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
@@ -630,7 +631,7 @@ fn render_authorized(output_envelope: &OutputEnvelope) -> ExitCode {
             context_notice::write_context_notice(
                 HOOK_EVENT_NAME,
                 &HarnessContinuationStatement::Omitted,
-                "cargo-berth found a possible conflict with saved work.",
+                SAVED_WORK_SYSTEM_MESSAGE,
                 &context_notice::render_blocks(blocks.as_slice()),
             );
             ExitCode::SUCCESS

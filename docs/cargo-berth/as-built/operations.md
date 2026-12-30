@@ -661,19 +661,21 @@ Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-be
 ### Saved work without a cover
 
 A claim, a widening, an edit check or a Bash hook can warn about a file that another worktree saved.
-The target must differ from the trunk in that file, with no cover or holder extent that protects it.
-This includes an active reservation when the target has the work and the holder has no checkpoint.
+The check considers saved checkpoints and active reservations that remain open because the target has no cover.
+This includes a merged holder whose checkout no longer exists.
 The warning changes no decision. An edit hook with only this warning sends context and a system message.
+
+The check finds unprotected files that a merge of the target into the trunk would change.
+It then keeps only files that a merge of the target into your HEAD would change or put in conflict.
+A squash or cherry-pick gives no warning for a file if the merge leaves that file unchanged.
+A later change on the target can still give a warning even if your branch contains the original checkpoint.
 
 Each worktree gets one warning per file, reservation and target in 24 hours.
 The warning lists only files that the worktree has not heard about in that time.
-If the comparison fails, the warning gives the error once per worktree, reservation and target in 24 hours.
+If the trunk comparison fails, the warning gives the error once per worktree, reservation and target in 24 hours.
 That warning does not suppress a later warning about files.
+If the HEAD comparison fails, the warning lists the files from the trunk comparison.
 
-The check omits a file if your HEAD contains the saved commit.
-For a checkpoint, the check uses its protected tip. For an active reservation, it uses the holder HEAD from the empty merge extent.
-A squash or a cherry-pick to the target can give the work a different commit ID.
-Your branch can then have the work and still get a warning.
 If the holder reserved a folder, the warning can name that holder for a file that another commit changed in the folder.
 
 An edit check on a file you already hold can warn at once if it must settle a recorded conflict.
