@@ -653,26 +653,24 @@ empty when Git shows no unmerged work of the reservation in the holder worktree
 or on the claim branch. Hook-driven boards do not scan. The disposition cancels
 the reservation's ordering constraints and claims no integration.
 
-For a live checkout that the scan can read, the scan also checks the last open
-reservation for each target. It counts reservations that this pass will end as
-closed. It keeps the last reservation if the complete merge extent protects a
-committed change that the target lacks. This includes files outside the reserved
-paths. A forgotten branch can keep one reservation open until the work reaches
-the target or someone releases the reservation.
+For each readable live checkout and target, the scan keeps the last reservation
+that protects a committed change the target lacks. It counts reservations that
+this pass will end as closed. An ordinary reservation also protects files outside
+the reserved paths. A plan hold protects only its plan files. The scan checks
+each reservation for work on a claim branch that the holder left. This includes
+later commits to files that a checkpoint accepted. A forgotten branch can keep
+a reservation open until the target receives the work or someone releases it.
 
 Uncommitted changes and untracked files outside the reserved paths alone do
-not need protection. A file with a local change can also have a committed change.
-If every protected file has a local change, the scan first checks the target
-history. If the target contains the checkout commit, the scan can release the
-reservation. Otherwise, the scan needs an empty merge answer for both commit
-IDs and the current checkout settings.
+not need protection. If every remaining protected file has a local change,
+the scan compares the committed files at the target, the holder and their
+merge base. It starts no Git process and needs no saved merge answer for this
+comparison. If the read fails or needs Git, the scan keeps the reservation
+and checks again on the next pass. A rename, conflicting edits or multiple
+merge bases can delay release indefinitely.
 
-A missing answer is rare. The cache can lose an answer after eviction, a failed
-write or a settings change. Uncertain settings can prevent storage. The scan
-keeps the reservation if the answer is missing or a history read needs a Git
-process. Shallow history and replacement commits can require Git. Each pass
-checks again. The delay can affect one reservation per checkout and target
-for an unlimited time.
+In a shallow repository, a checkpoint with uncommitted work and a live ordering
+successor can add one `git rev-list` call.
 
 The usual rules still apply if the scan cannot read the checkout. The owner
 can end the reservation in these cases.

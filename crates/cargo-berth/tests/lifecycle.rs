@@ -3000,6 +3000,7 @@ mod merge_extent {
 
     //! A claim protects the net branch merge and the live run's editing scope independently.
 
+    use std::collections::BTreeMap;
     use std::collections::BTreeSet;
     use std::fmt::Write as _;
     use std::fs;
@@ -13540,6 +13541,50 @@ mod merge_extent {
     }
 
     #[test]
+    fn a_stale_checkpoint_protects_a_later_commit_on_the_branch_the_holder_left() {
+        let fixture = Repository::new();
+        claim(&fixture.outsider, "file:b.rs", SECOND_RUN);
+        let id = save_checkpoint_of(&fixture, "file:c.rs", &["c.rs", "b.rs"]);
+        GIT.run_without_hooks(fixture.trunk(), ["merge", "--ff-only", "holder"]);
+        write(&fixture.holder, "b.rs", "later work\n");
+        GIT.run_without_hooks(&fixture.holder, ["commit", "-qam", "later work"]);
+        GIT.run_without_hooks(&fixture.holder, ["switch", "--detach", "main"]);
+        age_claims(fixture.trunk());
+        let held = assert_board_stage(&fixture, &id, "outstanding");
+        assert_eq!(
+            scope_paths(&snapshot(&held, &id)["merge_extent"]["scopes"]),
+            BTreeSet::from(["b.rs".to_owned()])
+        );
+    }
+
+    fn plan_hold_after_integration() -> (Repository, String) {
+        let (fixture, phase, hold) = checkpoint_gap_plan_hold();
+        GIT.run_without_hooks(fixture.trunk(), ["merge", "--ff-only", "holder"]);
+        let observed = assert_board_stage(&fixture, &phase, "released");
+        assert_eq!(snapshot(&observed, &hold)["lifecycle"]["stage"], "active");
+        (fixture, hold)
+    }
+
+    #[test]
+    fn a_changed_plan_hold_cannot_protect_an_unrelated_commit() {
+        let (fixture, hold) = plan_hold_after_integration();
+        let cover = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
+        save_cover_files(&fixture.holder, &["b.rs"]);
+        write(&fixture.holder, "plan.md", "# Revised plan\n");
+        age_claims(fixture.trunk());
+        let observed = assert_board_stage(&fixture, &cover, "active");
+        assert_eq!(snapshot(&observed, &hold)["lifecycle"]["stage"], "active");
+    }
+
+    #[test]
+    fn a_lone_unchanged_plan_hold_ends_despite_an_unrelated_commit() {
+        let (fixture, hold) = plan_hold_after_integration();
+        save_cover_files(&fixture.holder, &["b.rs"]);
+        age_claims(fixture.trunk());
+        assert_board_stage(&fixture, &hold, "released");
+    }
+
+    #[test]
     fn two_stale_reservations_leave_one_cover_for_committed_work() {
         let fixture = Repository::new();
         let ids = ["file:c.rs", "file:d.rs"].map(|scope| claim(&fixture.holder, scope, FIRST_RUN));
@@ -13633,7 +13678,7 @@ mod merge_extent {
     fn an_untracked_file_outside_the_scope_does_not_keep_a_stale_cover() {
         let fixture = Repository::new();
         let id = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
-        // Different commits with equal trees require the saved merge answer.
+        // The untracked path is absent from both commits and their merge base.
         GIT.run_without_hooks(&fixture.holder, ["commit", "--allow-empty", "-qm", "empty"]);
         write(&fixture.holder, "b.rs", "untracked\n");
         age_claims(fixture.trunk());
@@ -13644,7 +13689,7 @@ mod merge_extent {
         );
     }
 
-    fn stale_board_processes(fixture: &Repository, name: &str, id: &str, stage: &str) -> usize {
+    fn board_command_counts(fixture: &Repository, name: &str, id: &str) -> BTreeMap<String, usize> {
         let (output, events) = fixtures::capture_git_events(
             berth_command(BERTH)
                 .args(["board", "--json"])
@@ -13654,37 +13699,45 @@ mod merge_extent {
         )
         .expect("trace board");
         succeed(&output);
-        assert_eq!(snapshot(&json(&output), id)["lifecycle"]["stage"], stage);
-        events
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("Git event"))
-            .filter(|event| event["event"] == "start")
-            .count()
+        assert_eq!(snapshot(&json(&output), id)["lifecycle"]["stage"], "active");
+        let mut counts = BTreeMap::new();
+        for line in events.lines() {
+            let event = serde_json::from_str::<Value>(line).expect("Git event");
+            if event["event"] == "start" {
+                let command = event["argv"]
+                    .as_array()
+                    .expect("Git arguments")
+                    .iter()
+                    .skip(1)
+                    .filter_map(Value::as_str)
+                    .find(|argument| !argument.starts_with('-'))
+                    .expect("Git command");
+                *counts.entry(command.to_owned()).or_default() += 1;
+            }
+        }
+        counts
     }
 
     #[test]
     fn two_scans_of_a_dirty_committed_file_add_no_git_processes() {
         let fixture = Repository::new();
-        let control = claim(&fixture.holder, "file:d.rs", FIRST_RUN);
         let cover = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
-        save_cover_files(&fixture.holder, &["b.rs"]);
-        write(&fixture.holder, "b.rs", "later edit\n");
-        write(
-            &fixture.holder,
-            "c.rs",
-            "keep this claim for the control pass\n",
-        );
-        board(fixture.trunk());
+        save_cover_files(&fixture.holder, &["tracked.rs"]);
+        write(&fixture.holder, "tracked.rs", "later edit\n");
+        let baseline = board_command_counts(&fixture, "baseline", &cover);
+        assert!(!baseline.is_empty());
         age_claims(fixture.trunk());
-        let baseline = stale_board_processes(&fixture, "control", &control, "released");
-        assert!(baseline > 0);
-        fs::remove_file(fixture.holder.join("c.rs")).expect("remove the temporary edit");
         for name in ["first", "second"] {
-            let processes = stale_board_processes(&fixture, name, &cover, "active");
-            assert!(
-                processes <= baseline,
-                "{name}: {processes} processes against {baseline}"
-            );
+            let mut counts = board_command_counts(&fixture, name, &cover);
+            // HolderScopeChanges compares HEAD with the target and with the phase start.
+            let comparisons = counts.remove("diff").expect("stale scope comparisons");
+            assert_eq!(comparisons, 2, "{name}");
+            for (command, count) in &counts {
+                assert!(
+                    baseline.get(command).is_some_and(|limit| count <= limit),
+                    "{name}: {counts:?} against {baseline:?}"
+                );
+            }
         }
     }
 

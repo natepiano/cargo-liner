@@ -97,7 +97,9 @@ On a Bash read or a call without a reporting reservation, the hook compares only
 Uncommitted paths in the other worktree keep their protection without a merge.
 For regular files, `dirty_file_remainders` compares object IDs and modes at both heads and their unique merge base.
 Identical entries or an unchanged acting entry need no Git merge process.
-Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
+If the acting commit contains the holder commit, the holder adds no work.
+A path absent from all three trees also adds no work.
+Other missing entries, different changes on both sides or uncertain history require the full comparison.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
 `linear_merge_base` (`git/read.rs`) is a fast search for the merge base. It follows the single parents of both commits.
@@ -232,7 +234,7 @@ A missing, unreadable or damaged file gives no answers, and the next merge repla
 A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
 It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
 No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
-When two commands write at one moment, the answers of one of them can be absent. The next check that needs them merges again.
+When two commands write at one moment, the answers of one of them can be absent. The next request to `SavedMerges::paths` for a missing answer repeats the merge.
 
 The file keeps at most 512 answers and 1 MiB. One answer above 1 MiB is not saved and removes no other answer. Its order is the use order of the compared commits: the commit that receives the merge, or the merge commit.
 A writer moves the answers of each compared commit that it used to the end, and the answers at the start leave first.
@@ -497,6 +499,12 @@ Without preparation retries, complete passes evaluate one reservation once per t
 - A stale reservation with unchanged files and a live holder is compared again until it ends. Each direct `board`, each screen refresh of `board` and each capacity pass of `claim` makes this comparison.
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
+
+The stale scan checks the last reservation that can protect each file in a checkout for its target.
+A plan hold protects only its plan files. Each reservation also protects its work on a claim branch that the holder left.
+If every remaining protected file has a local change, `read::dirty_file_changes` compares the committed entries in the process.
+This check uses no saved merge answer. A failed read or a need for Git keeps the reservation open.
+In a shallow repository, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.
 
 The orphan scan and the stale scan compare each uncovered target tip with the trunk once per pass.
 They never use a stored failure. The saved work warning uses their result when available.

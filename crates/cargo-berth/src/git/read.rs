@@ -1358,7 +1358,8 @@ fn unique_merge_base(
     })
 }
 
-/// Compare only regular files with one base. Git resolves missing paths and conflicting edits.
+/// Compare regular files with one merge base. A path absent from all three trees adds no work.
+/// Git resolves additions, deletions and conflicting edits.
 pub(super) fn dirty_file_changes(
     root: &Path,
     acting: &GitObjectId,
@@ -1378,6 +1379,10 @@ pub(super) fn dirty_file_changes(
     let local = oid(acting)?;
     let foreign = oid(holder)?;
     let base = unique_merge_base(&repository, local, foreign, shared_history)?;
+    // When the merge base is the holder commit, the target contains that commit.
+    if base == foreign {
+        return Ok(Vec::new());
+    }
     let tree = |id: ObjectId| {
         repository
             .find_commit(id)
@@ -1387,17 +1392,20 @@ pub(super) fn dirty_file_changes(
     let [base, acting, holder] = [tree(base)?, tree(local)?, tree(foreign)?];
     let mut changes = Vec::new();
     for &path in requested {
-        let entry = |tree: &Tree<'_>| {
-            let file = tree
-                .lookup_entry_by_path(path.as_str())
-                .map_err(|_| MergeRequired)?
-                .filter(|entry| entry.mode().is_blob())
-                .ok_or(MergeRequired)?;
-            Ok::<_, MergeRequired>((file.object_id(), file.mode()))
+        let entry = |tree: &Tree<'_>| match tree
+            .lookup_entry_by_path(path.as_str())
+            .map_err(|_| MergeRequired)?
+        {
+            None => Ok(None),
+            Some(file) if file.mode().is_blob() => Ok(Some((file.object_id(), file.mode()))),
+            Some(_) => Err(MergeRequired),
         };
-        let original = entry(&base)?;
-        let local = entry(&acting)?;
-        if entry(&holder)? != local {
+        let (original, local, remote) = match (entry(&base)?, entry(&acting)?, entry(&holder)?) {
+            (None, None, None) => continue,
+            (Some(original), Some(local), Some(remote)) => (original, local, remote),
+            _ => return Err(MergeRequired),
+        };
+        if remote != local {
             if local != original {
                 return Err(MergeRequired);
             }

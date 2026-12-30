@@ -68,14 +68,14 @@ impl OperationMerges {
         file: &Path,
         settings: MergeSettings,
         merge_comparison: &MergeComparison,
-    ) -> Option<&[ReservationScopePath]> {
+    ) -> Option<Vec<ReservationScopePath>> {
         self.used_compared.insert(merge_comparison.compared.clone());
         self.saved
             .get_or_insert_with(|| read_saved(file))
             .iter()
             .chain(self.added.iter().map(|(_, merge)| merge))
             .find(|merge| merge.answers(settings, merge_comparison))
-            .map(|merge| merge.paths.as_slice())
+            .map(|merge| merge.paths.clone())
     }
 }
 
@@ -138,16 +138,6 @@ impl SavedMerges {
             .is_ok_and(|settings| self.known_paths(settings, merge_comparison).is_some())
     }
 
-    /// A missing answer or uncertain settings cannot prove that the merge is empty.
-    pub(super) fn proves_empty(&self, checkout: &Path, merge_comparison: &MergeComparison) -> bool {
-        self.settings(checkout, MergeSettings::present)
-            .is_ok_and(|settings| {
-                self.operation_merges()
-                    .known_paths(&self.file, settings, merge_comparison)
-                    .is_some_and(<[_]>::is_empty)
-            })
-    }
-
     fn known_paths(
         &self,
         settings: MergeSettings,
@@ -155,7 +145,6 @@ impl SavedMerges {
     ) -> Option<Vec<ReservationScopePath>> {
         self.operation_merges()
             .known_paths(&self.file, settings, merge_comparison)
-            .map(<[_]>::to_vec)
     }
 
     fn operation_merges(&self) -> MutexGuard<'_, OperationMerges> {
