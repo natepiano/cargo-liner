@@ -14,7 +14,10 @@ mod prepared_lock_tests;
 use hook_evidence_templates::ACTIVE_LANE;
 use hook_evidence_templates::ACTIVE_READER;
 use hook_evidence_templates::BUSY_SPARE;
+use hook_evidence_templates::CLAIM_ID;
 use hook_evidence_templates::HELD_BASH;
+use hook_evidence_templates::HELD_BEFORE_CHECKPOINT;
+use hook_evidence_templates::HELD_FINGERPRINT;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES;
 use hook_evidence_templates::LANDED_ACTIVE;
@@ -68,7 +71,10 @@ mod git_configuration;
 mod timing;
 
 #[path = "support/hook_repository.rs"]
-mod hook_repository;
+mod edit_notice;
+
+use edit_notice::edit_context;
+use hook_evidence_templates::hook_repository;
 
 #[path = "support/pause_pipe.rs"]
 mod pause_pipe;
@@ -80,6 +86,11 @@ use hook_evidence_templates::EVIDENCE_SESSION;
 use hook_evidence_templates::HOLDER_SESSION;
 use hook_evidence_templates::INCURSION_SESSION;
 use hook_evidence_templates::observed_incursions;
+use hook_evidence_templates::reader_compat_hooks::HookFeedback;
+use hook_evidence_templates::reader_compat_hooks::HookResponseEvent;
+use hook_evidence_templates::reader_compat_hooks::bash_payload;
+use hook_evidence_templates::reader_compat_hooks::expected_hook_feedback;
+use hook_evidence_templates::reader_compat_hooks::hook_feedback;
 use hook_repository::BUSY_EDIT_FOREIGN_ID_PATH;
 use hook_repository::BUSY_EDIT_REPOSITORY;
 use hook_repository::BUSY_EDIT_SESSION;
@@ -88,19 +99,14 @@ use hook_repository::CONFIGURED_REPOSITORY;
 use hook_repository::GIT_REPOSITORY;
 use hook_repository::HELD_EDIT_REPOSITORY;
 use hook_repository::HELD_EDIT_SESSION;
-use hook_repository::HookFeedback;
-use hook_repository::HookResponseEvent;
 use hook_repository::INITIALIZED_REPOSITORY;
 use hook_repository::TRUNK_BRANCH;
 use hook_repository::UNBORN_REPOSITORY;
-use hook_repository::bash_payload;
 use hook_repository::begin_bash;
 use hook_repository::checkpoint_phase;
 use hook_repository::claimed_reservation_id;
 use hook_repository::dirty_source;
-use hook_repository::expected_hook_feedback;
 use hook_repository::failure;
-use hook_repository::hook_feedback;
 use hook_repository::json_output;
 use hook_repository::require_success;
 use hook_repository::required_array;
@@ -295,6 +301,7 @@ const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HO
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
 const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
 const EARLIER_CLAIMS_LOCK_PATH: &str = ".git/cargo-berth/earlier-claims.lock";
+const MAPPING_FAILURE: &str = "The harness session mapping could not be published";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const STALE_SESSION_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message";
@@ -556,14 +563,6 @@ fn pre_tool_use_under_an_unmapped_session_joins_the_only_active_reservation() ->
     Ok(())
 }
 
-fn edit_context(notice: &Value) -> TestResult<&str> {
-    let answer = &notice["hookSpecificOutput"];
-    assert_eq!(answer["hookEventName"], "PreToolUse");
-    assert!(answer.get("permissionDecision").is_none(), "{notice}");
-    assert!(answer.get("permissionDecisionReason").is_none(), "{notice}");
-    required_string(answer, "/additionalContext", "edit notice")
-}
-
 #[test]
 fn allow_with_notice_emits_the_engine_presentation_object() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -584,7 +583,7 @@ fn allow_with_notice_emits_the_engine_presentation_object() -> TestResult {
     assert!(context.starts_with(
         "cargo-berth protected this edit, but later commands cannot reuse its session mapping."
     ));
-    assert!(context.contains("The harness session mapping could not be published"));
+    assert!(context.contains(MAPPING_FAILURE));
     assert!(context.contains("Name the coordination run and reservation explicitly"));
     Ok(())
 }
@@ -11279,9 +11278,7 @@ fn drift_fingerprint_path(root: &Path) -> TestResult<PathBuf> {
         .find(|event| event["op"] == "claim")
         .ok_or_else(|| failure("the fixture needs a local claim"))?;
     let worktree = required_string(claim, "/actor/worktree", "local claim")?;
-    Ok(root.join(format!(
-        ".git/cargo-berth/drift-fingerprint-{worktree}.json"
-    )))
+    Ok(hook_evidence_templates::fingerprint_path(root, worktree))
 }
 
 /// Start with a valid drift path set. The first Bash read can then record content
@@ -15319,14 +15316,18 @@ impl SavedLane {
         Ok(required_string(event, "/reservation_id", "saved checkpoint")?.to_owned())
     }
 
-    fn claim_id(&self, file: &str) -> TestResult<String> {
-        let claims = journal_events(self.root(), "claim");
-        let event = claims
-            .iter()
-            .find(|event| event["scopes"][0]["path"] == file)
-            .ok_or_else(|| failure(format!("missing claim for {file}")))?;
-        Ok(required_string(event, "/reservation_id", "saved claim")?.to_owned())
+    fn with_bash_baseline() -> TestResult<Self> {
+        let lane = Self::from_template(HELD_BASH)?;
+        let root = lane.root();
+        let fingerprint = hook_evidence_templates::reader_fingerprint(root)?;
+        fs::rename(root.join(HELD_FINGERPRINT), &fingerprint)?;
+        let baseline: Value = from_slice(&fs::read(fingerprint)?)?;
+        assert_eq!(baseline["tracked_paths"], json!([]));
+        assert_eq!(baseline["untracked_paths"], json!([]));
+        Ok(lane)
     }
+
+    fn claim_id(&self) -> TestResult<String> { Ok(fs::read_to_string(self.root().join(CLAIM_ID))?) }
 
     fn root(&self) -> &Path { self.repository.path() }
 
@@ -15530,15 +15531,19 @@ fn assert_active_claim(root: &Path, id: &str) -> TestResult {
             .iter()
             .all(|event| event["reservation_id"] != id)
     );
+    assert_active_warning(&warnings, id);
+    Ok(())
+}
+
+fn assert_active_warning(warnings: &[Value], id: &str) {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0]["reservation_id"], id);
     assert_eq!(warnings[0]["comparison"]["files"], json!(["active.rs"]));
-    Ok(())
 }
 
 fn active_lane(template: LedgerTemplate) -> TestResult<(SavedLane, String)> {
     let lane = SavedLane::from_template(template)?;
-    let id = lane.claim_id("active.rs")?;
+    let id = lane.claim_id()?;
     Ok((lane, id))
 }
 
@@ -15565,9 +15570,7 @@ fn full_drift_warns_when_an_active_holder_lands_without_a_cover() -> TestResult 
     let (lane, id) = active_lane(ACTIVE_READER)?;
     hook_evidence_templates::land_active(lane.root())?;
     let warnings = active_drift(lane.root(), &id)?;
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert_eq!(warnings[0]["reservation_id"], id);
-    assert_eq!(warnings[0]["comparison"]["files"], json!(["active.rs"]));
+    assert_active_warning(&warnings, &id);
     Ok(())
 }
 
@@ -15660,7 +15663,7 @@ fn an_edit_reports_saved_work_and_a_mapping_failure_once_each() -> TestResult {
     let context = edit_context(&notice)?;
     for text in [
         &format!("WARNING: src/a.rs also changed in reservation {}", lane.id),
-        "The harness session mapping could not be published",
+        MAPPING_FAILURE,
     ] {
         assert_eq!(context.matches(text).count(), 1, "{notice}");
         assert_eq!(
@@ -15673,7 +15676,7 @@ fn an_edit_reports_saved_work_and_a_mapping_failure_once_each() -> TestResult {
 
 #[test]
 fn a_bash_commit_warns_about_saved_work() -> TestResult {
-    let lane = SavedLane::from_template(HELD_BASH)?;
+    let lane = SavedLane::with_bash_baseline()?;
     let root = lane.root();
     let payload = bash_payload(root, "reader");
     fs::write(root.join("incoming.rs"), "reader change\n")?;
@@ -15696,7 +15699,7 @@ fn assert_saved_notice(output: &Output, id: &str, case: &str) -> TestResult {
 
 #[test]
 fn a_managed_commit_leaves_the_warning_for_bash() -> TestResult {
-    let lane = SavedLane::from_template(HELD_BASH)?;
+    let lane = SavedLane::with_bash_baseline()?;
     let root = lane.root();
     let payload = bash_payload(root, "reader");
     assert!(root.join(".git/hooks/post-commit").is_file());
@@ -15738,15 +15741,14 @@ fn bash_warns_after_an_edit_to_a_held_file() -> TestResult {
 
 #[test]
 fn bash_warns_for_a_held_rewrite_after_the_target_moves() -> TestResult {
-    let lane = SavedLane::with_held_file()?;
-    let root = lane.root();
-    GIT.run_without_hooks(root, ["branch", "-f", "integration", TRUNK_BRANCH]);
+    let repository = HELD_BEFORE_CHECKPOINT.instantiate();
+    let root = repository.path();
     fs::write(root.join("incoming.rs"), "before\n")?;
     let payload = begin_bash(root, "reader")?;
-    hook_evidence_templates::advance_integration(root);
+    let id = hook_evidence_templates::finish_held_lane(root)?;
     fs::write(root.join("incoming.rs"), "after\n")?;
     let output = run_post_tool_use(root, &payload)?;
-    assert_saved_notice(&output, &lane.id, "dirty rewrite")
+    assert_saved_notice(&output, &id, "dirty rewrite")
 }
 
 #[test]
@@ -16318,7 +16320,7 @@ fn capacity_recovery_keeps_the_wait_of_a_fresh_active_holder() -> TestResult {
 fn a_claim_reuses_the_comparison_that_kept_a_stale_checkpoint_open() -> TestResult {
     let lane = SavedLane::from_template(BUSY_SPARE)?;
     let root = lane.root();
-    let stale = lane.claim_id("busy.rs")?;
+    let stale = lane.claim_id()?;
     age_reservations(root, &[&lane.id, &stale])?;
     fs::write(
         root.join(CONFIGURATION_PATH),

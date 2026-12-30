@@ -90,27 +90,13 @@ pub(super) fn write_context_notice(
     system_message: &str,
     additional_context: &str,
 ) {
-    publish(&notice(
-        hook_event_name,
-        continuation,
-        system_message,
-        additional_context,
-    ));
-}
-
-pub(super) fn notice<'notice>(
-    hook_event_name: &'static str,
-    continuation: &HarnessContinuationStatement<'notice>,
-    system_message: &'notice str,
-    additional_context: &'notice str,
-) -> impl Serialize + 'notice {
     let berth = match continuation {
         HarnessContinuationStatement::Stated(effect, foreign_held_files) => {
             Some(BerthVerdict::new(effect, foreign_held_files))
         },
         HarnessContinuationStatement::Omitted => None,
     };
-    HookContextNotice {
+    publish(&HookContextNotice {
         harness_continues:    berth.as_ref().map(|_| true),
         system_message:       Some(system_message),
         hook_specific_output: HookContextNoticeDetail {
@@ -118,7 +104,7 @@ pub(super) fn notice<'notice>(
             additional_context: Some(additional_context),
             berth,
         },
-    }
+    });
 }
 
 /// A completed Bash call with no new message still gives the front end a verdict.

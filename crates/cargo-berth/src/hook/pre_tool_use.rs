@@ -594,20 +594,51 @@ struct EnvironmentBypassDetail<'detail> {
     permission_decision_reason: &'detail str,
 }
 
-/// Map one engine check answer onto the Claude `PreToolUse` hook protocol.
+#[derive(Debug, Eq, PartialEq)]
+enum EditNotice {
+    Silent,
+    Context {
+        system_message:     &'static str,
+        additional_context: String,
+    },
+}
+
+impl EditNotice {
+    fn for_presentation(
+        presentation: &EnvelopePresentation,
+        system_message: &'static str,
+        fallback: impl FnOnce() -> Self,
+    ) -> Self {
+        match presentation {
+            EnvelopePresentation::RenderedBlocks { blocks } => Self::Context {
+                system_message,
+                additional_context: context_notice::render_blocks(blocks.as_slice()),
+            },
+            EnvelopePresentation::NothingToShow => Self::Silent,
+            EnvelopePresentation::NotProvided => fallback(),
+        }
+    }
+
+    fn fail_open(output_envelope: &OutputEnvelope) -> Self {
+        Self::for_presentation(
+            &output_envelope.presentation(),
+            FAIL_OPEN_SYSTEM_MESSAGE,
+            || Self::Context {
+                system_message:     LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE,
+                additional_context: output_envelope.render_text(),
+            },
+        )
+    }
+}
+
 fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> ExitCode {
-    match output_envelope.exit_code() {
-        BerthExit::Clear | BerthExit::LedgerUnreadable => {
-            if let Some((system_message, detail)) = edit_notice(output_envelope) {
-                context_notice::write_context_notice(
-                    HOOK_EVENT_NAME,
-                    &HarnessContinuationStatement::Omitted,
-                    system_message,
-                    &detail,
-                );
-            }
-            ExitCode::SUCCESS
-        },
+    let notice = match output_envelope.exit_code() {
+        BerthExit::Clear => EditNotice::for_presentation(
+            &output_envelope.presentation(),
+            AUTHORIZED_SYSTEM_MESSAGE,
+            || EditNotice::Silent,
+        ),
+        BerthExit::LedgerUnreadable => EditNotice::fail_open(output_envelope),
         BerthExit::BlockedByOverlap
         | BerthExit::BlockedByOrdering
         | BerthExit::UsageError
@@ -620,31 +651,22 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
             if !recovery.is_empty() {
                 write_stderr_line(&recovery);
             }
-            exit
+            return exit;
         },
+    };
+    if let EditNotice::Context {
+        system_message,
+        additional_context,
+    } = notice
+    {
+        context_notice::write_context_notice(
+            HOOK_EVENT_NAME,
+            &HarnessContinuationStatement::Omitted,
+            system_message,
+            &additional_context,
+        );
     }
-}
-
-fn edit_notice(output_envelope: &OutputEnvelope) -> Option<(&'static str, String)> {
-    let exit = output_envelope.exit_code();
-    match output_envelope.presentation() {
-        EnvelopePresentation::RenderedBlocks { blocks } => {
-            let system_message = if exit == BerthExit::LedgerUnreadable {
-                FAIL_OPEN_SYSTEM_MESSAGE
-            } else {
-                AUTHORIZED_SYSTEM_MESSAGE
-            };
-            Some((
-                system_message,
-                context_notice::render_blocks(blocks.as_slice()),
-            ))
-        },
-        EnvelopePresentation::NotProvided if exit == BerthExit::LedgerUnreadable => Some((
-            LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE,
-            output_envelope.render_text(),
-        )),
-        EnvelopePresentation::NothingToShow | EnvelopePresentation::NotProvided => None,
-    }
+    ExitCode::SUCCESS
 }
 
 fn render_refusal(presentation: &EnvelopePresentation) -> ExitCode {
@@ -693,35 +715,25 @@ mod tests {
     use std::io::Error;
     use std::path::Path;
 
-    use super::HOOK_EVENT_NAME;
-    use super::HarnessContinuationStatement;
-    use super::context_notice;
+    use super::EditNotice;
     use super::edit_ancestor_failure;
-    use super::edit_notice;
     use crate::ledger::AncestorCanonicalizationError;
     use crate::output::CommandVerb;
     use crate::output::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
     use crate::output::OutputEnvelope;
 
     #[test]
-    fn an_unreadable_ledger_without_blocks_gives_context_without_a_decision()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn an_unreadable_ledger_without_blocks_gives_context_without_a_decision() {
         // Init supplies an unreadable ledger without a hook presentation.
         let envelope =
             OutputEnvelope::ledger_unreadable(CommandVerb::Init, &Error::other("ledger"));
-        let (summary, detail) = edit_notice(&envelope).ok_or("missing edit notice")?;
-        let notice = serde_json::to_value(context_notice::notice(
-            HOOK_EVENT_NAME,
-            &HarnessContinuationStatement::Omitted,
-            summary,
-            &detail,
-        ))?;
-        let answer = &notice["hookSpecificOutput"];
-        assert_eq!(notice["systemMessage"], LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE);
-        assert_eq!(answer["additionalContext"], envelope.render_text());
-        assert!(answer.get("permissionDecision").is_none());
-        assert!(answer.get("permissionDecisionReason").is_none());
-        Ok(())
+        assert_eq!(
+            EditNotice::fail_open(&envelope),
+            EditNotice::Context {
+                system_message:     LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE,
+                additional_context: envelope.render_text(),
+            }
+        );
     }
 
     #[test]

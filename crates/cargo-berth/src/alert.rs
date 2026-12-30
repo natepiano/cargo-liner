@@ -1406,18 +1406,37 @@ mod tests {
 
     #[test]
     fn a_saved_work_warning_records_only_the_files_it_names() -> Result<(), Box<dyn Error>> {
-        let directory = tempfile::tempdir()?;
-        let acting = WorktreeId::new();
         let names = (0..=NAMED_UNREAD_HOLDER_FILES)
             .map(|index| format!("file-{index}.rs"))
             .collect::<Vec<_>>();
+        assert_saved_warnings(&names, &names, PathCase::Sensitive)
+    }
+
+    #[test]
+    fn a_saved_work_warning_keeps_the_first_spelling_of_each_file() -> Result<(), Box<dyn Error>> {
+        let names = (0..=NAMED_UNREAD_HOLDER_FILES)
+            .map(|index| format!("File-{index}.rs"))
+            .collect::<Vec<_>>();
+        let mut paths = names.clone();
+        paths.insert(1, names[0].to_lowercase());
+        paths.extend(names.iter().map(|name| name.to_lowercase()));
+        assert_saved_warnings(&paths, &names, PathCase::Insensitive)
+    }
+
+    fn assert_saved_warnings(
+        paths: &[String],
+        names: &[String],
+        case: PathCase,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let acting = WorktreeId::new();
         let alert = Alert::UncoveredWork {
             reservation_id: ReservationId::new(),
             worktree:       "/holder".parse()?,
             target:         IntegrationTarget::from_branch_argument("integration")?,
             trunk:          IntegrationTarget::from_branch_argument("main")?,
             comparison:     UncoveredComparison::Changed {
-                files: names
+                files: paths
                     .iter()
                     .map(|name| name.parse())
                     .collect::<Result<_, _>>()?,
@@ -1425,7 +1444,7 @@ mod tests {
         };
         let warning = || {
             let mut next = alert.clone();
-            next.retain_untold(acting, PathCase::Sensitive, directory.path())
+            next.retain_untold(acting, case, directory.path())
                 .then(|| next.to_string())
         };
         let (first, rest) = names.split_at(NAMED_UNREAD_HOLDER_FILES);

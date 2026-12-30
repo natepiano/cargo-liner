@@ -1,5 +1,8 @@
 //! Real-hook fixtures for checkpoint interval rewrites and durable marker recovery.
 
+#[path = "hook_repository.rs"]
+mod edit_notice;
+
 use std::fs;
 use std::io::Error as IoError;
 use std::os::unix::fs::PermissionsExt;
@@ -751,15 +754,7 @@ pub(super) fn an_edit_of_a_free_file_continues_beside_a_refused_ref() {
 
     assert!(edit.status.success(), "{edit:?}");
     let response = json_output(&edit);
-    let answer = &response["hookSpecificOutput"];
-    assert!(answer.get("permissionDecision").is_none(), "{response}");
-    assert!(
-        answer.get("permissionDecisionReason").is_none(),
-        "{response}"
-    );
-    let context = answer["additionalContext"]
-        .as_str()
-        .expect("the answer should have a notice");
+    let context = edit_notice::edit_context(&response).expect("the answer should have a notice");
     amend.assert_text_names_the_lock(context);
     assert!(!amend.has_ended());
 }

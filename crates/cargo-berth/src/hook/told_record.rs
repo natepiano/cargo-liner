@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -251,7 +252,8 @@ pub(crate) fn tell_repository_once(ledger_directory: &Path, detail: &str) -> Unt
     )
 }
 
-/// Keep every untold file for the count. Record only the names that the warning prints.
+/// Keep the first spelling of each untold path in `files` for the count.
+/// `ToldRecordFile` records only the first `NAMED_UNREAD_HOLDER_FILES` keys.
 pub(crate) fn retain_untold_files(
     ledger_directory: &Path,
     files: &mut Vec<ReservationScopePath>,
@@ -260,25 +262,25 @@ pub(crate) fn retain_untold_files(
     let path = repository_record_path(ledger_directory);
     let now = SystemTime::now();
     remove_stale_records(ledger_directory, now);
-    let mut record = ToldRecordFile::read_unexpired(&path, ToldRecordFile::empty(None, None), now);
-    let mut named = Vec::with_capacity(NAMED_UNREAD_HOLDER_FILES);
+    let mut told_record_file =
+        ToldRecordFile::read_unexpired(&path, ToldRecordFile::empty(None, None), now);
+    let mut unnamed = HashSet::new();
+    let mut named = 0;
     files.retain(|file| {
         let line = key(file);
-        if record.lines.contains(&line) {
+        if told_record_file.lines.contains(&line) {
             return false;
         }
-        if named.len() < NAMED_UNREAD_HOLDER_FILES {
-            named.push(line);
+        if named == NAMED_UNREAD_HOLDER_FILES {
+            return unnamed.insert(line);
         }
+        told_record_file.record_line(line, now);
+        named += 1;
         true
     });
-    if named.is_empty() {
-        return;
+    if named > 0 {
+        publication::publish_record(&path, &told_record_file);
     }
-    for line in named {
-        record.record_line(line, now);
-    }
-    publication::publish_record(&path, &record);
 }
 
 /// Read the current repository lines without recording a request.

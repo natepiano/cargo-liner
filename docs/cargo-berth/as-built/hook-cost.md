@@ -313,7 +313,7 @@ A commit of a holder does not refuse each edit. It refuses an edit when the hold
 `hook/told_record.rs` keeps one record for the repository.
 The repository gets the same folder and error once in 24 hours.
 Two simultaneous checks can both give the alert.
-Only a successful check or claim records the alert.
+A successful check, claim or drift can record the alert.
 The edit hook sends the complete notice in `additionalContext` without a permission decision.
 The key is the complete text of the alert. An error text that names a different file or object gives a new alert. If the record is not writable, each permitted change shows the alert. If the clock goes back, the alert stays silent until 24 hours after the recorded time.
 

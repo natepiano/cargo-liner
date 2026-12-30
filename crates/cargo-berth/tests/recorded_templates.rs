@@ -43,6 +43,7 @@ use hook_evidence_templates::ACTIVE_LANE;
 use hook_evidence_templates::ACTIVE_READER;
 use hook_evidence_templates::BUSY_SPARE;
 use hook_evidence_templates::HELD_BASH;
+use hook_evidence_templates::HELD_BEFORE_CHECKPOINT;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::LANDED_ACTIVE;
 use hook_evidence_templates::RESET_HOLDER;
@@ -156,8 +157,7 @@ mod compaction_fixture;
 #[path = "support/ledger_templates.rs"]
 mod ledger_templates;
 
-#[path = "support/hook_repository.rs"]
-mod hook_repository;
+use hook_evidence_templates::hook_repository;
 
 #[path = "support/hook_evidence_templates.rs"]
 mod hook_evidence_templates;
@@ -471,7 +471,7 @@ const fn cached_history(mut template: LedgerTemplate, build: fn(&Path)) -> Ledge
     template
 }
 
-const SAVED_WORK_HISTORIES: [LedgerTemplate; 12] = [
+const SAVED_WORK_HISTORIES: [LedgerTemplate; 13] = [
     cached_history(SAVED_LANE, |root| SAVED_LANE.restore_into(root)),
     cached_history(ACTIVE_LANE, |root| ACTIVE_LANE.restore_into(root)),
     ACTIVE_READER,
@@ -482,6 +482,9 @@ const SAVED_WORK_HISTORIES: [LedgerTemplate; 12] = [
     cached_history(SAVED_WITH_SPARE, |root| SAVED_WITH_SPARE.restore_into(root)),
     BUSY_SPARE,
     SAVED_FOLDER,
+    cached_history(HELD_BEFORE_CHECKPOINT, |root| {
+        HELD_BEFORE_CHECKPOINT.restore_into(root)
+    }),
     cached_history(SAVED_LANE_WITH_HELD_FILE, |root| {
         SAVED_LANE_WITH_HELD_FILE.restore_into(root)
     }),
