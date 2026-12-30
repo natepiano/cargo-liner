@@ -230,7 +230,7 @@ pub(super) struct HolderLifecycleStart {
 fn build_holder_lifecycle_start(destination: &Path) {
     let repository = initialized_repository();
     let (second_directory, second_root) = foreign_worktree(&repository, "second");
-    git(repository.path(), ["switch", "--quiet", "-c", "phase"]);
+    GIT.run_without_hooks(repository.path(), ["switch", "--quiet", "-c", "phase"]);
     commit_file(
         repository.path(),
         "src/lib.rs",
@@ -274,11 +274,11 @@ pub(super) struct RecordedOrders {
 }
 
 fn build_recorded_orders(destination: &Path) {
-    let repository = initialized_repository();
-    let (requester_directory, requester_root) = foreign_worktree(&repository, "requester");
-    let (holder_directory, holder_root) = foreign_worktree(&repository, "holder");
-    let [ordered_both_ways, ordered_after_requester] =
-        two_holders_of_the_library(repository.path(), &holder_root);
+    let repository = LIBRARY_HOLDERS.instantiate();
+    let AnsweredHolders {
+        requester_root,
+        holders: [ordered_both_ways, ordered_after_requester],
+    } = recorded_history::read(repository.path());
     let requester_id = reservation_id(&run_berth(
         &requester_root,
         [
@@ -326,7 +326,6 @@ fn build_recorded_orders(destination: &Path) {
             sibling_id,
         },
     );
-    drop((requester_directory, holder_directory));
 }
 
 /// Two holders of `src/lib.rs` that an earlier answer of the requester's worktree names.
@@ -382,13 +381,14 @@ fn build_holders_ordered_by_another_run(destination: &Path) {
     });
 }
 
-/// Create the two holders, record `answer` in the requester's worktree, and save the history.
-fn save_answered_holders(destination: &Path, answer: impl FnOnce(&Path, &Path, &[String; 2])) {
+const LIBRARY_HOLDERS: LedgerTemplate =
+    recorded_history::template("answers-library-holders", build_library_holders);
+
+fn build_library_holders(destination: &Path) {
     let repository = initialized_repository();
     let (requester_directory, requester_root) = foreign_worktree(&repository, "requester");
     let (holder_directory, holder_root) = foreign_worktree(&repository, "holder");
     let holders = two_holders_of_the_library(repository.path(), &holder_root);
-    answer(repository.path(), &requester_root, &holders);
     recorded_history::save(
         destination,
         repository.path(),
@@ -398,4 +398,13 @@ fn save_answered_holders(destination: &Path, answer: impl FnOnce(&Path, &Path, &
         },
     );
     drop((requester_directory, holder_directory));
+}
+
+fn save_answered_holders(destination: &Path, answer: impl FnOnce(&Path, &Path, &[String; 2])) {
+    LIBRARY_HOLDERS.restore_into(destination);
+    let AnsweredHolders {
+        requester_root,
+        holders,
+    } = recorded_history::read(destination);
+    answer(destination, &requester_root, &holders);
 }

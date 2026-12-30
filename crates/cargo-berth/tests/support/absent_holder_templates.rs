@@ -18,7 +18,7 @@ pub(super) const MERGED_ACTIVE_HOLDER: LedgerTemplate =
     });
 pub(super) const LATER_UNMERGED_HOLDER: LedgerTemplate = recorded_history::template(
     "liveness-later-unmerged-holder-without-checkpoint",
-    |root| build(root, WorkLanding::LaterUnmerged),
+    build_later_unmerged_holder,
 );
 
 pub(super) const SWITCHED_BRANCH_HOLDER: LedgerTemplate = recorded_history::template(
@@ -36,7 +36,6 @@ pub(super) const HOLDER_WORK_PATH: &str = "work.txt";
 #[derive(Clone, Copy)]
 enum WorkLanding {
     Merged,
-    LaterUnmerged,
     SwitchedBranch,
     MergedBeforeClaim,
 }
@@ -63,7 +62,7 @@ fn build(destination: &Path, landing: WorkLanding) {
     fixtures::assert_success(&claim);
     let reservation_id = fixtures::claim_id(&claim);
     let work_branch = if matches!(landing, WorkLanding::SwitchedBranch) {
-        repository.git(&holder, &["checkout", "--quiet", "-b", "switched-holder"]);
+        repository.git_without_hooks(&holder, &["checkout", "--quiet", "-b", "switched-holder"]);
         "switched-holder"
     } else {
         "absent-holder"
@@ -76,15 +75,8 @@ fn build(destination: &Path, landing: WorkLanding) {
         merge_holder(&repository, work_branch);
     }
     let target = repository.git_stdout(repository.root(), &["rev-parse", "HEAD"]);
-    if matches!(landing, WorkLanding::LaterUnmerged) {
-        commit_without_hooks(&repository, &holder, "later work not merged\n");
-        fixtures::assert_success(&repository.run(repository.root(), &["board", "--json"]));
-    }
     let work_head = repository.git_stdout(&holder, &["rev-parse", "HEAD"]);
-    let journal = fs::read_to_string(repository.root().join(".git/cargo-berth/journal.ndjson"))
-        .expect("fixture journal should read");
-    assert!(!journal.contains("\"op\":\"checkpoint\""));
-    assert!(journal.contains(&work_head));
+    check_holder_history(repository.root(), &work_head);
     recorded_history::save(
         destination,
         repository.root(),
@@ -96,6 +88,23 @@ fn build(destination: &Path, landing: WorkLanding) {
             target,
         },
     );
+}
+
+fn build_later_unmerged_holder(destination: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(MERGED_ACTIVE_HOLDER);
+    let mut state: AbsentHolderHistory = recorded_history::read(repo.root());
+    commit_without_hooks(&repo, &state.holder, "later work not merged\n");
+    fixtures::assert_success(&repo.run(repo.root(), &["board", "--json"]));
+    state.work_head = repo.git_stdout(&state.holder, &["rev-parse", "HEAD"]);
+    check_holder_history(repo.root(), &state.work_head);
+    recorded_history::save(destination, repo.root(), &state);
+}
+
+fn check_holder_history(root: &Path, work_head: &str) {
+    let journal = fs::read_to_string(root.join(".git/cargo-berth/journal.ndjson"))
+        .expect("fixture journal should read");
+    assert!(!journal.contains("\"op\":\"checkpoint\""));
+    assert!(journal.contains(work_head));
 }
 
 fn merge_holder(repository: &IntegrationRepository, branch: &str) {

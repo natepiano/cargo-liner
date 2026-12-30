@@ -49,7 +49,7 @@ pub(super) const GIT: GitDriver = GitDriver {
 /// `main` has the file of the first claim.
 pub(super) const SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("sibling-commit-below-claim", |root| {
-        build_released_stacked_claims(root);
+        RELEASED_STACKED_CLAIMS.restore_into(root);
         reverse_the_phase_commits(root);
         land_file(root, FIRST_FILE);
     });
@@ -58,8 +58,22 @@ pub(super) const SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
 pub(super) const ACTIVE_SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("active-sibling-commit-below-claim", |root| {
         STACKED_CLAIMS.restore_into(root);
+        // Keep the landing distinct even if both commits occur in the same second.
+        let original = GIT.stdout(root, ["show", "-s", "--format=%at", "HEAD^"]);
+        let landing = original.parse::<u64>().expect("read the author time") + 1;
         reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        GIT.run_without_hooks(root, ["checkout", "--quiet", "phase", "--", FIRST_FILE]);
+        GIT.run_without_hooks(
+            root,
+            [
+                "commit",
+                "--quiet",
+                "--date",
+                &format!("@{landing}"),
+                "-m",
+                FIRST_FILE,
+            ],
+        );
     });
 
 /// The rebase put two commits below the commit of the first claim: the released commit of the
@@ -67,7 +81,7 @@ pub(super) const ACTIVE_SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
 /// first claim.
 pub(super) const UNHELD_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("unheld-commit-below-claim", |root| {
-        build_released_stacked_claims(root);
+        RELEASED_STACKED_CLAIMS.restore_into(root);
         commit_file(root, THIRD_FILE);
         reverse_the_phase_commits(root);
         land_file(root, FIRST_FILE);
@@ -185,6 +199,9 @@ fn build_released_claims_with_one_start(root: &Path) {
     assert_protected_tip(root, &first, CLAIM_SESSION, &commits[0]);
     assert_protected_tip(root, &second, BUILDER_SESSION, &commits[1]);
 }
+
+const RELEASED_STACKED_CLAIMS: LedgerTemplate =
+    template("released-stacked-claims", build_released_stacked_claims);
 
 /// Restore `STACKED_CLAIMS`, then release the commit of the second claim.
 fn build_released_stacked_claims(root: &Path) {

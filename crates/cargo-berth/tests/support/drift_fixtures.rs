@@ -241,20 +241,27 @@ pub(super) struct WideningOverAnOverlappedHolderHistory {
     pub(super) probe_root: PathBuf,
 }
 
+const PROBE_AND_HOLDER: LedgerTemplate =
+    recorded_history::template("drift-probe-and-holder", |root| {
+        let repository = initialized_repository();
+        let (_probe_directory, probe_root) = foreign_worktree(&repository, "probe");
+        let (_holder_directory, holder_root) = foreign_worktree(&repository, "holder");
+        recorded_history::save(root, repository.path(), &(probe_root, holder_root));
+    });
+
 fn build_history_widening_over_an_overlapped_holder(
     destination: &Path,
     standing: OverlappedHolderStanding,
 ) {
-    let repository = initialized_repository();
-    let (_probe_directory, probe_root) = foreign_worktree(&repository, "probe");
-    let (_holder_directory, holder_root) = foreign_worktree(&repository, "holder");
+    let repository = PROBE_AND_HOLDER.instantiate();
+    let (probe_root, holder_root): (PathBuf, PathBuf) = recorded_history::read(repository.path());
     let (holder_id, subject_id) = match standing {
         OverlappedHolderStanding::HereAwaitingIntegration => {
             // The holder must carry unintegrated work, or releasing it leaves nothing to
             // integrate, its evidence reads as clear, and it stops blocking edits at all.
-            git(
+            GIT.run_without_hooks(
                 repository.path(),
-                &["switch", "--quiet", "-c", "holder-phase"],
+                ["switch", "--quiet", "-c", "holder-phase"],
             );
             fs::create_dir_all(repository.path().join("shared"))
                 .expect("held scope directory should exist");
@@ -376,7 +383,7 @@ pub(super) struct ReleasedSiblingHistory {
 
 fn build_released_sibling(destination: &Path) {
     let repository = initialized_repository();
-    git(repository.path(), &["switch", "--quiet", "-c", "phase"]);
+    GIT.run_without_hooks(repository.path(), ["switch", "--quiet", "-c", "phase"]);
     let (holder_directory, holder_root) = foreign_worktree(&repository, "holder");
     dirty_source(&holder_root, "shared/held.txt");
     let holder_id = claim(&holder_root, "file:shared/held.txt", SECOND_RUN);

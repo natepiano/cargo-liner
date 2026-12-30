@@ -840,7 +840,7 @@ fn build_before_active_lower_reservation_keeps_both_split_commits_after_update_r
     assert!(claimed.status.success(), "{}", json_output(&claimed));
     let id = reservation_id(&claimed);
     let old_lower = commit_work(&holder, "phase.txt", &full_contents, "both lower hunks");
-    git(&holder, &["switch", "--quiet", "-c", "upper"]);
+    GIT.run_without_hooks(&holder, ["switch", "--quiet", "-c", "upper"]);
     let old_upper = commit_work(&holder, "upper.txt", "upper\n", "stacked upper work");
 
     recorded_history::save(
@@ -1068,7 +1068,7 @@ pub(super) struct RenamedTrunkRefusalNamesItsBranchState {
 
 fn build_before_renamed_trunk_refusal_names_its_branch(destination: &Path) {
     let repository = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
-    repository.git(repository.root(), &["branch", "develop", "main"]);
+    repository.git_without_hooks(repository.root(), &["branch", "develop", "main"]);
     repository.set_trunk("develop");
     fixtures::assert_success(&repository.run(repository.root(), &["init", "--json"]));
     let predecessor = repository.lane("develop-a", "develop");

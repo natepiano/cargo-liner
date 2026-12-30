@@ -395,10 +395,32 @@ pub(super) const INCURSION_BESIDE_STOP_TEXT_FILES: LedgerTemplate = LedgerTempla
 pub(super) const STOP_TEXT_FILES: [&str; 2] = ["NOTES STOP.first.md", "NOTES STOP.second.md"];
 pub(super) const STRAYING_CHECKOUT: &str = ".git/fixture-worktrees/straying";
 
-fn build_incursion_beside_stop_text_files(root: &Path) -> TestResult {
+const REPORTED_INCURSION: LedgerTemplate = saved_history("hook-reported-incursion", |root| {
+    let built = build_reported_incursion(root);
+    assert!(built.is_ok(), "report the incursion {built:?}");
+});
+
+fn build_reported_incursion(root: &Path) -> TestResult {
     CONFIGURED_REPOSITORY.restore_into(root);
     let incursion = prepare_incursion(root, 1)?;
     hook_repository::require_success(&incursion.output, "incursion hook")?;
+    let incident = incursion
+        .incidents
+        .first()
+        .expect("the hook reports one incursion");
+    let ids = (
+        incursion.straying_root,
+        incursion.straying_reservation_id,
+        &incident.incident_id,
+        &incident.foreign_reservation_id,
+    );
+    fs::write(root.join(STATE), serde_json::to_vec(&ids)?)?;
+    Ok(())
+}
+
+fn build_incursion_beside_stop_text_files(root: &Path) -> TestResult {
+    REPORTED_INCURSION.restore_into(root);
+    fs::remove_file(root.join(STATE))?;
     let second = root.join(".git/fixture-worktrees/second-holder");
     hook_repository::add_named_worktree(root, "second-holder", &second)?;
     for path in STOP_TEXT_FILES {
@@ -474,13 +496,21 @@ fn build_pending_sibling(root: &Path) -> TestResult {
 }
 
 fn build_answered_incursion_with_lost_evidence(root: &Path) -> TestResult {
-    CONFIGURED_REPOSITORY.restore_into(root);
-    let incursion = prepare_incursion(root, 1)?;
-    hook_repository::require_success(&incursion.output, "incursion hook")?;
+    REPORTED_INCURSION.restore_into(root);
+    let (checkout, straying, incident_id, foreign_reservation_id): (
+        PathBuf,
+        String,
+        String,
+        String,
+    ) = serde_json::from_slice(&fs::read(root.join(STATE))?)?;
+    fs::remove_file(root.join(STATE))?;
     record_incursions(
-        &incursion.straying_root,
-        &incursion.straying_reservation_id,
-        &incursion.incidents,
+        &checkout,
+        &straying,
+        &[ObservedIncursion {
+            incident_id,
+            foreign_reservation_id,
+        }],
     )?;
     build_lost_evidence(root, &root.join(".git/fixture-worktrees"))
 }

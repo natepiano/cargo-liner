@@ -700,17 +700,17 @@ fn build_history_checkpoint_readiness(destination: &Path, readiness: CheckpointR
         CheckpointReadiness::MissingObject => {
             let protected_tip =
                 git_stdout(fixture.repository.path(), &["rev-parse", "predecessor-0"]);
-            git(
+            GIT.run_without_hooks(
                 fixture.repository.path(),
-                &["reset", "--hard", &fixture.base_head],
+                ["reset", "--hard", &fixture.base_head],
             );
-            git(
+            GIT.run_without_hooks(
                 &pair.successor_root,
-                &["reset", "--hard", &fixture.base_head],
+                ["reset", "--hard", &fixture.base_head],
             );
-            git(
+            GIT.run_without_hooks(
                 fixture.repository.path(),
-                &[
+                [
                     "worktree",
                     "remove",
                     "--force",
@@ -719,31 +719,25 @@ fn build_history_checkpoint_readiness(destination: &Path, readiness: CheckpointR
                         .expect("worktree path should be UTF-8"),
                 ],
             );
-            git(
+            GIT.run_without_hooks(fixture.repository.path(), ["branch", "-D", "predecessor-0"]);
+            GIT.run_without_hooks(
                 fixture.repository.path(),
-                &["branch", "-D", "predecessor-0"],
-            );
-            git(
-                fixture.repository.path(),
-                &["update-ref", "-d", &reservation_ref(&pair.predecessor_id)],
+                ["update-ref", "-d", &reservation_ref(&pair.predecessor_id)],
             );
             let recorded_head = format!(
                 "refs/cargo-berth/heads/{}/{protected_tip}",
                 pair.predecessor_id
             );
-            git(
+            GIT.run_without_hooks(
                 fixture.repository.path(),
-                &["update-ref", "-d", &recorded_head],
+                ["update-ref", "-d", &recorded_head],
             );
-            git(
+            GIT.run_without_hooks(
                 fixture.repository.path(),
-                &["update-ref", "-d", &reservation_ref(&pair.successor_id)],
+                ["update-ref", "-d", &reservation_ref(&pair.successor_id)],
             );
-            git(
-                fixture.repository.path(),
-                &["update-ref", "-d", "ORIG_HEAD"],
-            );
-            git(&pair.successor_root, &["update-ref", "-d", "ORIG_HEAD"]);
+            GIT.run_without_hooks(fixture.repository.path(), ["update-ref", "-d", "ORIG_HEAD"]);
+            GIT.run_without_hooks(&pair.successor_root, ["update-ref", "-d", "ORIG_HEAD"]);
             git(
                 fixture.repository.path(),
                 &["reflog", "expire", "--expire=now", "--all"],

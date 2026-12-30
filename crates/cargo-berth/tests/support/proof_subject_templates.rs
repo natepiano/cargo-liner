@@ -64,7 +64,9 @@ pub(crate) struct RewrittenTargetState {
     pub(crate) target:           String,
 }
 
-fn build_rewritten_target(root: &Path, source: &str) {
+const PROTECTED_TARGET: LedgerTemplate = template("proof-protected-target", build_protected_target);
+
+fn build_protected_target(root: &Path) {
     INITIALIZED_REPOSITORY.restore_into(root);
     let phase_start_head = GIT.stdout(root, ["rev-parse", "HEAD"]);
     let reservation_id = fixtures::claim_id(&run_berth(
@@ -108,6 +110,19 @@ fn build_rewritten_target(root: &Path, source: &str) {
             "edit_blocking_status": "clear",
         }),
     );
+    let state = (reservation_id, phase_start_head, protected_tip);
+    fs::write(
+        root.join(STATE),
+        serde_json::to_vec(&state).expect("encode the proof IDs"),
+    )
+    .expect("write the proof IDs");
+}
+
+fn build_rewritten_target(root: &Path, source: &str) {
+    PROTECTED_TARGET.restore_into(root);
+    let (reservation_id, phase_start_head, protected_tip): (String, String, String) =
+        serde_json::from_slice(&fs::read(root.join(STATE)).expect("read the proof IDs"))
+            .expect("decode the proof IDs");
     fs::write(root.join("src/lib.rs"), source).expect("replacement source should write");
     GIT.run(root, ["add", "src/lib.rs"]);
     GIT.run(

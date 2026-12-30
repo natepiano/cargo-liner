@@ -129,7 +129,7 @@ fn build_before_check_uses_the_current_runs_target_when_an_older_run_is_still_ou
 ) {
     let repo = IntegrationRepository::from_template(INTEGRATION_MAIN);
     let lane = repo.lane("two-run-lane", "integration");
-    repo.git(&lane, &["reset", "--hard", "main"]);
+    repo.git_without_hooks(&lane, &["reset", "--hard", "main"]);
     let older = repo.claim(&lane, "file:older.txt", FIRST_RUN, Some("main"));
     fixtures::assert_success(&older);
     let older_id = fixtures::json(&older)["payload"]["data"]["reservation_id"]

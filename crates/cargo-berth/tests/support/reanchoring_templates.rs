@@ -28,7 +28,7 @@ use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
 use crate::fixtures::json as json_output;
 use crate::git::CommandDeadlineExt as _;
-use crate::git_configuration;
+use crate::lifecycle_templates;
 use crate::linked_checkout;
 use crate::loose_refs;
 
@@ -49,6 +49,24 @@ pub(super) const REWRITE_MAIN: RepositoryTemplate = RepositoryTemplate {
     build:      build_rewrite_main,
 };
 
+// Share the claim before the first commit writes a fingerprint for the holder.
+const CLAIMED_PHASE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "rewrite-claimed-phase",
+        build: |root| {
+            REWRITE_MAIN.restore_into(root);
+            write_state(root, &RewriteRepository::at_root(root).start_phase());
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+fn restore_claimed_phase(root: &Path) -> (RewriteRepository, String) {
+    CLAIMED_PHASE.restore_into(root);
+    (RewriteRepository::at_root(root), read_state(root))
+}
+
 /// An active phase containing both protected hunks, before either split workflow.
 pub(super) const SPLIT_ACTIVE_PHASE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
@@ -64,7 +82,7 @@ pub(super) const SPLIT_OUTSTANDING_PHASE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "split-outstanding-phase",
         build: |root| {
-            SPLIT_ACTIVE_PHASE.restore_into(root);
+            build_split_phase(root);
             let state: SplitPhaseState = read_state(root);
             RewriteRepository::at_root(root).checkpoint(&state.id);
         },
@@ -81,9 +99,7 @@ pub(super) struct SplitPhaseState {
 }
 
 fn build_split_phase(root: &Path) {
-    REWRITE_MAIN.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
-    let id = fixture.start_phase();
+    let (fixture, id) = restore_claimed_phase(root);
     fixture.commit("one", "two");
     let old_tip = fixture.head();
     write_state(root, &SplitPhaseState { id, old_tip });
@@ -94,9 +110,9 @@ pub(super) const ONE_HUNK_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "one-hunk-checkpoint",
         build: |root| {
-            REWRITE_MAIN.restore_into(root);
-            let fixture = RewriteRepository::at_root(root);
-            let id = fixture.start_checkpoint("one", "base");
+            let (fixture, id) = restore_claimed_phase(root);
+            fixture.commit("one", "base");
+            fixture.checkpoint(&id);
             write_state(
                 root,
                 &SplitPhaseState {
@@ -559,10 +575,8 @@ fn build_before_other_rebase(root: &Path) {
 }
 
 fn build_apply_checkpoint(root: &Path, preparation: ApplyPreparation) {
-    REWRITE_MAIN.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
+    let (fixture, id) = restore_claimed_phase(root);
     let old_start = fixture.head();
-    let id = fixture.start_phase();
     if !matches!(preparation, ApplyPreparation::Conflicted) {
         fixture.commit("one", "base");
     }
@@ -778,13 +792,7 @@ fn write_state(root: &Path, state: &impl Serialize) {
 }
 
 fn build_rewrite_main(root: &Path) {
-    GIT.run(root, ["init", "--quiet", "--initial-branch=main"]);
-    git_configuration::append_git_configuration(root, "\n[user]\n name = Berth Test\n email = berth@example.invalid\n[maintenance]\n auto = false\n[gc]\n auto = 0\n").expect("git configuration should write");
-    fs::write(root.join("README.md"), "scratch repository\n").expect("scratch file should write");
-    GIT.run(root, ["add", "README.md"]);
-    GIT.run(root, ["commit", "--quiet", "-m", "initial"]);
-    GIT.run(root, ["tag", "initial-state"]);
-    assert!(run_berth(root, &["init"]).status.success());
+    lifecycle_templates::INITIALIZED_REPOSITORY.restore_into(root);
     fs::write(root.join("phase.txt"), contents("base", "base")).expect("phase base should write");
     GIT.run(
         root,
@@ -910,13 +918,6 @@ impl RewriteRepository {
         reservation_id(&claimed)
     }
 
-    pub(super) fn start_checkpoint(&self, first: &str, later: &str) -> String {
-        let id = self.start_phase();
-        self.commit(first, later);
-        self.checkpoint(&id);
-        id
-    }
-
     pub(super) fn commit(&self, first: &str, later: &str) {
         fs::write(self.holder.join("phase.txt"), contents(first, later))
             .expect("tracked phase should write");
@@ -993,12 +994,10 @@ impl RewriteRepository {
 }
 
 fn build_two_rebase_history(root: &Path) {
-    ONE_HUNK_CHECKPOINT.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
-    let SplitPhaseState {
-        id: first,
-        old_tip: first_old_tip,
-    } = read_state(root);
+    let (fixture, first) = restore_claimed_phase(root);
+    fixture.commit("one", "base");
+    let first_old_tip = fixture.head();
+    fixture.checkpoint(&first);
     let second = fixture.start_phase();
     fixture.commit("one", "two");
     fixture.upstream_conflict();
@@ -1281,13 +1280,10 @@ fn commit_file(root: &Path, path: &str, content: &str, message: &str) {
 }
 
 fn build_stacked_upper_checkpoint(root: &Path) {
-    SPLIT_ACTIVE_PHASE.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
-    let trunk = GIT.stdout(root, ["rev-parse", "main"]);
-    let SplitPhaseState {
-        id: upper,
-        old_tip: old_lower,
-    } = read_state(root);
+    let (fixture, upper) = restore_claimed_phase(root);
+    let trunk = fixture.head();
+    fixture.commit("one", "two");
+    let old_lower = fixture.head();
     GIT.run_without_hooks(&fixture.holder, ["branch", "lower"]);
     fixture.commit("one", "three");
     let old_upper = fixture.head();
@@ -1320,9 +1316,21 @@ fn build_updated_sibling(root: &Path) {
     write_state(root, &state);
 }
 
+// A restore after the first commit changes the owner of the next drift fingerprint.
 fn build_lower_checkpoint(root: &Path) -> (RewriteRepository, SplitLowerCheckpointState) {
-    SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT.restore_into(root);
-    (RewriteRepository::at_root(root), read_state(root))
+    let (fixture, lower) = restore_claimed_phase(root);
+    let trunk = fixture.head();
+    fixture.commit("one", "two");
+    let old_lower = fixture.head();
+    fixture.checkpoint(&lower);
+    let state = SplitLowerCheckpointState {
+        trunk,
+        lower,
+        old_upper: old_lower.clone(),
+        old_lower,
+        active_phases: Vec::new(),
+    };
+    (fixture, state)
 }
 
 /// The reservation state whose anchors the real rewrite must preserve.
@@ -1354,7 +1362,7 @@ pub(super) fn stop_stacked_split_rebase(
     if matches!(change, SplitRefChange::UpdatedSibling) {
         revisions.push("--update-refs");
     }
-    split_rebase::stop_with_editor(&fixture.holder, editor, &revisions);
+    split_rebase::stop_with_editor(&fixture.holder, editor, trunk, &revisions);
 }
 
 /// Move HEAD before the pending event is consumed, including through checkout hooks.
@@ -1713,12 +1721,12 @@ fn build_drained_sibling_checkpoint(root: &Path) {
 }
 
 fn build_continued_retention(root: &Path) {
-    SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION.restore_into(root);
+    build_active_retention(root);
     build_continued_split(root, SplitRefChange::ActiveRetention);
 }
 
 fn build_continued_sibling(root: &Path) {
-    SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING.restore_into(root);
+    build_updated_sibling(root);
     build_continued_split(root, SplitRefChange::UpdatedSibling);
 }
 
@@ -2005,6 +2013,7 @@ impl SplitWorkflow {
                 split_rebase::stop_with_editor(
                     &fixture.holder,
                     editor,
+                    "HEAD^",
                     &["--onto", "main", "HEAD^"],
                 );
             },

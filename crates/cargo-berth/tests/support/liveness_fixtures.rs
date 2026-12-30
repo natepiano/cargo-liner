@@ -630,7 +630,7 @@ pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET: 
             } = recorded_history::read(repo.root());
             std::fs::remove_dir_all(&lane).expect("remove lane worktree");
             repo.git(repo.root(), &["worktree", "prune", "--expire", "now"]);
-            repo.git(repo.root(), &["branch", "-D", "target-orphan-lane"]);
+            repo.git_without_hooks(repo.root(), &["branch", "-D", "target-orphan-lane"]);
 
             let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
             let observed = repo.run(repo.root(), &["board", "--json"]);
@@ -943,7 +943,7 @@ pub(super) const HISTORY_MISSING_TARGET_RECOVERY: LedgerTemplate =
                 lane.to_str().expect("UTF-8 path"),
             ],
         );
-        repo.git(
+        repo.git_without_hooks(
             repo.root(),
             &["branch", "-D", "missing-target-recovery-lane"],
         );
