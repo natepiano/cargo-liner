@@ -516,7 +516,9 @@ fn project_with_lints(
 ) -> Result<Vec<Cell>, CoverageError> {
     let SelectionKeys::Keyed(keys) = summary::selection_inputs(&ledger, inputs, lint_inputs)?
     else {
-        Reuse::Cells.miss(Miss::Unkeyed);
+        if !inputs.catalog.rules.is_empty() {
+            Reuse::Cells.miss(Miss::Unkeyed);
+        }
         return calculate_cells(ledger, source, inputs, lint_inputs, RuleFilter::All);
     };
     let CellSnapshot::Read {
@@ -524,7 +526,9 @@ fn project_with_lints(
         removed,
     } = source.rule_cells(&keys)
     else {
-        Reuse::Cells.miss(Miss::Unavailable);
+        if !keys.is_empty() {
+            Reuse::Cells.miss(Miss::Unavailable);
+        }
         return calculate_cells(ledger, source, inputs, lint_inputs, RuleFilter::All);
     };
     source.remove_cells(removed);
@@ -566,7 +570,7 @@ fn project_with_lints(
     }
     if let Some(reason) = miss {
         Reuse::Cells.miss(reason);
-    } else {
+    } else if !keys.is_empty() {
         Reuse::Cells.hit();
     }
     // An uncovered component can sort after the next base rule.

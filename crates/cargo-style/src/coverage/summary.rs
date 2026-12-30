@@ -333,6 +333,7 @@ mod tests {
     use rusqlite::hooks::AuthContext;
     use rusqlite::hooks::Authorization;
     use rusqlite::params;
+    use serde_json::Value;
 
     use crate::cache_constants::FACT_DATABASE_NAME;
     use crate::coverage;
@@ -354,10 +355,13 @@ mod tests {
     use crate::finding_source::FindingSource;
     use crate::finding_source::TreeBlobs;
     use crate::fixed;
+    use crate::fixed::Fixture;
     use crate::ledger_read;
     use crate::rule_snapshot::RuleSnapshot;
     use crate::sites::Catalog;
     use crate::sites::SiteProjection;
+    use crate::stage_times;
+    use crate::stage_times_constants::STAGE_TIMES_ENV;
     use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
 
@@ -385,19 +389,33 @@ mod tests {
 
     #[test]
     fn cell_key_covers_projection_reads() -> Result<(), Box<dyn Error>> {
+        run_probe("cell_key_covers_projection_reads", check_projection)
+    }
+
+    #[test]
+    fn shared_component_disables_cell_reuse() -> Result<(), Box<dyn Error>> {
+        run_probe(
+            "shared_component_disables_cell_reuse",
+            check_shared_component,
+        )
+    }
+
+    fn run_probe(
+        name: &str,
+        check: fn(&Path) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
         const PROBE: &str = "CARGO_STYLE_TEST_CELL_INPUTS";
         if let Some(root) = env::var_os(PROBE) {
-            return check_projection(Path::new(&root));
+            return check(Path::new(&root));
         }
         let directory = test_process::private_directory("cargo-style-cell-inputs-");
         let root = directory.path();
         let output = test_process::output(
             Command::new(env::current_exe()?)
-                .args([
-                    "--exact",
-                    "coverage::summary::tests::cell_key_covers_projection_reads",
-                ])
+                .arg("--exact")
+                .arg(format!("coverage::summary::tests::{name}"))
                 .env(PROBE, root)
+                .env(STAGE_TIMES_ENV, root.join("reports"))
                 .env(STATE_DIRECTORY, root.join("state"))
                 .env("XDG_CONFIG_HOME", root.join("xdg")),
         )?;
@@ -411,8 +429,12 @@ mod tests {
         Ok(())
     }
 
-    fn restore_catalog(root: &Path, repo: &Path) -> Result<Catalog, Box<dyn Error>> {
-        let output = test_process::output(&mut fixed::command(root, "queue/ordering")?)?;
+    fn restore_inputs(root: &Path) -> Result<Connection, Box<dyn Error>> {
+        let fixture = Fixture {
+            group: "queue/ordering",
+            names: &["first-files"],
+        };
+        let output = test_process::output(&mut fixed::command(root, fixture)?)?;
         assert!(
             output.status.success(),
             "{}",
@@ -421,6 +443,21 @@ mod tests {
         let global = root.join("global-rules");
         fs::create_dir_all(global.join("rust"))?;
         fs::write(
+            global.join("rust/partial.md"),
+            "---\ntier: B\nfamily: names\ninput_scope: file\ncandidates:\n  kind: regex\n  pattern: sample\n  surface: partial\n  uncovered: other files\n---\n# Partial\n",
+        )?;
+        let db = Connection::open(root.join("first-files/ledger.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ledger_revision(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+             INSERT OR REPLACE INTO ledger_revision VALUES(1,1);",
+        )?;
+        Ok(db)
+    }
+
+    fn check_projection(root: &Path) -> Result<(), Box<dyn Error>> {
+        let mut connection = restore_inputs(root)?;
+        let global = root.join("global-rules");
+        fs::write(
             global.join("rust/lint.md"),
             "---\ntier: A\nmechanism: clippy\n---\n# Lint\n",
         )?;
@@ -428,18 +465,9 @@ mod tests {
             global.join("rust/mend.md"),
             "---\ntier: A\nmechanism: mend\n---\n# Mend\n",
         )?;
-        fs::write(
-            global.join("rust/partial.md"),
-            "---\ntier: B\nfamily: names\ninput_scope: file\ncandidates:\n  kind: regex\n  pattern: sample\n  surface: partial\n  uncovered: other files\n---\n# Partial\n",
-        )?;
-        Ok(Catalog::read_at(&global, Some(repo))?)
-    }
-
-    fn check_projection(root: &Path) -> Result<(), Box<dyn Error>> {
         let repo = root.join("first-files/repo");
-        let native = restore_catalog(root, &repo)?;
+        let native = Catalog::read_at(&global, Some(&repo))?;
         let mut source = FindingSource::open(&repo)?;
-        let mut connection = Connection::open(root.join("first-files/ledger.sqlite"))?;
         let db = connection.transaction()?;
         let synced = ledger_read::read_synced_tip(&db)?;
         let tip = source.tip(&synced)?;
@@ -462,10 +490,20 @@ mod tests {
         let path = root.join("config.toml");
         fs::write(&path, "enabled = true")?;
         let lint_inputs = LintInputs::fixture(path);
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ledger_revision(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
-             INSERT OR REPLACE INTO ledger_revision VALUES(1,1);",
-        )?;
+        // Record only the selection with no rules.
+        let reports = root.join("reports");
+        fs::create_dir(&reports)?;
+        let empty = Catalog::read_at(&root.join("empty"), None)?;
+        let cells = stage_times::record(|| {
+            coverage::project_cells(&db, &synced, &mut source, &empty, &pins, &sites)
+        })?;
+        assert!(cells.is_empty());
+        let report = fs::read_dir(reports)?
+            .next()
+            .ok_or("missing stage report")??;
+        let times: Value = serde_json::from_slice(&fs::read(report.path())?)?;
+        assert_eq!(times["reuse"]["cells"]["hits"], 0);
+        assert_eq!(times["reuse"]["cells"]["misses"], 0);
         check_rule_reads(&db, &synced, &mut source, inputs, &lint_inputs)?;
         let mend = inputs
             .native
@@ -491,15 +529,13 @@ mod tests {
         )?;
         db.commit()?;
         drop(connection);
-        check_mend_change(root, &synced, inputs, &mend.id)?;
-        check_shared_component(root, &synced, &lint_inputs)
+        check_mend_change(root, &synced, inputs, &mend.id)
     }
 
-    fn check_shared_component(
-        root: &Path,
-        synced: &str,
-        lint_inputs: &LintInputs,
-    ) -> Result<(), Box<dyn Error>> {
+    fn check_shared_component(root: &Path) -> Result<(), Box<dyn Error>> {
+        let db = restore_inputs(root)?;
+        let synced = &ledger_read::read_synced_tip(&db)?;
+        let lint_inputs = &LintInputs::fixture(root.join("config.toml"));
         let base = "global:rust/partial.md";
         let shared = "global:rust/partial.md#uncovered";
         let global = root.join("global-rules");
@@ -514,7 +550,6 @@ mod tests {
         assert!(catalog.rules[base].has_uncovered());
         assert!(catalog.rules.contains_key(shared));
         let mut source = FindingSource::open(&repo)?;
-        let db = Connection::open(root.join("first-files/ledger.sqlite"))?;
         let tip = source.tip(synced)?;
         let sites = native.membership(
             &repo,

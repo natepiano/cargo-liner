@@ -15,6 +15,9 @@ use std::thread;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
+use gix::ObjectId;
+use gix::actor::SignatureRef;
+use gix::objs::tree::EntryKind;
 use rusqlite::Connection;
 use rusqlite::params;
 use serde_json::Value;
@@ -27,9 +30,10 @@ const RULE: &str = "local:docs/style/structure.md";
 const OLD: &str = r#"{"command":"cells"}"#;
 
 struct Fixture {
-    root:   TempDir,
-    ledger: Connection,
-    store:  Connection,
+    root:    TempDir,
+    ledger:  Connection,
+    store:   Connection,
+    initial: Value,
 }
 
 fn queue(root: &Path, state: &str) -> TestResult<Vec<u8>> {
@@ -60,8 +64,85 @@ fn queue(root: &Path, state: &str) -> TestResult<Vec<u8>> {
     Ok(output.stdout)
 }
 
+// Two source files expose a reader that returns only the first cell of each rule.
+fn small_repository(repo: &Path) -> TestResult<String> {
+    fs::create_dir_all(repo)?;
+    let repository = gix::init(repo)?;
+    fs::create_dir_all(repo.join("crates/zeta/src"))?;
+    fs::create_dir_all(repo.join("docs/style"))?;
+    let mut tree = repository.empty_tree().edit()?;
+    for (path, text) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/zeta\"]\n"),
+        (
+            "crates/zeta/Cargo.toml",
+            "[package]\nname = \"zeta\"\nversion = \"0.1.0\"\n",
+        ),
+        ("crates/zeta/src/lib.rs", "pub mod sample;\n"),
+        ("crates/zeta/src/sample.rs", "pub fn example() {}\n"),
+    ] {
+        fs::write(repo.join(path), text)?;
+        tree.upsert(path, EntryKind::Blob, repository.write_blob(text)?)?;
+    }
+    let author = SignatureRef {
+        name:  "Queue Test".into(),
+        email: "queue@example.invalid".into(),
+        time:  "1 +0000",
+    };
+    Ok(repository
+        .commit_as(
+            author,
+            author,
+            "refs/heads/main",
+            "Add zeta",
+            tree.write()?,
+            None::<ObjectId>,
+        )?
+        .to_string())
+}
+
 impl Fixture {
     fn new() -> TestResult<Self> {
+        let root = test_process::private_directory("cell-rows-");
+        let case = root.path().join("ordering");
+        let repo = case.join("repo");
+        let commit = small_repository(&repo)?;
+        fs::create_dir(root.path().join("home"))?;
+        fs::write(
+            case.join("state.json"),
+            r#"{
+            "schema":1,"unit":{"staff_id":"101","branch":"main"},"branch_point":"main",
+            "families":["names","modules"],"first_files":[],"unit_file_holders":{},
+            "family_pilot_scopes":{"names":{"kind":"all_crates"},"modules":{"kind":"all_crates"}},
+            "board":{"status":"available","reservations":[]}
+        }"#,
+        )?;
+        for name in ["bindings", "fields", "items", "names", "types", "structure"] {
+            let policy = if name == "structure" {
+                "tier: D\nfamily: modules"
+            } else {
+                "tier: C\nfamily: names"
+            };
+            fs::write(
+                repo.join(format!("docs/style/{name}.md")),
+                format!("---\n{policy}\ninput_scope: file\n---\n\nCheck {name}.\n"),
+            )?;
+        }
+        let ledger = Connection::open(case.join("ledger.sqlite"))?;
+        ledger.execute_batch("PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY; BEGIN")?;
+        ledger.execute_batch(include_str!("../src/ticket/extension/ledger.sql"))?;
+        ledger.execute_batch(
+            "CREATE TABLE schema_version(version INTEGER NOT NULL);
+             INSERT INTO schema_version VALUES(54);",
+        )?;
+        let _ = ledger.execute(
+            "INSERT INTO sync(id,tip,style_branch) VALUES(1,?1,'main')",
+            [commit],
+        )?;
+        ledger.execute_batch("COMMIT")?;
+        Self::prepare(root, ledger)
+    }
+
+    fn ordering() -> TestResult<Self> {
         let root = test_process::private_directory("cell-rows-");
         let fixture = support::Fixture {
             group: "queue/ordering",
@@ -78,7 +159,11 @@ impl Fixture {
             "CREATE TABLE IF NOT EXISTS ledger_revision(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
              INSERT OR REPLACE INTO ledger_revision VALUES(1,1);",
         )?;
-        let _ = queue(root.path(), "state")?;
+        Self::prepare(root, ledger)
+    }
+
+    fn prepare(root: TempDir, ledger: Connection) -> TestResult<Self> {
+        let initial = serde_json::from_slice(&queue(root.path(), "state")?)?;
         let store = Connection::open(root.path().join("state/repo").join(FACT_DATABASE_NAME))?;
         store.execute_batch(
             "CREATE TABLE writes(rule TEXT);
@@ -92,18 +177,22 @@ impl Fixture {
             root,
             ledger,
             store,
+            initial,
         })
     }
 
     fn run(&self) -> TestResult<Vec<u8>> { queue(self.root.path(), "state") }
 
     fn answer(&self) -> TestResult<()> {
+        let pin = self.initial["observed"]["rule_pins"][RULE]
+            .as_str()
+            .ok_or("missing pin")?;
         assert_eq!(self.ledger.execute(
             r#"INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",
                verdict,verdict_detail,ticket,worker,recorded_at,generation)
-               SELECT rule,rule_blob,input_scope,'changed','crates/zeta/src/lib.rs',"commit",'clean','','91','reader',
-                      '2026-12-24',generation FROM judgments WHERE rule=?1 AND path='crates/delta/src/lib.rs'"#,
-            [RULE],
+               SELECT ?1,?2,'module','changed','crates/zeta/src/lib.rs',tip,'clean','','91','reader',
+                      '2026-12-24',0 FROM sync WHERE id=1"#,
+            params![RULE, pin],
         )?, 1);
         Ok(())
     }
@@ -152,7 +241,7 @@ fn rows(db: &Connection) -> TestResult<Vec<Row>> {
 
 #[test]
 fn one_answer_writes_one_rule() -> TestResult<()> {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::ordering()?;
     fixture.answer()?;
     let _ = fixture.run()?;
     assert_eq!(fixture.writes()?, [RULE]);
@@ -176,9 +265,17 @@ fn shared_input_writes_all_rules() -> TestResult<()> {
 fn assembled_cells_match_a_clean_calculation() -> TestResult<()> {
     let fixture = Fixture::new()?;
     let before = rows(&fixture.store)?;
+    for row in &before {
+        let cells: Vec<Value> = serde_json::from_slice(&row.cells)?;
+        assert!(cells.len() >= 2, "{}", row.rule);
+    }
     fixture.answer()?;
-    let reply = fixture.run()?;
-    assert_eq!(reply, queue(fixture.root.path(), "clean")?);
+    let root = fixture.root.path();
+    let (reply, clean_reply) = thread::scope(|scope| {
+        let clean = scope.spawn(|| queue(root, "clean").map_err(|error| error.to_string()));
+        (fixture.run(), clean.join())
+    });
+    assert_eq!(reply?, clean_reply.map_err(|_| "clean reader failed")??);
     let clean = Connection::open(
         fixture
             .root
@@ -252,25 +349,44 @@ fn interrupted_commit_preserves_all_rows() -> TestResult<()> {
     Ok(())
 }
 
-#[test]
-fn damaged_row_is_calculated_again() -> TestResult<()> {
+fn check_damage(damage: &str) -> TestResult<()> {
     let fixture = Fixture::new()?;
     let before = rows(&fixture.store)?;
-    for damage in [
-        "summary=x'ff'",
-        "commits=CAST(x'ff' AS TEXT)",
-        "summary='wrong type'",
-        "request=CAST(request AS BLOB)",
-        "request=CAST(substr(request,1,length(request)-2) || x'ff' || '\"}' AS TEXT)",
-    ] {
-        let sql =
-            format!("UPDATE cell_summaries SET {damage} WHERE json_extract(request,'$.rule')=?1");
-        assert_eq!(fixture.store.execute(&sql, [RULE])?, 1);
-        fixture.store.execute_batch("DELETE FROM writes")?;
-        let _ = fixture.run()?;
-        assert_eq!(before, rows(&fixture.store)?, "{damage}");
-        assert_eq!(fixture.writes()?, [RULE], "{damage}");
-    }
+    assert!(before.len() > 5);
+    let sql = format!("UPDATE cell_summaries SET {damage} WHERE json_extract(request,'$.rule')=?1");
+    assert_eq!(fixture.store.execute(&sql, [RULE])?, 1, "{damage}");
+    fixture.store.execute_batch("DELETE FROM writes")?;
+    let _ = fixture.run()?;
+    assert_eq!(before, rows(&fixture.store)?);
+    assert_eq!(fixture.writes()?, [RULE]);
+    Ok(())
+}
+
+#[test]
+fn damaged_row_is_calculated_again() -> TestResult<()> { check_damage("summary=x'ff'") }
+
+#[test]
+fn invalid_commit_text_replaces_one_row() -> TestResult<()> {
+    check_damage("commits=CAST(x'ff' AS TEXT)")
+}
+
+#[test]
+fn text_summary_replaces_one_row() -> TestResult<()> { check_damage("summary='wrong type'") }
+
+#[test]
+fn blob_request_replaces_one_row() -> TestResult<()> {
+    check_damage("request=CAST(request AS BLOB)")
+}
+
+#[test]
+fn invalid_request_text_replaces_one_row() -> TestResult<()> {
+    check_damage("request=CAST(substr(request,1,length(request)-2) || x'ff' || '\"}' AS TEXT)")
+}
+
+#[test]
+fn duplicate_blob_request_preserves_the_text_row() -> TestResult<()> {
+    let fixture = Fixture::new()?;
+    let before = rows(&fixture.store)?;
     assert_eq!(fixture.store.execute(
         "INSERT INTO cell_summaries SELECT CAST(request AS BLOB),program_version,summary_key,commits,summary
          FROM cell_summaries WHERE json_extract(request,'$.rule')=?1",
@@ -292,7 +408,6 @@ fn damaged_row_is_calculated_again() -> TestResult<()> {
 #[test]
 fn old_and_new_requests_coexist() -> TestResult<()> {
     let fixture = Fixture::new()?;
-    let expected: Value = serde_json::from_slice(&fixture.run()?)?;
     assert_eq!(fixture.store.execute(
         "INSERT INTO cell_summaries SELECT ?1,program_version,summary_key,commits,?2 FROM cell_summaries LIMIT 1",
         params![OLD, b"[]"],
@@ -301,7 +416,10 @@ fn old_and_new_requests_coexist() -> TestResult<()> {
         .store
         .execute("DELETE FROM cell_summaries WHERE request!=?1", [OLD])?;
     fixture.store.execute_batch("DELETE FROM writes")?;
-    assert_eq!(serde_json::from_slice::<Value>(&fixture.run()?)?, expected);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fixture.run()?)?,
+        fixture.initial
+    );
     let old_count: i64 = fixture.store.query_row(
         "SELECT count(*) FROM cell_summaries WHERE request=?1",
         [OLD],
@@ -316,7 +434,10 @@ fn old_and_new_requests_coexist() -> TestResult<()> {
         params![OLD, b"[]"],
     )?, 1);
     fixture.store.execute_batch("DELETE FROM writes")?;
-    assert_eq!(serde_json::from_slice::<Value>(&fixture.run()?)?, expected);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fixture.run()?)?,
+        fixture.initial
+    );
     assert_eq!(rows(&fixture.store)?, current);
     assert_eq!(fixture.writes()?, [] as [String; 0]);
     let old: Vec<u8> = fixture.store.query_row(
