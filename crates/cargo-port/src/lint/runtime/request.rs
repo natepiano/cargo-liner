@@ -4,6 +4,25 @@ use super::LintConfig;
 use super::Path;
 use super::project;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WatchEligibility {
+    Eligible,
+    Ineligible,
+}
+
+#[derive(Clone, Copy)]
+enum EmptyPrefixPolicy {
+    #[cfg(test)]
+    Match,
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixMatch {
+    Matched,
+    Unmatched,
+}
+
 #[derive(Clone)]
 pub struct RegisterProjectRequest {
     pub project_label:       String,
@@ -41,12 +60,6 @@ pub fn project_is_eligible(
     ) == WatchEligibility::Eligible
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WatchEligibility {
-    Eligible,
-    Ineligible,
-}
-
 pub(super) fn watch_eligibility(
     lint: &LintConfig,
     request: &RegisterProjectRequest,
@@ -63,19 +76,6 @@ pub(super) fn watch_eligibility(
         PrefixMatch::Matched => WatchEligibility::Ineligible,
         PrefixMatch::Unmatched => WatchEligibility::Eligible,
     }
-}
-
-#[derive(Clone, Copy)]
-enum EmptyPrefixPolicy {
-    #[cfg(test)]
-    Match,
-    Reject,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrefixMatch {
-    Matched,
-    Unmatched,
 }
 
 fn request_matches_prefixes(
