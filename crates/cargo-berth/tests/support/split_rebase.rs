@@ -16,20 +16,22 @@ pub(super) fn stop_for_split(holder: &Path, editor: &Path, trunk: &str) {
 
 /// Stop a forced interactive rebase using the caller's editor and revision arguments.
 pub(super) fn stop_with_editor(holder: &Path, editor: &Path, upstream: &str, revisions: &[&str]) {
-    // Keep the original commit ID when Git stops on the same parent in a later second.
-    let dates = GIT.stdout(
+    // A replay in the same second gives the original commit ID. Use a later time, so that the ID
+    // always changes, as in a real rebase.
+    let times = GIT.stdout(
         holder,
         [
             "log",
             "--reverse",
-            "--format=%cI",
+            "--format=%ct",
             &format!("{upstream}..HEAD"),
         ],
     );
-    let first = dates.lines().next().expect("the split needs a commit");
+    let first = times.lines().next().expect("the split needs a commit");
+    let replay = first.parse::<u64>().expect("read the commit time") + 1;
     let stopped = git_command(BERTH_EXECUTABLE)
         .args(["rebase", "--force-rebase", "-i"])
-        .env("GIT_COMMITTER_DATE", first)
+        .env("GIT_COMMITTER_DATE", format!("@{replay} +0000"))
         .args(revisions)
         .env("GIT_SEQUENCE_EDITOR", editor)
         .current_dir(holder)
