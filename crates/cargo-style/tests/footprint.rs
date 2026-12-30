@@ -206,7 +206,7 @@ impl FootprintFixture {
 }
 
 #[test]
-fn finding_footprints_match_python_in_request_order() -> TestResult<()> {
+fn finding_footprints_match_python_for_review_rows_and_an_explicit_base() -> TestResult<()> {
     let fixture = FootprintFixture::create()?;
     fixture.assert_review_rows()?;
     let oracle = &fixture.oracle;
@@ -214,14 +214,25 @@ fn finding_footprints_match_python_in_request_order() -> TestResult<()> {
         FootprintBase::SyncedOnly,
         std::slice::from_ref(&oracle.malformed_qualified),
     )?;
-    fixture.assert_rows(FootprintBase::SyncedOnly, &oracle.synced)?;
-    fixture.assert_rows(FootprintBase::WithBase(&oracle.base), &oracle.with_base)?;
+    fixture.assert_rows(FootprintBase::WithBase(&oracle.base), &oracle.with_base)
+}
+
+#[test]
+fn finding_footprints_match_python_at_the_synced_and_broken_bases() -> TestResult<()> {
+    let fixture = FootprintFixture::create()?;
+    let oracle = &fixture.oracle;
     fixture.assert_rows(FootprintBase::WithBase(&oracle.tip), &oracle.synced)?;
     fixture.assert_rows(
         FootprintBase::WithBase(&oracle.broken_base),
         &oracle.warning_match,
-    )?;
+    )
+}
 
+#[test]
+fn finding_footprints_match_python_before_and_after_checkout_changes() -> TestResult<()> {
+    let fixture = FootprintFixture::create()?;
+    let oracle = &fixture.oracle;
+    fixture.assert_rows(FootprintBase::SyncedOnly, &oracle.synced)?;
     let repository = fixture.repository();
     let manifest = repository.join("app/Cargo.toml");
     let committed_manifest = fs::read_to_string(&manifest)?;

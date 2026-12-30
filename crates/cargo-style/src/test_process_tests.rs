@@ -19,11 +19,11 @@ use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
 
 use crate::test_process;
+use crate::test_process::LIMIT;
 use crate::test_process::POLL_INTERVAL;
 use crate::test_process::TestProcess;
 
 const INPUT_SIZE: usize = 1024 * 1024;
-const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
 
 enum FifoRead {
     Byte(u8),
@@ -160,8 +160,8 @@ fn early_exit_preserves_the_result_with_unread_input() -> io::Result<()> {
     let mut child = TestProcess::start(Command::new("sh").args(["-c", "printf early; exit 7"]))?;
     let start = Instant::now();
     while !child.has_exited()? {
-        assert!(start.elapsed() < CLEANUP_LIMIT, "The child did not end");
-        thread::yield_now();
+        assert!(start.elapsed() < LIMIT, "The child did not end");
+        thread::sleep(POLL_INTERVAL);
     }
     let result = child.output_with_input(&vec![b'x'; INPUT_SIZE])?;
     assert_eq!(result.status.code(), Some(7));

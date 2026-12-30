@@ -154,29 +154,49 @@ impl SitesCase {
 enum SitesGroup {
     SyncedListing,
     NamedListing,
-    ConfiguredSearch,
-    Marker,
+    CaseSensitiveSearchesWithExternalIgnores,
+    OtherConfigurations,
+    FreshMarker,
+    LegacyMarker,
+    SchemaAndIgnoreChanges,
+    CatalogMembers,
+    Prefilter,
     OtherRules,
-    Failures,
+    RepositoryFailures,
+    CheckoutFailures,
 }
 
 impl SitesCase {
     fn group(&self) -> SitesGroup {
-        // The only failing --all request has an unresolved tip. It fails before listed_rules.
-        if matches!(self.expected, ExpectedSites::Failure { .. }) {
-            SitesGroup::Failures
-        } else if self.rule == "--all" {
-            if self.tip.is_some() {
-                SitesGroup::NamedListing
-            } else {
-                SitesGroup::SyncedListing
-            }
-        } else if matches!(self.settings, RegexSettings::Configured { .. }) {
-            SitesGroup::ConfiguredSearch
-        } else if self.rule == "global:rust/marker.md" {
-            SitesGroup::Marker
-        } else {
-            SitesGroup::OtherRules
+        // An unresolved tip makes --all fail before listed_rules runs.
+        match (&self.expected, self.rule.as_str(), &self.settings) {
+            (ExpectedSites::Failure { .. }, _, _) => match self.checkout.as_str() {
+                "repo" => SitesGroup::RepositoryFailures,
+                _ => SitesGroup::CheckoutFailures,
+            },
+            (_, "--all", _) => match self.tip {
+                Some(_) => SitesGroup::NamedListing,
+                None => SitesGroup::SyncedListing,
+            },
+            (_, _, RegexSettings::Configured { config, .. }) => {
+                if config.lines().any(|line| line == "--ignore-file")
+                    && !config.lines().any(|line| line == "--ignore-case")
+                {
+                    SitesGroup::CaseSensitiveSearchesWithExternalIgnores
+                } else {
+                    SitesGroup::OtherConfigurations
+                }
+            },
+            (_, "global:rust/marker.md", _) => match self.ledger.as_str() {
+                "fresh ledger.sqlite" => SitesGroup::FreshMarker,
+                ledger if ledger.contains("legacy") || ledger == "incomplete markers.sqlite" => {
+                    SitesGroup::LegacyMarker
+                },
+                _ => SitesGroup::SchemaAndIgnoreChanges,
+            },
+            (_, "local:docs/focus/style/marker.md", _) => SitesGroup::CatalogMembers,
+            (_, "global:rust/filter.md", _) => SitesGroup::Prefilter,
+            _ => SitesGroup::OtherRules,
         }
     }
 }
@@ -192,13 +212,38 @@ fn regex_sites_match_the_python_ledger_at_named_tips() -> TestResult<()> {
 }
 
 #[test]
-fn regex_sites_match_the_python_ledger_with_config() -> TestResult<()> {
-    check_group(SitesGroup::ConfiguredSearch)
+fn regex_sites_match_the_python_ledger_for_case_sensitive_searches() -> TestResult<()> {
+    check_group(SitesGroup::CaseSensitiveSearchesWithExternalIgnores)
 }
 
 #[test]
-fn regex_sites_match_the_python_ledger_for_marker() -> TestResult<()> {
-    check_group(SitesGroup::Marker)
+fn regex_sites_match_the_python_ledger_with_other_configurations() -> TestResult<()> {
+    check_group(SitesGroup::OtherConfigurations)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_fresh_marker() -> TestResult<()> {
+    check_group(SitesGroup::FreshMarker)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_legacy_markers() -> TestResult<()> {
+    check_group(SitesGroup::LegacyMarker)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_schema_and_ignore_changes() -> TestResult<()> {
+    check_group(SitesGroup::SchemaAndIgnoreChanges)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_catalog_members() -> TestResult<()> {
+    check_group(SitesGroup::CatalogMembers)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_prefilter() -> TestResult<()> {
+    check_group(SitesGroup::Prefilter)
 }
 
 #[test]
@@ -207,8 +252,13 @@ fn regex_sites_match_the_python_ledger_for_other_rules() -> TestResult<()> {
 }
 
 #[test]
-fn regex_sites_match_the_python_ledger_for_failures() -> TestResult<()> {
-    check_group(SitesGroup::Failures)
+fn regex_sites_match_the_python_ledger_for_repository_failures() -> TestResult<()> {
+    check_group(SitesGroup::RepositoryFailures)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_checkout_failures() -> TestResult<()> {
+    check_group(SitesGroup::CheckoutFailures)
 }
 
 fn check_group(group: SitesGroup) -> TestResult<()> {
@@ -226,6 +276,7 @@ fn check_group(group: SitesGroup) -> TestResult<()> {
     }
     let cases = oracle_cases(root, &names)?;
     assert!(!cases.is_empty(), "no oracle cases for {group:?}");
+    assert_eq!(cases.len(), names.len(), "case count for {group:?}");
     for case in &cases {
         case.compare(&case.run(root, &state)?)?;
     }

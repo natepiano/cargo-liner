@@ -25,6 +25,7 @@ use edges_fixtures::CheckpointReadiness;
 use edges_fixtures::CheckpointReadinessHistory;
 use edges_fixtures::EdgeReadinessFixture;
 use edges_fixtures::FIFTH_RUN;
+use edges_fixtures::FULLY_LANDED_PREDECESSOR;
 use edges_fixtures::GIT;
 use edges_fixtures::HISTORY_READINESS_INCORPORATED;
 use edges_fixtures::HISTORY_READINESS_MISSING_OBJECT;
@@ -1579,8 +1580,7 @@ fn a_release_from_another_worktree_keeps_a_predecessor_when_only_the_protected_t
 /// The target now has both commits.
 #[test]
 fn a_release_from_another_worktree_succeeds_after_the_later_commit_lands() {
-    let (repo, predecessor) = predecessor_fixture(PARTLY_LANDED_PREDECESSOR);
-    repo.merge_by_commit("early-a");
+    let (repo, predecessor) = predecessor_fixture(FULLY_LANDED_PREDECESSOR);
     assert_success(&release_from_successor(&repo, &predecessor));
 }
 

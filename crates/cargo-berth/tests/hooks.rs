@@ -6492,11 +6492,7 @@ impl WorklessMismatch {
         Ok(())
     }
 
-    fn answer_quietly(&self) -> TestResult {
-        let output = run_post_tool_use(&self.issuing, &self.payload)?;
-        assert_quiet_post_tool_use(&output)?;
-        assert_foreign_files(&output, &[])
-    }
+    fn answer_quietly(&self) -> TestResult { assert_quiet_mismatch(&self.issuing, &self.payload) }
 
     fn stated_mismatch(&self) -> TestResult<String> {
         stated_mismatch(&run_post_tool_use(&self.issuing, &self.payload)?)
@@ -6543,6 +6539,12 @@ impl WorklessMismatch {
         );
         Ok(())
     }
+}
+
+fn assert_quiet_mismatch(root: &Path, payload: &Value) -> TestResult {
+    let output = run_post_tool_use(root, payload)?;
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files(&output, &[])
 }
 
 fn stated_mismatch(output: &Output) -> TestResult<String> {
@@ -6690,6 +6692,55 @@ fn another_unclaimed_file_after_resume_states_only_the_file_list() -> TestResult
         "{context}"
     );
     Ok(())
+}
+
+#[test]
+fn moving_to_another_wrong_folder_states_the_new_mismatch() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let (_first_directory, first) = add_worktree(&repository, "first-issuing")?;
+    let (_second_directory, second) = add_worktree(&repository, "second-issuing")?;
+    for folder in [first, second] {
+        fs::write(folder.join("first.rs"), "// first\n")?;
+        let payload = bash_payload(&folder, HELD_EDIT_SESSION);
+        let warning = stated_mismatch(&run_post_tool_use(&folder, &payload)?)?;
+        let root = folder.canonicalize()?;
+        assert!(
+            warning.contains(&format!("This command ran in {} (", root.display())),
+            "{warning}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn returning_to_a_previous_unclaimed_file_list_stays_quiet() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let (_directory, issuing) = add_worktree_without_configuration(&repository, "issuing")?;
+    let root = issuing.canonicalize()?;
+    let payload = bash_payload(&root, HELD_EDIT_SESSION);
+    fs::write(root.join("first.rs"), "// first\n")?;
+    let first = stated_mismatch(&run_post_tool_use(&root, &payload)?)?;
+    let single = format!(
+        "No active claim in {} covers this changed file: \"first.rs\".",
+        root.display()
+    );
+    assert!(first.lines().any(|line| line == single), "{first}");
+
+    let second = root.join("second.rs");
+    fs::write(&second, "// second\n")?;
+    let output = run_post_tool_use(&root, &payload)?;
+    let context =
+        hook_feedback(&output, HookResponseEvent::PostToolUse, "changed list")?.additional_context;
+    assert_eq!(
+        context,
+        format!(
+            "No active claim in {} covers these changed files: \"first.rs\", \"second.rs\".",
+            root.display()
+        )
+    );
+
+    fs::remove_file(second)?;
+    assert_quiet_mismatch(&root, &payload)
 }
 
 #[test]

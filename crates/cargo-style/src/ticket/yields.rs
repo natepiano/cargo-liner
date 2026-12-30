@@ -22,6 +22,10 @@ use crate::footprint::FootprintBase;
 use crate::footprint::FootprintReader;
 use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
+use crate::rename_classifiers::FindingChange;
+use crate::rename_classifiers::RenameClassifiers;
+use crate::tokenizer;
+use crate::tokenizer::TokenKind;
 
 pub(super) fn check_couplings(
     db: &Connection,
@@ -145,10 +149,111 @@ fn edit_paths(
         &mut source,
     )?;
     let mut paths = BTreeMap::new();
+    let mut direct = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    let classifiers = RenameClassifiers::new()?;
     for (identity, (path, edit)) in ticket.ids.iter().zip(edits) {
         let needs = ledger_read::read_needs(db, identity)?;
         let footprint = reader.edit_paths(&path, &edit, &needs, &mut source)?;
+        direct.extend(needs);
+        direct.extend(footprint.uncertain().iter().cloned());
+        match classifiers.classify(&path, &edit)? {
+            FindingChange::FileMoves(plan) => {
+                for item in plan.moves() {
+                    direct.insert(item.old.clone());
+                    direct.insert(item.new.clone());
+                }
+            },
+            FindingChange::ModuleOwners => {
+                direct.extend(classifiers.split_destinations(&path, &edit)?);
+            },
+            FindingChange::QualifiedRename { .. } | FindingChange::RecordedPaths => {
+                direct.extend(footprint.files().iter().cloned());
+            },
+        }
+        direct.insert(path);
+        for file in footprint.files() {
+            if matches!(file.rsplit('/').next(), Some("mod.rs" | "lib.rs"))
+                && !seen.insert(file.clone())
+            {
+                shared.insert(file.clone());
+            }
+        }
         paths.insert(identity.clone(), footprint.files().to_vec());
     }
+    // Only the closure uses this map. The reservation still includes each retained owner.
+    for owner in shared.difference(&direct) {
+        if !ticket.base.is_empty()
+            && module_list(&mut source, tip, owner)?
+            && (ticket.base == tip
+                || module_list(&mut source, &ticket.base, owner).unwrap_or(false))
+        {
+            for files in paths.values_mut() {
+                files.retain(|file| file != owner);
+            }
+        }
+    }
     Ok(paths)
+}
+
+/// Accept only a nonempty sequence of external module declarations.
+fn module_list(
+    source: &mut FindingSource<'_>,
+    commit: &str,
+    path: &str,
+) -> Result<bool, Box<dyn Error>> {
+    let Some(blob) = source.blob(commit, path)?.map(str::to_owned) else {
+        return Ok(false);
+    };
+    let tokens = tokenizer::tokenize(&source.text(&blob)?.chars().collect::<Vec<_>>());
+    let mut words = tokens.as_slice();
+    while !words.is_empty() {
+        if let [visibility, rest @ ..] = words
+            && visibility.value == "pub"
+        {
+            words = rest;
+            if let [open, scope, tail @ ..] = words
+                && open.value == "("
+            {
+                words = tail;
+                if scope.value == "in" {
+                    if let [prefix, rest @ ..] = words
+                        && prefix.value == "::"
+                    {
+                        words = rest;
+                    }
+                    loop {
+                        let [part, separator, rest @ ..] = words else {
+                            return Ok(false);
+                        };
+                        if part.kind != TokenKind::Identifier {
+                            return Ok(false);
+                        }
+                        words = rest;
+                        match separator.value.as_str() {
+                            ")" => break,
+                            "::" => {},
+                            _ => return Ok(false),
+                        }
+                    }
+                } else if let [close, rest @ ..] = words
+                    && matches!(scope.value.as_str(), "crate" | "self" | "super")
+                    && close.value == ")"
+                {
+                    words = rest;
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+        let [keyword, name, end, rest @ ..] = words else {
+            return Ok(false);
+        };
+        if keyword.value != "mod" || name.kind != TokenKind::Identifier || end.value != ";" {
+            return Ok(false);
+        }
+        words = rest;
+    }
+    Ok(!tokens.is_empty())
 }
