@@ -3,6 +3,8 @@
     reason = "Each root compiles unused fixture methods and Git child helpers."
 )]
 
+pub(crate) const BASH_BASELINE_PATH: &str = ".git/cargo-berth/main-worktree/bash.json";
+
 #[expect(unused_imports, reason = "Each root uses only some fixture exports.")]
 pub(crate) mod fixtures;
 

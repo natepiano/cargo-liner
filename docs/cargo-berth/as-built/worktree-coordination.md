@@ -21,7 +21,29 @@ The edit check reads loose or packed target refs without a lock.
 
 ### Storage
 
-All coordination state lives in a `cargo-berth` directory under the repository's common git dir, so every worktree of one repository shares one ledger and a clone gets a fresh one. `ledger/constants.rs` names the layout:
+All checkouts share the ledger in `<common Git directory>/cargo-berth/`.
+The main checkout uses `main-worktree/` there.
+A linked checkout uses `worktrees/<name>/`, where Git assigns the name of its administrative directory.
+The table calls either directory `<entry>`.
+
+The Git directory of each checkout still holds the authoritative identity and run marker.
+Older programs can use both files.
+After each change, cargo-berth tries to copy the change to the entry.
+A copy failure does not change the answer.
+A clone gets a new ledger.
+
+Git creates `commondir` when it registers a linked checkout.
+Its modification time in seconds and nanoseconds identifies the registration.
+The main checkout has no registration time.
+If the Git identity file disappears, creation restores the saved identity when the time matches.
+A different time gives a new identity.
+A read error or invalid entry stops creation.
+
+A complete reconciliation repairs missing copies of readable identities under the ledger lock.
+A missing Git directory or a different birth time ends a linked registration.
+The ledger keeps its entry in `ended-worktrees/<identity>/` while any reservation remains open.
+The next complete pass removes ended entries that no reservation needs.
+Quick edit answers skip this work.
 
 | File | Role |
 | --- | --- |
@@ -37,8 +59,9 @@ All coordination state lives in a `cargo-berth` directory under the repository's
 | `replay-checkpoint.json.<uuid v7>.tmp` | Uniquely named staging path for the rename that publishes a replay checkpoint. |
 | `mutation.lock` | The single file lock every mutating verb takes. |
 | `repo-instance-id` | Identifies the ledger's repository instance. |
-| `cargo-berth-worktree-id` | Per-worktree identity file, written in the worktree's git dir. |
-| `cargo-berth-run-id` | Coordination-run marker, plus a `retiring` suffix during teardown. |
+| `<entry>/identity.json` | Copy of `cargo-berth-worktree-id` with the registration time for a linked checkout. |
+| `<entry>/run-id` | Copy of `cargo-berth-run-id`. The Git file uses a `retiring` suffix during removal. |
+| `<entry>/bash.json` | Bash comparison baseline and its lock. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received, and the facts of each incursion line. `hook-told-repository.json` has the `holder_unread` alerts that the repository received. |
 | `hook-quiet-<reader>.json` | The state digest, the time and the foreign-held files of the last quiet answer to one hook reader. Disposable cache. |
@@ -523,7 +546,10 @@ The hook emits nothing for background launches with `tool_input.run_in_backgroun
 
 Drift keeps the commit comparisons from `f828a9c82`.
 For foreground Bash calls, the hook filters only the dirty paths.
-It locks `cargo-berth-bash.json` in the worktree's Git directory.
+It locks `<entry>/bash.json` directly.
+The first hook tries to remove `cargo-berth-bash.json` from the Git directory.
+It ignores removal errors.
+Without a new baseline, it makes one full comparison.
 The hook records a missing file, unknown content or a Git blob hash of the file contents or symbolic link target.
 A content read failure affects only that path.
 The hook reuses the hash when file type, size, inode, modification time and status change time (`ctime`) match.
@@ -565,7 +591,7 @@ Without a prior baseline, the hook marks each match as `Unknown`. This entry nei
 The hook restores earlier Edit marks. Later marks take precedence.
 It never restores files that left the saved list because they became clean or vanished.
 It can bring back the Edit mark of such a file. Without the fingerprint, a later shell write to that file then gives no collision stop.
-If the lock, read or write fails during the restore, the hook removes `cargo-berth-bash.json` without waiting.
+If the lock, read or write fails during the restore, the hook removes `<entry>/bash.json` without waiting.
 If removal fails, the hook tries to empty the file.
 A hook widening selects a reservation only if the session owns it or maps to its run.
 

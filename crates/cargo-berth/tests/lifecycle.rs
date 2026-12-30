@@ -7,6 +7,7 @@
 
 mod support;
 
+use support::BASH_BASELINE_PATH;
 use support::fixtures;
 use support::git;
 
@@ -170,7 +171,6 @@ const HELD_LOCK_TOLERANCE: Duration = Duration::from_millis(50);
 const GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
-const BASH_BASELINE_PATH: &str = ".git/cargo-berth-bash.json";
 const MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const PAUSING_GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
@@ -1864,6 +1864,8 @@ fn fast_path_declines_a_partially_covered_tree() {
 
 fn empty_bash_baseline(root: &Path) -> PathBuf {
     let baseline = root.join(BASH_BASELINE_PATH);
+    fs::create_dir_all(baseline.parent().expect("find the baseline directory"))
+        .expect("prepare the baseline directory");
     fs::write(&baseline, br#"{"hooked":{},"files":{}}"#).expect("write a baseline without marks");
     baseline
 }

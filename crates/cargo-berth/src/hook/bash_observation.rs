@@ -9,7 +9,7 @@ use std::io::Seek;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::path::PathBuf;
+use std::sync::Once;
 use std::time::SystemTime;
 
 use serde::Deserialize;
@@ -20,6 +20,8 @@ use crate::drift::WorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationScopePath;
+use crate::ledger::CheckoutEntry;
+use crate::ledger::WorktreeContext;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 
@@ -187,19 +189,33 @@ impl Content {
     }
 }
 
-/// Serialize marks and comparisons on the worktree's own Git file.
+/// Each hook process makes one attempt, even if it repeats the comparison.
+pub(super) fn remove_old_baseline(context: &WorktreeContext) {
+    static REMOVE: Once = Once::new();
+    REMOVE.call_once(|| {
+        drop(fs::remove_file(
+            context.administrative_directory().join(BASELINE_FILE),
+        ));
+    });
+}
+
+/// Serialize marks and comparisons on the checkout baseline file.
 struct Storage(File);
 
 impl Storage {
     fn open(repository: &RepositorySnapshot, create: bool) -> Option<Self> {
+        let context = repository.context();
+        remove_old_baseline(context);
+        let entry = CheckoutEntry::for_context(context);
+        if create {
+            entry.prepare().ok()?;
+        }
         let file = fs::File::options()
             .read(true)
             .write(true)
             .create(create)
             .truncate(false)
-            .open(baseline_path(
-                repository.context().administrative_directory(),
-            ))
+            .open(entry.baseline())
             .ok()?;
         file.try_lock().ok()?;
         Some(Self(file))
@@ -215,14 +231,10 @@ impl Storage {
     }
 }
 
-fn baseline_path(administrative_directory: &Path) -> PathBuf {
-    administrative_directory.join(BASELINE_FILE)
-}
-
 /// Check for a nonempty baseline file. A failure before comparison can leave an old file.
 /// The caller checks for a pending retry.
-pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
-    fs::metadata(baseline_path(administrative_directory))
+pub(super) fn has_baseline(context: &WorktreeContext) -> bool {
+    fs::metadata(CheckoutEntry::for_context(context).baseline())
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
@@ -234,7 +246,7 @@ pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
 /// If the removal fails, the function empties the file, and an empty file is no baseline. If that
 /// also fails, the old baseline stays, and the next call can miss the files of this call.
 fn discard_saved_baseline(repository: &RepositorySnapshot) {
-    let path = baseline_path(repository.context().administrative_directory());
+    let path = CheckoutEntry::for_context(repository.context()).baseline();
     if fs::remove_file(&path).is_err() {
         std::mem::drop(File::options().write(true).truncate(true).open(path));
     }
@@ -396,6 +408,7 @@ mod tests {
     use std::fs;
 
     use super::BaselineRead;
+    use super::CheckoutEntry;
     use super::Content;
     use super::Files;
     use super::Observation;
@@ -459,7 +472,9 @@ mod tests {
         assert!(git_init.success());
         let repository =
             RepositorySnapshot::discover(directory.path()).expect("discover the repository");
-        let baseline = super::baseline_path(repository.context().administrative_directory());
+        let entry = CheckoutEntry::for_context(repository.context());
+        entry.prepare().expect("create the checkout entry");
+        let baseline = entry.baseline();
         fs::write(&baseline, "{}").expect("write the baseline");
         let mut other_hook = Storage::open(&repository, false).expect("hold the baseline");
 

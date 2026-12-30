@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 // bash baseline
-/// The worktree's own Git file that holds the baseline.
+/// Remove this old baseline when a hook opens the new baseline.
 pub(super) const BASELINE_FILE: &str = "cargo-berth-bash.json";
 
 // edit notices

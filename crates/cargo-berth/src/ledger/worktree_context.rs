@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 
 use uuid::Uuid;
 
+use super::checkout_entry::CheckoutEntry;
 use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::constants::COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX;
 use super::constants::LEDGER_DIRECTORY_NAME;
@@ -471,7 +472,9 @@ impl WorktreeContext {
             &temporary_path,
             format!("{coordination_run_id}\n").as_bytes(),
         )
-        .map_err(LedgerError::Io)
+        .map_err(LedgerError::Io)?;
+        CheckoutEntry::for_context(self).publish_run(coordination_run_id);
+        Ok(())
     }
 
     /// Read the marker that a newly created cover should join.
@@ -501,13 +504,27 @@ impl WorktreeContext {
         &self,
         released_run_id: CoordinationRunId,
     ) -> Result<CoordinationRunMarkerRemoval, LedgerError> {
-        match self.detach_coordination_run_marker()? {
+        let outcome = match self.detach_coordination_run_marker()? {
             CoordinationRunMarkerAtRetirement::AlreadyAbsent => {
-                Ok(CoordinationRunMarkerRemoval::AlreadyAbsent)
+                CoordinationRunMarkerRemoval::AlreadyAbsent
             },
             CoordinationRunMarkerAtRetirement::Detached(detached_marker) => {
-                detached_marker.retire(released_run_id)
+                detached_marker.retire(released_run_id)?
             },
+        };
+        if outcome == CoordinationRunMarkerRemoval::Removed {
+            self.update_run_copy();
+        }
+        Ok(outcome)
+    }
+
+    // Retirement can restore a different marker or leave a concurrent publication in place.
+    fn update_run_copy(&self) {
+        let entry = CheckoutEntry::for_context(self);
+        match self.existing_coordination_run() {
+            Ok(ExistingCoordinationRun::Present(run)) => entry.publish_run(run),
+            Ok(ExistingCoordinationRun::Absent) => entry.remove_run(),
+            Err(_) => {},
         }
     }
 
@@ -530,7 +547,9 @@ impl WorktreeContext {
         match self.detach_coordination_run_marker()? {
             CoordinationRunMarkerAtRetirement::AlreadyAbsent => Ok(()),
             CoordinationRunMarkerAtRetirement::Detached(detached_marker) => {
-                detached_marker.sweep(active_run_matches)
+                detached_marker.sweep(active_run_matches)?;
+                self.update_run_copy();
+                Ok(())
             },
         }
     }
@@ -635,7 +654,9 @@ mod tests {
     use std::env;
     use std::ffi::OsStr;
     use std::fs;
+    use std::fs::Permissions;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::path::PathBuf;
@@ -913,6 +934,33 @@ mod tests {
             worktree_context.common_git_directory(),
             canonical_administrative_directory
         );
+    }
+
+    #[test]
+    fn a_read_only_ledger_keeps_the_git_file_answers() -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let context = WorktreeContext::discover(repository.path())?;
+        let ledger = context.ledger_directory();
+        fs::create_dir(&ledger)?;
+        let original = fs::metadata(&ledger)?.permissions();
+        fs::set_permissions(&ledger, Permissions::from_mode(0o555))?;
+        let admin = context.administrative_directory();
+        let identity = crate::ledger::worktree_identity(admin, context.worktree_kind())?;
+        assert_eq!(crate::ledger::read_worktree_identity(admin)?, identity.id);
+        let run = CoordinationRunId::new();
+        context.publish_coordination_run_marker(run)?;
+        let marker = admin.join(COORDINATION_RUN_MARKER_FILE_NAME);
+        assert_eq!(fs::read_to_string(&marker)?.trim(), run.to_string());
+        assert_eq!(
+            context.remove_coordination_run_marker(run)?,
+            CoordinationRunMarkerRemoval::Removed
+        );
+        assert!(!marker.exists());
+        context.publish_coordination_run_marker(run)?;
+        context.sweep_coordination_run_marker(|_| false)?;
+        assert!(!marker.exists());
+        fs::set_permissions(ledger, original)?;
+        Ok(())
     }
 
     #[test]

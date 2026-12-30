@@ -7,6 +7,14 @@ a harness.
 
 For what the tool is and how to use it, see the [README](../../../crates/cargo-berth/README.md).
 
+## Repository copies that change file times
+
+List 7478 row A still reads the Git identity files. A copy that changes file times needs no manual release.
+In row B, a changed `commondir` time gives a linked checkout a new identity.
+Check the old reservations with `cargo-berth board`.
+Confirm that the work landed or that you no longer need it.
+Run `cargo-berth resolve <id> --retire-orphan --why <reason>` for each such orphan.
+
 ## Worktree enrollment
 
 Run `cargo berth init` from any worktree to set up the ledger and hooks, then

@@ -45,6 +45,7 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::CheckoutEntry;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
@@ -160,6 +161,26 @@ pub(crate) struct WorktreeMarkerSweepContext {
 }
 
 impl WorktreeMarkerSweepContext {
+    /// Return the directories that need no further inspection in the sweep.
+    pub(crate) fn repair_entries<'a>(
+        contexts: &'a [Self],
+        open: &HashSet<WorktreeId>,
+    ) -> HashSet<&'a Path> {
+        contexts
+            .iter()
+            .filter_map(|item| {
+                match item.identity {
+                    RegisteredWorktreeIdentity::Resolved(id) => {
+                        CheckoutEntry::repair(&item.context, id, open);
+                    },
+                    RegisteredWorktreeIdentity::Missing => return None,
+                    RegisteredWorktreeIdentity::Unavailable => {},
+                }
+                Some(item.context.administrative_directory())
+            })
+            .collect()
+    }
+
     /// Sweep a marker against the active holders from the same reconciliation snapshot.
     pub(crate) fn sweep_coordination_run_marker(
         &self,
@@ -581,6 +602,13 @@ impl WorktreeRegistry {
                 },
                 _ => None,
             })
+    }
+
+    /// A missing checkout can still have a readable Git directory.
+    pub(crate) fn has_unavailable_roots(&self) -> bool {
+        self.registrations
+            .iter()
+            .any(|item| matches!(item.location, RegisteredWorktreeLocation::Unavailable))
     }
 
     /// Discover contexts whose administrative directories are eligible for marker sweeping.

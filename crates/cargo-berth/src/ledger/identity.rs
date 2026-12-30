@@ -7,8 +7,11 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 
+use uuid::Uuid;
+
 use super::authorization::EditAuthorization;
 use super::authorization::ResolvedEditAuthorization;
+use super::checkout_entry::CheckoutEntry;
 use super::constants::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
 use super::journal::JournalReplay;
@@ -101,7 +104,7 @@ pub(crate) fn worktree_identity(
     kind: WorktreeKind,
 ) -> Result<WorktreeIdentity, LedgerError> {
     Ok(WorktreeIdentity {
-        id: create_or_read_worktree_id(administrative_directory)?,
+        id: create_or_read_worktree_id(administrative_directory, kind)?,
         kind,
     })
 }
@@ -123,50 +126,47 @@ pub(crate) fn resolve_identity(
 }
 
 /// Create the worktree's identity on first use and read it on every later one.
-fn create_or_read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, LedgerError> {
-    let identity_path = administrative_directory.join(WORKTREE_ID_FILE_NAME);
-    match fs::read_to_string(&identity_path) {
-        Ok(identifier) => identifier
-            .trim()
-            .parse()
-            .map_err(|error| LedgerError::InvalidWorktreeId(identity_path, error)),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let new_id = WorktreeId::new();
-            let mut identity_file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&identity_path)
-            {
-                Ok(identity_file) => identity_file,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    return create_or_read_worktree_id(administrative_directory);
-                },
-                Err(error) => {
-                    return Err(LedgerError::io(
-                        "create the worktree identity",
-                        &identity_path,
-                        error,
-                    ));
-                },
-            };
-            identity_file
-                .write_all(format!("{new_id}\n").as_bytes())
-                .map_err(LedgerError::io_at(
-                    "write the worktree identity",
-                    &identity_path,
-                ))?;
-            identity_file.sync_all().map_err(LedgerError::io_at(
-                "sync the worktree identity",
-                &identity_path,
-            ))?;
-            Ok(new_id)
-        },
-        Err(error) => Err(LedgerError::io(
-            "read the worktree identity",
-            &identity_path,
-            error,
-        )),
+fn create_or_read_worktree_id(
+    administrative_directory: &Path,
+    kind: WorktreeKind,
+) -> Result<WorktreeId, LedgerError> {
+    match read_worktree_id(administrative_directory) {
+        Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {},
+        other => return other,
     }
+    let identity_path = administrative_directory.join(WORKTREE_ID_FILE_NAME);
+    let (new_id, publication) = CheckoutEntry::recover(administrative_directory, kind).map_err(
+        LedgerError::io_at("read the checkout entry", administrative_directory),
+    )?;
+    // A concurrent first reader must see a complete identifier. A hard link also keeps
+    // the first writer's file when two writers reach this point together.
+    let temporary = identity_path.with_extension(format!("{}.tmp", Uuid::now_v7()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(LedgerError::io_at(
+            "create the worktree identity",
+            &identity_path,
+        ))?;
+    let result = writeln!(file, "{new_id}")
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(&temporary, &identity_path));
+    drop(fs::remove_file(temporary));
+    match result {
+        Ok(()) => publication.publish(),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return read_worktree_id(administrative_directory);
+        },
+        Err(error) => {
+            return Err(LedgerError::io(
+                "write the worktree identity",
+                &identity_path,
+                error,
+            ));
+        },
+    }
+    Ok(new_id)
 }
 
 /// Read an existing worktree identity without creating a replacement.
