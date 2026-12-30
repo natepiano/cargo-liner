@@ -5734,13 +5734,18 @@ impl OutputEnvelope {
     }
 
     pub(crate) fn caller_alert_heading(&self, default: &'static str) -> &'static str {
-        match self.caller_alerts().next() {
-            Some(Alert::UncoveredWork {
-                comparison: UncoveredComparison::Failed { .. },
-                ..
-            }) => Alert::FAILED_COMPARISON_SUMMARY,
-            _ => default,
+        let mut heading = default;
+        for alert in self.caller_alerts() {
+            if let Alert::UncoveredWork { comparison, .. } = alert {
+                match comparison {
+                    UncoveredComparison::Changed { .. } => return default,
+                    UncoveredComparison::Failed { .. } => {
+                        heading = Alert::FAILED_COMPARISON_SUMMARY;
+                    },
+                }
+            }
         }
+        heading
     }
 
     pub(crate) fn caller_alert_text(&self) -> Option<String> {
@@ -8512,6 +8517,39 @@ mod tests {
             },
             "scopes": [{"path": "src/lib.rs", "kind": "file"}]
         })
+    }
+
+    #[test]
+    fn a_file_warning_sets_the_bash_heading_after_a_failed_comparison()
+    -> Result<(), Box<dyn StandardError>> {
+        let warning = |target: &str, comparison| -> Result<Alert, Box<dyn StandardError>> {
+            Ok(Alert::UncoveredWork {
+                reservation_id: ReservationId::new(),
+                worktree: "/holder".parse()?,
+                target: IntegrationTarget::from_branch_argument(target)?,
+                trunk: IntegrationTarget::from_branch_argument("main")?,
+                comparison,
+            })
+        };
+        let failed = warning(
+            "release",
+            UncoveredComparison::Failed {
+                scopes: Vec::new(),
+                error:  "missing upstream".to_owned(),
+            },
+        )?;
+        let changed = warning(
+            "integration",
+            UncoveredComparison::Changed {
+                files: vec!["src/lib.rs".parse()?],
+            },
+        )?;
+        let answer = checked_drift(&json!([]))?.with_caller_alerts(vec![failed, changed]);
+        assert_eq!(
+            answer.caller_alert_heading(SAVED_WORK_SYSTEM_MESSAGE),
+            SAVED_WORK_SYSTEM_MESSAGE
+        );
+        Ok(())
     }
 
     #[test]

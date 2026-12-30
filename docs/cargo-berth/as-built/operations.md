@@ -681,6 +681,12 @@ It includes holders whose worktrees no longer exist. A holder need not wait for 
 Another reservation or unrelated changes in the holder worktree do not hide the file.
 The target can move after a merge, squash or cherry-pick. A later difference can cause a warning even if the trunk received the original work.
 
+You get one warning for each active reservation that meets these conditions for the file.
+Two reservations in one worktree can therefore give two warnings for the same change.
+A file warning says that cargo-berth could not confirm a cover.
+The cover can be absent, pending or unreadable.
+When a Bash notice includes a file warning and a failed comparison, its heading names the saved work.
+
 Each warning names up to three files.
 The repository records each named file for your worktree, the reservation and the target for 24 hours.
 “And N more” leaves those other files eligible. The next matching check names the next files only if it checks them again.

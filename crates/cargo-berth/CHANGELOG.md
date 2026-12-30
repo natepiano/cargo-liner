@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a cover (List 7315).
+- Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).
 - The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
 - `check --accept-held` can skip conflict checks for files that the selected active reservation declares. A local plan hold on a requested file requires the ordinary check.
 - Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
@@ -225,13 +225,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Bash hooks reuse saved orphan comparisons when both tips and the merge settings match (List 7315).
+- Saved work checks compare active files with the phase start before they compare them with HEAD.
+  With certain settings, they save the empty answer when HEAD contains the target tip.
+  All holders share one reader. The check writes the repository record once for all new caller alerts.
 - Live holders check history before reading merge settings and save only merge results.
 - Active holders warn for each uncovered file even after another reservation, unrelated changes or a later target commit.
 - A phase start match suppresses a warning only for equal present entries. A rename on main can still give a warning.
 - Drift leaves hidden unread holder alerts for the next edit or claim.
 - In `check`, each saved work warning from a successful comparison uses the short presentation summary. This includes `check --json`.
   The detail names the target branch. An edit keeps the short summary when the check transfers a hold.
-- File warnings describe differences between branches. A failed comparison reports the failure.
+- File warnings report that cargo-berth could not confirm a cover. Each matching active reservation can give a warning.
+  The Bash heading names saved work even when a failed comparison comes first.
 - Cleanup removes stale temporary files from interrupted slow call replacements.
 - `slowest_git` counts only request times for each object reader, merge batch and prepared `git update-ref --stdin` transaction.
   `git_ms` still includes idle time.

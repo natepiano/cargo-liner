@@ -172,7 +172,6 @@ fn newest_lines(bytes: &[u8]) -> &[u8] {
 mod tests {
     use std::error::Error;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Barrier;
     use std::thread;
 
@@ -279,11 +278,15 @@ mod tests {
         let root = directory.path();
         let path = root.join(SLOW_CALL_FILE_NAME);
         let full = write_full_record(&path)?;
-        // The file permits an append, but the directory refuses the temporary file.
-        let permissions = fs::metadata(root)?.permissions();
-        fs::set_permissions(root, fs::Permissions::from_mode(0o500))?;
-        append(root, b"1\n");
-        fs::set_permissions(root, permissions)?;
+        let original = root.join("original");
+        append_with(root, b"1\n", |destination, replacement| {
+            // A directory blocks the rename even when the test runs as root.
+            assert!(fs::rename(destination, &original).is_ok());
+            assert!(fs::create_dir(destination).is_ok());
+            ledger::publication::publish_bytes(destination, replacement);
+        });
+        fs::remove_dir(&path)?;
+        fs::rename(original, &path)?;
         assert_file_bytes(&fs::read(&path)?, &full);
         assert_eq!(fs::read_dir(root)?.count(), 1);
         Ok(())

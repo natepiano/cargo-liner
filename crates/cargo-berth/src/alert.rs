@@ -1,7 +1,9 @@
 //! Durable alerts derived from retained journal state and current git evidence.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -20,8 +22,6 @@ use crate::git::GitError;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::ReferenceLookup;
-use crate::hook;
-use crate::hook::UntoldDetail;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -239,14 +239,9 @@ impl Alert {
         &mut self,
         acting: WorktreeId,
         case: PathCase,
-        ledger_directory: &Path,
+        known: &BTreeSet<String>,
+        added: &mut BTreeSet<String>,
     ) -> bool {
-        let tell = |detail: &str| {
-            matches!(
-                hook::tell_repository_once(ledger_directory, detail),
-                UntoldDetail::Untold(_)
-            )
-        };
         let Self::UncoveredWork {
             reservation_id,
             target,
@@ -254,17 +249,32 @@ impl Alert {
             ..
         } = self
         else {
-            return tell(&self.to_string());
+            let mut fresh = false;
+            for line in self.to_string().split('\n').filter(|line| !line.is_empty()) {
+                fresh |= !known.contains(line) && added.insert(line.to_owned());
+            }
+            return fresh;
         };
         let UncoveredComparison::Changed { files } = comparison else {
             let key = format!(
                 "uncovered_work {acting} {reservation_id} {} failed",
                 target.reference()
             );
-            return tell(&key);
+            return !known.contains(&key) && added.insert(key);
         };
-        hook::retain_untold_files(ledger_directory, files, |file| {
-            Self::file_key(acting, *reservation_id, target, file, case)
+        let mut unnamed = HashSet::new();
+        let mut named = 0;
+        files.retain(|file| {
+            let key = Self::file_key(acting, *reservation_id, target, file, case);
+            if known.contains(&key) || added.contains(&key) {
+                return false;
+            }
+            if named == NAMED_UNREAD_HOLDER_FILES {
+                return unnamed.insert(key);
+            }
+            added.insert(key);
+            named += 1;
+            true
         });
         !files.is_empty()
     }
@@ -475,7 +485,7 @@ impl Display for Alert {
                 match comparison {
                     UncoveredComparison::Changed { files } => write!(
                         formatter,
-                        "WARNING: {} also changed in reservation {reservation_id} of {worktree}. The files differ between {target} and {trunk}. No reservation protects this work. Your change can conflict with it when {target} merges.",
+                        "WARNING: {} also changed in reservation {reservation_id} of {worktree}. The files differ between {target} and {trunk}. cargo-berth could not confirm a cover for this work. Your change can conflict with it when {target} merges.",
                         named_files(files.iter())
                     ),
                     UncoveredComparison::Failed { scopes, error } => write!(
@@ -1388,6 +1398,7 @@ mod tests {
     use crate::edge::JudgedTargetTip;
     use crate::edge::RepositoryReservationEvidence;
     use crate::edge::TargetObservation;
+    use crate::hook;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
@@ -1447,8 +1458,10 @@ mod tests {
         };
         let warning = || {
             let mut next = alert.clone();
-            next.retain_untold(acting, case, directory.path())
-                .then(|| next.to_string())
+            hook::retain_untold_files(directory.path(), |known, added| {
+                next.retain_untold(acting, case, known, added)
+                    .then(|| next.to_string())
+            })
         };
         let (first, rest) = names.split_at(NAMED_UNREAD_HOLDER_FILES);
         for expected in [format!("{} and 1 more", first.join(", ")), rest.join(", ")] {

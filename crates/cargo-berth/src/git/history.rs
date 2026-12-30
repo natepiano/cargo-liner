@@ -168,42 +168,96 @@ fn commit_tree<'repo>(
         .ok()
 }
 
-/// Remove a file only when both commits have the same object ID and mode at that path.
-/// A rename on main or a damaged tree can make the path appear absent in both commits.
-pub(crate) fn retain_changes_since_start(
-    root: &Path,
-    start: &GitObjectId,
-    target: &GitObjectId,
-    files: &mut Vec<ReservationScopePath>,
-) {
-    if files.is_empty() {
-        return;
+/// One lazy repository reader for all holders in a saved work check.
+pub(crate) struct WarningHistory<'root> {
+    root:   &'root Path,
+    reader: CommitRepositoryReader<'root>,
+}
+
+impl<'root> WarningHistory<'root> {
+    pub(crate) const fn new(root: &'root Path) -> Self {
+        Self {
+            root,
+            reader: CommitRepositoryReader::new(root),
+        }
     }
-    let reader = CommitRepositoryReader::new(root);
-    let Ok(RepositoryRead::InProcess(repository)) = history_repository(&reader) else {
-        return;
-    };
-    let Some(first) = commit_tree(repository, root, start) else {
-        return;
-    };
-    if start == target {
+
+    /// Only a path of parent links proves that HEAD contains the target.
+    /// A missing graph costs a longer walk. Commit dates cannot bound the walk.
+    pub(crate) fn contains(&self, head: &GitObjectId, target: &GitObjectId) -> bool {
+        #[cfg(test)]
+        test_work::record(Work::HistoryRead);
+        let Ok(RepositoryRead::InProcess(repository)) = history_repository(&self.reader) else {
+            return false;
+        };
+        let (Ok(tip), Ok(goal)) = (object_id(self.root, head), object_id(self.root, target)) else {
+            return false;
+        };
+        let graph = repository.commit_graph_if_enabled().ok().flatten();
+        let minimum = graph
+            .as_ref()
+            .and_then(|index| index.commit_by_id(goal))
+            .map(|commit| commit.generation());
+        let Ok(walk) = repository
+            .rev_walk([tip])
+            .use_commit_graph(graph.is_some())
+            .selected(move |id| {
+                minimum.is_none_or(|limit| {
+                    graph
+                        .as_ref()
+                        .and_then(|index| index.commit_by_id(id))
+                        .is_none_or(|commit| commit.generation() >= limit)
+                })
+            })
+        else {
+            return false;
+        };
+        for entry in walk {
+            let Ok(commit) = entry else { return false };
+            if commit.id == goal {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove a file only when both commits have the same object ID and mode at that path.
+    /// A rename on main or a damaged tree can make the path appear absent in both commits.
+    pub(crate) fn retain_changes_since_start(
+        &self,
+        start: &GitObjectId,
+        target: &GitObjectId,
+        files: &mut Vec<ReservationScopePath>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let root = self.root;
+        let Ok(RepositoryRead::InProcess(repository)) = history_repository(&self.reader) else {
+            return;
+        };
+        let Some(first) = commit_tree(repository, root, start) else {
+            return;
+        };
+        if start == target {
+            files.retain(|path| {
+                !matches!(
+                    tree_entry_version(&first, path),
+                    Ok(TreeEntryVersion::Present(..))
+                )
+            });
+            return;
+        }
+        let Some(last) = commit_tree(repository, root, target) else {
+            return;
+        };
         files.retain(|path| {
             !matches!(
-                tree_entry_version(&first, path),
-                Ok(TreeEntryVersion::Present(..))
+                (tree_entry_version(&first, path), tree_entry_version(&last, path)),
+                (Ok(before @ TreeEntryVersion::Present(..)), Ok(after)) if before == after
             )
         });
-        return;
     }
-    let Some(last) = commit_tree(repository, root, target) else {
-        return;
-    };
-    files.retain(|path| {
-        !matches!(
-            (tree_entry_version(&first, path), tree_entry_version(&last, path)),
-            (Ok(before @ TreeEntryVersion::Present(..)), Ok(after)) if before == after
-        )
-    });
 }
 
 /// `matching_holder_paths` uses the `ReservationId` and the tip as its key.
@@ -497,6 +551,7 @@ mod tests {
     use super::ParentLinks;
     use super::PhaseTips;
     use super::RewritePhaseRange;
+    use super::WarningHistory;
     use super::read;
     use super::read_tips;
     use super::rewrite_ranges;
@@ -524,7 +579,8 @@ mod tests {
         let absent = "src/new.rs".parse::<ReservationScopePath>()?;
         for target in [start, &moved] {
             let mut files = vec![PRIMARY_PATH.parse()?, absent.clone()];
-            super::retain_changes_since_start(fixture.root(), start, target, &mut files);
+            WarningHistory::new(fixture.root())
+                .retain_changes_since_start(start, target, &mut files);
             assert_eq!(files.as_slice(), std::slice::from_ref(&absent));
         }
         Ok(())
@@ -535,8 +591,7 @@ mod tests {
         let fixture = PatchEquivalenceFixture::new()?;
         let file = PRIMARY_PATH.parse::<ReservationScopePath>()?;
         let mut files = vec![file.clone()];
-        super::retain_changes_since_start(
-            fixture.root(),
+        WarningHistory::new(fixture.root()).retain_changes_since_start(
             &UNAVAILABLE_OBJECT_ID.parse()?,
             &fixture.phase_start_head,
             &mut files,

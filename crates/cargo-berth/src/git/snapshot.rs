@@ -520,7 +520,7 @@ impl RepositorySnapshot {
         head: &GitObjectId,
     ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
         self.branch_paths(checkout, trunk, head, || {
-            self.history_or_merge(checkout, trunk, head, || {
+            Self::history_or_merge(self.trunk_history_has(checkout, trunk, head)?, || {
                 self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head))
             })
         })
@@ -537,7 +537,7 @@ impl RepositorySnapshot {
         self.branch_paths(root, target, head, || {
             let merge_comparison = MergeComparison::into_trunk(target, head);
             self.saved_merges.paths(root, &merge_comparison, || {
-                self.history_or_merge(root, target, head, || {
+                Self::history_or_merge(self.trunk_history_has(root, target, head)?, || {
                     self.run_merge(root, &merge_comparison)
                 })
             })
@@ -545,13 +545,10 @@ impl RepositorySnapshot {
     }
 
     fn history_or_merge(
-        &self,
-        checkout: &Path,
-        trunk: &GitObjectId,
-        head: &GitObjectId,
+        contains_tip: bool,
         merge: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
     ) -> Result<UnmergedBranchPaths, GitError> {
-        if self.trunk_history_has(checkout, trunk, head)? {
+        if contains_tip {
             return Ok(UnmergedBranchPaths {
                 paths:       Vec::new(),
                 git_queries: 0,
@@ -671,6 +668,7 @@ impl RepositorySnapshot {
         &self,
         base: &GitObjectId,
         target: &GitObjectId,
+        contains_target: impl FnOnce() -> bool,
     ) -> Result<Vec<ReservationScopePath>, String> {
         if base == target {
             return Ok(Vec::new());
@@ -685,7 +683,13 @@ impl RepositorySnapshot {
         {
             return Err(error);
         }
-        self.merge_paths(&root, &merge_comparison)
+        self.saved_merges
+            .paths(&root, &merge_comparison, || {
+                // Without a stable key, a history walk would repeat on every check.
+                Self::history_or_merge(settings.is_ok() && contains_target(), || {
+                    self.run_merge(&root, &merge_comparison)
+                })
+            })
             .map(|answer| answer.paths)
             .map_err(|error| {
                 let error = error.to_string();
