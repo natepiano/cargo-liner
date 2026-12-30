@@ -231,6 +231,7 @@ pub(crate) struct ReconciliationReport {
     /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
     pub(crate) covers:                        TargetCovers,
+    pub(crate) uncovered_paths:               UncoveredPaths,
     /// The holders whose files this pass did not observe.
     pub(crate) unread_holders:                UnreadHolders,
     /// Mapping publication returned by the requesting reconciliation transaction.
@@ -250,6 +251,13 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
+    pub(crate) const fn warning_path_case(&self) -> PathCase {
+        match self.path_case {
+            ReconciledPathCase::Known(case) => case,
+            ReconciledPathCase::Unavailable => PathCase::Insensitive,
+        }
+    }
+
     /// Whether this reservation is an empty orphan that waits for a board and holds a refused
     /// scope.
     pub(crate) fn can_check_orphan_retirement(
@@ -1885,6 +1893,7 @@ struct ReconciliationAction {
     active_holders:                Vec<ActiveHolder>,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
     covers:                        TargetCovers,
+    uncovered_paths:               UncoveredPaths,
     unread_holders:                UnreadHolders,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
     repository_root:               PathBuf,
@@ -5184,6 +5193,7 @@ fn build_plan_from_observations(
             active_holders: active_reservation_holders(reservations),
             cover_marker_publications: Vec::new(),
             covers: TargetCovers::default(),
+            uncovered_paths: UncoveredPaths::default(),
             unread_holders: UnreadHolders::new(),
             marker_contexts: worktree_registry.marker_sweep_contexts(common_git_directory),
             repository_root: worktree_context.repository_root().to_path_buf(),
@@ -5267,13 +5277,13 @@ fn complete_reconciliation_plan(
         &plan.action.repository_snapshot,
         &plan.action.object_reader,
     );
-    list_unrecorded_heads(context.repository, reservations, &extents, plan);
+    plan.operations.extend(extents.operations);
+    record_holder_heads(context, reservations, &extents.observed_by_holder, plan);
     list_rewritten_commits(context, &mut plan.action);
     plan.action
         .unrecorded_commits
         .write_refs(&plan.action.repository_root, reservations);
     plan.action.unread_holders = extents.unread_by_holder;
-    plan.operations.extend(extents.operations);
     let policy = PathCase::read(context.repository.context().common_git_directory());
     let path_case = policy.as_ref().copied().ok();
     plan.action.path_case =
@@ -5295,8 +5305,8 @@ fn complete_reconciliation_plan(
     };
     let mut uncovered = UncoveredTargetChanges {
         merges:    EnrollmentMerges::new(context.repository.repository_root()),
-        paths:     HashMap::new(),
         path_case: policy,
+        paths:     UncoveredPaths::default(),
     };
     append_orphan_retirements(context, reservations, plan, &mut uncovered);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
@@ -5309,6 +5319,7 @@ fn complete_reconciliation_plan(
             &mut uncovered,
         )?;
     }
+    plan.action.uncovered_paths = uncovered.paths;
     end_planned_releases(&mut snapshots, &plan.operations, &merged_runs);
     let successors = successor_incorporation_evidence(
         &plan.action.repository_root,
@@ -5380,12 +5391,12 @@ fn end_planned_releases(
     }
 }
 
-/// List the HEAD of each holder whose files gave no answer. The journal then keeps the last HEAD
-/// that gave one, so no record names the new commit. A commit that the target has needs no ref.
-fn list_unrecorded_heads(
-    repository: &git::RepositorySnapshot,
+/// Record waits that drift can prove from an observed HEAD and an empty extent.
+/// Keep a ref for an unobserved holder HEAD unless the target already has that commit.
+fn record_holder_heads(
+    context: &ReconciliationEvidenceContext<'_>,
     reservations: &RetainedReservationSet,
-    extents: &MergeExtentReconciliation,
+    observed_by_holder: &HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
     plan: &mut ReconciliationPlan,
 ) {
     let snapshot = &plan.action.repository_snapshot;
@@ -5399,13 +5410,33 @@ fn list_unrecorded_heads(
             reservation.actor().worktree,
             snapshot.recorded_target(reservation.id()).clone(),
         );
-        if extents.observed_by_holder.contains_key(&holder) {
+        if observed_by_holder.contains_key(&holder) {
+            // Drift defers run endings. Equal tips prove the landing without a history read.
+            if matches!(context.holder_status_read, HolderStatusRead::JudgedFiles(_))
+                && matches!(context.merged_run_endings, MergedRunEndings::Defer)
+                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                && !reservation.is_plan_shrink()
+                && plan.action.covers.decision(&holder.1).check().is_err()
+                && let Some((key, head)) = merged_run_head(
+                    reservation,
+                    reservations,
+                    planned_merge_extent(reservation.id(), &plan.operations)
+                        .unwrap_or_else(|| reservation.merge_extent()),
+                    context,
+                    snapshot,
+                )
+                && head == key.trunk
+                && matches!(snapshot.targets().get(&holder.1), Some(TargetObservation::Resolved(tip)) if *tip == head)
+                && run_did_work(reservation, key)
+            {
+                plan.action.covers.waiting.insert(reservation.id());
+            }
             continue;
         }
         let Ok(head) = observed_holder_head(reservation, snapshot) else {
             continue;
         };
-        if !target_history_has(repository, snapshot, reservation.id(), head) {
+        if !target_history_has(context.repository, snapshot, reservation.id(), head) {
             plan.action
                 .unrecorded_commits
                 .commits
@@ -5754,7 +5785,9 @@ impl CoverState {
 
 #[derive(Default)]
 pub(crate) struct TargetCovers {
-    branches: BTreeMap<IntegrationTarget, BranchCover>,
+    /// Include landed orphans even when this pass defers the stale scan and its alerts.
+    pub(crate) waiting: HashSet<ReservationId>,
+    branches:           BTreeMap<IntegrationTarget, BranchCover>,
 }
 
 impl TargetCovers {
@@ -5805,6 +5838,7 @@ impl TargetCovers {
                 .retain_mut(|alert| alert.retain_reservations(open));
             alerts.append(&mut cover.comparisons);
             if !cover.waiting.is_empty() {
+                self.waiting.extend(&cover.waiting);
                 alerts.push(Alert::TargetUncovered {
                     target:               target.clone(),
                     waiting_reservations: take(&mut cover.waiting),
@@ -8213,8 +8247,12 @@ fn append_orphan_retirements(
                 let keep_open = match context.stale_scope_releases {
                     StaleScopeReleases::Defer => {
                         let branch = snapshot.recorded_target(reservation.id());
-                        tip != snapshot.repository_trunk()
-                            && action.covers.decision(branch).check().is_err()
+                        let waits = tip != snapshot.repository_trunk()
+                            && action.covers.decision(branch).check().is_err();
+                        if waits && matches!(work, OrphanBranchWork::Landed) {
+                            action.covers.waiting.insert(reservation.id());
+                        }
+                        waits
                     },
                     StaleScopeReleases::Observe => uncovered.keeps_open(
                         &mut action.covers,
@@ -8319,7 +8357,25 @@ fn orphan_branch_work(
 struct UncoveredTargetChanges<'root> {
     merges:    EnrollmentMerges<'root>,
     path_case: Result<PathCase, PathCaseError>,
-    paths:     HashMap<GitObjectId, Result<Vec<ReservationScopePath>, GitError>>,
+    paths:     UncoveredPaths,
+}
+
+/// Keep successful and failed comparisons for requests after the pass.
+#[derive(Default)]
+pub(crate) struct UncoveredPaths(HashMap<GitObjectId, Result<Vec<ReservationScopePath>, String>>);
+
+impl UncoveredPaths {
+    pub(crate) fn compare<E: ToString>(
+        &mut self,
+        target: &GitObjectId,
+        read: impl FnOnce() -> Result<Vec<ReservationScopePath>, E>,
+    ) -> Result<&[ReservationScopePath], &str> {
+        self.0
+            .entry(target.clone())
+            .or_insert_with(|| read().map_err(|error| error.to_string()))
+            .as_deref()
+            .map_err(String::as_str)
+    }
 }
 
 impl UncoveredTargetChanges<'_> {
@@ -8373,8 +8429,7 @@ impl UncoveredTargetChanges<'_> {
         };
         let paths = match self
             .paths
-            .entry(target.clone())
-            .or_insert_with(|| self.merges.paths(trunk, target))
+            .compare(target, || self.merges.paths(trunk, target))
         {
             Ok(paths) => paths,
             Err(error) => {
@@ -9360,6 +9415,7 @@ impl ReconciliationAction {
             stale_unlanded: self.stale_unlanded,
             target_upstreams: self.target_upstreams,
             covers: self.covers,
+            uncovered_paths: self.uncovered_paths,
             unread_holders: self.unread_holders,
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,
@@ -9581,6 +9637,7 @@ mod tests {
     use super::ScopedPatchComparisonDestination;
     use super::ScopedPatchEvaluationKey;
     use super::SettlementSelection;
+    use super::UncoveredPaths;
     use super::holder_read_in_worktree;
     use super::later_claim_allows_settlement;
     use super::rewrite_target_judgment;
@@ -9602,6 +9659,7 @@ mod tests {
     use crate::gate::permit::PendingBranchRewriteMarker;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
+    use crate::git::EnrollmentMerges;
     use crate::git::Reachability;
     use crate::git::ScopedPatchComparison;
     use crate::git::ScopedPatchComparison as Comparison;
@@ -9645,6 +9703,22 @@ mod tests {
     const TIP: &str = "2222222222222222222222222222222222222222";
     /// The requester of the sequence edge whose predecessor is `RESERVATION_ID`.
     const SUCCESSOR_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f";
+
+    #[test]
+    fn a_stored_target_comparison_needs_no_repository() -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let mut merges = EnrollmentMerges::new(directory.path());
+        let trunk = TRUNK.parse()?;
+        let target: GitObjectId = TIP.parse()?;
+        let mut paths = UncoveredPaths::default();
+        paths.0.insert(target.clone(), Ok(Vec::new()));
+        assert!(
+            paths
+                .compare(&target, || merges.paths(&trunk, &target))
+                .is_ok_and(<[_]>::is_empty)
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_cover_at_the_previous_tip_cannot_authorize_a_release() -> Result<(), Box<dyn Error>> {

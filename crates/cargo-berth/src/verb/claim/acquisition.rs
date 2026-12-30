@@ -123,8 +123,9 @@ use crate::session::PreparedSessionMappingPublication;
 use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionReservationIdentity;
+use crate::uncovered_work;
 use crate::unread_holder;
-use crate::unread_holder::UnreadHolderAlerts;
+use crate::unread_holder::CallerAlerts;
 use crate::verb::refusal;
 
 /// Maintenance committed while a claim retries a full ledger, reported by this invocation.
@@ -134,6 +135,30 @@ pub(crate) struct ClaimCapacityRecovery {
 }
 
 impl ClaimCapacityRecovery {
+    pub(crate) fn latest_or<'a>(
+        &'a mut self,
+        initial: &'a mut ReconciliationReport,
+    ) -> &'a mut ReconciliationReport {
+        let Some((latest, earlier)) = self.reports.split_last_mut() else {
+            return initial;
+        };
+        // Capacity recovery defers merged run endings. Keep the waits that it did not check.
+        let reservations = latest.journal_snapshot.reservations();
+        for report in std::iter::once(&*initial).chain(earlier.iter()) {
+            latest
+                .covers
+                .waiting
+                .extend(report.covers.waiting.iter().copied().filter(|id| {
+                    report.repository_snapshot.recorded_target(*id)
+                        == latest.repository_snapshot.recorded_target(*id)
+                        && reservations
+                            .reservation(*id)
+                            .is_ok_and(Reservation::is_unreleased)
+                }));
+        }
+        latest
+    }
+
     fn recover(
         &mut self,
         repository: &RepositorySnapshot,
@@ -181,7 +206,7 @@ pub(crate) fn execute(
             return OutputEnvelope::ledger_unreadable(CommandVerb::Claim, &error);
         },
     };
-    let reconciliation_report =
+    let mut reconciliation_report =
         match reconcile::reconcile_with_upstream_reads(&invocation_directory) {
             Ok(Enrollment::Enrolled(reconciliation_report)) => reconciliation_report,
             Ok(Enrollment::Unconfigured {
@@ -207,12 +232,12 @@ pub(crate) fn execute(
     } = &claim_request;
     let answer_recovery = answer_recovery.clone();
     let reservation_selection = *reservation_selection;
-    let mut observations = ClaimObservations {
-        report:               &reconciliation_report,
-        capacity_recovery:    ClaimCapacityRecovery::default(),
-        unread_holder_alerts: None,
-    };
     let target_upstreams = reconciliation_report.target_upstreams.clone();
+    let mut observations = ClaimObservations {
+        report:            &mut reconciliation_report,
+        capacity_recovery: ClaimCapacityRecovery::default(),
+        caller_alerts:     None,
+    };
     let answer = claim_acquisition_output(
         acquire(claim_request, recovery_command_line, &mut observations),
         reservation_selection,
@@ -222,10 +247,10 @@ pub(crate) fn execute(
     );
     let ClaimObservations {
         capacity_recovery,
-        unread_holder_alerts,
+        caller_alerts,
         ..
     } = observations;
-    let answer = match unread_holder_alerts {
+    let answer = match caller_alerts {
         Some(alerts) => alerts.show_on(answer),
         None => answer,
     }
@@ -238,12 +263,24 @@ pub(crate) fn execute(
 
 /// What one explicit claim reads beside its own transaction.
 struct ClaimObservations<'report> {
-    report:               &'report ReconciliationReport,
-    capacity_recovery:    ClaimCapacityRecovery,
-    unread_holder_alerts: Option<UnreadHolderAlerts>,
+    report:            &'report mut ReconciliationReport,
+    capacity_recovery: ClaimCapacityRecovery,
+    caller_alerts:     Option<CallerAlerts>,
 }
 
 impl ClaimObservations<'_> {
+    fn judge_saved_work(&mut self, context: &ClaimValidationContext, scopes: &ReservationScopeSet) {
+        let report = self.capacity_recovery.latest_or(self.report);
+        let warnings =
+            uncovered_work::judge(report, &context.repository, |_| scopes.as_slice().into());
+        if !warnings.is_empty() {
+            self.caller_alerts
+                .get_or_insert_with(|| CallerAlerts::new(report, &context.repository, Vec::new()))
+                .alerts
+                .extend(warnings);
+        }
+    }
+
     /// Judge the requested files in each holder worktree that the reconciliation did not read.
     fn judge_unread_holders(
         &mut self,
@@ -273,7 +310,7 @@ impl ClaimObservations<'_> {
             scopes,
         )
         .map_err(ClaimError::HolderUnread)?;
-        self.unread_holder_alerts = Some(alerts);
+        self.caller_alerts = Some(alerts);
         Ok(())
     }
 }
@@ -1100,9 +1137,8 @@ fn acquire_new(
         &berth_config,
     )?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
-    let reservation_id = ReservationId::new();
     let prepared_claim = PreparedClaim {
-        reservation_id,
+        reservation_id: ReservationId::new(),
         scopes: scopes.clone(),
         source,
         purpose,
@@ -1117,9 +1153,7 @@ fn acquire_new(
     let approver = berth_config.overlap_approver(worktree_context.repository_root());
     let answer_policy =
         ClaimAnswerPolicy::resolve(overlap_authorization, berth_config.default_answer);
-    let answer_source = answer_policy.source();
-    let target_view =
-        TargetView::from_claim(&prepared_claim.target, &prepared_claim.trunk_at_claim);
+    let publication = NewClaimPublication::new(&prepared_claim, scopes, answer_policy.source());
     let repository_trunk = berth_config
         .repository_trunk()
         .map_err(ClaimError::InvalidRepositoryTrunk)?;
@@ -1136,7 +1170,7 @@ fn acquire_new(
         repository_trunk,
     };
     let claim_target = &prepared_claim.target.target;
-    observations.judge_unread_holders(&validation_context, claim_target, &scopes)?;
+    observations.judge_unread_holders(&validation_context, claim_target, &publication.scopes)?;
     let claim_transaction = prepared_claim.transact_with_capacity_recovery(
         &ledger,
         journal_mutation_actor,
@@ -1144,18 +1178,17 @@ fn acquire_new(
         &berth_config,
         &mut observations.capacity_recovery,
     )?;
-    finish_new_claim(
+    let result = finish_new_claim(
         claim_transaction,
         &worktree_context,
         journal_mutation_actor,
         approver,
-        NewClaimPublication {
-            reservation_id,
-            target: target_view,
-            scopes,
-            answer_policy: answer_source,
-        },
-    )
+        publication,
+    )?;
+    if let Enrollment::Enrolled(ClaimExecution::Claimed { scopes, .. }) = &result {
+        observations.judge_saved_work(&validation_context, scopes);
+    }
+    Ok(result)
 }
 
 /// Facts to publish after the acquisition transaction appends successfully.
@@ -1164,6 +1197,21 @@ struct NewClaimPublication {
     target:         TargetView,
     scopes:         ReservationScopeSet,
     answer_policy:  ClaimAnswerPolicy,
+}
+
+impl NewClaimPublication {
+    fn new(
+        claim: &PreparedClaim,
+        scopes: ReservationScopeSet,
+        answer_policy: ClaimAnswerPolicy,
+    ) -> Self {
+        Self {
+            reservation_id: claim.reservation_id,
+            target: TargetView::from_claim(&claim.target, &claim.trunk_at_claim),
+            scopes,
+            answer_policy,
+        }
+    }
 }
 
 /// The result of one new claim and the orders in the journal state that it appends to.
@@ -3778,8 +3826,9 @@ fn acquire_named(
         .reservation(reservation_id)
         .map_or(&context.repository_trunk, |reservation| {
             reservation.target().or_trunk(&context.repository_trunk)
-        });
-    observations.judge_unread_holders(&context, target, &scopes)?;
+        })
+        .clone();
+    observations.judge_unread_holders(&context, &target, &scopes)?;
     let intent = NamedClaimIntent::from_policy(&context.answer_policy);
     let result = ledger.transact_with_committed_action_and_consume_locked_outcome(
         actor.worktree_id,
@@ -3794,6 +3843,14 @@ fn acquire_named(
     match result {
         Ok(execution) => {
             let execution = execution?;
+            if let ClaimExecution::Selected { acquisition, .. } = &execution
+                && matches!(
+                    acquisition.kind,
+                    ReservationAcquisitionKind::Widened | ReservationAcquisitionKind::Appended
+                )
+            {
+                observations.judge_saved_work(&context, &scopes);
+            }
             record_refusal(&execution, &context.worktree_context, actor, &scopes);
             Ok(Enrollment::Enrolled(execution))
         },

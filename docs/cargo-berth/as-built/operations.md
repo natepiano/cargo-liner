@@ -658,6 +658,37 @@ When the scan cannot verify the saved work on the target, `board`, `claim` and `
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
 
+### Saved work without a cover
+
+A claim, a widening, an edit check or a Bash hook can warn about a file that another worktree saved.
+The check considers saved checkpoints and active reservations that remain open because the target has no cover.
+This includes a merged holder whose checkout no longer exists.
+Drift and Bash can identify a live active holder from an empty extent when its HEAD equals the target tip.
+If the tips differ, the next claim or complete check must verify that the target contains the holder commit.
+The warning changes no decision. An edit hook with only this warning sends context and a system message.
+
+The check finds unprotected files that a merge of the target into the trunk would change.
+It then keeps only files that a merge of the target into your HEAD would change or put in conflict.
+A squash or cherry-pick gives no warning for a file if the merge leaves that file unchanged.
+A later change on the target can still give a warning even if your branch contains the original checkpoint.
+
+Each worktree gets one warning per file, reservation and target in 24 hours.
+The warning lists only files that the worktree has not heard about in that time.
+If the trunk comparison fails, the warning gives the error once per worktree, reservation and target in 24 hours.
+That warning does not suppress a later warning about files.
+If the HEAD comparison fails, the warning lists the files from the trunk comparison.
+
+If the holder reserved a folder, the warning can name that holder for a file that another commit changed in the folder.
+After an empty commit and checkout removal, the warning can name that holder for a file that only another branch changed.
+
+An edit check on a file you already hold can warn at once if it must settle a recorded conflict.
+Otherwise, the next Bash check can warn about an earlier change.
+It checks open reservations for committed changes and dirty files that your target lacks.
+If the check cannot read an extent, it can miss files outside the protection that it retains.
+A commit from a worktree without a reservation gives no warning until that worktree has a reservation and another check runs.
+When an uncommitted change of the holder protected the file and that change ends, the warning can come up to five minutes later.
+For a commit outside the agent's Bash tool, only the next check can give the warning.
+
 ### Stale work on an uncovered target
 
 Here the trunk is `main`. The stale scan checks the reserved files and the files that the checkpoint accepted.

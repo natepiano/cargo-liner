@@ -41,6 +41,10 @@ use edges_fixtures::FULLY_LANDED_PREDECESSOR;
 use edges_fixtures::PARTLY_LANDED_PREDECESSOR;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
+use hook_evidence_templates::SAVED_FOLDER;
+use hook_evidence_templates::SAVED_LANE;
+use hook_evidence_templates::SAVED_LANE_WITH_HELD_FILE;
+use hook_evidence_templates::TWO_SAVED_RESERVATIONS;
 use integration_templates::ACTIVE_BEFORE_LATER_PHASE;
 use integration_templates::ACTIVE_WITH_LATER_PHASE_AND_MISSING_TARGET;
 use integration_templates::ACTIVE_WITH_SHARED_PHASE_START;
@@ -451,15 +455,14 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 88] {
-    // Setup publishes its directory only after all builds finish. Until then, restore_into uses
-    // the builder's cache. Publish copies from that cache so each amend runs only once.
-    let mut pending_active = PENDING_REWRITE_WITH_OTHER_ACTIVE;
-    pending_active.repository.build = |root| PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root);
-    let mut pending_outstanding = PENDING_REWRITE_WITH_OTHER_OUTSTANDING;
-    pending_outstanding.repository.build =
-        |root| PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root);
+// Setup publishes its directory after all builds finish. Until then, `LedgerTemplate::restore_into`
+// copies shared histories from the builder's cache so each history builds once.
+const fn cached_history(mut template: LedgerTemplate, build: fn(&Path)) -> LedgerTemplate {
+    template.repository.build = build;
+    template
+}
 
+const fn round_two_histories() -> [LedgerTemplate; 92] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -522,6 +525,10 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
         RELEASE_ENROLLMENT,
         INCURSION_ANSWERED_LOST_EVIDENCE,
         REWRITTEN_TRUNK_LOST_EVIDENCE,
+        cached_history(SAVED_LANE, |root| SAVED_LANE.restore_into(root)),
+        SAVED_FOLDER,
+        SAVED_LANE_WITH_HELD_FILE,
+        TWO_SAVED_RESERVATIONS,
         DRAINED_SPLIT_SWITCHED_CHECKPOINT,
         MISSING_TARGET_CHECKPOINT,
         ADVANCED_TARGET_CHECKPOINT,
@@ -540,8 +547,12 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
-        pending_active,
-        pending_outstanding,
+        cached_history(PENDING_REWRITE_WITH_OTHER_ACTIVE, |root| {
+            PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root);
+        }),
+        cached_history(PENDING_REWRITE_WITH_OTHER_OUTSTANDING, |root| {
+            PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root);
+        }),
         REFUSED_REF_WITH_OTHER_ACTIVE,
         REFUSED_REF_WITH_OTHER_OUTSTANDING,
         UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT,

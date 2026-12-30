@@ -5666,29 +5666,59 @@ impl OutputEnvelope {
         rendered_blocks_presentation(blocks)
     }
 
-    /// Show the agent each worktree that cargo-berth could not read for this request.
-    pub(crate) fn with_unread_holders(mut self, alerts: Vec<Alert>) -> Self {
+    /// Add the alerts for this request to the presentation and the payload.
+    pub(crate) fn with_caller_alerts(mut self, alerts: Vec<Alert>) -> Self {
         if alerts.is_empty() {
             return self;
         }
+        let first = self.payload.alerts.len();
+        self.payload.alerts.extend(alerts);
+        self.append_caller_blocks(first);
+        self
+    }
+
+    fn append_caller_blocks(&mut self, first: usize) {
+        let mut alerts = self.payload.alerts[first..]
+            .iter()
+            .filter(|alert| self.shows_caller_alert(alert))
+            .peekable();
+        if alerts.peek().is_none() {
+            return;
+        }
         let mut blocks = self.rendered_blocks();
         blocks.extend(
-            alerts.iter().map(|alert| {
+            alerts.map(|alert| {
                 presentation::engine_message_block(&alert.summary(), &alert.to_string())
             }),
         );
         self.presentation = rendered_blocks_presentation(blocks);
-        self.payload.alerts.extend(alerts);
-        self
     }
 
-    /// Give the text of the unread holder alerts, which the edit hook must show to the agent.
-    pub(crate) fn unread_holder_text(&self) -> Option<String> {
+    /// The edit hook shows all caller alerts. Bash has its own unread holder notice.
+    const fn shows_caller_alert(&self, alert: &Alert) -> bool {
+        match self.verb {
+            CommandVerb::Drift => matches!(alert, Alert::UncoveredWork { .. }),
+            _ => alert.for_caller(),
+        }
+    }
+
+    /// Each caller alert adds one block. Any other block keeps its usual edit decision.
+    pub(crate) fn only_saved_work_notices(&self, block_count: usize) -> bool {
+        block_count
+            == self
+                .payload
+                .alerts
+                .iter()
+                .filter(|alert| matches!(alert, Alert::UncoveredWork { .. }))
+                .count()
+    }
+
+    pub(crate) fn caller_alert_text(&self) -> Option<String> {
         let texts = self
             .payload
             .alerts
             .iter()
-            .filter(|alert| matches!(alert, Alert::HolderUnread { .. }))
+            .filter(|alert| self.shows_caller_alert(alert))
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         (!texts.is_empty()).then(|| texts.join("\n"))
@@ -5696,11 +5726,9 @@ impl OutputEnvelope {
 
     /// Attach alerts derived by the reconciliation that preceded this command.
     ///
-    /// An `Alert::HolderUnread` of this command stays, because cargo-berth shows it one time.
+    /// `Alert::for_caller` keeps `Alert::HolderUnread` and `Alert::UncoveredWork` for this request.
     pub(crate) fn with_alerts(mut self, alerts: Vec<Alert>) -> Self {
-        self.payload
-            .alerts
-            .retain(|alert| matches!(alert, Alert::HolderUnread { .. }));
+        self.payload.alerts.retain(Alert::for_caller);
         self.payload.alerts.extend(alerts);
         if let OutputFacts::Check(CheckPayload::Clear { acquisition, .. })
         | OutputFacts::Claim(ClaimPayload::Acquired { acquisition, .. }) = &self.payload.facts
@@ -5711,6 +5739,7 @@ impl OutputEnvelope {
         }
         if matches!(self.payload.facts, OutputFacts::Drift(_)) {
             self.refresh_post_tool_use_presentation();
+            self.append_caller_blocks(0);
         }
         self
     }

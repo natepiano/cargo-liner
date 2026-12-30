@@ -6662,6 +6662,58 @@
           ],
           "type": "object"
         },
+        "UncoveredComparison": {
+          "description": "The comparison of saved work with the trunk.",
+          "oneOf": [
+            {
+              "description": "The target and the trunk differ in the requested files.",
+              "properties": {
+                "files": {
+                  "description": "The paths of the files that can conflict.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScopePath"
+                  },
+                  "type": "array"
+                },
+                "status": {
+                  "const": "changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "files"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The comparison failed before it could identify the changed files.",
+              "properties": {
+                "error": {
+                  "description": "The comparison error in one line.",
+                  "type": "string"
+                },
+                "scopes": {
+                  "description": "The holder scopes that overlap the request.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScope"
+                  },
+                  "type": "array"
+                },
+                "status": {
+                  "const": "failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "scopes",
+                "error"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "UnintegratedPredecessorEvidence": {
           "description": "Why the edge's ordering target does not prove a predecessor's protected evidence.",
           "oneOf": [
@@ -7229,6 +7281,52 @@
                 },
                 "kind": {
                   "const": "holder_unread",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A permitted change can conflict with saved work on a target without a cover.",
+              "properties": {
+                "data": {
+                  "properties": {
+                    "comparison": {
+                      "$ref": "#/$defs/UncoveredComparison",
+                      "description": "The result of comparing the target with the trunk."
+                    },
+                    "reservation_id": {
+                      "$ref": "#/$defs/uuid_v7_identifier",
+                      "description": "The reservation that saved the work."
+                    },
+                    "target": {
+                      "$ref": "#/$defs/IntegrationTarget",
+                      "description": "The branch that received the work."
+                    },
+                    "trunk": {
+                      "$ref": "#/$defs/IntegrationTarget",
+                      "description": "The repository trunk."
+                    },
+                    "worktree": {
+                      "$ref": "#/$defs/canonical_worktree_root",
+                      "description": "The folder of the holder worktree."
+                    }
+                  },
+                  "required": [
+                    "reservation_id",
+                    "worktree",
+                    "target",
+                    "trunk",
+                    "comparison"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "uncovered_work",
                   "type": "string"
                 }
               },
