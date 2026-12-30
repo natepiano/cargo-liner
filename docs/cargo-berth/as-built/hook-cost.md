@@ -801,7 +801,7 @@ In the last measurement, 10 of the 84 calls (11.9 %) took more than 500 ms.
 On December 30 at 15:36 UTC+07, a merge gate of this repository reached its total deadline of 10 seconds without an integration decision.
 The load was 108. The slow-call record has no line for that gate, so its slow step is not known.
 Its last line ended at 09:37:50 UTC+07 on the same day. The file has 1,048,345 bytes, 231 bytes below its limit of 1 MiB.
-The recorder skips each line that would pass the limit.
+The installed version of that day skipped each line that would pass the limit. A later version keeps the newest half of the file.
 After the last line, a missing line does not mean that no call was slow.
 The comparison in the next section ran at the same time, and both installs were slow.
 In its 33 pairs from 15:34 to 15:38, the median was 441 ms with install 20 and 674 ms with install 21.
@@ -814,7 +814,9 @@ Give the share of calls above 500 ms in each later measurement.
 An orphan is a reservation whose worktree is removed.
 This section is about an `Active` orphan whose last observation proved that nothing remained to merge.
 While its target has no cover and its target commit differs from the trunk commit, a Bash hook keeps the orphan open.
+There is one exception. A Bash hook that needs a new reservation at the reservation limit can end the orphan, if the target changed none of its reserved files.
 Each complete reconciliation that can read the target and has not already planned its release compares its claim branch with the target again (`orphan_branch_work` in `reconcile.rs`).
+Without a claim branch, it compares the last recorded HEAD. If the read of the branch fails, it makes no comparison.
 
 A comparison on December 30, 2026 made 300 pairs of the same hook call in a copy of the cargo-liner repository.
 Install 20 ended two such orphans before the measurement. Install 21 kept them, so it had 17 open reservations and install 20 had 15.
@@ -876,7 +878,7 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   Both counts are `null` without reconciliation, as on the usual edit hook path for a file the caller already holds.
 - `git_processes` counts Git processes that started.
   `git_ms` sums the lifetimes of finished processes, including idle time between requests.
-  `slowest_git` gives the `operation` and elapsed `ms` of the slowest Git process.
+  `slowest_git` gives the `operation` and elapsed `ms` of the slowest finished Git process.
   It excludes options, paths and revisions. It is `null` if no Git process finished.
 - `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
   `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
