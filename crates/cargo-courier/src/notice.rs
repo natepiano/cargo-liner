@@ -9,8 +9,8 @@ use crate::config::Limits;
 use crate::config::SettingFault;
 use crate::config::Settings;
 use crate::constants;
+use crate::constants::PROGRAM;
 use crate::identity::MessageId;
-use crate::identity::NativeId;
 use crate::identity::Priority;
 use crate::identity::StaffId;
 use crate::mailbox;
@@ -24,6 +24,8 @@ use crate::message::Timestamp;
 use crate::outcome;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
+use crate::routing::AmbiguousAgent;
+use crate::routing::Caller;
 use crate::routing::Staff;
 
 #[cfg(target_os = "linux")]
@@ -35,29 +37,25 @@ const LIMITS: Limits = Limits {
     bytes:    262_144,
 };
 
-pub(crate) fn settings(fault: &SettingFault, caller: Result<NativeId, Problem>) {
-    if let Err(error) = store_settings(fault, caller) {
+pub(crate) fn settings(fault: &SettingFault, caller: Result<impl Into<Caller>, Problem>) {
+    if let Err(error) = store_settings(fault, caller.map(Into::into)) {
         output::error(outcome::one_line(&format!(
             "cannot store the settings notice: {error}"
         )));
     }
 }
 
-fn store_settings(fault: &SettingFault, caller: Result<NativeId, Problem>) -> Result<(), Problem> {
+fn store_settings(fault: &SettingFault, caller: Result<Caller, Problem>) -> Result<(), Problem> {
     let root = constants::state_root().map_err(Problem::refuse)?;
     mailbox::folder(&root)?;
     let duty = config::notice_duty().unwrap_or_else(|_| DUTY.to_owned());
     store(&root.join(MARK), || {
         let staff = Staff::load()?;
         let holder = staff.duty(&duty)?;
-        let from = caller.map_or_else(
+        let sender = caller.and_then(|caller| caller.sender(&staff, AmbiguousAgent::UseAddress));
+        let from = sender.map_or_else(
             |_| Sender::delivery_service(),
-            |native_id| {
-                let agent = staff
-                    .sender(native_id.clone())
-                    .unwrap_or_else(|_| Sender::from(native_id));
-                Sender::notice(agent)
-            },
+            |sender| Sender::started_by(PROGRAM, sender),
         );
         Ok((
             urgent(
@@ -85,7 +83,7 @@ pub(crate) fn full(
     store(&mailbox.full_mark(original.priority), || {
         Ok((
             urgent(
-                Sender::notice(original.from.clone()),
+                Sender::started_by(PROGRAM, original.from.clone()),
                 settings.duty.clone(),
                 holder.id.clone(),
                 detail.to_owned(),

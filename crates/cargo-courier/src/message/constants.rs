@@ -2,6 +2,8 @@
 
 use crate::constants::NATIVE_ID_LABEL;
 
+pub(super) const STARTED_BY: &str = ", started by ";
+
 // notice
 pub(super) const DELIVERY_LABEL: &str = "Delivery ID:";
 pub(super) const ENTRY_INDENT: &str = "   ";

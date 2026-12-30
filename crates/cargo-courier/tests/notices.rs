@@ -64,3 +64,25 @@ fn a_full_mailbox_reports_once_until_the_next_store() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_full_mailbox_notice_names_the_program() -> io::Result<()> {
+    let machine = Machine::new(&[("routine_messages=16", "routine_messages=1")])?;
+    saved(&machine.send("reader", "first").output()?)?;
+    let output = machine
+        .send("reader", "next")
+        .arg("--program=night-check")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let notices = entries(&machine.mailbox(DUTY).join("new"))?;
+    assert_eq!(notices.len(), 1);
+    let notice: serde_json::Value = serde_json::from_slice(&fs::read(&notices[0])?)?;
+    assert_eq!(
+        notice["from"]["name"],
+        "cargo-courier, started by night-check"
+    );
+    assert_eq!(notice["from"]["identity"]["kind"], "unavailable");
+    Ok(())
+}
