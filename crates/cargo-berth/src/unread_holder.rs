@@ -11,6 +11,8 @@ use crate::git::FailedGitRead;
 use crate::git::HolderFilesRead;
 use crate::git::HolderFilesRequest;
 use crate::git::RepositorySnapshot;
+use crate::hook;
+use crate::hook::UntoldDetail;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger::ClaimHeadSnapshot;
@@ -139,10 +141,25 @@ impl CallerAlerts {
         if answer.exit_code() != BerthExit::Clear {
             return answer;
         }
-        self.alerts.retain_mut(|alert| {
-            !answer.shows_caller_alert(alert)
-                || alert.retain_untold(self.acting, self.path_case, &self.ledger_directory)
-        });
+        let visible = |alert: &Alert| answer.shows_caller_alert(alert);
+        if !self.alerts.iter().any(visible) {
+            return answer.with_caller_alerts(self.alerts);
+        }
+        if let [alert @ Alert::HolderUnread { .. }] = self.alerts.as_slice() {
+            if matches!(
+                hook::tell_repository_once(&self.ledger_directory, &alert.to_string()),
+                UntoldDetail::NothingNew
+            ) {
+                return answer;
+            }
+        } else {
+            hook::retain_untold_files(&self.ledger_directory, |known, added| {
+                self.alerts.retain_mut(|alert| {
+                    !visible(alert)
+                        || alert.retain_untold(self.acting, self.path_case, known, added)
+                });
+            });
+        }
         answer.with_caller_alerts(self.alerts)
     }
 }

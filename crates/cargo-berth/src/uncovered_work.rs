@@ -8,9 +8,10 @@ use crate::alert;
 use crate::alert::Alert;
 use crate::alert::UncoveredComparison;
 use crate::edge::TargetObservation;
-use crate::git;
 use crate::git::RepositorySnapshot;
+use crate::git::WarningHistory;
 use crate::hook;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationScope;
@@ -126,7 +127,31 @@ pub(crate) fn judge<'files>(
     alerts
 }
 
-/// Compare only the remaining active files with the phase start after the trunk and HEAD checks.
+fn tip<'a>(
+    report: &'a ReconciliationReport,
+    branch: &IntegrationTarget,
+) -> Result<&'a GitObjectId, String> {
+    let snapshot = &report.repository_snapshot;
+    match snapshot.targets().get(branch) {
+        Some(TargetObservation::Resolved(id)) => Ok(id),
+        Some(TargetObservation::ExtentOnly(id)) if branch != snapshot.repository_trunk_target() => {
+            Ok(id)
+        },
+        Some(TargetObservation::ExtentOnly(_)) => Err(format!(
+            "the upstream of {} is missing",
+            branch.short_name()
+        )),
+        Some(TargetObservation::NotRead(error)) => Err(error.to_string()),
+        Some(TargetObservation::Missing) => {
+            Err(format!("branch {} is missing", branch.short_name()))
+        },
+        Some(TargetObservation::ObjectUnknown) | None => {
+            Err(format!("the tip of {} is unknown", branch.short_name()))
+        },
+    }
+}
+
+/// Check the phase start before comparing the remaining files with HEAD.
 fn compare_pending<'files>(
     report: &ReconciliationReport,
     repository: &RepositorySnapshot,
@@ -143,22 +168,8 @@ fn compare_pending<'files>(
         known.contains(&Alert::file_key(acting, holder.id(), target, path, case))
     };
     let work = pending(report, case, told, || requested.as_ref());
-    let tip = |branch: &IntegrationTarget| match snapshot.targets().get(branch) {
-        Some(TargetObservation::Resolved(id)) => Ok(id),
-        Some(TargetObservation::ExtentOnly(id)) if branch != trunk => Ok(id),
-        Some(TargetObservation::ExtentOnly(_)) => Err(format!(
-            "the upstream of {} is missing",
-            branch.short_name()
-        )),
-        Some(TargetObservation::NotRead(error)) => Err(error.to_string()),
-        Some(TargetObservation::Missing) => {
-            Err(format!("branch {} is missing", branch.short_name()))
-        },
-        Some(TargetObservation::ObjectUnknown) | None => {
-            Err(format!("the tip of {} is unknown", branch.short_name()))
-        },
-    };
     let mut alerts = Vec::new();
+    let history = WarningHistory::new(repository.repository_root());
     let mut head_paths = UncoveredPaths::default();
     for UncoveredWork {
         holder,
@@ -166,10 +177,12 @@ fn compare_pending<'files>(
         overlaps,
     } in work
     {
-        let result = tip(trunk).and_then(|base| {
-            let branch = tip(target)?;
+        let result = tip(report, trunk).and_then(|base| {
+            let branch = tip(report, target)?;
             uncovered_paths
-                .compare(branch, || repository.uncovered_paths(base, branch))
+                .compare(branch, || {
+                    repository.uncovered_paths(base, branch, || false)
+                })
                 .map(|paths| (base, branch, paths))
                 .map_err(str::to_owned)
         });
@@ -190,22 +203,22 @@ fn compare_pending<'files>(
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                // A failed read cannot prove that the agent already has a file.
-                if !files.is_empty()
-                    && let Ok(head) = repository.head_object_id()
-                    && head != base
-                    && let Ok(changes) =
-                        head_paths.compare(branch, || repository.uncovered_paths(head, branch))
-                {
-                    retain_changes(&mut files, changes, case);
-                }
                 if matches!(holder.lifecycle(), ReservationLifecycle::Active) {
-                    git::retain_changes_since_start(
-                        repository.repository_root(),
+                    history.retain_changes_since_start(
                         holder.phase_start_head().as_ref(),
                         branch,
                         &mut files,
                     );
+                }
+                // A failed read cannot prove that the agent already has a file.
+                if !files.is_empty()
+                    && let Ok(head) = repository.head_object_id()
+                    && head != base
+                    && let Ok(changes) = head_paths.compare(branch, || {
+                        repository.uncovered_paths(head, branch, || history.contains(head, branch))
+                    })
+                {
+                    retain_changes(&mut files, changes, case);
                 }
                 if files.is_empty() {
                     continue;

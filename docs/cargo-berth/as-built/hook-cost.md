@@ -167,7 +167,7 @@ It starts no Git process, except one `git rev-list --first-parent` for each inte
 ### Saved merges
 
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
-`SavedMerges` keeps successful merge results and orphan history answers in `merge-answers.json` when the settings are certain.
+`SavedMerges` keeps successful merge results and history answers for orphans and saved work warnings in `merge-answers.json` when the settings are certain.
 For live holders, `RepositorySnapshot::unmerged_branch_paths` checks history first.
 If the history read proves that the target contains the head, the check reads no merge settings and saves no entry.
 A shallow repository can require Git even when the target contains the head.
@@ -312,7 +312,7 @@ After a failed holder read, drift checks committed files outside widening separa
 It uses the prepared history and starts no Git process. An unresolved check requires another full comparison.
 See [worktree-coordination.md](worktree-coordination.md) for the conditions and limits.
 
-A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. An alert reads and writes the told record one time.
+A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. All visible caller alerts share one read and at most one write of the repository record.
 
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
 
@@ -514,21 +514,41 @@ The warning skips each file that the record names for this worktree, reservation
 Only the first three names in the notice enter the record. The JSON list can contain more files.
 Without an eligible overlap, it starts no Git process.
 
-Only a matching file needs a second comparison of the target with the acting HEAD.
-If HEAD equals the trunk tip, the first comparison suffices.
-When the warning makes both comparisons, they share one merge batch.
-The stale scan uses its own batch. If it supplies the trunk comparison, a different acting HEAD can require another batch.
-Equal tips need no process.
-A fatal error can start a new batch. Each pair can need one `git diff` if the internal read fails.
+The warning reads the repository record for previous notices when it finds an eligible file.
+It reads the record again before it records visible alerts. It writes all new entries together.
+For active holders, the warning checks the phase start before HEAD.
+All holders share one repository reader for these tree and history checks.
+Each holder with matching files needs its phase start tree and the target tree.
+Equal tips need only one tree. An empty list needs no tree.
 
-The warning uses `merge-answers.json` when both tips and the merge settings match.
+The table counts warning merges per target when only the acting HEAD changes.
+It assumes that the trunk comparison has a saved answer unless the settings prevent reuse.
+
+| State | Trunk merges | HEAD merges per new commit |
+| --- | ---: | ---: |
+| A. HEAD contains the target tip and the settings permit reuse | 0 | 0 |
+| B. The phase start check removes all files | 0 | 0 |
+| Files remain and history cannot prove that HEAD contains the target tip | 0 | 1 |
+| C. Uncertain settings and a matching file after the phase start check | 1 | 1 |
+| C. Uncertain settings and no matching file after the phase start check | 1 | 0 |
+
+Equal tips need no merge. If HEAD equals the trunk tip, the trunk answer suffices.
+When the trunk or target moves, a new trunk comparison can cost one merge.
+A failed trunk comparison ends the check for that target.
+With uncertain settings, the same costs apply on each complete check, even without a new commit.
+The warning skips the history walk in that case because it cannot save the result.
+
+For different tips, the warning checks `merge-answers.json` before it walks the history of HEAD.
 Only the warning can reuse a comparison error for the same tips and settings for one hour.
-A saved success takes priority. Uncertain settings prevent reuse.
-With saved answers, the warning starts no Git process on a repeated call.
+A saved success takes priority. A saved answer avoids both the walk and the merge.
+One walk serves all holders of the same target tip.
+It stops at the target and skips commits with a lower known generation.
+Without generation data, a missing target can cost a full walk of all reachable commits.
+A failed read or a read that needs Git leaves the decision to the merge.
+The warning saves a successful answer, including an empty result from history, when the settings permit reuse.
 
-For each active holder with remaining files, the warning opens the repository once.
-It reads each distinct phase start and target commit once for that holder. It compares tree entries without a Git process.
-An empty list needs no phase start read.
+Both comparisons share one merge batch. The stale scan uses its own batch.
+A fatal error can start a new batch. Each pair can need one `git diff` if the internal read fails.
 
 A pass prepares its answer outside the ledger lock.
 If another process changes the journal before the pass acquires the lock, the pass prepares again.

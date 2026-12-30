@@ -169,7 +169,8 @@ journal changes. It refuses edits to the `cargo-berth` folder in that Git
 directory with exit 2. Use cargo-berth commands to change those files.
 
 The edit hook gives no permission decision or reason. It writes notices to standard output.
-With `CARGO_BERTH_BYPASS=1`, it skips the check and reports the audit result.
+With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine and tries to write a pending audit marker.
+When you run the hook directly with this setting, it skips the check and reports the audit result in `additionalContext`.
 It writes refusals to standard error and exits 2.
 When `check` exits 4, the hook normally exits 0.
 It stays silent for an unconfigured repository and reports an unreadable configured ledger.

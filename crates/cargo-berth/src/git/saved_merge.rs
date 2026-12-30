@@ -101,7 +101,7 @@ impl SavedMerges {
         }
     }
 
-    /// Return the saved paths or save a successful answer from an orphan history check or a merge.
+    /// Return the saved paths or save a successful answer from a history check or a merge.
     ///
     /// A merge process reads the settings one time, when it starts. Each merge in a checkout comes
     /// through this function, so the settings of the key are read before that process starts.
@@ -261,6 +261,7 @@ mod tests {
     use super::read_saved;
     use super::save;
     use crate::git::RepositorySnapshot;
+    use crate::git::WarningHistory;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
@@ -363,6 +364,24 @@ mod tests {
         check(&branches.trunk, 0)?;
         repository.write("moved.txt", "moved")?;
         check(&repository.commit("move target")?, 1)
+    }
+
+    #[test]
+    fn a_saved_warning_comparison_skips_the_second_history_read() -> FixtureResult {
+        let branches = Branches::new()?;
+        let root = branches.repository.root();
+        let target = &branches.repository.phase_start_head;
+        for reads in [1, 0] {
+            let snapshot = RepositorySnapshot::discover(root)?;
+            let history = WarningHistory::new(root);
+            let work = WorkCounter::start();
+            let paths = snapshot.uncovered_paths(&branches.trunk, target, || {
+                history.contains(&branches.trunk, target)
+            })?;
+            assert_eq!(paths, Vec::<ReservationScopePath>::new());
+            assert_eq!(work.finish().history_reads, reads);
+        }
+        Ok(())
     }
 
     #[test]

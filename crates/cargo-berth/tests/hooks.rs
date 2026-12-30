@@ -15516,6 +15516,28 @@ fn a_claim_warns_about_an_active_run_merged_without_a_checkpoint() -> TestResult
 }
 
 #[test]
+fn two_active_holders_each_warn_for_the_same_file() -> TestResult {
+    let (lane, first) = active_lane(ACTIVE_LANE)?;
+    let (_directory, spare) = add_worktree(&lane.repository, "spare")?;
+    let second = hook_evidence_templates::claim_for_integration(&spare, "active.rs", "spare")?;
+    hook_evidence_templates::land_active(lane.root())?;
+    let claim = run_berth_with_session(lane.root(), &["claim", "active.rs", "--json"], "reader")?;
+    let warnings = saved_warnings(&claim)?;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for id in [first, second] {
+        assert_run_still_active(lane.root(), &id);
+        assert!(
+            warnings.iter().any(|warning| {
+                warning["reservation_id"] == id
+                    && warning["comparison"]["files"] == json!(["active.rs"])
+            }),
+            "{warnings:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_claim_warns_when_the_active_holder_has_two_reservations() -> TestResult {
     let (lane, id) = active_lane(ACTIVE_LANE)?;
     let active = IntegrationRepository::recorded_checkout(lane.root(), "active");
@@ -15763,7 +15785,7 @@ fn an_edit_in_an_unheld_file_warns_after_the_target_moves() -> TestResult {
     for words in [
         "WARNING",
         &format!("The files differ between integration and {TRUNK_BRANCH}."),
-        "No reservation protects this work",
+        "cargo-berth could not confirm a cover for this work",
     ] {
         assert!(context.contains(words), "{context}");
     }
@@ -15862,7 +15884,11 @@ fn bash_warns_after_an_edit_to_a_held_file() -> TestResult {
     let (_, commands) = trace_saved_hook(root, "pre-tool-use", &edit)?;
     assert_eq!(commands, "", "held edit");
     fs::write(root.join("incoming.rs"), "edit\n")?;
-    assert_saved_notice(&run_post_tool_use(root, &payload)?, &lane.id, "held edit")
+    let output = run_post_tool_use(root, &payload)?;
+    assert_saved_notice(&output, &lane.id, "held edit")?;
+    let notice: Value = from_slice(&output.stdout)?;
+    assert_eq!(notice["systemMessage"], SAVED_WORK_SUMMARY);
+    Ok(())
 }
 
 #[test]
@@ -16262,6 +16288,72 @@ fn assert_repeated_saved_check(root: &Path) -> TestResult {
     let (again, commands) = trace_saved_work(root, &args)?;
     assert!(again.is_empty(), "{again:?}");
     assert_target_comparisons(&commands, 0);
+    Ok(())
+}
+
+/// Prepare the merge extents separately so the trace counts only the warning comparison.
+fn check_new_reader_commits(lane: &SavedLane) -> TestResult {
+    let root = lane.root();
+    commit_nothing(root);
+    let claim = run_berth_with_session(root, &["claim", "active.rs", "--json"], "reader")?;
+    assert_eq!(saved_warnings(&claim)?, [] as [Value; 0]);
+    for change in ["second", "third"] {
+        commit_nothing(root);
+        fs::write(root.join("active.rs"), change)?;
+        lane.refresh_extents()?;
+        let (warnings, commands) = trace_saved_work(root, &["drift", "--full", "--json"])?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_target_comparisons(&commands, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn new_reader_commits_above_the_target_need_no_warning_merge() -> TestResult {
+    let lane = SavedLane::from_template(LANDED_ACTIVE)?;
+    GIT.run_without_hooks(lane.root(), ["merge", "--ff-only", "integration"]);
+    check_new_reader_commits(&lane)
+}
+
+#[test]
+fn new_reader_commits_need_no_merge_when_the_phase_started_with_the_file() -> TestResult {
+    let lane = SavedLane::from_template(SAVED_WITH_SPARE)?;
+    commit_fixture_file(&lane.peer, "active.rs")?;
+    hook_evidence_templates::advance_integration(lane.root());
+    let spare = IntegrationRepository::recorded_checkout(lane.root(), "spare");
+    GIT.run_without_hooks(&spare, ["reset", "--hard", "integration"]);
+    hook_evidence_templates::claim_for_integration(&spare, "active.rs", "spare")?;
+    check_new_reader_commits(&lane)
+}
+
+#[test]
+fn a_divergent_reader_still_merges_and_warns_for_the_changed_file() -> TestResult {
+    let (lane, id) = active_lane(LANDED_ACTIVE)?;
+    let root = lane.root();
+    // The first claim saves the trunk comparison before HEAD moves.
+    assert_active_claim(root, &id)?;
+    commit_nothing(root);
+    fs::write(root.join("active.rs"), "reader change\n")?;
+    lane.refresh_extents()?;
+    expire_saved_notice(root, &id)?;
+    let head = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    let target = GIT.stdout(root, ["rev-parse", "integration"]);
+    let trunk = GIT.stdout(root, ["rev-parse", TRUNK_BRANCH]);
+    let has_pair = |saved: &[Value], base: &str| {
+        saved.iter().any(|entry| {
+            entry["comparison"]["ours"] == base.trim()
+                && entry["comparison"]["theirs"] == target.trim()
+        })
+    };
+    let file = root.join(SAVED_MERGES_PATH);
+    let before: Vec<Value> = from_slice(&fs::read(&file)?)?;
+    assert!(has_pair(&before, &trunk), "{before:?}");
+    assert!(!has_pair(&before, &head), "{before:?}");
+    let (warnings, commands) = trace_saved_work(root, &["drift", "--full", "--json"])?;
+    assert_active_warning(&warnings, &id);
+    assert_target_comparisons(&commands, 1);
+    let after: Vec<Value> = from_slice(&fs::read(file)?)?;
+    assert!(has_pair(&after, &head), "{after:?}");
     Ok(())
 }
 
