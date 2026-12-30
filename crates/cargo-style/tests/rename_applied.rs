@@ -103,7 +103,7 @@ struct ProofTargetCase {
 fn rename_applied_matches_python_without_a_policy() -> TestResult<()> {
     let directory = private_directory("cargo-style-rename-applied-");
     let root = directory.path();
-    let oracle = restore_oracle(root)?;
+    let oracle = read_oracle(root)?;
     assert_requests(root, &oracle, |policy| {
         matches!(policy, RenamePolicy::Omitted)
     })
@@ -113,7 +113,7 @@ fn rename_applied_matches_python_without_a_policy() -> TestResult<()> {
 fn rename_applied_matches_python_with_policy_and_proof_targets() -> TestResult<()> {
     let directory = private_directory("cargo-style-rename-applied-");
     let root = directory.path();
-    let oracle = restore_oracle(root)?;
+    let oracle = read_oracle(root)?;
     assert_requests(root, &oracle, |policy| {
         !matches!(policy, RenamePolicy::Omitted)
     })?;
@@ -130,21 +130,6 @@ fn rename_applied_matches_python_with_policy_and_proof_targets() -> TestResult<(
     assert_proofs_before_sync(root, &oracle.proof_target)?;
     assert_rename_without_synced_commit(root, &oracle.missing_synced_commit)?;
     assert_companion_admissions(root, &oracle.companion_admissions, &oracle.synced_tip)
-}
-
-fn restore_oracle(root: &Path) -> TestResult<OracleAnswers> {
-    let repository = root.join("repo");
-    std::fs::create_dir(&repository)?;
-    git(
-        &repository,
-        &[
-            "init",
-            "-q",
-            "--object-format=sha1",
-            "--initial-branch=main",
-        ],
-    )?;
-    read_oracle(root)
 }
 
 fn assert_requests(

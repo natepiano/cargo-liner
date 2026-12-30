@@ -162,8 +162,7 @@ fn check_file_rename(stage: RenameStage) -> TestResult<()> {
 
     std::fs::remove_file(repo.join(QUOTAS))?;
     std::fs::write(repo.join(PARENT), format!("{FUNCTION}\n"))?;
-    git(&repo, &["add", "-A"])?;
-    git(&repo, &["commit", "-qm", "Merge quotas into the parent"])?;
+    git(&repo, &["commit", "-qam", "Merge quotas into the parent"])?;
     let tip = git(&repo, &["rev-parse", "HEAD"])?;
     ledger.execute("UPDATE sync SET tip=?1", [&tip])?;
     std::fs::write(repo.join(QUOTAS), format!("{FUNCTION}\n"))?;
@@ -326,12 +325,11 @@ fn oracle_replies(root: &Path) -> TestResult<BTreeMap<String, Vec<ReadingCase>>>
 }
 
 /// The head commit and the working tree status of a fixture repository.
-fn repository_state(root: &Path) -> TestResult<[String; 2]> {
-    let repository = root.join("repo");
-    Ok([
-        git(&repository, &["rev-parse", "HEAD"])?,
-        git(&repository, &["status", "--porcelain", "--ignored"])?,
-    ])
+fn repository_state(root: &Path) -> TestResult<String> {
+    git(
+        &root.join("repo"),
+        &["status", "--porcelain=v2", "--branch", "--ignored"],
+    )
 }
 
 /// Whether a finding request names the fixture's approvals file.
