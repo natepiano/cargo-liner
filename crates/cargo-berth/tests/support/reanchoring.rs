@@ -1,6 +1,6 @@
 //! Real-hook fixtures for checkpoint interval rewrites and durable marker recovery.
 
-#[path = "hook_repository.rs"]
+#[path = "edit_notice.rs"]
 mod edit_notice;
 
 use std::fs;

@@ -70,11 +70,11 @@ mod git_configuration;
 #[path = "support/timing.rs"]
 mod timing;
 
-#[path = "support/hook_repository.rs"]
+#[path = "support/edit_notice.rs"]
 mod edit_notice;
 
-use edit_notice::edit_context;
-use hook_evidence_templates::hook_repository;
+#[path = "support/hook_repository.rs"]
+mod hook_repository;
 
 #[path = "support/pause_pipe.rs"]
 mod pause_pipe;
@@ -82,15 +82,11 @@ mod pause_pipe;
 #[path = "support/stale_session_index.rs"]
 mod stale_session_index;
 
+use edit_notice::edit_context;
 use hook_evidence_templates::EVIDENCE_SESSION;
 use hook_evidence_templates::HOLDER_SESSION;
 use hook_evidence_templates::INCURSION_SESSION;
 use hook_evidence_templates::observed_incursions;
-use hook_evidence_templates::reader_compat_hooks::HookFeedback;
-use hook_evidence_templates::reader_compat_hooks::HookResponseEvent;
-use hook_evidence_templates::reader_compat_hooks::bash_payload;
-use hook_evidence_templates::reader_compat_hooks::expected_hook_feedback;
-use hook_evidence_templates::reader_compat_hooks::hook_feedback;
 use hook_repository::BUSY_EDIT_FOREIGN_ID_PATH;
 use hook_repository::BUSY_EDIT_REPOSITORY;
 use hook_repository::BUSY_EDIT_SESSION;
@@ -99,14 +95,19 @@ use hook_repository::CONFIGURED_REPOSITORY;
 use hook_repository::GIT_REPOSITORY;
 use hook_repository::HELD_EDIT_REPOSITORY;
 use hook_repository::HELD_EDIT_SESSION;
+use hook_repository::HookFeedback;
+use hook_repository::HookResponseEvent;
 use hook_repository::INITIALIZED_REPOSITORY;
 use hook_repository::TRUNK_BRANCH;
 use hook_repository::UNBORN_REPOSITORY;
+use hook_repository::bash_payload;
 use hook_repository::begin_bash;
 use hook_repository::checkpoint_phase;
 use hook_repository::claimed_reservation_id;
 use hook_repository::dirty_source;
+use hook_repository::expected_hook_feedback;
 use hook_repository::failure;
+use hook_repository::hook_feedback;
 use hook_repository::json_output;
 use hook_repository::require_success;
 use hook_repository::required_array;

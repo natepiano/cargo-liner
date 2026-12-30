@@ -1,17 +1,14 @@
 //! Hook fixtures for saved work, lost evidence and transferred holds.
 
-#[path = "reader_compat_hooks.rs"]
-#[allow(dead_code, reason = "The template builder only uses the Bash helpers.")]
-pub(super) mod reader_compat_hooks;
-
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use self::hook_repository::CONFIGURED_REPOSITORY;
-use self::hook_repository::TRUNK_BRANCH;
+use super::hook_repository;
+use super::hook_repository::CONFIGURED_REPOSITORY;
+use super::hook_repository::TRUNK_BRANCH;
 use crate::fixtures;
 use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::GitDriver;
@@ -37,7 +34,6 @@ pub(super) const INCURSION_SESSION: &str = "incursion-session";
 pub(super) const HOLDER_SESSION: &str = "holder-session";
 pub(super) const CLAIM_ID: &str = ".git/hook-claim-id";
 pub(super) const HELD_FINGERPRINT: &str = ".git/held-bash-fingerprint.json";
-const WORKTREE_ID_PATH: &str = ".git/cargo-berth-worktree-id";
 pub(super) const STATE: &str = ".git/hook-evidence-state.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -118,7 +114,9 @@ pub(super) const RESET_HOLDER: LedgerTemplate = saved_history("hook-reset-holder
 pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |root| {
     SAVED_LANE_WITH_HELD_FILE.restore_into(root);
     let baseline = hook_repository::begin_bash(root, "reader").and_then(|_| {
-        // The template renews worktree IDs in files but keeps the original file names.
+        // IdentityRenewal::apply uses DirectorySnapshot::replace_text to renew IDs
+        // in file contents. File names keep the old ID. Use HELD_FINGERPRINT
+        // so the fixture can restore the file under the new ID.
         fs::rename(reader_fingerprint(root)?, root.join(HELD_FINGERPRINT))?;
         Ok(())
     });
@@ -126,7 +124,7 @@ pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |ro
 });
 
 pub(super) fn reader_fingerprint(root: &Path) -> TestResult<PathBuf> {
-    let id = fs::read_to_string(root.join(WORKTREE_ID_PATH))?;
+    let id = fs::read_to_string(root.join(fixtures::WORKTREE_IDENTITY_PATH))?;
     Ok(fingerprint_path(root, id.trim()))
 }
 
@@ -725,400 +723,4 @@ pub(super) fn settle_integration_evidence(
         protected_tip,
         reporting_root: integrated_root,
     })
-}
-
-/// Repository preparation for the hook tests and the template builder.
-pub(super) mod hook_repository {
-    use std::error::Error;
-    use std::fs;
-    use std::path::Path;
-    use std::process::Output;
-
-    use serde_json::Value;
-
-    use super::reader_compat_hooks::begin_bash_with;
-    use crate::fixtures;
-    use crate::fixtures::AmbientHarnessSession;
-    use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
-    use crate::fixtures::GitDriver;
-    use crate::fixtures::LedgerFixture;
-    use crate::fixtures::LedgerTemplate;
-    use crate::fixtures::OptionalLocks;
-    use crate::fixtures::RepositoryTemplate;
-    use crate::fixtures::berth_command;
-    use crate::git_configuration;
-    use crate::prepared_lock_tests::HOOK_WORKTREE;
-
-    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-    const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
-    const GIT: GitDriver = GitDriver {
-        executable:          BERTH_EXECUTABLE,
-        optional_locks:      OptionalLocks::Taken,
-        cleared_environment: &[],
-    };
-    /// The trunk branch every fixture repository configures.
-    pub(crate) const TRUNK_BRANCH: &str = "main";
-    pub(crate) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
-
-    /// A Git repository with one commit and no cargo-berth state.
-    const GIT_ONLY: RepositoryTemplate = RepositoryTemplate {
-        executable: BERTH_EXECUTABLE,
-        name:       "hook-git-only",
-        build:      |root| {
-            let built = build_git_repository(root);
-            assert!(built.is_ok(), "git repository template failed: {built:?}");
-        },
-    };
-
-    /// `GIT_ONLY` after `cargo-berth init`.
-    const INITIALIZED: RepositoryTemplate = RepositoryTemplate {
-        name: "hook-initialized",
-        build: |root| {
-            let built = build_initialized_repository(root);
-            assert!(
-                built.is_ok(),
-                "initialized hook repository template failed: {built:?}"
-            );
-        },
-        ..GIT_ONLY
-    };
-
-    /// `INITIALIZED` with its berth configuration committed.
-    const CONFIGURED: RepositoryTemplate = RepositoryTemplate {
-        name: "hook-configured",
-        build: |root| {
-            INITIALIZED_REPOSITORY.restore_into(root);
-            let built = (|| {
-                run_git(root, &["add", "--force", CONFIGURATION_PATH])?;
-                run_git(
-                    root,
-                    &[
-                        "-c",
-                        "commit.gpgsign=false",
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "commit",
-                        "--quiet",
-                        "-m",
-                        "configure cargo-berth",
-                    ],
-                )
-            })();
-            assert!(
-                built.is_ok(),
-                "configured hook repository template failed: {built:?}"
-            );
-        },
-        ..GIT_ONLY
-    };
-
-    /// Hook tests start from copies that setup builds before the run.
-    pub(crate) const GIT_REPOSITORY: LedgerTemplate = GIT_ONLY.before_run();
-    pub(crate) const INITIALIZED_REPOSITORY: LedgerTemplate = INITIALIZED.before_run();
-    pub(crate) const CONFIGURED_REPOSITORY: LedgerTemplate = CONFIGURED.before_run();
-
-    /// An initialized repository with an unborn trunk.
-    pub(crate) const UNBORN_REPOSITORY: LedgerTemplate = RepositoryTemplate {
-        name: "hook-unborn",
-        build: |root| {
-            let built = (|| {
-                run_git(root, &["init", "--quiet", "--initial-branch", "main"])?;
-                require_success(&run_berth(root, &["init", "--json"])?, "cargo-berth init")
-            })();
-            assert!(built.is_ok(), "unborn hook repository failed: {built:?}");
-        },
-        ..GIT_ONLY
-    }
-    .before_run();
-
-    pub(crate) const HELD_EDIT_SESSION: &str = "locked-edit-session";
-
-    /// A Claude Code session holds `held.rs` before the hook runs.
-    pub(crate) const HELD_EDIT_REPOSITORY: LedgerTemplate = LedgerTemplate {
-        repository: RepositoryTemplate {
-            name: "hook-held-edit",
-            build: |root| {
-                INITIALIZED_REPOSITORY.restore_into(root);
-                let built = (|| {
-                    let claimed = run_berth_with_claude_code_session(
-                        root,
-                        &["check", "file:held.rs", "--json"],
-                        HELD_EDIT_SESSION,
-                    )?;
-                    require_success(&claimed, "claim the edit path")
-                })();
-                assert!(built.is_ok(), "held edit fixture failed: {built:?}");
-            },
-            ..INITIALIZED
-        },
-        ledger: LedgerFixture::Recorded,
-        ..INITIALIZED_REPOSITORY
-    };
-
-    pub(crate) const BUSY_EDIT_SESSION: &str = "busy-edit-session";
-    pub(crate) const BUSY_EDIT_FOREIGN_ID_PATH: &str = ".git/hook-busy-edit-foreign-id";
-
-    /// The acting session holds one path. A foreign checkout holds live work.
-    pub(crate) const BUSY_EDIT_REPOSITORY: LedgerTemplate = LedgerTemplate {
-        repository: RepositoryTemplate {
-            name: "hook-busy-edit",
-            build: |root| {
-                let built = build_busy_edit_repository(root);
-                assert!(built.is_ok(), "busy edit fixture failed: {built:?}");
-            },
-            ..HOOK_WORKTREE.repository
-        },
-        ..HOOK_WORKTREE
-    };
-
-    fn build_busy_edit_repository(root: &Path) -> TestResult {
-        HOOK_WORKTREE.restore_into(root);
-        let foreign_root = root.join(".git/fixture-worktrees/busy-ledger-holder");
-        let foreign = run_berth_with_session(
-            &foreign_root,
-            &["claim", "file:foreign.rs", "--json"],
-            "foreign-busy-session",
-        )?;
-        require_success(&foreign, "live foreign reservation requires reconciliation")?;
-        fs::write(foreign_root.join("foreign.rs"), "live foreign work\n")?;
-        fs::write(
-            root.join(BUSY_EDIT_FOREIGN_ID_PATH),
-            claimed_reservation_id(&foreign)?,
-        )?;
-        let held = run_berth_with_session(
-            root,
-            &["check", "file:held.rs", "--json"],
-            BUSY_EDIT_SESSION,
-        )?;
-        require_success(&held, "claim the acting session's first path")
-    }
-
-    pub(crate) fn checkpoint_phase(holder: &Path, acquisition: &[&str]) -> TestResult {
-        let finished_path = "finished.rs";
-        let completed = run_berth_with_session(holder, acquisition, "director.phase-1")?;
-        require_success(&completed, "the completed phase's reservation")?;
-        let reservation_id_path = if acquisition.first() == Some(&"check") {
-            "/payload/data/acquisition/reservation_id"
-        } else {
-            "/payload/data/reservation_id"
-        };
-        let envelope = json_output(&completed)?;
-        let completed_id = required_string(
-            &envelope,
-            reservation_id_path,
-            "the completed phase's reservation",
-        )?;
-        fs::write(holder.join(finished_path), "// completed work\n")?;
-        GIT.run_without_hooks(holder, ["add", finished_path]);
-        GIT.run_without_hooks(holder, ["commit", "--quiet", "-m", "complete phase one"]);
-        let release = run_berth_with_session(
-            holder,
-            &["release", completed_id, "--json"],
-            "director.phase-1",
-        )?;
-        fixtures::assert_reservation_open(&release);
-        assert_eq!(
-            json_output(&release)?["payload"]["data"]["status"],
-            "checkpointed"
-        );
-        Ok(())
-    }
-
-    pub(crate) fn dirty_source(root: &Path, path: &str) -> TestResult {
-        let file = root.join(path);
-        let parent = file
-            .parent()
-            .ok_or_else(|| failure("dirty source needs a parent"))?;
-        fs::create_dir_all(parent)?;
-        fs::write(file, "// uncommitted holder work\n")?;
-        Ok(())
-    }
-
-    pub(crate) fn build_initialized_repository(root: &Path) -> TestResult {
-        build_git_repository(root)?;
-        let initialized = run_berth(root, &["init", "--json"])?;
-        require_success(&initialized, "cargo-berth init")
-    }
-
-    pub(crate) fn build_git_repository(root: &Path) -> TestResult {
-        run_git(root, &["init", "--quiet", "--initial-branch", "main"])?;
-        git_configuration::append_git_configuration(
-            root,
-            "\n[user]\n name = Hook Acceptance Test\n email = hooks@example.invalid\n",
-        )?;
-        fs::write(root.join("README.md"), "hook fixture\n")?;
-        run_git(root, &["add", "README.md"])?;
-        run_git(
-            root,
-            &[
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                "initial",
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn run_berth(repository_root: &Path, arguments: &[&str]) -> TestResult<Output> {
-        Ok(berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
-            .args(arguments)
-            .current_dir(repository_root)
-            .env_remove("CARGO_BERTH_RUN")
-            .env_remove("CARGO_BERTH_SESSION_ID")
-            .output()?)
-    }
-
-    pub(crate) fn run_berth_with_session(
-        repository_root: &Path,
-        arguments: &[&str],
-        session_id: &str,
-    ) -> TestResult<Output> {
-        Ok(berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
-            .args(arguments)
-            .current_dir(repository_root)
-            .env_remove("CARGO_BERTH_RUN")
-            .env("CARGO_BERTH_SESSION_ID", session_id)
-            .output()?)
-    }
-
-    /// Run `cargo-berth` with only `CLAUDE_CODE_SESSION_ID` set for session selection.
-    pub(crate) fn run_berth_with_claude_code_session(
-        repository_root: &Path,
-        arguments: &[&str],
-        session_id: &str,
-    ) -> TestResult<Output> {
-        Ok(berth_command(BERTH_EXECUTABLE)
-            .args(arguments)
-            .current_dir(repository_root)
-            .env_remove("CARGO_BERTH_RUN")
-            .env_remove("CARGO_BERTH_SESSION_ID")
-            .env(CLAUDE_CODE_SESSION_ENVIRONMENT, session_id)
-            .output()?)
-    }
-
-    pub(crate) fn run_git(repository_root: &Path, arguments: &[&str]) -> TestResult {
-        let output = fixtures::git_command(BERTH_EXECUTABLE)
-            .args(arguments)
-            .current_dir(repository_root)
-            .output()?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(failure(format!(
-                "git {arguments:?} failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            )))
-        }
-    }
-
-    pub(crate) fn require_success(output: &Output, operation: &str) -> TestResult {
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(failure(format!(
-                "{operation} failed with {:?}: stdout={} stderr={}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            )))
-        }
-    }
-
-    pub(crate) fn json_output(output: &Output) -> TestResult<Value> {
-        serde_json::from_slice(&output.stdout).map_err(Into::into)
-    }
-
-    pub(crate) fn required_string<'value>(
-        value: &'value Value,
-        pointer: &str,
-        context: &str,
-    ) -> TestResult<&'value str> {
-        value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .ok_or_else(|| failure(format!("{context} should carry string {pointer}")))
-    }
-
-    pub(crate) fn required_array<'value>(
-        value: &'value Value,
-        pointer: &str,
-        context: &str,
-    ) -> TestResult<&'value [Value]> {
-        value
-            .pointer(pointer)
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .ok_or_else(|| failure(format!("{context} should carry array {pointer}")))
-    }
-
-    pub(crate) fn failure(message: impl Into<String>) -> Box<dyn Error> {
-        std::io::Error::other(message.into()).into()
-    }
-
-    pub(crate) fn claimed_reservation_id(claimed: &Output) -> TestResult<String> {
-        let envelope = json_output(claimed)?;
-        Ok(required_string(&envelope, "/payload/data/reservation_id", "claim")?.to_owned())
-    }
-
-    pub(crate) fn begin_bash(root: &Path, session: &str) -> TestResult<Value> {
-        begin_bash_with(Path::new(BERTH_EXECUTABLE), root, session)
-    }
-
-    pub(crate) fn add_named_worktree(repository: &Path, branch: &str, root: &Path) -> TestResult {
-        GIT.add_worktree_without_hooks(repository, root, branch, "HEAD");
-        copy_configuration(repository, root)
-    }
-
-    pub(crate) fn copy_configuration(repository: &Path, root: &Path) -> TestResult {
-        let configuration_path = root.join(CONFIGURATION_PATH);
-        let configuration_directory = configuration_path
-            .parent()
-            .ok_or_else(|| failure("worktree configuration should have a parent"))?;
-        fs::create_dir_all(configuration_directory)?;
-        fs::copy(repository.join(CONFIGURATION_PATH), configuration_path)?;
-        Ok(())
-    }
-
-    pub(crate) fn run_post_tool_use(
-        working_directory: &Path,
-        payload: &Value,
-    ) -> TestResult<Output> {
-        run_post_tool_use_with_ambient_session(
-            working_directory,
-            payload,
-            &AmbientHarnessSession::Absent,
-        )
-    }
-
-    pub(crate) fn run_post_tool_use_with_ambient_session(
-        working_directory: &Path,
-        payload: &Value,
-        ambient_session: &AmbientHarnessSession<'_>,
-    ) -> TestResult<Output> {
-        fixtures::spawn_hook_verb(
-            Path::new(BERTH_EXECUTABLE),
-            working_directory,
-            "post-tool-use",
-            &serde_json::to_vec(payload)?,
-            ambient_session,
-        )
-    }
-
-    pub(crate) fn commit_fixture_file(root: &Path, path: &str) -> TestResult {
-        fs::write(root.join(path), "new file\n")?;
-        GIT.run_without_hooks(root, ["add", path]);
-        GIT.run_without_hooks(root, ["commit", "-qm", path]);
-        Ok(())
-    }
-
-    pub(crate) fn claim_path(root: &Path, path: &str, session: &str) -> TestResult<String> {
-        let claimed =
-            run_berth_with_session(root, &["claim", &format!("file:{path}"), "--json"], session)?;
-        require_success(&claimed, "claim")?;
-        claimed_reservation_id(&claimed)
-    }
 }

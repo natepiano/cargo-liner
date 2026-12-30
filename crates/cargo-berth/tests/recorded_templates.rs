@@ -157,7 +157,8 @@ mod compaction_fixture;
 #[path = "support/ledger_templates.rs"]
 mod ledger_templates;
 
-use hook_evidence_templates::hook_repository;
+#[path = "support/hook_repository.rs"]
+mod hook_repository;
 
 #[path = "support/hook_evidence_templates.rs"]
 mod hook_evidence_templates;

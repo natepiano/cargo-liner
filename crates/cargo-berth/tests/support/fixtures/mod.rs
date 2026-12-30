@@ -127,4 +127,5 @@ pub use repository_template::LedgerFixture;
 pub use repository_template::LedgerTemplate;
 pub use repository_template::RepositoryTemplate;
 pub use repository_template::TemplateBuildTiming;
+pub use repository_template::WORKTREE_IDENTITY_PATH;
 pub use scratch_repository::build_scratch_repository;

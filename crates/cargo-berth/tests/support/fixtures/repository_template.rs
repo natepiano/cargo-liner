@@ -45,7 +45,7 @@ const RECORDED_TEMPLATE_LIFETIME: Duration = Duration::from_hours(12);
 /// The repository identity `cargo-berth init` writes, relative to the repository root.
 const REPOSITORY_IDENTITY_PATH: &str = ".git/cargo-berth/repo-instance-id";
 /// The main worktree's identity, relative to the repository root.
-const WORKTREE_IDENTITY_PATH: &str = ".git/cargo-berth-worktree-id";
+pub const WORKTREE_IDENTITY_PATH: &str = ".git/cargo-berth-worktree-id";
 
 /// What journal state a repository template is allowed to keep.
 #[derive(Clone, Copy, PartialEq, Eq)]
