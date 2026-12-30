@@ -278,15 +278,14 @@ mod tests {
         let root = directory.path();
         let path = root.join(SLOW_CALL_FILE_NAME);
         let full = write_full_record(&path)?;
-        let original = root.join("original");
+        let temporary = root.join("missing").join("record.tmp");
+        let mut attempted = false;
         append_with(root, b"1\n", |destination, replacement| {
-            // A directory blocks the rename even when the test runs as root.
-            assert!(fs::rename(destination, &original).is_ok());
-            assert!(fs::create_dir(destination).is_ok());
-            ledger::publication::publish_bytes(destination, replacement);
+            attempted = true;
+            assert_eq!(destination, path);
+            ledger::publication::publish_bytes_via(destination, &temporary, replacement);
         });
-        fs::remove_dir(&path)?;
-        fs::rename(original, &path)?;
+        assert!(attempted);
         assert_file_bytes(&fs::read(&path)?, &full);
         assert_eq!(fs::read_dir(root)?.count(), 1);
         Ok(())

@@ -235,7 +235,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In `check`, each saved work warning from a successful comparison uses the short presentation summary. This includes `check --json`.
   The detail names the target branch. An edit keeps the short summary when the check transfers a hold.
 - File warnings report that cargo-berth could not confirm a cover. Each matching active reservation can give a warning.
-  The Bash heading names saved work even when a failed comparison comes first.
+  The Bash hook keeps the heading of an earlier notice.
+  Otherwise, a file warning gives the saved work heading even when a failed comparison comes first.
 - Cleanup removes stale temporary files from interrupted slow call replacements.
 - `slowest_git` counts only request times for each object reader, merge batch and prepared `git update-ref --stdin` transaction.
   `git_ms` still includes idle time.

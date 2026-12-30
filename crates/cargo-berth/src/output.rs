@@ -5738,7 +5738,7 @@ impl OutputEnvelope {
         for alert in self.caller_alerts() {
             if let Alert::UncoveredWork { comparison, .. } = alert {
                 match comparison {
-                    UncoveredComparison::Changed { .. } => return default,
+                    UncoveredComparison::Changed { .. } => return SAVED_WORK_SYSTEM_MESSAGE,
                     UncoveredComparison::Failed { .. } => {
                         heading = Alert::FAILED_COMPARISON_SUMMARY;
                     },
@@ -8546,7 +8546,7 @@ mod tests {
         )?;
         let answer = checked_drift(&json!([]))?.with_caller_alerts(vec![failed, changed]);
         assert_eq!(
-            answer.caller_alert_heading(SAVED_WORK_SYSTEM_MESSAGE),
+            answer.caller_alert_heading("cargo-berth found work in another worktree."),
             SAVED_WORK_SYSTEM_MESSAGE
         );
         Ok(())

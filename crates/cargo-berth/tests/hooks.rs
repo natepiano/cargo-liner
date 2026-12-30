@@ -15884,7 +15884,11 @@ fn bash_warns_after_an_edit_to_a_held_file() -> TestResult {
     let (_, commands) = trace_saved_hook(root, "pre-tool-use", &edit)?;
     assert_eq!(commands, "", "held edit");
     fs::write(root.join("incoming.rs"), "edit\n")?;
-    assert_saved_notice(&run_post_tool_use(root, &payload)?, &lane.id, "held edit")
+    let output = run_post_tool_use(root, &payload)?;
+    assert_saved_notice(&output, &lane.id, "held edit")?;
+    let notice: Value = from_slice(&output.stdout)?;
+    assert_eq!(notice["systemMessage"], SAVED_WORK_SUMMARY);
+    Ok(())
 }
 
 #[test]
@@ -16325,11 +16329,31 @@ fn new_reader_commits_need_no_merge_when_the_phase_started_with_the_file() -> Te
 #[test]
 fn a_divergent_reader_still_merges_and_warns_for_the_changed_file() -> TestResult {
     let (lane, id) = active_lane(LANDED_ACTIVE)?;
-    commit_nothing(lane.root());
+    let root = lane.root();
+    // The first claim saves the trunk comparison before HEAD moves.
+    assert_active_claim(root, &id)?;
+    commit_nothing(root);
+    fs::write(root.join("active.rs"), "reader change\n")?;
     lane.refresh_extents()?;
-    let (warnings, commands) = trace_saved_work(lane.root(), &["claim", "active.rs", "--json"])?;
+    expire_saved_notice(root, &id)?;
+    let head = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    let target = GIT.stdout(root, ["rev-parse", "integration"]);
+    let trunk = GIT.stdout(root, ["rev-parse", TRUNK_BRANCH]);
+    let has_pair = |saved: &[Value], base: &str| {
+        saved.iter().any(|entry| {
+            entry["comparison"]["ours"] == base.trim()
+                && entry["comparison"]["theirs"] == target.trim()
+        })
+    };
+    let file = root.join(SAVED_MERGES_PATH);
+    let before: Vec<Value> = from_slice(&fs::read(&file)?)?;
+    assert!(has_pair(&before, &trunk), "{before:?}");
+    assert!(!has_pair(&before, &head), "{before:?}");
+    let (warnings, commands) = trace_saved_work(root, &["drift", "--full", "--json"])?;
     assert_active_warning(&warnings, &id);
     assert_target_comparisons(&commands, 1);
+    let after: Vec<Value> = from_slice(&fs::read(file)?)?;
+    assert!(has_pair(&after, &head), "{after:?}");
     Ok(())
 }
 

@@ -685,7 +685,10 @@ You get one warning for each active reservation that meets these conditions for 
 Two reservations in one worktree can therefore give two warnings for the same change.
 A file warning says that cargo-berth could not confirm a cover.
 The cover can be absent, pending or unreadable.
-When a Bash notice includes a file warning and a failed comparison, its heading names the saved work.
+The Bash hook keeps the heading of an earlier notice in the same answer, such as a widening notice.
+It adds the warnings to the detail.
+Without an earlier notice, any file warning gives the saved work heading, even when a failed comparison comes first.
+If the hook reports only failed comparisons, the heading reports the failure.
 
 Each warning names up to three files.
 The repository records each named file for your worktree, the reservation and the target for 24 hours.
