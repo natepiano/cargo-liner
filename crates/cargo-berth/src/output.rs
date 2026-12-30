@@ -157,6 +157,7 @@ use crate::target_upstreams::UnreadTargetReason;
 use crate::target_upstreams::UnreadTargetUpstream;
 use crate::told_incursion::ToldIncursion;
 use crate::told_incursion::ToldIncursions;
+use crate::unread_holder;
 use crate::unread_holder::UnreadHolderRefusal;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
@@ -5721,7 +5722,8 @@ impl OutputEnvelope {
                     block.summary.as_str()
                 }
             })
-            .filter(|summary| seen.insert(*summary))
+            .map(unread_holder::one_line)
+            .filter(|summary| seen.insert(summary.clone()))
             .collect::<Vec<_>>()
             .join("\n")
     }

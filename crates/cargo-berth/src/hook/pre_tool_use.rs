@@ -45,8 +45,7 @@ use crate::verb::claim::CheckReservationSelection;
 
 const BLOCKING_EXIT_CODE: u8 = 2;
 const HOOK_EVENT_NAME: &str = "PreToolUse";
-const FAIL_OPEN_SYSTEM_MESSAGE: &str =
-    "cargo-berth could not establish edit safety. It did not check this edit.";
+const FAIL_OPEN_SYSTEM_MESSAGE: &str = "cargo-berth could not establish edit safety.";
 
 /// Serde-only representation of one raw harness payload.
 #[derive(Deserialize)]

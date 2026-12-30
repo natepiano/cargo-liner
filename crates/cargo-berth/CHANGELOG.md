@@ -506,8 +506,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A linked worktree added after `cargo-berth init` reads the main worktree's
   untracked `.claude/config/berth.toml` when it has none of its own, rather than
   reporting `unconfigured` and letting the edit hook allow every write in silence.
-- With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine and leaves a pending marker.
-  The wrapper gives no permission decision.
+- With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine and tries to write a pending marker.
+  If the write succeeds, a later reconciliation imports the marker into the journal.
 - A post-commit drift check names only the paths the commit introduced or the
   working tree holds open, rather than re-reporting a path left unclaimed at every
   later commit on the branch.

@@ -434,10 +434,11 @@ The committed `reference-transaction` hook also writes pending markers of
 `kind = "branch_rewrite"` under the same file naming to carry a rewrite map to
 the next reconciliation; those never count or report as bypasses.
 
-With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine and leaves a pending marker with `action` set to `editing`.
-The next journal write imports the marker.
+With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine.
+It tries to write a pending marker with `action` set to `editing`.
+If the write succeeds, a later reconciliation imports the marker into the journal.
 When you run the edit hook directly, it skips the check and reports the audit result in `additionalContext`.
-Neither path gives a permission decision or reason.
+The direct hook gives no permission decision or reason.
 
 Without a bypass, `hook pre-tool-use` allows writes to Git metadata such as
 `.git/info/exclude` without a reservation or a journal entry. Inside the

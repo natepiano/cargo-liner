@@ -591,7 +591,9 @@ fn allow_with_notice_emits_the_engine_presentation_object() -> TestResult {
 #[test]
 fn an_unread_holder_alert_reaches_the_agent_one_time() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
-    let (_holder_directory, holder) = add_worktree(&repository, "unread-holder")?;
+    let holder_directory = TempDir::new()?;
+    let holder = holder_directory.path().join("two\nlines/unread-holder");
+    add_named_worktree(&repository, "unread-holder", &holder)?;
     let claimed = run_berth(
         &holder,
         &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
@@ -616,13 +618,12 @@ fn an_unread_holder_alert_reaches_the_agent_one_time() -> TestResult {
     assert_eq!(first.status.code(), Some(0));
     let notice: Value = serde_json::from_slice(&first.stdout)?;
     let context = edit_context(&notice)?;
-    assert_eq!(
-        notice["systemMessage"],
-        format!(
-            "cargo-berth could not read the work of the worktree {}",
-            holder.canonicalize()?.display()
-        )
+    let summary = format!(
+        "cargo-berth could not read the work of the worktree {}",
+        holder.canonicalize()?.display()
     );
+    assert_eq!(notice["systemMessage"], summary.replace('\n', " "));
+    assert!(context.starts_with(&summary), "{context}");
     assert!(
         context.contains("cargo-berth cannot read the work of the worktree")
             && context.contains("Send this alert to your showrunner."),
@@ -1536,7 +1537,7 @@ fn replay_failure_emits_a_fail_open_object() -> TestResult {
     let notice: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         notice["systemMessage"],
-        "cargo-berth could not establish edit safety. It did not check this edit."
+        "cargo-berth could not establish edit safety."
     );
     let context = edit_context(&notice)?;
     let corpus_detail = corpus_expected_permission_reason(

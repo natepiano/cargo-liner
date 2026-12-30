@@ -1748,6 +1748,10 @@ fn assert_edit_authorized(root: &Path, path: &str, session: &str) {
         let notice = json_output(&edit);
         edit_context(&notice).expect("read the edit notice");
         let message = notice["systemMessage"].as_str().expect("read the summary");
+        assert_ne!(
+            message, "cargo-berth could not establish edit safety.",
+            "{notice}"
+        );
         assert!(
             !message.is_empty() && !message.contains("authorized"),
             "{notice}"
