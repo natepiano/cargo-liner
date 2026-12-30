@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -358,13 +359,12 @@ fn read_saved(file: &Path) -> Vec<SavedMerge> {
         fs::read(file.with_file_name(OLD_SAVED_MERGES_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<OldMerge>>(&bytes).ok())
-            .map(|old| {
+            .map_or_default(|old| {
                 old.into_iter()
                     .map(SavedMerge::from)
                     .filter(fits_alone)
                     .collect()
             })
-            .unwrap_or_default()
     })
 }
 
@@ -374,7 +374,7 @@ fn read_current(file: &Path, missing: impl FnOnce() -> Vec<SavedMerge>) -> Vec<S
             .ok()
             .and_then(decode)
             .unwrap_or_default(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing(),
+        Err(error) if error.kind() == ErrorKind::NotFound => missing(),
         Err(_) => Vec::new(),
     }
 }
