@@ -619,6 +619,12 @@ mod tests {
     use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
 
+    const RULES: usize = 7;
+    const EXTRA_RULE_RESTORATION_AND_REMOVAL: usize = 2;
+    const WORKSPACE: usize = 2;
+    const DECISIONS: usize = 4;
+    const ARCHIVE: usize = 7;
+
     fn later() -> SystemTime { SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000) }
 
     fn open_inputs(root: &Path, unit: &str) -> ObservedInputs {
@@ -891,7 +897,10 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ObservationCase {
         GitDirectory,
+        GitRules,
+        GitArchive,
         StateDirectory,
+        StateChanges,
         RemoteOwner,
     }
 
@@ -903,6 +912,21 @@ mod tests {
     #[test]
     fn next_observes_changes_with_git_dir() -> Result<(), Box<dyn Error>> {
         observations(ObservationCase::GitDirectory)
+    }
+
+    #[test]
+    fn next_observes_rule_changes_with_git_dir() -> Result<(), Box<dyn Error>> {
+        observations(ObservationCase::GitRules)
+    }
+
+    #[test]
+    fn next_observes_archives_and_links_with_git_dir() -> Result<(), Box<dyn Error>> {
+        observations(ObservationCase::GitArchive)
+    }
+
+    #[test]
+    fn next_observes_workspace_and_decisions_in_state_directory() -> Result<(), Box<dyn Error>> {
+        observations(ObservationCase::StateChanges)
     }
 
     #[test]
@@ -925,9 +949,11 @@ mod tests {
         }
         match case {
             ObservationCase::RemoteOwner => check_remote_owner_change(),
-            ObservationCase::GitDirectory | ObservationCase::StateDirectory => {
-                check_directories(case)
-            },
+            ObservationCase::GitDirectory
+            | ObservationCase::GitRules
+            | ObservationCase::GitArchive
+            | ObservationCase::StateDirectory
+            | ObservationCase::StateChanges => check_directories(case),
         }
     }
 
@@ -956,10 +982,16 @@ mod tests {
                 .into_iter(),
             )
         };
-        let database = state.join("repo/selection.sqlite");
-        if case == ObservationCase::RemoteOwner {
-            return check_owner(&database, &request);
-        }
+        check_changes(case, state, unit, &request)
+    }
+
+    fn check_reuse(
+        case: ObservationCase,
+        database: &Path,
+        state: &Path,
+        unit: &OsStr,
+        request: &impl Fn() -> ExitCode,
+    ) -> Result<(), Box<dyn Error>> {
         assert_eq!(request(), ExitCode::SUCCESS);
         let first = LOADS.take();
         for kind in [
@@ -984,18 +1016,18 @@ mod tests {
         assert_eq!(WRITERS.take(), 0);
         let commands = GIT_COMMANDS.take();
         assert!(!state.join("other/selection.sqlite").exists());
-        check_damaged_decision(&Connection::open(&database)?, &request)?;
+        check_damaged_decision(&Connection::open(database)?, request)?;
         if case == ObservationCase::StateDirectory {
             assert!(
                 !commands.contains(&"diff") && !commands.contains(&"log"),
                 "{commands:?}"
             );
-            check_resume(&database, unit, &request)?;
+            check_resume(database, unit, request)?;
             check_history(None)?;
-            check_observation_commits(&database, &request)?;
-            check_missing_proposals(&database, &request)?;
+            check_observation_commits(database, request)?;
+            check_missing_proposals(database, request)?;
         }
-        check_changes(&database, &request)
+        Ok(())
     }
 
     fn check_directories(case: ObservationCase) -> Result<(), Box<dyn Error>> {
@@ -1016,7 +1048,10 @@ mod tests {
             )?;
         let _ = child.env("STAFF_FILE", root.join("staff.json"));
         let repo = folder.join("repo");
-        if case == ObservationCase::GitDirectory {
+        if matches!(
+            case,
+            ObservationCase::GitDirectory | ObservationCase::GitRules | ObservationCase::GitArchive
+        ) {
             // Keep all local branches, including refs/heads/style/main.
             let other = root.join("other");
             let _ = successful(Command::new("cp").arg("-R").arg(repo).arg(&other))?;
@@ -1024,6 +1059,10 @@ mod tests {
         }
         let state = repo.join("state");
         fs::create_dir_all(state.join("repo"))?;
+        let _ = child.env(STATE_DIRECTORY, state);
+        if case == ObservationCase::StateChanges {
+            return check_replies(&mut child, case);
+        }
         let objects = root.join("objects");
         let _ = successful(
             Command::new("cp")
@@ -1031,11 +1070,17 @@ mod tests {
                 .arg(repo.join(".git/objects"))
                 .arg(&objects),
         )?;
-        check_replies(child.env(STATE_DIRECTORY, state), case)?;
-        let _ = checked_child(
+        check_replies(&mut child, case)?;
+        let alternate = checked_child(
             child.env("GIT_OBJECT_DIRECTORY", objects),
             "checked alternate objects",
         )?;
+        assert!(
+            !alternate
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .any(|line| line.starts_with(b"{"))
+        );
         Ok(())
     }
 
@@ -1122,6 +1167,17 @@ mod tests {
             .split(|byte| *byte == b'\n')
             .filter(|line| line.starts_with(b"{"))
             .collect();
+        if matches!(
+            case,
+            ObservationCase::GitDirectory
+                | ObservationCase::GitArchive
+                | ObservationCase::StateChanges
+        ) {
+            let [_, changes @ ..] = replies.as_slice() else {
+                return Err("missing initial observation reply".into());
+            };
+            return check_change_replies(case, changes);
+        }
         let [cold, warm, repaired, changes @ ..] = replies.as_slice() else {
             return Err("expected the initial, warm and repaired replies".into());
         };
@@ -1137,11 +1193,11 @@ mod tests {
             assert!(starts(cold)?);
             assert!(!starts(warm)?);
             assert_eq!(warm, repaired);
-            return Ok(());
+            return check_change_replies(case, changes);
         }
         assert_eq!(cold, warm);
         assert_eq!(cold, repaired);
-        let changes = if case == ObservationCase::GitDirectory {
+        let changes = if case == ObservationCase::GitRules {
             changes
         } else {
             let [
@@ -1176,13 +1232,7 @@ mod tests {
             }
             rest
         };
-        for pair in changes.chunks(2) {
-            let [stored, fresh] = pair else {
-                return Err("missing fresh reply".into());
-            };
-            assert_eq!(stored, fresh);
-        }
-        Ok(())
+        check_change_replies(case, changes)
     }
 
     fn check_owner(database: &Path, request: &impl Fn() -> ExitCode) -> Result<(), Box<dyn Error>> {
@@ -1476,10 +1526,36 @@ mod tests {
         Ok(())
     }
 
+    fn check_change_replies(
+        case: ObservationCase,
+        changes: &[&[u8]],
+    ) -> Result<(), Box<dyn Error>> {
+        let pairs = match case {
+            ObservationCase::GitDirectory => WORKSPACE + DECISIONS,
+            ObservationCase::GitRules => RULES,
+            ObservationCase::GitArchive => ARCHIVE,
+            ObservationCase::StateDirectory => RULES + EXTRA_RULE_RESTORATION_AND_REMOVAL,
+            ObservationCase::StateChanges => WORKSPACE + DECISIONS + ARCHIVE,
+            ObservationCase::RemoteOwner => 0,
+        };
+        assert_eq!(changes.len(), 2 * pairs, "{case:?}");
+        for pair in changes.chunks(2) {
+            let [stored, fresh] = pair else {
+                return Err("missing fresh reply".into());
+            };
+            assert_eq!(stored, fresh);
+        }
+        Ok(())
+    }
+
     fn check_changes(
-        database: &Path,
+        case: ObservationCase,
+        state: &Path,
+        unit: &OsStr,
         request: &impl Fn() -> ExitCode,
     ) -> Result<(), Box<dyn Error>> {
+        let database = state.join("repo/selection.sqlite");
+        let database = database.as_path();
         let directory = env::current_dir()?;
         let positive = |path: &Path| -> Result<(), Box<dyn Error>> {
             let stamp: Vec<u8> = Connection::open(database)?.query_row(
@@ -1503,9 +1579,67 @@ mod tests {
             assert_eq!(request(), ExitCode::SUCCESS);
             Ok(())
         };
-        check_rule_changes(&directory, database, request, &positive, &mut compare)?;
-        check_workspace_changes(&directory, &positive, &mut compare)?;
-        check_decision_changes(&directory, &positive, &mut compare)
+        let seed = || assert_eq!(request(), ExitCode::SUCCESS);
+        match case {
+            ObservationCase::GitDirectory => {
+                prepare_workspace(&directory)?;
+                seed();
+                check_workspace_changes(&directory, &positive, &mut compare)?;
+                check_decision_changes(&directory, &positive, &mut compare)
+            },
+            ObservationCase::GitRules | ObservationCase::StateDirectory => {
+                // The held proposal still needs the original names.md rule.
+                check_reuse(case, database, state, unit, request)?;
+                check_rule_changes(&directory, database, request, &positive, &mut compare)
+            },
+            ObservationCase::GitArchive => {
+                prepare_workspace(&directory)?;
+                let repo = directory.join("repo");
+                add_beta(&repo)?;
+                edit_manifest(&repo.join("crates/alpha/Cargo.toml"))?;
+                // Start just before check_archive_changes moves the second decision.
+                let _ = fs::copy("former-proposals/decision.md", "former-proposals/added.md")?;
+                seed();
+                check_archive_changes(&directory, &positive, &mut compare)
+            },
+            ObservationCase::StateChanges => {
+                prepare_workspace(&directory)?;
+                seed();
+                check_workspace_changes(&directory, &positive, &mut compare)?;
+                check_decision_changes(&directory, &positive, &mut compare)?;
+                check_archive_changes(&directory, &positive, &mut compare)
+            },
+            ObservationCase::RemoteOwner => check_owner(database, request),
+        }
+    }
+
+    fn prepare_workspace(directory: &Path) -> io::Result<()> {
+        let docs = directory.join("repo/docs");
+        let member = docs.join("alpha/style");
+        edit_names(&docs.join("style/names.md"))?;
+        add_member_rule(&member)?;
+        link_redirect(&docs, &member.join("linked.md"))
+    }
+
+    fn edit_names(names: &Path) -> io::Result<()> {
+        fs::write(
+            names,
+            fs::read_to_string(names)?.replace("fixture", "updated"),
+        )
+    }
+
+    fn add_member_rule(member: &Path) -> io::Result<()> {
+        fs::create_dir_all(member)?;
+        fs::write(
+            member.join("member.md"),
+            "---\ntier: E\n---\n# Member rule\n",
+        )
+    }
+
+    fn link_redirect(docs: &Path, link: &Path) -> io::Result<()> {
+        let target = docs.join("redirect.md");
+        fs::write(&target, "---\ntier: E\n---\n# Redirect\n")?;
+        symlink(target, link)
     }
 
     fn check_rule_changes(
@@ -1519,21 +1653,14 @@ mod tests {
         let rules = docs.join("style");
         let names = rules.join("names.md");
         positive(&names)?;
-        fs::write(
-            &names,
-            fs::read_to_string(&names)?.replace("fixture", "updated"),
-        )?;
+        edit_names(&names)?;
         compare(&names)?;
         positive(&rules)?;
         fs::write(rules.join("extra.md"), "---\ntier: E\n---\n# Extra rule\n")?;
         compare(&rules)?;
         positive(&docs)?;
         let member = docs.join("alpha/style");
-        fs::create_dir_all(&member)?;
-        fs::write(
-            member.join("member.md"),
-            "---\ntier: E\n---\n# Member rule\n",
-        )?;
+        add_member_rule(&member)?;
         compare(&docs)?;
         let _ = WRITERS.take();
         assert_eq!(request(), ExitCode::SUCCESS);
@@ -1558,10 +1685,8 @@ mod tests {
             [serde_json::Value::Null, serde_json::json!("crates/alpha")]
         );
         positive(&extra)?;
-        let target = docs.join("redirect.md");
-        fs::write(&target, "---\ntier: E\n---\n# Redirect\n")?;
         fs::remove_file(&link)?;
-        symlink(&target, &link)?;
+        link_redirect(&docs, &link)?;
         // Use the same rule changes with supplied proposals and with files.
         let original = if env::var_os("GIT_DIR").is_none() {
             let original = fs::read("state.json")?;
@@ -1596,8 +1721,35 @@ mod tests {
             positive(&extra)?;
             fs::remove_file(&extra)?;
             fs::write("state.json", original)?;
+            compare(&rules)?;
         }
         Ok(())
+    }
+
+    fn add_beta(repo: &Path) -> io::Result<()> {
+        let beta = repo.join("crates/beta");
+        fs::create_dir(&beta)?;
+        fs::write(
+            beta.join("Cargo.toml"),
+            "[package]\nname='beta'\nversion='1.0.0'\n",
+        )?;
+        let workspace = repo.join("Cargo.toml");
+        fs::write(
+            &workspace,
+            "[workspace]\nmembers=['crates/alpha','crates/beta']\n",
+        )?;
+        fs::File::open(repo.join("crates"))?.set_modified(SystemTime::UNIX_EPOCH)?;
+        fs::File::open(workspace)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        let beta_rules = repo.join("docs/beta/style");
+        fs::create_dir_all(&beta_rules)?;
+        fs::write(beta_rules.join("beta.md"), "---\ntier: E\n---\n# Beta\n")
+    }
+
+    fn edit_manifest(manifest: &Path) -> io::Result<()> {
+        fs::write(
+            manifest,
+            fs::read_to_string(manifest)? + "\n# New manifest\n",
+        )
     }
 
     fn check_workspace_changes(
@@ -1612,21 +1764,7 @@ mod tests {
         let workspace = repo.join("Cargo.toml");
         positive(&workspace)?;
         positive(&docs)?;
-        let beta = repo.join("crates/beta");
-        fs::create_dir(&beta)?;
-        fs::write(
-            beta.join("Cargo.toml"),
-            "[package]\nname='beta'\nversion='1.0.0'\n",
-        )?;
-        fs::write(
-            &workspace,
-            "[workspace]\nmembers=['crates/alpha','crates/beta']\n",
-        )?;
-        fs::File::open(repo.join("crates"))?.set_modified(SystemTime::UNIX_EPOCH)?;
-        fs::File::open(&workspace)?.set_modified(SystemTime::UNIX_EPOCH)?;
-        let beta_rules = docs.join("beta/style");
-        fs::create_dir_all(&beta_rules)?;
-        fs::write(beta_rules.join("beta.md"), "---\ntier: E\n---\n# Beta\n")?;
+        add_beta(&repo)?;
         compare(&docs)?;
         assert_eq!(
             catalog()?
@@ -1636,10 +1774,7 @@ mod tests {
         );
         let manifest = directory.join("repo/crates/alpha/Cargo.toml");
         positive(&manifest)?;
-        fs::write(
-            &manifest,
-            fs::read_to_string(&manifest)? + "\n# New manifest\n",
-        )?;
+        edit_manifest(&manifest)?;
         compare(&manifest)
     }
 
@@ -1665,7 +1800,16 @@ mod tests {
         compare(&folder)?;
         positive(&added)?;
         fs::write(&added, &text)?;
-        compare(&added)?;
+        compare(&added)
+    }
+
+    fn check_archive_changes(
+        directory: &Path,
+        positive: &impl Fn(&Path) -> Result<(), Box<dyn Error>>,
+        compare: &mut impl FnMut(&Path) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let folder = directory.join("former-proposals");
+        let added = folder.join("added.md");
         positive(&added)?;
         let nested = folder.join("archive/2026/12");
         fs::create_dir_all(&nested)?;
