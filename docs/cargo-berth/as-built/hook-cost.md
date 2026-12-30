@@ -798,7 +798,12 @@ They include calls with a saved quiet answer, so the median is below the cost of
 | Install 21, December 30, 11:10 to 12:00 UTC+07 | 84 | 36 | 30 ms | 1,443 ms | 2,073 ms |
 
 In the last measurement, 10 of the 84 calls (11.9 %) took more than 500 ms.
-The cause is not known.
+On December 30 at 15:36 UTC+07, a merge gate of this repository reached its total deadline of 10 seconds without an integration decision.
+The load was 108. The slow-call record has no line for that gate, so its slow step is not known.
+The comparison in the next section ran at the same time, and both installs were slow.
+In its 33 pairs from 15:34 to 15:38, the median was 441 ms with install 20 and 674 ms with install 21.
+Their median processor time stayed usual, at 206 and 240 ms, so most of the added time was a wait.
+The cause of the slow calls is not known.
 Give the share of calls above 500 ms in each later measurement.
 
 ### Orphans that stay open on a target without a cover
