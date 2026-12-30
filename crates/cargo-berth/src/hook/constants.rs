@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 // bash baseline
-/// Remove this old baseline when a hook opens the new baseline.
+/// A hook moves this Git file before the first comparison for the checkout identity.
 pub(super) const BASELINE_FILE: &str = "cargo-berth-bash.json";
 
 // edit notices

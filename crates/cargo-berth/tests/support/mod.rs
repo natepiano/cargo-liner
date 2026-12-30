@@ -3,7 +3,15 @@
     reason = "Each root compiles unused fixture methods and Git child helpers."
 )]
 
-pub(crate) const BASH_BASELINE_PATH: &str = ".git/cargo-berth/main-worktree/bash.json";
+use std::path::Path;
+use std::path::PathBuf;
+
+pub(crate) fn bash_baseline(root: &Path) -> std::io::Result<PathBuf> {
+    let id = std::fs::read_to_string(root.join(".git/cargo-berth-worktree-id"))?;
+    Ok(root
+        .join(".git/cargo-berth/main-worktree")
+        .join(format!("bash-{}.json", id.trim())))
+}
 
 #[expect(unused_imports, reason = "Each root uses only some fixture exports.")]
 pub(crate) mod fixtures;

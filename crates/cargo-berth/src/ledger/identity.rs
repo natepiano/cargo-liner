@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::fs::File;
 use std::fs::OpenOptions;
+use std::io;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
@@ -11,6 +13,7 @@ use uuid::Uuid;
 
 use super::authorization::EditAuthorization;
 use super::authorization::ResolvedEditAuthorization;
+use super::checkout_entry::BirthMark;
 use super::checkout_entry::CheckoutEntry;
 use super::constants::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
@@ -127,56 +130,64 @@ pub(crate) fn resolve_identity(
 
 /// Create the worktree's identity on first use and read it on every later one.
 fn create_or_read_worktree_id(
-    administrative_directory: &Path,
+    directory: &Path,
     kind: WorktreeKind,
 ) -> Result<WorktreeId, LedgerError> {
-    match read_worktree_id(administrative_directory) {
+    match read_worktree_identity(directory) {
         Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {},
         other => return other,
     }
-    let identity_path = administrative_directory.join(WORKTREE_ID_FILE_NAME);
-    let (new_id, publication) = CheckoutEntry::recover(administrative_directory, kind).map_err(
-        LedgerError::io_at("read the checkout entry", administrative_directory),
-    )?;
-    // A concurrent first reader must see a complete identifier. A hard link also keeps
-    // the first writer's file when two writers reach this point together.
-    let temporary = identity_path.with_extension(format!("{}.tmp", Uuid::now_v7()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(LedgerError::io_at(
-            "create the worktree identity",
-            &identity_path,
-        ))?;
-    let result = writeln!(file, "{new_id}")
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::hard_link(&temporary, &identity_path));
+    let path = directory.join(WORKTREE_ID_FILE_NAME);
+    let mark = BirthMark::read(directory, kind).map_err(LedgerError::io_at(
+        "read the checkout birth mark",
+        directory,
+    ))?;
+    let id = CheckoutEntry::recover(directory, kind, mark)
+        .map_err(LedgerError::io_at("read the checkout entry", directory))?;
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::now_v7()));
+    let file = File::create_new(&temporary).map_err(LedgerError::io_at(
+        "create the worktree identity",
+        &temporary,
+    ))?;
+    let result = write_identity(file, id)
+        .and_then(|()| publish_identity(fs::hard_link(&temporary, &path), &path, id));
     drop(fs::remove_file(temporary));
     match result {
-        Ok(()) => publication.publish(),
+        Ok(()) => {},
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            return read_worktree_id(administrative_directory);
+            return read_worktree_identity(directory);
         },
-        Err(error) => {
-            return Err(LedgerError::io(
-                "write the worktree identity",
-                &identity_path,
-                error,
-            ));
-        },
+        Err(error) => return Err(LedgerError::io("write the worktree identity", &path, error)),
     }
-    Ok(new_id)
+    if BirthMark::read(directory, kind).ok() != Some(mark) {
+        if read_worktree_identity(directory).is_ok_and(|current| current == id) {
+            drop(fs::remove_file(&path));
+        }
+        let error = io::Error::other("checkout birth mark changed");
+        return Err(LedgerError::io("verify the identity", &path, error));
+    }
+    Ok(id)
+}
+
+fn write_identity(mut file: File, id: WorktreeId) -> io::Result<()> {
+    writeln!(file, "{id}")?;
+    file.sync_all()
+}
+
+/// A hard link exposes the complete file at once. Some file systems require exclusive creation.
+fn publish_identity(link: io::Result<()>, path: &Path, id: WorktreeId) -> io::Result<()> {
+    match link {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+            write_identity(File::create_new(path)?, id)
+        },
+        result => result,
+    }
 }
 
 /// Read an existing worktree identity without creating a replacement.
 pub(crate) fn read_worktree_identity(
     administrative_directory: &Path,
 ) -> Result<WorktreeId, LedgerError> {
-    read_worktree_id(administrative_directory)
-}
-
-fn read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, LedgerError> {
     let path = administrative_directory.join(WORKTREE_ID_FILE_NAME);
     fs::read_to_string(&path)
         .map_err(LedgerError::io_at("read the worktree identity", &path))?
@@ -193,14 +204,45 @@ fn read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, Ledge
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
 
     use tempfile::tempdir;
 
+    use super::super::constants::LEDGER_DIRECTORY_NAME;
     use super::Path;
     use super::validate_repositories;
     use super::worktree_identity;
     use crate::ids::RepoInstanceId;
+    use crate::ids::WorktreeId;
     use crate::ids::WorktreeKind;
+
+    #[test]
+    fn a_read_only_ledger_keeps_the_git_file_answers() -> std::io::Result<()> {
+        let directory = tempdir()?;
+        let ledger = directory.path().join(LEDGER_DIRECTORY_NAME);
+        fs::create_dir(&ledger)?;
+        let original = fs::metadata(&ledger)?.permissions();
+        fs::set_permissions(&ledger, fs::Permissions::from_mode(0o555))?;
+        let identity = worktree_identity(directory.path(), WorktreeKind::Main)
+            .expect("create the Git identity");
+        let saved = super::read_worktree_identity(directory.path()).expect("read the identity");
+        assert_eq!(saved, identity.id);
+        fs::set_permissions(ledger, original)
+    }
+
+    #[test]
+    fn exclusive_creation_without_hard_links() {
+        let directory = tempdir().expect("create a directory");
+        let path = directory.path().join(super::WORKTREE_ID_FILE_NAME);
+        let id = WorktreeId::new();
+        let publish = || super::publish_identity(Err(ErrorKind::Unsupported.into()), &path, id);
+        publish().expect("create the identity");
+        let saved = super::read_worktree_identity(directory.path()).expect("read the identity");
+        assert_eq!(saved, id);
+        let error = publish().expect_err("preserve the first file");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    }
 
     #[test]
     fn journal_validation_names_both_repository_instances() {

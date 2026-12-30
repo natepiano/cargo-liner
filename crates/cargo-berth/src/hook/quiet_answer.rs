@@ -63,7 +63,6 @@ impl<'reader> ObservedState<'reader> {
         let _step = GateStep::BashStateRead.enter();
         let directory = session::command_directory().ok()?;
         let worktree_context = WorktreeContext::discover(&directory).ok()?;
-        bash_observation::remove_old_baseline(&worktree_context);
         slow_call::remember_directory(&worktree_context.ledger_directory());
         let program = std::env::current_exe().ok()?;
         let digest = StateDigest::read(&program, reader, &worktree_context)?;

@@ -7,7 +7,6 @@
 
 mod support;
 
-use support::BASH_BASELINE_PATH;
 use support::fixtures;
 use support::git;
 
@@ -1863,7 +1862,7 @@ fn fast_path_declines_a_partially_covered_tree() {
 }
 
 fn empty_bash_baseline(root: &Path) -> PathBuf {
-    let baseline = root.join(BASH_BASELINE_PATH);
+    let baseline = support::bash_baseline(root).expect("read the checkout identity");
     fs::create_dir_all(baseline.parent().expect("find the baseline directory"))
         .expect("prepare the baseline directory");
     fs::write(&baseline, br#"{"hooked":{},"files":{}}"#).expect("write a baseline without marks");
@@ -1871,15 +1870,17 @@ fn empty_bash_baseline(root: &Path) -> PathBuf {
 }
 
 fn assert_accepted_without_writes(root: &Path, path: &str, session: &str, expected: &Value) {
-    empty_bash_baseline(root);
+    let baseline = empty_bash_baseline(root);
+    let files = [
+        root.join(JOURNAL_PATH),
+        root.join(SESSION_MAPPING_PATH),
+        root.join(MARKER_PATH),
+        baseline,
+    ];
     let snapshot = || {
-        [
-            JOURNAL_PATH,
-            SESSION_MAPPING_PATH,
-            MARKER_PATH,
-            BASH_BASELINE_PATH,
-        ]
-        .map(|file| fs::read(root.join(file)).expect("read check state"))
+        files
+            .each_ref()
+            .map(|file| fs::read(file).expect("read check state"))
     };
     let before = snapshot();
     let lines = read_journal(root).len();

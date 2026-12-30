@@ -8,8 +8,6 @@ mod support;
 use support::fixtures;
 use support::git;
 
-use crate::support::BASH_BASELINE_PATH;
-
 #[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
@@ -2060,7 +2058,8 @@ impl PausedHookCall {
         let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
         fs::write(
             &wrapper_path,
-            paused_git_wrapper().replace("@BASELINE@", BASH_BASELINE_PATH),
+            paused_git_wrapper()
+                .replace("@BASELINE@", ".git/cargo-berth/main-worktree/bash-*.json"),
         )?;
         let mut permissions = fs::metadata(&wrapper_path)?.permissions();
         permissions.set_mode(0o755);
@@ -2068,7 +2067,7 @@ impl PausedHookCall {
         let ready_path = wrapper_directory.path().join("ready");
         if observation == "parallel-status" {
             fs::copy(
-                repository_root.join(BASH_BASELINE_PATH),
+                support::bash_baseline(repository_root)?,
                 ready_path.with_extension("before"),
             )?;
         }
@@ -8426,7 +8425,7 @@ fn bash_claims_an_identical_rewrite_after_a_locked_baseline() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     let payload = begin_bash(root, WIDENING_SESSION)?;
-    let baseline = File::open(root.join(BASH_BASELINE_PATH))?;
+    let baseline = File::open(support::bash_baseline(root)?)?;
     let start = read_journal(root).len();
     let output = remove_and_change_after_status(
         root,
@@ -8453,7 +8452,7 @@ fn direct_drift_discards_a_locked_baseline_before_an_identical_rewrite() -> Test
     existing_dirty_paths(root, &[], &["short.tmp"])?;
     let payload = begin_bash(root, HOLDER_SESSION)?;
     assert!(bash_fingerprint(root)?["files"]["short.tmp"].is_object());
-    let baseline = File::open(root.join(BASH_BASELINE_PATH))?;
+    let baseline = File::open(support::bash_baseline(root)?)?;
     baseline.lock()?;
     fs::remove_file(root.join("short.tmp"))?;
     let output = run_berth_with_session(
@@ -11305,7 +11304,7 @@ fn table_original_reader_without_either_baseline_matches_f828() -> TestResult {
     fs::write(root.join("other.rs"), "existing untracked edit")?;
     let previous = root.join(".git/cargo-berth-bash.json");
     fs::write(&previous, "{}")?;
-    assert!(!root.join(BASH_BASELINE_PATH).exists());
+    assert!(!support::bash_baseline(root)?.exists());
     let output = run_post_tool_use(root, &bash_payload(root, "reader"))?;
     require_success(&output, "read without either baseline")?;
     assert!(!previous.try_exists()?);
@@ -12111,7 +12110,7 @@ fn bash_write_widens_only_the_dirty_file_that_changed() -> TestResult {
 }
 
 fn write_truncated_baseline(root: &Path) -> TestResult {
-    let path = root.join(BASH_BASELINE_PATH);
+    let path = support::bash_baseline(root)?;
     fs::create_dir_all(
         path.parent()
             .ok_or_else(|| failure("missing baseline directory"))?,
@@ -12121,9 +12120,8 @@ fn write_truncated_baseline(root: &Path) -> TestResult {
 }
 
 fn bash_fingerprint(root: &Path) -> TestResult<Value> {
-    Ok(serde_json::from_slice(&fs::read(
-        root.join(BASH_BASELINE_PATH),
-    )?)?)
+    let bytes = fs::read(support::bash_baseline(root)?)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[test]
@@ -12860,7 +12858,7 @@ fn table_review2_6_message_only_amend_of_caller_commit() -> TestResult {
 }
 
 fn assert_discarded_baseline(root: &Path) -> TestResult {
-    assert!(!root.join(BASH_BASELINE_PATH).try_exists()?);
+    assert!(!support::bash_baseline(root)?.try_exists()?);
     Ok(())
 }
 
@@ -13169,7 +13167,7 @@ fn table_review3_8_reader_after_inaccessible_fingerprint() -> TestResult {
     let root = repository.path();
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
     fs::write(root.join("incoming.rs"), "writer")?;
-    let path = root.join(BASH_BASELINE_PATH);
+    let path = support::bash_baseline(root)?;
     let original = path.metadata()?.permissions();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
     assert_eq!(
@@ -13466,8 +13464,65 @@ fn baseline_existing_repository_after_upgrade() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     require_success(&run_berth(root, &["init", "--json"])?, "existing ledger")?;
-    assert!(!root.join(BASH_BASELINE_PATH).exists());
+    assert!(!support::bash_baseline(root)?.exists());
     assert_first_bash_claim(root, root)
+}
+
+#[test]
+fn bash_migrates_the_old_baseline_before_a_rewrite() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    let old = root.join(".git/cargo-berth-bash.json");
+    assert!(bash_fingerprint(root)?["files"]["a.rs"].is_object());
+    fs::rename(support::bash_baseline(root)?, &old)?;
+    fs::write(root.join("a.rs"), "second shell write")?;
+    assert_second_shell_claim(root, &payload)?;
+    assert!(!old.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn bash_preserves_files_when_identity_recovery_fails() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HOLDER_SESSION)?;
+    let baseline = support::bash_baseline(root)?;
+    let saved = fs::read(&baseline)?;
+    let old = root.join(".git/cargo-berth-bash.json");
+    let record = baseline.with_file_name("identity.json");
+    let identity = root.join(".git/cargo-berth-worktree-id");
+    fs::write(&old, &saved)?;
+    fs::write(&record, "{")?;
+    fs::remove_file(&identity)?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_foreign_files_unavailable(&output)?;
+    assert!(!identity.try_exists()?);
+    assert_eq!(fs::read(record)?, b"{");
+    assert_eq!(fs::read(old)?, saved);
+    assert_eq!(fs::read(baseline)?, saved);
+    Ok(())
+}
+
+#[test]
+fn bash_ignores_the_previous_checkout_with_the_same_name() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_parent, lane) = add_worktree(&repository, "lane")?;
+    assert_first_bash_claim(&lane, root)?;
+    let claims = journal_events(root, "claim");
+    let id = required_string(&claims[0], "/reservation_id", "first claim")?;
+    let args = ["release", id, "--keep-work", "--why", "replace lane"];
+    let release = run_berth_with_session(&lane, &args, WIDENING_SESSION)?;
+    require_success(&release, "release the first write")?;
+    let path = lane.to_str().ok_or_else(|| failure("invalid path"))?;
+    run_git(root, &["worktree", "remove", "--force", path])?;
+    add_named_worktree(&repository, "replacement", &lane)?;
+    // An older program can give the new checkout an identity before any repair.
+    fs::write(
+        root.join(".git/worktrees/lane/cargo-berth-worktree-id"),
+        format!("{}\n", Uuid::now_v7()),
+    )?;
+    assert_first_bash_claim(&lane, root)
 }
 
 #[test]
@@ -13526,7 +13581,7 @@ fn baseline_deleted_after_observation() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     begin_bash(root, HOLDER_SESSION)?;
-    fs::remove_file(root.join(BASH_BASELINE_PATH))?;
+    fs::remove_file(support::bash_baseline(root)?)?;
     assert_first_bash_claim(root, root)
 }
 
@@ -13580,7 +13635,7 @@ fn baseline_unrepresentable_path_at_init() -> TestResult {
     let output = run_post_tool_use(root, &bash_payload(root, "index-reader"))?;
     assert_foreign_files_unavailable(&output)?;
     run_git(root, &["read-tree", "HEAD"])?;
-    assert!(!root.join(BASH_BASELINE_PATH).exists());
+    assert!(!support::bash_baseline(root)?.exists());
     assert_first_bash_claim(root, root)
 }
 
@@ -13588,7 +13643,7 @@ fn baseline_unrepresentable_path_at_init() -> TestResult {
 fn baseline_creation_fails() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
-    fs::create_dir_all(root.join(BASH_BASELINE_PATH))?;
+    fs::create_dir_all(support::bash_baseline(root)?)?;
     assert_first_bash_claim(root, root)
 }
 
@@ -13597,7 +13652,7 @@ fn baseline_lock_is_busy() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     begin_bash(root, HOLDER_SESSION)?;
-    let file = File::open(root.join(BASH_BASELINE_PATH))?;
+    let file = File::open(support::bash_baseline(root)?)?;
     file.lock()?;
     assert_first_bash_claim(root, root)
 }
@@ -13642,8 +13697,8 @@ fn assert_baseline_after_journal_failure(root: &Path, payload: &Value) -> TestRe
 fn baseline_file_inaccessible() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
-    let path = root.join(BASH_BASELINE_PATH);
     begin_bash(root, HOLDER_SESSION)?;
+    let path = support::bash_baseline(root)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
     assert_eq!(
         fs::read(&path).err().map(|err| err.kind()),
@@ -13762,7 +13817,7 @@ fn first_clean_bash_call_saves_a_baseline_with_or_without_a_reservation() -> Tes
         if held {
             claim_seed(root)?;
         }
-        assert!(!root.join(BASH_BASELINE_PATH).exists());
+        assert!(!support::bash_baseline(root)?.exists());
         let before = read_journal(root);
         let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
         require_success(&output, "first clean Bash call")?;
@@ -13975,7 +14030,7 @@ fn bash_retries_a_rewrite_without_a_quiet_note_after_a_busy_baseline_lock() -> T
         fs::remove_file(note)?;
     }
     fs::write(root.join("a.rs"), "second shell write")?;
-    let baseline = File::open(root.join(BASH_BASELINE_PATH))?;
+    let baseline = File::open(support::bash_baseline(root)?)?;
     baseline.try_lock()?;
     let output = run_post_tool_use(root, &payload)?;
     assert_quiet_post_tool_use(&output)?;
@@ -14020,7 +14075,7 @@ fn bash_keeps_a_locked_baseline_after_a_journal_failure() -> TestResult {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();
     fs::write(root.join("a.rs"), "second shell write")?;
-    let path = root.join(BASH_BASELINE_PATH);
+    let path = support::bash_baseline(root)?;
     let before = fs::read(&path)?;
     let baseline = File::open(&path)?;
     baseline.try_lock()?;
@@ -14172,7 +14227,7 @@ fn bash_retries_only_the_held_write_after_the_free_write_passes_last() -> TestRe
 fn parallel_bash_writes(order: FinishOrder, results: HookResults) -> TestResult {
     let (fixture, payload) = failed_bash_cleanup()?;
     let root = fixture.repository.path();
-    fs::remove_file(root.join(BASH_BASELINE_PATH))?;
+    fs::remove_file(support::bash_baseline(root)?)?;
     let (first, second, mut expected) = if matches!(results, HookResults::BothFailWithoutBaseline) {
         fs::remove_file(drift_fingerprint_path(root)?)?;
         ("v.rs", "w.rs", serde_json::json!({"v.rs":"Unknown"}))
@@ -16984,7 +17039,21 @@ impl UnsavedState {
     fn recorded_state(&self) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
         let git_directory = self.repository.path().join(".git");
         let mut files = BTreeMap::new();
-        for directory in [git_directory.join("cargo-berth"), git_directory] {
+        let ledger = git_directory.join("cargo-berth");
+        let linked = ledger.join("worktrees");
+        let mut directories = vec![git_directory, ledger.join("main-worktree"), ledger];
+        if linked.try_exists()? {
+            for entry in fs::read_dir(linked)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    directories.push(entry.path());
+                }
+            }
+        }
+        for directory in directories {
+            if !directory.try_exists()? {
+                continue;
+            }
             for entry in fs::read_dir(directory)? {
                 let path = entry?.path();
                 if path.is_file() {
@@ -17084,10 +17153,10 @@ fn a_bash_call_ends_when_a_rebuild_starts_after_the_first_check() -> TestResult 
     let hook = PausedHook::spawn(root, "post-tool-use", &state.payload)?;
     fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
     let rebuild = state.hold_rebuild_lock()?;
-    // The stopped call prepares the Bash baseline for a retry outside the ledger directory.
+    // Only the Bash baseline can change during preparation for a retry.
     let ledger_files = || -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
         let mut files = state.recorded_state()?;
-        files.retain(|path, _| path.starts_with(root.join(".git/cargo-berth")));
+        files.remove(&support::bash_baseline(root)?);
         Ok(files)
     };
     let before = ledger_files()?;
@@ -17253,7 +17322,7 @@ fn a_failed_incursion_check_discards_a_held_baseline() -> TestResult {
     let (_worktrees, hook, rebuild) =
         state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
     wait_for_recorded_drift(root, 1)?;
-    let baseline_path = root.join(BASH_BASELINE_PATH);
+    let baseline_path = support::bash_baseline(root)?;
     let baseline = File::open(&baseline_path)?;
     baseline.lock()?;
     fail_the_incursion_check(root, hook, rebuild, 1)?;
@@ -17378,7 +17447,7 @@ fn a_check_without_a_baseline_writes_no_quiet_note() -> TestResult {
         root.join(".git/MERGE_HEAD"),
         format!("{}\n", git_revision(root, "HEAD")?),
     )?;
-    fs::remove_file(root.join(BASH_BASELINE_PATH))?;
+    fs::remove_file(support::bash_baseline(root)?)?;
 
     for _ in 0..3 {
         assert_quiet_post_tool_use(&run_post_tool_use(root, &payload)?)?;

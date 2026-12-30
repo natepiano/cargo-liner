@@ -7,14 +7,6 @@ a harness.
 
 For what the tool is and how to use it, see the [README](../../../crates/cargo-berth/README.md).
 
-## Repository copies that change file times
-
-List 7478 row A still reads the Git identity files. A copy that changes file times needs no manual release.
-In row B, a changed `commondir` time gives a linked checkout a new identity.
-Check the old reservations with `cargo-berth board`.
-Confirm that the work landed or that you no longer need it.
-Run `cargo-berth resolve <id> --retire-orphan --why <reason>` for each such orphan.
-
 ## Worktree enrollment
 
 Run `cargo berth init` from any worktree to set up the ledger and hooks, then
@@ -706,6 +698,16 @@ When the scan cannot verify the saved work on the target, `board`, `claim` and `
 ```text
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
+
+### Repository copies that change file times
+
+List 7478 row A keeps each identity when the copy includes its Git identity file.
+If the copy omits these files, or after row B, a changed `commondir` time gives a linked checkout a new identity.
+Old reservations can remain open under the previous identity.
+
+1. Check the old reservations with `cargo-berth board`.
+2. Confirm that the work landed or that you no longer need it.
+3. Run `cargo-berth resolve <id> --retire-orphan --why <reason>` for each such orphan.
 
 ### Saved work without a cover
 

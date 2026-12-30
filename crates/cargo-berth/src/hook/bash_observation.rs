@@ -9,7 +9,7 @@ use std::io::Seek;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::Once;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde::Deserialize;
@@ -20,6 +20,7 @@ use crate::drift::WorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationScopePath;
+use crate::ledger;
 use crate::ledger::CheckoutEntry;
 use crate::ledger::WorktreeContext;
 use crate::scope::DeclaredReservationScopeSet;
@@ -189,33 +190,35 @@ impl Content {
     }
 }
 
-/// Each hook process makes one attempt, even if it repeats the comparison.
-pub(super) fn remove_old_baseline(context: &WorktreeContext) {
-    static REMOVE: Once = Once::new();
-    REMOVE.call_once(|| {
-        drop(fs::remove_file(
-            context.administrative_directory().join(BASELINE_FILE),
-        ));
-    });
+/// Migrate the old file before the first comparison. Its lock stays on the same file.
+fn baseline_path(context: &WorktreeContext, create: bool) -> Option<PathBuf> {
+    let directory = context.administrative_directory();
+    let id = ledger::read_worktree_identity(directory).ok()?;
+    let entry = CheckoutEntry::for_context(context);
+    let path = entry.baseline(id);
+    if !path.try_exists().ok()? {
+        let old = directory.join(BASELINE_FILE);
+        if old.is_file() {
+            entry.prepare().ok()?;
+            drop(fs::rename(old, &path));
+        } else if create {
+            entry.prepare().ok()?;
+        }
+    }
+    Some(path)
 }
 
 /// Serialize marks and comparisons on the checkout baseline file.
 struct Storage(File);
 
 impl Storage {
-    fn open(repository: &RepositorySnapshot, create: bool) -> Option<Self> {
-        let context = repository.context();
-        remove_old_baseline(context);
-        let entry = CheckoutEntry::for_context(context);
-        if create {
-            entry.prepare().ok()?;
-        }
+    fn open(path: &Path, create: bool) -> Option<Self> {
         let file = fs::File::options()
             .read(true)
             .write(true)
             .create(create)
             .truncate(false)
-            .open(entry.baseline())
+            .open(path)
             .ok()?;
         file.try_lock().ok()?;
         Some(Self(file))
@@ -234,8 +237,9 @@ impl Storage {
 /// Check for a nonempty baseline file. A failure before comparison can leave an old file.
 /// The caller checks for a pending retry.
 pub(super) fn has_baseline(context: &WorktreeContext) -> bool {
-    fs::metadata(CheckoutEntry::for_context(context).baseline())
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    baseline_path(context, false)
+        .and_then(|path| fs::metadata(path).ok())
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 /// Remove the baseline after a failed update, so no later call trusts it.
@@ -245,9 +249,8 @@ pub(super) fn has_baseline(context: &WorktreeContext) -> bool {
 ///
 /// If the removal fails, the function empties the file, and an empty file is no baseline. If that
 /// also fails, the old baseline stays, and the next call can miss the files of this call.
-fn discard_saved_baseline(repository: &RepositorySnapshot) {
-    let path = CheckoutEntry::for_context(repository.context()).baseline();
-    if fs::remove_file(&path).is_err() {
+fn discard_saved_baseline(path: &Path) {
+    if fs::remove_file(path).is_err() {
         std::mem::drop(File::options().write(true).truncate(true).open(path));
     }
 }
@@ -258,7 +261,10 @@ pub(crate) fn mark_hooked(
     scopes: DeclaredReservationScopeSet,
     run: CoordinationRunId,
 ) {
-    let Some(mut storage) = Storage::open(repository, false) else {
+    let Some(path) = baseline_path(repository.context(), false) else {
+        return;
+    };
+    let Some(mut storage) = Storage::open(&path, false) else {
         return;
     };
     let Some(mut saved) = storage.read() else {
@@ -296,7 +302,7 @@ pub(crate) fn compare_bash_writes(
     prior_baseline: &mut PriorBaseline,
     checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
 ) -> Option<BashWriteComparison> {
-    let mut storage = Storage::open(repository, true)?;
+    let mut storage = Storage::open(&baseline_path(repository.context(), true)?, true)?;
     let saved = storage.read();
     let next = snapshot(repository, current, saved.as_ref());
     prior_baseline.observe(saved);
@@ -363,13 +369,16 @@ pub(crate) fn refresh_baseline(repository: &RepositorySnapshot, current: &Workin
 /// Old contents in `Observation::files` can hide an identical write after `WorkingTreeFingerprint`
 /// drops a path.
 fn update_baseline(repository: &RepositorySnapshot, update: impl FnOnce(&mut Observation)) {
-    let result = Storage::open(repository, false).and_then(|mut storage| {
+    let Some(path) = baseline_path(repository.context(), false) else {
+        return;
+    };
+    let result = Storage::open(&path, false).and_then(|mut storage| {
         let mut saved = storage.read()?;
         update(&mut saved);
         storage.save(&saved)
     });
     if result.is_none() {
-        discard_saved_baseline(repository);
+        discard_saved_baseline(&path);
     }
 }
 
@@ -408,7 +417,6 @@ mod tests {
     use std::fs;
 
     use super::BaselineRead;
-    use super::CheckoutEntry;
     use super::Content;
     use super::Files;
     use super::Observation;
@@ -472,13 +480,17 @@ mod tests {
         assert!(git_init.success());
         let repository =
             RepositorySnapshot::discover(directory.path()).expect("discover the repository");
-        let entry = CheckoutEntry::for_context(repository.context());
-        entry.prepare().expect("create the checkout entry");
-        let baseline = entry.baseline();
+        let context = repository.context();
+        crate::ledger::worktree_identity(
+            context.administrative_directory(),
+            context.worktree_kind(),
+        )
+        .expect("create the identity");
+        let baseline = super::baseline_path(context, true).expect("prepare the baseline");
         fs::write(&baseline, "{}").expect("write the baseline");
-        let mut other_hook = Storage::open(&repository, false).expect("hold the baseline");
+        let mut other_hook = Storage::open(&baseline, false).expect("hold the baseline");
 
-        super::discard_saved_baseline(&repository);
+        super::discard_saved_baseline(&baseline);
         other_hook
             .save(&Observation {
                 hooked: HashMap::new(),

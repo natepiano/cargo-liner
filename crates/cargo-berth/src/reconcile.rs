@@ -1900,8 +1900,6 @@ struct ReconciliationAction {
     path_case:                     ReconciledPathCase,
     journal:                       PathBuf,
     active_holders:                Vec<ActiveHolder>,
-    open_worktrees:                HashSet<WorktreeId>,
-    has_unavailable_roots:         bool,
     common_git_directory:          PathBuf,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
     covers:                        TargetCovers,
@@ -2877,11 +2875,10 @@ fn reconcile_with_open_ledger_once(
                     |mut action: ReconciliationAction, state, recoverable_failures| {
                         // Rebuild action.active_holders from committed lifecycles before
                         // finish_cover_markers sweeps the markers.
-                        let reservations = state.reservations().map_err(|error| {
-                            ReconcileError::Replay(worktree_context.journal_path(), error)
-                        })?;
-                        action.active_holders = active_reservation_holders(reservations);
-                        action.open_worktrees = open_worktrees(reservations);
+                        action.active_holders =
+                            active_reservation_holders(state.reservations().map_err(|error| {
+                                ReconcileError::Replay(worktree_context.journal_path(), error)
+                            })?);
                         action.commit_repairs(recoverable_failures)
                     },
                     |action, state, _| {
@@ -5204,8 +5201,6 @@ fn build_plan_from_observations(
             path_case: ReconciledPathCase::Unavailable,
             journal: worktree_context.journal_path(),
             active_holders: active_reservation_holders(reservations),
-            open_worktrees: open_worktrees(reservations),
-            has_unavailable_roots: worktree_registry.has_unavailable_roots(),
             common_git_directory: common_git_directory.to_owned(),
             cover_marker_publications: Vec::new(),
             covers: TargetCovers::default(),
@@ -5251,14 +5246,6 @@ fn build_plan_from_observations(
     )?;
     plan.action.prepare_retention(&resolved_candidates)?;
     Ok(plan)
-}
-
-fn open_worktrees(reservations: &RetainedReservationSet) -> HashSet<WorktreeId> {
-    reservations
-        .iter()
-        .filter(|reservation| reservation.is_unreleased())
-        .map(|reservation| reservation.actor().worktree)
-        .collect()
 }
 
 fn active_reservation_holders(reservations: &RetainedReservationSet) -> Vec<ActiveHolder> {
@@ -9420,14 +9407,10 @@ impl ReconciliationAction {
         git::remove_landed_kept_work(&self.repository_root, &self.landed_kept_work);
         permit::update_branch_rewrite_markers(&self.updated_rewrite_markers)?;
         permit::delete_branch_rewrite_markers(&self.completed_rewrite_markers)?;
-        let checked =
-            WorktreeMarkerSweepContext::repair_entries(&self.marker_contexts, &self.open_worktrees);
-        CheckoutEntry::sweep(
-            &self.common_git_directory,
-            &self.open_worktrees,
-            &checked,
-            self.has_unavailable_roots,
-        );
+        for item in &self.marker_contexts {
+            item.repair_entry();
+        }
+        CheckoutEntry::sweep(&self.common_git_directory);
         Self::finish_cover_markers(
             &self.marker_contexts,
             &self.active_holders,
