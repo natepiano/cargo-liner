@@ -786,6 +786,40 @@ Current hook cost: the complete post-Bash hook, release build, on the real cargo
 - 140 ms CPU: 88 ms user and 51 ms system.
 - 3 git children: `config`, `rev-list` and `update-ref`.
 
+### Post-Bash hook in daily use
+
+These call records of December 2026 come from a large repository with about 130 open reservations.
+They include calls with a saved quiet answer, so the median is below the cost of a complete hook.
+
+| Installed version | Calls | Median load | Median | 95 % value | Longest |
+| --- | --- | --- | --- | --- | --- |
+| Install 19, first measurement | 716 | 26 | 18 ms | 1,141 ms | — |
+| Install 21, first hour | — | — | 23 ms | — | — |
+| Install 21, December 30, 11:10 to 12:00 UTC+07 | 84 | 36 | 30 ms | 1,443 ms | 2,073 ms |
+
+In the last measurement, 10 of the 84 calls (11.9 %) took more than 500 ms.
+The cause is not known.
+Give the share of calls above 500 ms in each later measurement.
+
+### Orphans that stay open on a target without a cover
+
+An orphan is an `Active` reservation whose worktree is removed.
+While its target is not the trunk and has no cover, a Bash hook keeps the orphan open.
+Each complete reconciliation compares its claim branch with the target again (`orphan_branch_work` in `reconcile.rs`).
+
+A comparison on December 30, 2026 made 300 pairs of the same hook call in a copy of the cargo-liner repository.
+Install 20 ended two such orphans before the measurement. Install 21 kept them, so it had 17 open reservations and install 20 had 15.
+
+| Change before the call | Pairs | Median, 20 and 21 | Calls above 500 ms, 20 and 21 | Added processor time |
+| --- | --- | --- | --- | --- |
+| Target moved | 100 | 358 and 395 ms | 30 and 32 | 38 ms |
+| File of another holder changed | 100 | 151 and 189 ms | 4 and 18 | 35 ms |
+| No change | 100 | 27 and 27 ms | 1 and 0 | 0 ms |
+
+The added processor time is the median of the pair differences. The load was between 25 and 148.
+The source shows this comparison as the additional work, but its own time is not measured.
+The cargo-liner board had no such orphan on that day.
+
 ## Why
 
 - The reduction is keyed because containment between scopes is a prefix relation on component keys. A hash lookup of each ancestor prefix answers it in time linear in total path depth. A pairwise reduction is quadratic in scope count, and one worktree's union of 13 reservations can be 4,732 scopes.
