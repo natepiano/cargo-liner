@@ -666,7 +666,8 @@ If the comparison fails, the warning includes the error.
 The warning permits the change.
 It does not appear if your HEAD already contains the saved commit.
 Each worktree gets one warning per reservation and target in 24 hours, even if another file matches.
-An edit of a file that you already hold gives no warning at once. The next check after a Bash call gives it.
+An edit of a file that you already hold gives the warning at once only if the edit check must also settle a recorded conflict.
+In all other cases the next check after a Bash call gives it.
 It checks the open reservations for committed changes and dirty files that your target lacks.
 An earlier change can also give the warning.
 If the check cannot read an extent, it can miss files outside the protection that it retains.

@@ -1,4 +1,4 @@
-//! An answered incursion beside released work whose integration evidence is lost.
+//! Hook fixtures for saved work, lost evidence and transferred holds.
 
 use std::error::Error;
 use std::fs;
@@ -11,6 +11,7 @@ use super::hook_repository::CONFIGURED_REPOSITORY;
 use crate::fixtures;
 use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
 use crate::fixtures::LedgerFixture;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::ObservedIncursion;
@@ -70,6 +71,122 @@ pub(super) const REWRITTEN_TRUNK_LOST_EVIDENCE: LedgerTemplate = LedgerTemplate 
     },
     ..INCURSION_ANSWERED_LOST_EVIDENCE
 };
+
+pub(super) const SAVED_LANE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "hook-saved-lane",
+        build: |root| build_saved_lane(root, |_| Ok(())),
+        ..INCURSION_ANSWERED_LOST_EVIDENCE.repository
+    },
+    ..INCURSION_ANSWERED_LOST_EVIDENCE
+};
+
+pub(super) const SAVED_LANE_WITH_HELD_FILE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "hook-saved-lane-with-held-file",
+        build: |root| build_saved_lane(root, hold_incoming),
+        ..SAVED_LANE.repository
+    },
+    ..SAVED_LANE
+};
+
+pub(super) const TWO_SAVED_RESERVATIONS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "hook-two-saved-reservations",
+        build: |root| {
+            SAVED_LANE.restore_into(root);
+            let built = save_second_reservation(root);
+            assert!(built.is_ok(), "second reservation failed: {built:?}");
+        },
+        ..SAVED_LANE.repository
+    },
+    ..SAVED_LANE
+};
+
+fn build_saved_lane(root: &Path, before_save: impl FnOnce(&Path) -> TestResult) {
+    CONFIGURED_REPOSITORY.restore_into(root);
+    let built = prepare_saved_lane(root, "incoming.rs", "incoming.rs", before_save, |_, _| {
+        Ok(())
+    });
+    assert!(built.is_ok(), "saved lane failed: {built:?}");
+}
+
+pub(super) fn hold_incoming(root: &Path) -> TestResult {
+    hook_repository::claim_path(root, "incoming.rs", "reader").map(drop)
+}
+
+pub(super) fn saved_peer(root: &Path) -> PathBuf {
+    IntegrationRepository::recorded_checkout(root, "peer")
+}
+
+pub(super) fn prepare_saved_lane(
+    root: &Path,
+    file: &str,
+    scope: &str,
+    before_save: impl FnOnce(&Path) -> TestResult,
+    baseline: impl FnOnce(&Path, &Path) -> TestResult,
+) -> TestResult<String> {
+    let peer = saved_peer(root);
+    fs::create_dir_all(root.join(".git/fixture-worktrees"))?;
+    hook_repository::add_named_worktree(root, "peer", &peer)?;
+    GIT.run_without_hooks(
+        root,
+        ["branch", "integration", hook_repository::TRUNK_BRANCH],
+    );
+    GIT.run_without_hooks(root, ["switch", "-qc", "reader"]);
+    before_save(root)?;
+    if let Some(parent) = peer.join(file).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let id = claim_for_integration(&peer, scope, HOLDER_SESSION)?;
+    baseline(root, &peer)?;
+    let id = finish_lane_save(&peer, file, HOLDER_SESSION, id)?;
+    advance_integration(root);
+    Ok(id)
+}
+
+fn save_second_reservation(root: &Path) -> TestResult {
+    save_on_lane(&saved_peer(root), "other.rs", "second")?;
+    advance_integration(root);
+    refresh_extents(root)
+}
+
+pub(super) fn advance_integration(root: &Path) {
+    GIT.run_without_hooks(root, ["branch", "-f", "integration", "peer"]);
+}
+
+pub(super) fn refresh_extents(root: &Path) -> TestResult {
+    hook_repository::require_success(
+        &hook_repository::run_berth(root, &["board", "--json"])?,
+        "refresh extents",
+    )
+}
+
+/// Claim `path` in `root` for `session`, with the branch `integration` as its target.
+pub(super) fn claim_for_integration(root: &Path, path: &str, session: &str) -> TestResult<String> {
+    let claimed = hook_repository::run_berth_with_session(
+        root,
+        &["claim", path, "--target", "integration", "--json"],
+        session,
+    )?;
+    hook_repository::require_success(&claimed, "claim for the integration branch")?;
+    hook_repository::claimed_reservation_id(&claimed)
+}
+
+pub(super) fn save_on_lane(peer: &Path, file: &str, session: &str) -> TestResult<String> {
+    let subject = claim_for_integration(peer, file, session)?;
+    finish_lane_save(peer, file, session, subject)
+}
+
+fn finish_lane_save(peer: &Path, file: &str, session: &str, subject: String) -> TestResult<String> {
+    hook_repository::commit_fixture_file(peer, file)?;
+    fixtures::assert_reservation_open(&hook_repository::run_berth_with_session(
+        peer,
+        &["release", &subject, "--json"],
+        session,
+    )?);
+    Ok(subject)
+}
 
 pub(super) const TRANSFERRED_PLAN_HOLD: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {

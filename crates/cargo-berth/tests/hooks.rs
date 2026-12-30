@@ -14,12 +14,15 @@ mod prepared_lock_tests;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
+use hook_evidence_templates::SAVED_LANE;
+use hook_evidence_templates::SAVED_LANE_WITH_HELD_FILE;
 use hook_evidence_templates::STATE as HOOK_EVIDENCE_STATE;
 use hook_evidence_templates::STOP_TEXT_FILES;
 use hook_evidence_templates::STRAYING_CHECKOUT;
 use hook_evidence_templates::TRANSFERRED_PLAN_HOLD;
 use hook_evidence_templates::TRANSFERRED_PLAN_HOLD_CHECKOUT;
 use hook_evidence_templates::TRANSFERRED_PLAN_HOLD_PHASE;
+use hook_evidence_templates::TWO_SAVED_RESERVATIONS;
 pub use prepared_lock_tests::ANCESTOR_CHECKPOINT;
 pub use prepared_lock_tests::AncestorProofCommits;
 pub use prepared_lock_tests::CONTENT_CHECKPOINT;
@@ -35,6 +38,7 @@ pub use prepared_lock_tests::read_history;
 
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::USAGE_ERROR_EXIT_CODE;
@@ -78,6 +82,7 @@ use hook_repository::HELD_EDIT_SESSION;
 use hook_repository::HookFeedback;
 use hook_repository::HookResponseEvent;
 use hook_repository::INITIALIZED_REPOSITORY;
+use hook_repository::TRUNK_BRANCH;
 use hook_repository::UNBORN_REPOSITORY;
 use hook_repository::bash_payload;
 use hook_repository::begin_bash;
@@ -309,8 +314,6 @@ const LOST_EVIDENCE_SESSION_START_SUMMARY: &str =
     "cargo-berth found 1 actionable coordination notice(s).";
 /// A well-formed object identifier no repository in this suite ever writes an object for.
 const ABSENT_TRUNK_OBJECT_ID: &str = "3333333333333333333333333333333333333333";
-/// The trunk branch every fixture repository configures.
-const TRUNK_BRANCH: &str = "main";
 /// The loose reference file the trunk branch is published at.
 const TRUNK_REFERENCE_PATH: &str = ".git/refs/heads/main";
 
@@ -12200,10 +12203,7 @@ fn prepare_incoming_branch(root: &Path) -> TestResult {
 }
 
 fn commit_fixture_file(root: &Path, path: &str) -> TestResult {
-    fs::write(root.join(path), "new file\n")?;
-    GIT.run_without_hooks(root, ["add", path]);
-    GIT.run_without_hooks(root, ["commit", "-qm", path]);
-    Ok(())
+    hook_repository::commit_fixture_file(root, path)
 }
 
 #[derive(Clone, Copy)]
@@ -14614,10 +14614,7 @@ fn with_new_values_replaced(text: &str, before: &str) -> String {
 
 /// Claim `path` in `root` for `session`.
 fn claim_path(root: &Path, path: &str, session: &str) -> TestResult<String> {
-    let claimed =
-        run_berth_with_session(root, &["claim", &format!("file:{path}"), "--json"], session)?;
-    require_success(&claimed, "claim")?;
-    claimed_reservation_id(&claimed)
+    hook_repository::claim_path(root, path, session)
 }
 
 /// A harness can end the first edit hook after its claim record and before the session index is
@@ -15267,24 +15264,14 @@ fn assert_board_alert(root: &Path, kind: &str, reservation_id: &str) -> TestResu
     Ok(())
 }
 
-/// Claim `path` in `root` for `session`, with the branch `integration` as its target.
-fn claim_for_integration(root: &Path, path: &str, session: &str) -> TestResult<String> {
-    let claimed = run_berth_with_session(
-        root,
-        &["claim", path, "--target", "integration", "--json"],
-        session,
-    )?;
-    require_success(&claimed, "claim for the integration branch")?;
-    claimed_reservation_id(&claimed)
-}
-
 #[test]
 fn the_small_state_agrees_on_a_missing_target_of_another_worktree() -> TestResult {
     let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
     let root = repository.path();
     let (_directory, peer) = add_worktree(&repository, "peer")?;
     GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
-    let subject = claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)?;
+    let subject =
+        hook_evidence_templates::claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)?;
     commit_fixture_file(&peer, "incoming.rs")?;
     claim_path(root, "seed.rs", "reader")?;
     let payload = begin_bash(root, "reader")?;
@@ -15296,38 +15283,38 @@ fn the_small_state_agrees_on_a_missing_target_of_another_worktree() -> TestResul
 }
 
 fn checkpoint_for_integration(peer: &Path) -> TestResult<String> {
-    save_on_lane(peer, "incoming.rs", HOLDER_SESSION)
-}
-
-fn save_on_lane(peer: &Path, file: &str, session: &str) -> TestResult<String> {
-    let subject = claim_for_integration(peer, file, session)?;
-    finish_lane_save(peer, file, session, subject)
-}
-
-fn finish_lane_save(peer: &Path, file: &str, session: &str, subject: String) -> TestResult<String> {
-    commit_fixture_file(peer, file)?;
-    assert_reservation_open(&run_berth_with_session(
-        peer,
-        &["release", &subject, "--json"],
-        session,
-    )?);
-    Ok(subject)
+    hook_evidence_templates::save_on_lane(peer, "incoming.rs", HOLDER_SESSION)
 }
 
 struct SavedLane {
     repository: TempDir,
-    _directory: TempDir,
     peer:       PathBuf,
     id:         String,
 }
 
 impl SavedLane {
-    fn new() -> TestResult<Self> { Self::prepare("incoming.rs", |_| Ok(())) }
+    fn new() -> TestResult<Self> { Self::from_template(SAVED_LANE) }
 
-    fn with_held_file() -> TestResult<Self> {
-        Self::prepare("incoming.rs", |root| {
-            claim_path(root, "incoming.rs", "reader").map(drop)
+    fn with_held_file() -> TestResult<Self> { Self::from_template(SAVED_LANE_WITH_HELD_FILE) }
+
+    fn from_template(template: LedgerTemplate) -> TestResult<Self> {
+        let repository = template.instantiate();
+        let root = repository.path();
+        let peer = hook_evidence_templates::saved_peer(root);
+        let id = Self::checkpoint_id(root, 0)?;
+        Ok(Self {
+            repository,
+            peer,
+            id,
         })
+    }
+
+    fn checkpoint_id(root: &Path, index: usize) -> TestResult<String> {
+        let checkpoints = journal_events(root, "checkpoint");
+        let event = checkpoints
+            .get(index)
+            .ok_or_else(|| failure(format!("missing checkpoint at index {index}")))?;
+        Ok(required_string(event, "/reservation_id", "saved checkpoint")?.to_owned())
     }
 
     fn prepare(file: &str, before_save: impl FnOnce(&Path) -> TestResult) -> TestResult<Self> {
@@ -15341,21 +15328,12 @@ impl SavedLane {
         baseline: impl FnOnce(&Path, &Path) -> TestResult,
     ) -> TestResult<Self> {
         let repository = CONFIGURED_REPOSITORY.instantiate();
-        let (directory, peer) = add_worktree(&repository, "peer")?;
         let root = repository.path();
-        GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
-        GIT.run_without_hooks(root, ["switch", "-qc", "reader"]);
-        before_save(root)?;
-        if let Some(parent) = peer.join(file).parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let id = claim_for_integration(&peer, scope, HOLDER_SESSION)?;
-        baseline(root, &peer)?;
-        let id = finish_lane_save(&peer, file, HOLDER_SESSION, id)?;
-        GIT.run_without_hooks(root, ["branch", "-f", "integration", "peer"]);
+        let peer = hook_evidence_templates::saved_peer(root);
+        let id =
+            hook_evidence_templates::prepare_saved_lane(root, file, scope, before_save, baseline)?;
         Ok(Self {
             repository,
-            _directory: directory,
             peer,
             id,
         })
@@ -15364,10 +15342,7 @@ impl SavedLane {
     fn root(&self) -> &Path { self.repository.path() }
 
     fn refresh_extents(&self) -> TestResult {
-        require_success(
-            &run_berth(self.root(), &["board", "--json"])?,
-            "refresh extents",
-        )
+        hook_evidence_templates::refresh_extents(self.root())
     }
 }
 
@@ -15444,7 +15419,7 @@ fn a_claim_warns_once_per_acting_worktree() -> TestResult {
 fn a_folder_claim_names_only_the_changed_files_of_the_holder() -> TestResult {
     let lane = SavedLane::prepare("src/a.rs", |_| Ok(()))?;
     commit_fixture_file(&lane.peer, "src/b.rs")?;
-    GIT.run_without_hooks(lane.root(), ["branch", "-f", "integration", "peer"]);
+    hook_evidence_templates::advance_integration(lane.root());
     let output = run_berth_with_session(lane.root(), &["claim", "tree:src", "--json"], "reader")?;
     let warnings = saved_warnings(&output)?;
     assert_eq!(warnings.len(), 1);
@@ -15565,7 +15540,7 @@ fn bash_warns_for_a_held_rewrite_after_the_target_moves() -> TestResult {
     let lane = SavedLane::with_baseline(
         "incoming.rs",
         "incoming.rs",
-        |root| claim_path(root, "incoming.rs", "reader").map(drop),
+        hook_evidence_templates::hold_incoming,
         |root, _| {
             fs::write(root.join("incoming.rs"), "before\n")?;
             begin_bash(root, "reader").map(drop)
@@ -15815,11 +15790,9 @@ fn a_held_rewrite_warns_only_in_the_worktree_that_just_claimed_the_file() -> Tes
 
 #[test]
 fn two_saved_reservations_share_one_target_comparison() -> TestResult {
-    let lane = SavedLane::new()?;
+    let lane = SavedLane::from_template(TWO_SAVED_RESERVATIONS)?;
     let root = lane.root();
-    let second = save_on_lane(&lane.peer, "other.rs", "second")?;
-    GIT.run_without_hooks(root, ["branch", "-f", "integration", "peer"]);
-    lane.refresh_extents()?;
+    let second = SavedLane::checkpoint_id(root, 1)?;
     let (warnings, commands) =
         trace_saved_work(root, &["claim", "incoming.rs", "other.rs", "--json"])?;
     assert_eq!(warnings.len(), 2, "{warnings:?}");
@@ -15878,7 +15851,7 @@ fn the_small_state_reports_only_the_landed_lane_without_a_checkout() -> TestResu
     let (_directory, peer) = add_worktree(&repository, "peer")?;
     GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
     let subject = checkpoint_for_integration(&peer)?;
-    let own = claim_for_integration(root, "seed.rs", "reader")?;
+    let own = hook_evidence_templates::claim_for_integration(root, "seed.rs", "reader")?;
     save_state(root)?;
     GIT.run_without_hooks(root, ["branch", "-f", "integration", "peer"]);
     let payload = bash_payload(&peer, HOLDER_SESSION);
@@ -15899,7 +15872,7 @@ fn only_the_landed_lane_waits_when_the_checkout_is_ahead() -> TestResult {
     let (_directory, peer) = add_worktree(&repository, "peer")?;
     let (_checkout, integration) = add_worktree(&repository, "integration")?;
     let landed = checkpoint_for_integration(&peer)?;
-    let unfinished = claim_for_integration(root, "seed.rs", "reader")?;
+    let unfinished = hook_evidence_templates::claim_for_integration(root, "seed.rs", "reader")?;
     dirty_source(root, "seed.rs")?;
     GIT.run_without_hooks(&integration, ["branch", "--set-upstream-to=peer"]);
     GIT.run_without_hooks(&integration, ["merge", "--quiet", "--ff-only", "peer"]);
