@@ -1,4 +1,7 @@
 use std::env;
+use std::ffi::OsStr;
+use std::path;
+use std::path::Path;
 
 use super::Staff;
 use super::staff::StaffMatch;
@@ -7,6 +10,7 @@ use crate::cli::arguments::PROGRAM_OPTION;
 use crate::cli::arguments::ReadArguments;
 use crate::constants::PROGRAM;
 use crate::constants::STAFF_PREFIX;
+use crate::constants::USER;
 use crate::identity::Family;
 use crate::identity::NativeId;
 use crate::message::Sender;
@@ -37,7 +41,25 @@ pub(crate) struct ProgramName(String);
 impl TryFrom<&str> for ProgramName {
     type Error = Problem;
 
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        let missing = || Problem::Refused(format!("{PROGRAM_OPTION} needs a program name"));
+        let file = Path::new(value);
+        let absolute;
+        let source = if file.file_name() == Some(OsStr::new("__main__.py")) {
+            absolute = path::absolute(file).map_err(|_| missing())?;
+            absolute.parent().ok_or_else(missing)?
+        } else {
+            file
+        };
+        let stem = source
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .ok_or_else(missing)?;
+        let name = stem
+            .strip_prefix('.')
+            .and_then(|inner| inner.strip_suffix("-wrapped"))
+            .unwrap_or(stem)
+            .to_ascii_lowercase();
         if !(1..=Self::LIMIT).contains(&name.len())
             || !name.bytes().all(|byte| {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
@@ -48,26 +70,29 @@ impl TryFrom<&str> for ProgramName {
                 Self::LIMIT
             )));
         }
-        if name == PROGRAM {
+        if matches!(name.as_str(), "nate" | USER | PROGRAM) {
             return Err(Problem::Refused(format!(
-                "{PROGRAM_OPTION} cannot use the reserved name {PROGRAM}"
+                "{PROGRAM_OPTION} cannot use a reserved name"
             )));
         }
-        Ok(Self(name.to_owned()))
+        Ok(Self(name))
     }
 }
 
 impl ProgramName {
     const LIMIT: usize = 48;
 
-    fn check_staff(&self, staff: &Staff) -> Result<(), Problem> {
-        if staff.has_name(&self.0) {
+    fn sender_name(&self, staff: &Staff) -> Result<String, Problem> {
+        if !staff.has_name(&self.0) {
+            return Ok(self.0.clone());
+        }
+        let name = format!("{}-program", self.0);
+        if staff.has_name(&name) {
             return Err(Problem::Refused(format!(
-                "{PROGRAM_OPTION} cannot use a current or former staff name: {}",
-                self.0
+                "{PROGRAM_OPTION} still matches a staff name after adding -program"
             )));
         }
-        Ok(())
+        Ok(name)
     }
 }
 
@@ -93,7 +118,7 @@ impl Caller {
                 Ok(Self::Program(ProgramName::try_from(name)?))
             },
             (Err(ConversationError::NoSession), None) => Err(Problem::Refused(format!(
-                "Only an agent or a program can send. An agent needs a valid ID in {CODEX} or {CLAUDE}. A program needs {PROGRAM_OPTION} NAME."
+                "Only an agent or a program can send. An agent needs a valid ID in {CODEX} or {CLAUDE}. A program needs {PROGRAM_OPTION} VALUE."
             ))),
         }
     }
@@ -117,13 +142,10 @@ impl Caller {
         };
         match self {
             Self::Agent(id) => agent(id),
-            Self::Program(name) => {
-                name.check_staff(staff)?;
-                Ok(Sender::program(name.0.clone()))
-            },
+            Self::Program(name) => Ok(Sender::program(name.sender_name(staff)?)),
             Self::StartedProgram(name, id) => {
-                name.check_staff(staff)?;
-                Ok(Sender::started_by(&name.0, agent(id)?))
+                let program = name.sender_name(staff)?;
+                Ok(Sender::started_by(&program, agent(id)?))
             },
         }
     }

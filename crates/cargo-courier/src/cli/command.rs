@@ -39,13 +39,14 @@ enum Command {
 fn usage() -> String {
     format!(
         "Usage: {PROGRAM} <command> [options]
-  {SEND} {TO} NAME [{PROGRAM_OPTION} NAME [{KEY} KEY [{REPEAT_MINUTES} N]]] [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
+  {SEND} {TO} NAME [{PROGRAM_OPTION} VALUE [{KEY} KEY [{REPEAT_MINUTES} N]]] [{URGENT}] [{HUMAN}] [{TEXT} TEXT]   Saves one message from standard input or {TEXT}.
   {READ}   Prints due mail and archives it. Moves invalid mail to damaged/.
   {STATUS} ID   Shows waiting, read or unknown mail. Changes no mailbox.
   {HOOK}   Only for the hook entries: saves the prompt time and starts the waiter.
   {WAIT}   Only for hook: waits beside the agent and wakes it when mail is due.
 
-Use {STATUS} {KEY} KEY {PROGRAM_OPTION} NAME {TO} MEMBER to find the newest matching message without changing files.
+Give {PROGRAM_OPTION} a program name or a file path.
+Use {STATUS} {KEY} KEY {PROGRAM_OPTION} VALUE {TO} MEMBER to find the newest matching message without changing files.
 Routine mail waits for the quiet period. {HUMAN} permits repeated urgent mail without a key.
 With valid settings, {STATUS} ID clears the settings-notice mark."
     )

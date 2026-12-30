@@ -1,8 +1,10 @@
 //! Delivery to a staff mailbox.
 
 mod support;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 use std::process::Stdio;
@@ -630,7 +632,7 @@ fn a_program_without_a_conversation_has_no_reply_address() -> io::Result<()> {
     let send = |body: &str| {
         machine
             .send("reader", body)
-            .args(["--program", "night-check", "--urgent"])
+            .args(["--program", "tools/Writer.py", "--urgent"])
             .env_remove("CODEX_THREAD_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .output()
@@ -642,12 +644,12 @@ fn a_program_without_a_conversation_has_no_reply_address() -> io::Result<()> {
         json!({
             "id": id, "to": "reader", "recipient": INBOX, "sent_at": mail["sent_at"],
             "priority": "urgent", "body": "report",
-            "from": {"name": "night-check", "identity": {"kind": "unavailable", "reason": "service_notice"}}
+            "from": {"name": "writer-program", "identity": {"kind": "unavailable", "reason": "service_notice"}}
         })
     );
     for (count, heading) in [
-        (1, "Sender: night-check"),
-        (2, "Grouped messages: 2 from night-check"),
+        (1, "Sender: writer-program"),
+        (2, "Grouped messages: 2 from writer-program"),
     ] {
         if count == 2 {
             saved(&send("report")?)?;
@@ -704,6 +706,52 @@ fn a_program_keeps_the_conversation_of_the_starting_agent() -> io::Result<()> {
 }
 
 #[test]
+fn program_files_give_sender_names() -> io::Result<()> {
+    let long = "a".repeat(48);
+    let suffixed = format!("{long}-program");
+    for (value, name) in [
+        ("/tools/Night-Check.py", "night-check"),
+        ("../bin/check.sh", "check"),
+        ("bin/check_1", "check_1"),
+        ("bin/.tool-wrapped.sh", "tool"),
+        ("Upper", "upper"),
+        ("Package/__main__.py", "package"),
+        ("__main__.py", "runner"),
+        (".tool-wrapped", "tool"),
+        ("night-check", "night-check"),
+        ("writer", "writer-program"),
+        ("previous", "previous-program"),
+        ("helper", "helper-program"),
+        ("retired", "retired-program"),
+        ("away", "away-program"),
+        (long.as_str(), suffixed.as_str()),
+    ] {
+        let machine = Machine::new(&[])?;
+        let root = machine.0.path();
+        let folder = root.join("Runner");
+        fs::create_dir(&folder)?;
+        let staff = root.join("staff.json");
+        let rows = fs::read_to_string(&staff)?
+            .replace("previous", "Previous")
+            .replace("helper", "Helper")
+            .replace("backup", &long);
+        fs::write(staff, rows)?;
+        let output = machine
+            .send("reader", "report")
+            .current_dir(folder)
+            .args(["--program", value])
+            .output()?;
+        saved(&output)?;
+        assert_eq!(
+            only_message(&machine)?["from"]["name"],
+            format!("{name}, started by writer"),
+            "{value}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_program_calls_save_no_mail() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     fs::create_dir(machine.state())?;
@@ -711,14 +759,22 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
     let path = machine.0.path().join("staff.json");
     fs::write(
         &path,
-        fs::read_to_string(&path)?.replace("previous", "Previous"),
+        fs::read_to_string(&path)?.replace("previous", "Writer-program"),
     )?;
     let before = machine.snapshot()?;
     let send = || machine.send("reader", "report");
     for name in [
         "",
-        "Upper",
+        "/",
+        "..",
         "two words",
+        "tool.tar.gz",
+        ".tool.py-wrapped",
+        "nate",
+        "user",
+        "/tools/NATE.py",
+        "/tools/User.sh",
+        "/tools/CARGO-COURIER.exe",
         "a,b",
         &"a".repeat(49),
         "cargo-courier",
@@ -727,7 +783,21 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
         refused(&output);
         assert_eq!(machine.snapshot()?, before, "{name}");
     }
+    let path_bytes = OsStr::from_bytes(b"private-dir/secret-file\xff.py");
+    let inline = OsStr::from_bytes(b"--program=private-dir/secret-file\xff.py");
     for output in [
+        send()
+            .args(["--program", "private-dir/secret-file!.py"])
+            .output()?,
+        send()
+            .arg("--program=private-dir/secret-file!.py")
+            .output()?,
+        send().arg("--program").arg(path_bytes).output()?,
+        send().arg(inline).output()?,
+        machine
+            .command(&["send", "--to", "--program=private-dir/secret-file.py"])
+            .output()?,
+        machine.command(&["status"]).arg(inline).output()?,
         send().arg("--program").output()?,
         send()
             .args(["--program", "one", "--program", "two"])
@@ -738,17 +808,24 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
             .output()?,
     ] {
         refused(&output);
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for part in ["private-dir", "secret-file", ".py"] {
+                assert!(!text.contains(part), "{output:?}");
+            }
+        }
         assert_eq!(machine.snapshot()?, before);
     }
-    for name in ["writer", "previous", "helper", "retired", "away"] {
-        let output = send().args(["--program", name]).output()?;
-        refused(&output);
-        assert!(!machine.state().join("mailboxes").try_exists()?, "{name}");
-        assert_eq!(
-            fs::metadata(machine.state().join("settings-notice"))?.len(),
-            0
-        );
-    }
+    let output = send().arg("--program=tools/Writer.sh").output()?;
+    refused(&output);
+    assert!(
+        !machine.state().join("mailboxes").try_exists()?,
+        "{output:?}"
+    );
+    assert_eq!(
+        fs::metadata(machine.state().join("settings-notice"))?.len(),
+        0
+    );
     for name in ["check_1", &"a".repeat(48)] {
         saved(&send().args(["--program", name]).output()?)?;
     }
@@ -763,10 +840,10 @@ fn urgent_copies_count_by_program_across_conversations() -> io::Result<()> {
         command.arg("--urgent");
         command
     };
-    saved(&urgent().arg("--program=one").output()?)?;
+    saved(&urgent().arg("--program=bin/One.sh").output()?)?;
     saved(
         &urgent()
-            .arg("--program=one")
+            .arg("--program=tools/one.py")
             .env_remove("CODEX_THREAD_ID")
             .output()?,
     )?;

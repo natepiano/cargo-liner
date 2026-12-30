@@ -2,15 +2,19 @@
 
 ## Unreleased
 
-- Use `status --key KEY --program NAME --to MEMBER` to find the newest matching delivery without changing files.
+- Give `--program` a name or a file path in `send` and `status`.
+  Both commands derive a lowercase name and add `-program` for a current or former staff name.
+  They refuse reserved names and a second staff name conflict.
+
+- Use `status --key KEY --program VALUE --to MEMBER` to find the newest matching delivery without changing files.
   A match gives `WAITS` or `READ` and exit code 0. No match gives `UNKNOWN` and exit code 2.
 
-- Use `send --program NAME --key KEY` to hold repeats in the same mailbox.
+- Use `send --program VALUE --key KEY` to hold repeats in the same mailbox.
   The search checks both priorities in `new/` and `read/`. Use `--repeat-minutes N` to limit the age of a match.
   A match prints `HELD: <ID> for <recipient> has the same key` with the smallest matching ID and returns 0.
   Older versions ignore the new `<due>-<priority>-<id>-<mark>` name and cannot read mail with a key.
 
-- Use `send --program NAME` to send mail from a program with or without an agent conversation.
+- Use `send --program VALUE` to send mail from a program with or without an agent conversation.
 - Send worker mail immediately by name, unit, staff ID or conversation.
 - Deliver worker mail at prompts and after tool calls without a waiter.
 - Report unread worker mail to the director once per message.
@@ -50,7 +54,7 @@
   Quiet time and a pause delay routine signals. Urgent signals ignore both.
 
 - Add `send` to save one message from standard input or `--text` and report its ID, recipient and due time.
-- Require an agent ID for `send`. Use the staff name or the conversation address as the sender name.
+- Require an agent ID for `send` without `--program`. Use the staff name or the conversation address for the agent.
 - Report `SAVED` with exit code 0, `FAILED` with 1 and `REFUSED` with 2.
 - Keep separate limits for routine and urgent mail.
 - Add `read` to print due mail and archive only the messages it prints.

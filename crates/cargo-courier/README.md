@@ -7,10 +7,10 @@ The program does not start a session or send mail to another machine.
 ## Commands
 
 ```text
-cargo-courier send --to NAME [--program NAME [--key KEY [--repeat-minutes N]]] [--urgent] [--human] [--text TEXT]
+cargo-courier send --to NAME [--program VALUE [--key KEY [--repeat-minutes N]]] [--urgent] [--human] [--text TEXT]
 cargo-courier read
 cargo-courier status ID
-cargo-courier status --key KEY --program NAME --to MEMBER
+cargo-courier status --key KEY --program VALUE --to MEMBER
 cargo-courier --help
 cargo-courier --version
 ```
@@ -48,23 +48,33 @@ printf '%s\n' 'The build is ready.' | cargo-courier send --to reviewer
 The body must contain UTF-8 text with at least one nonblank character.
 The size check includes final line endings. The saved body omits final CR and LF characters.
 
-Use `--program NAME` once to send mail from a program.
+Use `--program VALUE` once to send mail from a program.
+Give a name or a file path such as `"$0"` in a shell or `__file__` in Python.
 
 ```sh
 cargo-courier send --program night-check --to reviewer --text 'The checks passed.'
 ```
 
-Use 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
-The name cannot match a current or former staff name in any letter case.
-This rule includes workers, removed members and members on other machines.
+Both `send` and `status` use the last part of the path.
+For `__main__.py`, they use the folder name. A bare `__main__.py` uses the working directory name.
+Neither command opens the program file, follows links, saves the path or prints it.
+
+The command removes the last extension once. It then changes a wrapper name such as `.tool-wrapped` to `tool`.
+It converts letters to lowercase. For example, `bin/Night-Check.py` gives `night-check`.
+The result must contain 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
+The command refuses `nate`, `user` and `cargo-courier`.
+
+If the name matches a current or former staff name, the command adds `-program` once.
+The check ignores letter case and includes workers, removed members and members on other machines.
+The suffix can extend the name beyond 48 characters. A second match gives `REFUSED`.
+Mail, notices, repeat checks and key searches use the final name.
 
 `send` checks `CODEX_THREAD_ID` first. If it is absent or empty, the command checks `CLAUDE_CODE_SESSION_ID`.
 An invalid ID causes `REFUSED` even with `--program`. Without an ID, only a program can send mail.
-The name `cargo-courier` belongs to the delivery service. No other program can use it.
 The command checks the conversation ID and the program name format before it writes any files.
 It also refuses a missing, repeated or reserved program value before any write.
 After a successful settings load, it clears the settings mark before it reads the staff record.
-A staff name conflict stops the send without a mailbox change.
+A second staff name conflict stops the send without a mailbox change.
 
 | Caller | Sender name | Sender native ID |
 | --- | --- | --- |
@@ -83,7 +93,7 @@ Routine mail for other recipients waits for their quiet period.
 A producer or test producer uses `producer_batch_minutes`. Other members with a quiet period use `session_batch_minutes`.
 If routine mail already waits for a future time, the new message uses the earliest such time.
 
-Use `--key KEY` with `--program NAME` to identify a delivery.
+Use `--key KEY` with `--program VALUE` to identify a delivery.
 Use 1 to 256 Unicode characters without control characters.
 The command checks both priorities in the recipient's `new/` and all date folders in `read/`.
 It opens only files with a matching mark and checks the full program name and key.
@@ -192,7 +202,7 @@ It changes no mailbox. With valid settings, it empties the existing `settings-no
 
 A malformed ID gives `REFUSED`.
 
-Use `cargo-courier status --key KEY --program NAME --to MEMBER` to find the newest delivery of a program key.
+Use `cargo-courier status --key KEY --program VALUE --to MEMBER` to find the newest delivery of a program key.
 Supply all three options. Omit the ID and `--repeat-minutes`.
 The command uses the same key, program and address rules as `send`.
 A `staff:<id>` address still works after the member leaves the staff file.
@@ -399,4 +409,4 @@ For a program, `<sender>` includes the name of the starting agent when available
 The notice keeps the conversation ID if available. It has no reply address.
 If several rows claim the conversation, the settings notice uses the conversation address for the agent.
 For an agent without a valid ID, the settings notice uses `cargo-courier, started by an unknown caller`.
-The same rule applies if the staff record rejects the program name. In both cases the identity stays unavailable.
+The same rule applies if the name with `-program` still matches a staff name. In both cases the identity stays unavailable.

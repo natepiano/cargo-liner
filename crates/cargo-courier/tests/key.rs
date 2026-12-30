@@ -4,6 +4,7 @@ mod support;
 
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 use std::sync::Barrier;
@@ -48,7 +49,12 @@ fn held(output: &Output, id: &str) {
 #[test]
 fn a_program_key_survives_read_and_changes_of_conversation() -> io::Result<()> {
     let machine = Machine::new(&[])?;
-    let id = support::saved(&send(&machine, "batch").arg("--urgent").output()?)?;
+    let id = support::saved(
+        &machine
+            .send("reader", "report")
+            .args(["--program=bin/Check.sh", "--key=batch", "--urgent"])
+            .output()?,
+    )?;
     let paths = support::entries(&machine.mailbox(INBOX).join("new"))?;
     assert_eq!(paths.len(), 1);
     assert!(
@@ -71,8 +77,14 @@ fn a_program_key_survives_read_and_changes_of_conversation() -> io::Result<()> {
         assert!(line.starts_with(&format!("{state}: {id},")));
         assert_eq!(status(&machine, &QUERY, 0)?, line.trim_end());
         let repeat = machine
-            .command(&["send", "--to", "reader", "--program=check", "--key=batch"])
-            .env_remove("CODEX_THREAD_ID")
+            .program(Path::new(env!("CARGO_BIN_EXE_cargo-courier")))
+            .args([
+                "send",
+                "--to",
+                "reader",
+                "--program=tools/check.py",
+                "--key=batch",
+            ])
             .stdin(support::body_pipe(b"changed")?)
             .output()?;
         held(&repeat, &id);
@@ -84,6 +96,19 @@ fn a_program_key_survives_read_and_changes_of_conversation() -> io::Result<()> {
         );
         assert_eq!(machine.snapshot()?, before);
     }
+    let program = |value: &str| {
+        machine
+            .send("reader", "report")
+            .args(["--program", value, "--key", "batch"])
+            .output()
+    };
+    let writer = support::saved(&program("bin/Writer.py")?)?;
+    held(&program("tools/writer.sh")?, &writer);
+    let mut query = QUERY;
+    query[3] = "lib/WRITER/__main__.py";
+    assert!(status(&machine, &query, 0)?.starts_with(&format!("WAITS: {writer}, due ")));
+    query[3] = "writer-program";
+    assert!(status(&machine, &query, 0)?.starts_with(&format!("WAITS: {writer}, due ")));
     support::saved(&send(&machine, "another").output()?)?;
     for (recipient, program) in [("reader", "other"), ("monitor", "check")] {
         support::saved(
@@ -159,8 +184,9 @@ fn the_window_uses_the_id_in_both_mailbox_folders() -> io::Result<()> {
         let mut old = old_message();
         old["key"] = json!("batch");
         old["sent_at"] = json!(format!("{:.6}", jiff::Timestamp::now()));
+        let later_due = jiff::Timestamp::now().as_millisecond() + 86_400_000;
         fs::write(
-            path.join(format!("1-urgent-{OLD}-{MARK}")),
+            path.join(format!("{later_due}-urgent-{OLD}-{MARK}")),
             serde_json::to_vec(&old)?,
         )?;
         held(&send(&machine, "batch").output()?, OLD);
@@ -343,6 +369,10 @@ fn key_status_checks_one_mailbox_without_creating_files() -> io::Result<()> {
     query[5] = &address;
     assert_eq!(status(&machine, &query, 0)?, format!("READ: {id}, {date}"));
     assert!(status(&machine, &QUERY, 2)?.starts_with("REFUSED: "));
+    let mark = machine.state().join("settings-notice");
+    let by_id = machine.command(&["status", &id]).output()?;
+    assert!(by_id.status.success(), "{by_id:?}");
+    assert_eq!(fs::metadata(mark)?.len(), 0);
     Ok(())
 }
 
@@ -354,6 +384,10 @@ fn key_status_requires_all_three_options_and_no_id() -> io::Result<()> {
         &["--key", "batch", "--to", "reader"],
         &["--program", "check", "--key", "batch"],
         &[OLD, "--key=batch", "--program=check", "--to=reader"],
+        &["--key=batch", "--program=check", "--to=staff:s00000000004"],
+        &["--key=a\nb", "--program=check", "--to=reader"],
+        &["--key=batch", "--program=bin/User.py", "--to=reader"],
+        &["--key=batch", "--program=bad!name", "--to=reader"],
         &[
             "--key=batch",
             "--program=check",

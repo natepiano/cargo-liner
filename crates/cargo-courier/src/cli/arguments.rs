@@ -65,6 +65,8 @@ pub(crate) enum ArgumentError {
     UnexpectedWord(String),
     #[error("`{}` is not UTF-8 text", .0.display())]
     NotText(OsString),
+    #[error("{PROGRAM_OPTION} needs UTF-8 text")]
+    ProgramNotText,
 }
 
 /// The unread words after a command.
@@ -81,8 +83,9 @@ impl Arguments {
 
     pub(super) fn has_options(&self) -> bool {
         self.words.iter().any(|word| {
-            word.to_str()
-                .is_some_and(|text| text.starts_with(OPTION_PREFIX))
+            word.as_encoded_bytes()
+                .first()
+                .is_some_and(|&byte| char::from(byte) == OPTION_PREFIX)
         })
     }
 
@@ -93,8 +96,17 @@ impl Arguments {
     ) -> Result<ReadArguments, ArgumentError> {
         let mut read = ReadArguments::default();
         let mut words = self.words.iter().map(|word| {
-            word.to_str()
-                .ok_or_else(|| ArgumentError::NotText(word.clone()))
+            word.to_str().ok_or_else(|| {
+                if word
+                    .as_encoded_bytes()
+                    .strip_prefix(PROGRAM_OPTION.as_bytes())
+                    .is_some_and(|suffix| suffix.starts_with(b"="))
+                {
+                    ArgumentError::ProgramNotText
+                } else {
+                    ArgumentError::NotText(word.clone())
+                }
+            })
         });
         while let Some(word) = words.next().transpose()? {
             if !word.starts_with(OPTION_PREFIX) {
@@ -114,10 +126,20 @@ impl Arguments {
                     read.values.push((name, value.to_owned()));
                 },
                 (OptionForm::Value | OptionForm::Text, None) => {
-                    let is_option = |word: &str| options.iter().any(|(option, _)| *option == word);
+                    let is_option = |word: &str| {
+                        let name = word.split_once('=').map_or(word, |(name, _)| name);
+                        options.iter().any(|(option, _)| *option == name)
+                    };
                     let value = words
                         .next()
-                        .transpose()?
+                        .transpose()
+                        .map_err(|error| {
+                            if name == PROGRAM_OPTION {
+                                ArgumentError::ProgramNotText
+                            } else {
+                                error
+                            }
+                        })?
                         .filter(|word| matches!(form, OptionForm::Text) || !is_option(word))
                         .ok_or(ArgumentError::MissingValue(name))?;
                     read.values.push((name, value.to_owned()));
@@ -245,6 +267,10 @@ mod tests {
                 ArgumentError::MissingValue("--to"),
             ),
             (&["--to", "--to"], ArgumentError::MissingValue("--to")),
+            (
+                &["--to", "--program=tools/check.py"],
+                ArgumentError::MissingValue("--to"),
+            ),
             (
                 &["--urgent=yes"],
                 ArgumentError::UnexpectedValue("--urgent"),

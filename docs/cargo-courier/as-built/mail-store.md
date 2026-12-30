@@ -4,16 +4,27 @@ The program uses one mailbox per staff ID.
 A new conversation for the same member can read mail that arrived during the previous conversation.
 Agents and programs can send mail. The command checks `CODEX_THREAD_ID` first.
 It uses `CLAUDE_CODE_SESSION_ID` only when `CODEX_THREAD_ID` is absent or empty.
-An invalid ID always stops the send before any write. A missing ID requires `--program NAME`.
+An invalid ID always stops the send before any write. A missing ID requires `--program VALUE`.
 The option takes one value and can occur once.
-The name has 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
-The command checks all current and former staff names without regard to letter case.
-This check includes workers, removed members and members on other machines.
-The name `cargo-courier` belongs to the delivery service. No other program can use it.
+Both `send` and `status` use `ProgramName` to derive the name from the value.
+They do not open the program file, check its existence, follow links, store the path or print it.
+
+1. Take the last part of the path.
+2. For `__main__.py`, use `std::path::absolute` and take the name of the parent folder.
+3. Remove the last extension once.
+4. Remove the leading dot and the final `-wrapped` together from a wrapper name such as `.tool-wrapped`.
+5. Convert letters to lowercase.
+6. Require 1 to 48 characters from `a` to `z`, `0` to `9`, `-` and `_`.
+7. Refuse the reserved names `nate`, `user` and `cargo-courier`.
+
 The command checks the conversation ID and the program name format before it writes any files.
 It also refuses a missing, repeated or reserved program value before any write.
 After a successful settings load, it clears the settings mark before it reads the staff record.
-A staff name conflict stops the send without a mailbox change.
+The command compares the name with current and former staff names without regard to letter case.
+This check includes workers, removed members and members on other machines.
+On a match, the command adds `-program` once. The suffix can extend the name beyond 48 characters.
+A second match stops the send without a mailbox change.
+Mail, group headings, notices, the repeat guard and key marks use the final name.
 The sender reads the schema 2 staff record once to resolve the address and identify the sender.
 It uses the staff name for a known sender and the conversation address for a sender without a staff row.
 A program without a conversation uses its own name and the identity kind `unavailable` with reason `service_notice`.
@@ -73,7 +84,7 @@ Producers and test producers use `producer_batch_minutes`. Other members with a 
 Both values must be at least 0.001 minutes. The delay in milliseconds cannot exceed `jiff::Timestamp::MAX.as_millisecond() / 2`.
 The capacity scan also finds the earliest future routine time. That time takes precedence.
 
-Only `send --program NAME` accepts `--key KEY`.
+For `send`, `--key KEY` requires `--program VALUE`.
 The key has 1 to 256 Unicode characters without control characters.
 Only a send with a key accepts `--repeat-minutes N`. The same number limits apply as for the batch periods.
 Without a time limit, the search covers `new/` and every date folder in `read/`.
@@ -251,7 +262,7 @@ Waiting and archived mail give `WAITS` with the due time and `READ` with the arc
 Both return 0. Missing and damaged mail give `UNKNOWN` and return 2.
 The damaged result names the damage. A malformed ID gives `REFUSED`.
 
-`status --key KEY --program NAME --to MEMBER` requires all three options and valid settings.
+`status --key KEY --program VALUE --to MEMBER` requires all three options and valid settings.
 It accepts no ID or time limit. It uses the key, program and recipient checks from `send`.
 A staff ID can identify a mailbox even if the staff file no longer lists the member.
 An unknown name gives `REFUSED` and exit code 2.
@@ -278,7 +289,7 @@ Settings and full mailbox notices use `cargo-courier, started by <sender>` with 
 The notice includes the complete sender name, including the agent who started a program.
 It keeps the conversation ID when available.
 If several rows claim the conversation, the settings notice uses the conversation address for the agent.
-If the staff record rejects the program name, the settings notice uses `cargo-courier, started by an unknown caller`.
+If the name with `-program` still matches a staff name, the settings notice uses `cargo-courier, started by an unknown caller`.
 
 An empty mark permits one urgent notice.
 The program reads the duty separately so another invalid setting cannot hide it.
@@ -300,6 +311,7 @@ Paths in this table start at `crates/cargo-courier/`.
 
 | Invariant | Check |
 | --- | --- |
+| Program paths, wrappers and staff names | `tests/send.rs` · `program_files_give_sender_names` |
 | Program option, invalid ID, name limits and staff conflicts | `tests/send.rs` · `invalid_program_calls_save_no_mail` |
 | Missing ID without the option | `tests/send.rs` · `invalid_send_arguments_and_missing_identity_leave_no_mailbox` |
 | Stored program, single message and group | `tests/send.rs` · `a_program_without_a_conversation_has_no_reply_address` |
