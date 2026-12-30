@@ -191,6 +191,13 @@ struct TrunkAncestryKey {
     trunk:    GitObjectId,
 }
 
+/// What the target history proves about one commit without a Git process.
+enum TrunkHistory {
+    ContainsCommit,
+    MissingCommit,
+    RequiresGit,
+}
+
 type TrunkAncestryFacts = HashMap<TrunkAncestryKey, Arc<RepositoryFact<ResolvedTrunkAncestry>>>;
 
 type BranchPathFacts = HashMap<BranchPathKey, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
@@ -499,16 +506,52 @@ impl RepositorySnapshot {
         trunk: &GitObjectId,
         commit: &GitObjectId,
     ) -> Result<bool, GitError> {
+        Ok(matches!(
+            self.trunk_history(checkout, trunk, commit)?,
+            TrunkHistory::ContainsCommit
+        ))
+    }
+
+    fn trunk_history(
+        &self,
+        checkout: &Path,
+        trunk: &GitObjectId,
+        commit: &GitObjectId,
+    ) -> Result<TrunkHistory, GitError> {
         let key = TrunkAncestryKey {
             checkout: canonical_checkout(checkout)?,
             trunk:    trunk.clone(),
         };
         let fact = RepositoryFact::shared(&self.trunk_ancestry, key);
         let ancestry = fact.read(|| ResolvedTrunkAncestry::read(checkout, trunk))?;
-        Ok(matches!(
-            ancestry,
-            ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(commit)
-        ))
+        Ok(match ancestry {
+            ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(commit) => {
+                TrunkHistory::ContainsCommit
+            },
+            ResolvedTrunkAncestry::Reachable(_) => TrunkHistory::MissingCommit,
+            ResolvedTrunkAncestry::RequiresGit => TrunkHistory::RequiresGit,
+        })
+    }
+
+    /// A live holder saves no merge answer when history already proves the branch landed.
+    /// Use the same proof first. Never start Git or save a new answer.
+    pub(crate) fn branch_adds_no_files(
+        &self,
+        checkout: &Path,
+        trunk: &GitObjectId,
+        head: &GitObjectId,
+    ) -> bool {
+        if trunk == head {
+            return true;
+        }
+        match self.trunk_history(checkout, trunk, head) {
+            Ok(TrunkHistory::ContainsCommit) => true,
+            Ok(TrunkHistory::MissingCommit) => canonical_checkout(checkout).is_ok_and(|root| {
+                self.saved_merges
+                    .proves_empty(&root, &MergeComparison::into_trunk(trunk, head))
+            }),
+            Ok(TrunkHistory::RequiresGit) | Err(_) => false,
+        }
     }
 
     /// Check history before reading merge settings for a live checkout.

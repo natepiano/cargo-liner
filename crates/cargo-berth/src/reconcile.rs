@@ -8433,6 +8433,34 @@ fn stale_release_candidate(
         && !plan.action.target_upstreams.withholds(reservation.id())
 }
 
+/// The complete extent contains all committed changes and all dirty files. When every file
+/// is dirty, check history or the saved merge answer for committed changes.
+fn needs_last_reservation(
+    repository: &git::RepositorySnapshot,
+    root: &Path,
+    extent: &MergeExtent,
+    id: ReservationId,
+    operations: &[JournalOperation],
+) -> bool {
+    let MergeExtent::Protected { key, scopes } = extent else {
+        return false;
+    };
+    // The key lists the open reservations for this checkout and target before this pass.
+    if let HolderMergeExtentCoverage::ReservationShares { reservation_ids } = &key.reservation_group
+        && reservation_ids
+            .iter()
+            .any(|other| *other != id && !has_planned_release(*other, operations))
+    {
+        return false;
+    }
+    let dirty = key.working_tree.modified_paths();
+    scopes
+        .as_slice()
+        .iter()
+        .any(|scope| !dirty.contains(&scope.path))
+        || !repository.branch_adds_no_files(root, &key.trunk, &key.head)
+}
+
 /// Release stale declarations only after a complete observation of the holder.
 /// A saved checkpoint also needs proof that its work reached the target.
 fn append_stale_unchanged_releases(
@@ -8452,21 +8480,23 @@ fn append_stale_unchanged_releases(
         if !stale_release_candidate(reservation, &now, plan) {
             continue;
         }
+        let id = reservation.id();
         let snapshot = &plan.action.repository_snapshot;
-        let Ok(holder) = snapshot.reservation(reservation.id()) else {
+        let Ok(holder) = snapshot.reservation(id) else {
             continue;
         };
         let observed_holder = (
             reservation.actor().worktree,
-            snapshot.recorded_target(reservation.id()).clone(),
+            snapshot.recorded_target(id).clone(),
         );
-        if holder.worktree_liveness != WorktreeLiveness::Live
-            || !observed_by_holder.contains_key(&observed_holder)
-        {
+        let Some(extent) = observed_by_holder.get(&observed_holder) else {
+            continue;
+        };
+        if holder.worktree_liveness != WorktreeLiveness::Live {
             continue;
         }
         let (WorktreeHead::Resolved(head), JudgedTargetTip::Resolved(target)) =
-            (&holder.worktree_head, snapshot.target_for(reservation.id()))
+            (&holder.worktree_head, snapshot.target_for(id))
         else {
             continue;
         };
@@ -8485,7 +8515,7 @@ fn append_stale_unchanged_releases(
             continue;
         };
         // The scopes are also unchanged when the holder left its work on the claim branch.
-        if planned_merge_extent(reservation.id(), &plan.operations)
+        if planned_merge_extent(id, &plan.operations)
             .unwrap_or_else(|| reservation.merge_extent())
             .protects_any(reservation.scopes())
         {
@@ -8505,24 +8535,20 @@ fn append_stale_unchanged_releases(
         }
         if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
             || !target_holds_claimed_work(repository, reservation))
-            && matches!(
-                plan.action.confirm_merge(reservation.id()),
-                MergeConfirmation::Withheld
-            )
+            && matches!(plan.action.confirm_merge(id), MergeConfirmation::Withheld)
         {
             continue;
         }
+        if needs_last_reservation(repository, root.as_ref(), extent, id, &plan.operations) {
+            continue;
+        }
         if matches!(
-            plan.action.unrecorded_commits.plan_end(reservation.id()),
+            plan.action.unrecorded_commits.plan_end(id),
             PlannedEnd::Withheld
         ) {
             continue;
         }
-        record_settlement(
-            plan,
-            reservation.id(),
-            ReleaseDisposition::UnchangedScopes(evidence),
-        );
+        record_settlement(plan, id, ReleaseDisposition::UnchangedScopes(evidence));
     }
     let settled = plan
         .action

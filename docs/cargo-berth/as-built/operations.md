@@ -653,6 +653,35 @@ empty when Git shows no unmerged work of the reservation in the holder worktree
 or on the claim branch. Hook-driven boards do not scan. The disposition cancels
 the reservation's ordering constraints and claims no integration.
 
+For a live checkout that the scan can read, the scan also checks the last open
+reservation for each target. It counts reservations that this pass will end as
+closed. It keeps the last reservation if the complete merge extent protects a
+committed change that the target lacks. This includes files outside the reserved
+paths. A forgotten branch can keep one reservation open until the work reaches
+the target or someone releases the reservation.
+
+Uncommitted changes and untracked files outside the reserved paths alone do
+not need protection. A file with a local change can also have a committed change.
+If every protected file has a local change, the scan first checks the target
+history. If the target contains the checkout commit, the scan can release the
+reservation. Otherwise, the scan needs an empty merge answer for both commit
+IDs and the current checkout settings.
+
+A missing answer is rare. The cache can lose an answer after eviction, a failed
+write or a settings change. Uncertain settings can prevent storage. The scan
+keeps the reservation if the answer is missing or a history read needs a Git
+process. Shallow history and replacement commits can require Git. Each pass
+checks again. The delay can affect one reservation per checkout and target
+for an unlimited time.
+
+The usual rules still apply if the scan cannot read the checkout. The owner
+can end the reservation in these cases.
+
+- If the checkout is gone and the work is no longer needed, run
+  `cargo-berth resolve <id> --retire-orphan --why <reason>`.
+- If the branch is gone and the checkout remains, run
+  `cargo-berth release <id> --keep-work --why <reason>` to keep the work.
+
 When the scan cannot verify the saved work on the target, `board`, `claim` and `check` give this notice.
 
 ```text

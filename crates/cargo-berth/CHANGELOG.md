@@ -224,6 +224,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The stale scan keeps the last reservation for a checkout and target while the target lacks committed changes outside the reserved files (List 7343).
 - Bash hooks reuse saved orphan comparisons when both tips and the merge settings match (List 7315).
 - Live holders check history before reading merge settings and save only merge results.
 - Active holders warn for each uncovered file even after another reservation, unrelated changes or a later target commit.
