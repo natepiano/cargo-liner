@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Saved merge answers share paths and lists in `merge-answers-v2.json`. The file keeps up to 4,096 answers within 1 MiB and starts with the old answers (List 7507).
+
 - One `cargo-berth release` ends the reservation when the integration target has the work and the reserved files are clean (List 6851).
 
 - The Bash hook states each folder mismatch and each list of unclaimed files once in 24 hours for each session id and agent id, even across session starts.
