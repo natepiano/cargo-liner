@@ -6,6 +6,8 @@
 - Send worker mail immediately by name, unit, staff ID or conversation.
 - Deliver worker mail at prompts and after tool calls without a waiter.
 - Report unread worker mail to the director once per message.
+  Skip the notice at `send` and `Stop` if the worker started the program that sent the mail.
+  The program that starts the run must start the worker or tell the director.
 - At worker `Stop`, empty the existing `turn` file. The program never removes a file.
 - Record Codex waiter signals after success. Retry failed commands after the specified delay.
   Record a timeout without a retry. Send one alert per mailbox for each continuous fault.

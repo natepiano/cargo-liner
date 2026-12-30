@@ -21,7 +21,14 @@ Tool events for other members also have no effect.
 3. Write and flush one JSON object with `hookSpecificOutput.hookEventName` and `hookSpecificOutput.additionalContext`.
 4. Move the messages to `read/<date>/` under the same reader lock.
 5. At `Stop`, empty `turn` if it exists before the check for unread mail.
-6. Send one notice per unread message to the director. Use `unread-notices` to exclude earlier notices.
+6. Skip messages from programs that this worker started.
+7. Use `unread-notices` to exclude messages that already have a notice.
+8. Notify the director once for each remaining unread message.
+
+Neither `send` nor `Stop` notifies the director about mail from a program that the worker started.
+The program that starts the run must start the worker or tell the director.
+The rule applies only while the worker has the same conversation.
+After a change of the conversation, `Stop` notifies the director about such unread mail.
 
 The hook prints nothing without mail.
 A tool event without worker mail takes no lock and creates no files or folders.

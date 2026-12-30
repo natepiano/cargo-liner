@@ -92,7 +92,7 @@ impl StaffRow {
                 .any(|former| former.to_lowercase() == key)
     }
 
-    pub(super) fn owns(&self, id: &NativeId) -> bool {
+    pub(crate) fn owns(&self, id: &NativeId) -> bool {
         let (NativeId::Claude(session) | NativeId::Codex(session)) = id;
         if self.current_session != *session {
             return false;

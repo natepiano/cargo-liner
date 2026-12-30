@@ -174,6 +174,72 @@ fn addresses_select_the_worker_and_idle_notices_keep_priority() -> IoResult<()> 
 }
 
 #[test]
+fn worker_program_mail_skips_only_the_notice_for_its_own_worker() -> IoResult<()> {
+    enum Starter {
+        Recipient,
+        Sibling,
+        Unknown,
+    }
+
+    let send = |worker: &Worker, starter: Starter| {
+        let mut command = worker.machine.send(ADDRESS, "result");
+        command
+            .args(["--program", "detached-runs"])
+            .env_remove("CODEX_THREAD_ID");
+        match starter {
+            Starter::Recipient => command.env("CLAUDE_CODE_SESSION_ID", SESSION),
+            Starter::Sibling => command.env("CLAUDE_CODE_SESSION_ID", SIBLING),
+            Starter::Unknown => command.env_remove("CLAUDE_CODE_SESSION_ID"),
+        };
+        command.output()
+    };
+    for (starter, notify) in [
+        (Starter::Recipient, false),
+        (Starter::Sibling, true),
+        (Starter::Unknown, true),
+    ] {
+        let worker = Worker::new("claude")?;
+        let output = send(&worker, starter)?;
+        let id = support::saved(&output)?;
+        assert!(output.stdout.ends_with(b", not in a turn\n"));
+        let pending = worker.new_mail(WORKER)?;
+        assert_eq!(pending.len(), 1);
+        let check_notices = || -> IoResult<()> {
+            if notify {
+                let notices = worker.new_mail(INBOX)?;
+                assert_eq!(notices.len(), 1);
+                assert!(fs::read_to_string(&notices[0])?.contains(&id));
+            } else {
+                assert!(!worker.machine.mailbox(INBOX).try_exists()?);
+            }
+            Ok(())
+        };
+        check_notices()?;
+        assert_eq!(worker.event("Stop")?.stdout, [] as [u8; 0]);
+        check_notices()?;
+        assert_eq!(worker.new_mail(WORKER)?, pending);
+        let event = "UserPromptSubmit";
+        assert!(context(&worker.event(event)?, event)?.contains(&id));
+        assert_eq!(worker.new_mail(WORKER)?, [] as [PathBuf; 0]);
+    }
+
+    let worker = Worker::new("claude")?;
+    assert_eq!(worker.event("UserPromptSubmit")?.stdout, [] as [u8; 0]);
+    let turn = worker.machine.mailbox(WORKER).join("turn");
+    fs::write(turn, process::id().to_string())?;
+    let own = support::saved(&send(&worker, Starter::Recipient)?)?;
+    let other = support::saved(&send(&worker, Starter::Sibling)?)?;
+    assert!(!worker.machine.mailbox(INBOX).try_exists()?);
+    assert_eq!(worker.event("Stop")?.stdout, [] as [u8; 0]);
+    let notices = worker.new_mail(INBOX)?;
+    assert_eq!(notices.len(), 1);
+    let notice = fs::read_to_string(&notices[0])?;
+    assert!(notice.contains(&other));
+    assert!(!notice.contains(&own));
+    Ok(())
+}
+
+#[test]
 fn tool_events_report_one_settings_fault_and_deliver_mail_after_repair() -> IoResult<()> {
     let worker = Worker::new("claude")?;
     let id = support::saved(&worker.director_send("draft")?)?;

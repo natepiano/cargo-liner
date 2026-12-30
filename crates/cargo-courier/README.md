@@ -104,7 +104,8 @@ SAVED: <message ID> for <worker name>, due <YYYY-MM-DD HH:MM zone label>[, not i
 The name comes from the staff record, even when the address uses a former name.
 The due time uses the configured time zone.
 For a worker, `send` adds `, not in a turn` if the mailbox lacks a live agent process ID in `turn`.
-It then sends a notice to the director unless the director sent the mail.
+It then notifies the director unless the director sent the mail or the worker started the program that sent it.
+The program that starts the run must start the worker or tell the director.
 Workers receive no signals.
 
 For other members on Linux, a running waiter signals the recipient when mail is due.
@@ -188,7 +189,9 @@ A tool event checks settings only when the worker has mail.
 A settings fault triggers a notice. Valid settings clear the notice mark.
 Prompts and tool events return mail in `hookSpecificOutput.additionalContext` or print nothing if no mail waits.
 The JSON output fits in 10,000 bytes. A single large message gives its header and archive path.
-`Stop` empties `turn` if it exists and sends one notice per unread message to the director.
+`Stop` empties `turn` if it exists.
+It skips unread mail from programs that this worker started in its current conversation.
+For each other unread message, it notifies the director unless the director already got a notice.
 The worker hook starts no waiter and never holds the turn.
 
 After an interrupt or error, `turn` can identify a live agent until the next `Stop` or process exit.

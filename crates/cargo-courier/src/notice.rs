@@ -23,6 +23,7 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::StoreResult;
 use crate::message::Sender;
 use crate::message::SenderIdentity;
+use crate::message::SenderKind;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome;
@@ -204,6 +205,13 @@ pub(crate) enum UnreadMail<'a> {
     AtStop(&'a Sender),
 }
 
+fn program_started_by_worker(sender: &Sender, worker: &StaffRow) -> bool {
+    matches!(
+        (&sender.identity, sender.kind()),
+        (SenderIdentity::Session { native_id }, SenderKind::Program(_)) if worker.owns(native_id)
+    )
+}
+
 pub(crate) fn unread(
     mailbox: &Mailbox,
     staff: &Staff,
@@ -221,7 +229,8 @@ pub(crate) fn unread(
     };
     let sender = match mail {
         UnreadMail::Saved(message) => {
-            if matches!(&message.from.identity, SenderIdentity::Staff { staff_id, .. } if *staff_id == director.id)
+            if program_started_by_worker(&message.from, worker)
+                || matches!(&message.from.identity, SenderIdentity::Staff { staff_id, .. } if *staff_id == director.id)
             {
                 return Ok(());
             }
@@ -252,10 +261,11 @@ pub(crate) fn unread(
                 report_unread(worker, director, settings, message, sender)
             },
             #[cfg(target_os = "linux")]
-            UnreadMail::AtStop(_) => mailbox
-                .read(name)
-                .map_err(Problem::from)
-                .and_then(|original| report_unread(worker, director, settings, &original, sender)),
+            UnreadMail::AtStop(_) => match mailbox.read(name) {
+                Ok(original) if program_started_by_worker(&original.from, worker) => continue,
+                Ok(original) => report_unread(worker, director, settings, &original, sender),
+                Err(error) => Err(error.into()),
+            },
         };
         if sent.is_ok() {
             reported.insert(name.id);

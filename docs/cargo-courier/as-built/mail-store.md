@@ -38,8 +38,13 @@ Workers use hook output without a waiter or a direct signal.
 
 After publication, `send` checks the process ID in `turn`.
 Without a live process, it appends `, not in a turn` to the result.
-It then sends a notice to the director unless the director sent the original message.
+It then notifies the director unless the director sent the original message or the exception below applies.
 At `Stop`, the hook empties `turn` if it exists and checks all unread messages.
+Both `send` and `Stop` skip the notice if the worker started the program that sent the message.
+The program that starts the run must start the worker or tell the director.
+The check compares the conversation ID and family of the starter with the worker row.
+Mail from the worker without `--program` and mail from programs with no known starter still follow the usual rules.
+
 The notice uses the original priority and identifies the worker, message ID and sender.
 For program mail, the notice names the program even when the director started it.
 The service identity uses the original sender for `send` and the worker for `Stop`.
