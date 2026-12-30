@@ -225,10 +225,10 @@ mod tests {
             assert_file_bytes(&fs::read(&path)?, &[&expected[start..], next].concat());
         }
         assert_eq!(newest_lines(b"{}\n[1"), b"{}\n");
-        assert!(newest_lines(b"[1").is_empty());
+        assert_eq!(newest_lines(b"[1"), b"");
         let mut oversized = vec![b'1'; half];
         oversized.push(b'\n');
-        assert!(newest_lines(&oversized).is_empty());
+        assert_file_bytes(newest_lines(&oversized), b"");
         Ok(())
     }
 
