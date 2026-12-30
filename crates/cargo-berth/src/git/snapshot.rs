@@ -208,9 +208,14 @@ impl SharedTrunk {
         else {
             return None;
         };
+        let objects = repository.objects.store_ref();
+        // The open finds only the standard replacement refs, not a configured prefix.
+        if objects.replacements().next().is_some() {
+            return None;
+        }
         Some(Self {
             common:  repository.common_dir().canonicalize().ok()?,
-            objects: repository.objects.store_ref().path().canonicalize().ok()?,
+            objects: objects.path().canonicalize().ok()?,
             trunk:   trunk.clone(),
         })
     }
@@ -1337,6 +1342,19 @@ mod tests {
     fn a_new_replacement_prevents_reuse_of_a_shared_walk() -> FixtureResult {
         check_override_after_shared_walk(|fixture, trunk| {
             fixture.git(&["replace", "--graft", trunk])
+        })
+    }
+
+    #[test]
+    fn a_configured_replacement_prefix_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            let standard = format!("refs/replace/{trunk}");
+            fixture.git(&["replace", "--graft", trunk])?;
+            fixture.git(&["update-ref", &format!("refs/custom/{trunk}"), &standard])?;
+            fixture.git(&["update-ref", "-d", &standard])?;
+            // gix 0.89 loads replacement refs when this setting is false.
+            fixture.git(&["config", "core.useReplaceRefs", "false"])?;
+            fixture.git(&["config", "gitoxide.objects.replaceRefBase", "refs/custom/"])
         })
     }
 
