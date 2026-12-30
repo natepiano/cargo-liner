@@ -802,7 +802,7 @@ On December 30 at 15:36 UTC+07, a merge gate of this repository reached its tota
 The load was 108. The slow-call record has no line for that gate, so its slow step is not known.
 The comparison in the next section ran at the same time, and both installs were slow.
 In its 33 pairs from 15:34 to 15:38, the median was 441 ms with install 20 and 674 ms with install 21.
-Their median processor time stayed usual, at 206 and 240 ms, so most of the added time was a wait.
+Their median processor time stayed usual, at 206 and 240 ms. This suggests that most of the added time was a wait.
 The cause of the slow calls is not known.
 Give the share of calls above 500 ms in each later measurement.
 
