@@ -5,6 +5,7 @@ mod cache_constants;
 #[path = "support/search.rs"]
 mod search;
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
@@ -82,6 +83,15 @@ impl SitesCase {
     /// Run the case with the reader state in `state`, so later runs read what earlier runs
     /// stored.
     fn run(&self, root: &Path, state: &Path) -> TestResult<Output> {
+        self.run_with_python(root, state, None)
+    }
+
+    fn run_with_python(
+        &self,
+        root: &Path,
+        state: &Path,
+        python: Option<&Path>,
+    ) -> TestResult<Output> {
         let ledger = root.join(&self.ledger);
         let before = std::fs::read(&ledger)?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
@@ -97,6 +107,16 @@ impl SitesCase {
             .arg(root.join("repo"))
             .arg("--ledger")
             .arg(&ledger);
+        if let Some(program) = python {
+            command
+                .env(
+                    "PROBE_PYTHON",
+                    std::env::var_os("CLAUDE_PYTHON")
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| "python3".into()),
+                )
+                .env("CLAUDE_PYTHON", program);
+        }
         if self.checkout != "repo" {
             command.arg("--checkout").arg(root.join(&self.checkout));
         }
@@ -199,6 +219,30 @@ impl SitesCase {
             _ => SitesGroup::OtherRules,
         }
     }
+}
+
+#[test]
+fn sites_selects_python_once_for_multiple_searches() -> TestResult<()> {
+    let directory = private_directory("cargo-style-sites-python-");
+    let root = directory.path();
+    let case = candidate_listing(root, |_| true)?;
+    let program = root.join("python-probe");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "$0.log"
+exec "$PROBE_PYTHON" "$@"
+"#,
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    let output = case.run_with_python(root, &root.join("state"), Some(&program))?;
+
+    let starts = std::fs::read_to_string(program.with_extension("log"))?;
+    let checks = starts.lines().filter(|line| *line == "-I -c").count();
+    let searches = starts.lines().filter(|line| *line == "-I -S").count();
+    assert_eq!(checks, 1, "{starts}");
+    assert!(searches >= 2, "{starts}");
+    case.compare(&output)
 }
 
 #[test]

@@ -15,7 +15,6 @@ mod ticket_writer;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
-use std::time::Duration;
 use std::time::Instant;
 
 use rusqlite::Connection;
@@ -27,6 +26,7 @@ use test_process::private_directory;
 use test_result::TestResult;
 use ticket_fixture::draft;
 use ticket_writer::call;
+use ticket_writer::checked_extension;
 use ticket_writer::fixture_ledger;
 use ticket_writer::successful;
 
@@ -1075,30 +1075,8 @@ fn refusal_cases() -> [(&'static str, &'static str, Value, &'static str); 13] {
     ]
 }
 
-/// Use the same extension build directory as the ticket host test.
 fn ticket_operations(path: &Path, requests: &[Value]) -> TestResult<Value> {
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension");
-    let mut build = Command::new(env!("CARGO"));
-    build
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "build",
-            "--locked",
-            "--manifest-path",
-            "src/ticket/extension/Cargo.toml",
-            "--target-dir",
-        ])
-        .arg(&target);
-    let output = test_process::output_within(&mut build, Duration::from_secs(120))?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let library = target.join("debug").join(format!(
-        "libcargo_style_ticket{}",
-        std::env::consts::DLL_SUFFIX
-    ));
+    let library = checked_extension()?;
     let script = r#"
 import json
 import sqlite3
