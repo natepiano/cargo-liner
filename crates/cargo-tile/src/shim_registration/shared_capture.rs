@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
@@ -16,8 +17,6 @@ use crate::config::Config;
 use crate::constants::CAPTURE_SHIM_VERSION;
 use crate::constants::RUSTUP_HOME_ENV;
 use crate::constants::SHIM_LOCK_NAME;
-use crate::constants::SHIM_LOCK_RETRY_ATTEMPTS;
-use crate::constants::SHIM_LOCK_RETRY_DELAY;
 use crate::constants::SHIM_MARKER;
 use crate::constants::SHIM_MARKER_SEARCH_BYTES;
 use crate::constants::SHIM_VERSION_PREFIX;
@@ -1463,6 +1462,10 @@ fn assert_terminated_child_retention(operation: HookOperation) {
             .expect("real child was killed and reaped"),
         "SIGKILL\n"
     );
+    let blocked = accounts[0].home.join(".rustup/toolchains/m-blocked/bin");
+    assert_shim_lock_is_released(&blocked);
+    let cargo = fs::symlink_metadata(blocked.join("cargo")).expect("blocked cargo metadata");
+    assert!(cargo.file_type().is_fifo());
     assert_eq!(
         fs::read(waiting.join("cargo")).expect("waiting cargo"),
         waiting_cargo
@@ -1518,65 +1521,54 @@ fn assert_shim_lock_is_released(bin: &Path) {
         .expect("child released the lock");
 }
 
-/// Read an actual child row before killing it; never synthesize or discard protocol rows.
+/// The child flushes the first row before it opens the FIFO under the m-blocked lock.
+/// The FIFO read has no time limit, so the kill cannot race the z-waiting lock timeout.
 fn terminating_account_child(directory: &Path) -> PathBuf {
     let wrapper = directory.join("terminate-account-child");
     let binary = cargo_tile()
         .to_str()
         .expect("binary path")
         .replace('\'', "'\"'\"'");
-    let report_wait = SHIM_LOCK_RETRY_DELAY
-        .saturating_mul(u32::try_from(SHIM_LOCK_RETRY_ATTEMPTS).expect("lock retry count"))
-        .as_secs_f64()
-        / 2.0;
     fs::write(
         &wrapper,
         format!(
             r#"#!/bin/sh
 exec python3 - '{binary}' "$@" <<'PY'
-import fcntl
+import errno
 import os
 from pathlib import Path
-import select
 import signal
 import subprocess
 import sys
 import time
 
-def lock_is_free(path):
-    with path.open('rb') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        return True
-
 home = Path(os.environ['HOME'])
 if home.name != 'first':
     os.execv(sys.argv[1], sys.argv[1:])
-first = home / '.rustup/toolchains/a-working/bin'
-original = (first / 'cargo').read_bytes()
+fifo = home / '.rustup/toolchains/m-blocked/bin/cargo'
+fifo.parent.mkdir(parents=True)
+os.mkfifo(fifo)
+writer = None
 child = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-prefix = b''
 try:
     deadline = time.monotonic() + 5
     while True:
         try:
-            changed = (first / 'cargo').read_bytes() != original
-        except FileNotFoundError:
-            changed = False
-        if changed and lock_is_free(first / '{SHIM_LOCK_NAME}'):
+            writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
             break
-        assert time.monotonic() < deadline, 'the first toolchain never finished'
+        except OSError as error:
+            if error.errno != errno.ENXIO:
+                raise
+        assert child.poll() is None, 'the real child exited before opening the m-blocked FIFO'
+        assert time.monotonic() < deadline, 'the real child did not open the m-blocked FIFO within 5 seconds'
         time.sleep(0.001)
-    # Expire before the later lock can time out, including when stdout is still empty.
-    ready, _, _ = select.select([child.stdout], [], [], {report_wait})
-    if ready:
-        prefix = os.read(child.stdout.fileno(), 65536)
 finally:
+    # Keep the writer open and empty so the child cannot finish the read.
     child.kill()
     stdout, stderr = child.communicate(timeout=5)
-sys.stdout.buffer.write(prefix + stdout)
+    if writer is not None:
+        os.close(writer)
+sys.stdout.buffer.write(stdout)
 sys.stderr.buffer.write(stderr)
 assert child.returncode == -signal.SIGKILL, 'the real child finished before termination'
 (home / 'child-termination').write_text('SIGKILL\n')
