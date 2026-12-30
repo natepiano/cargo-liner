@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Save program mail for a paused agent as routine mail, even with an urgent prefix, `--urgent` or `--human`.
+  The answer reports the pause. The waiter waits for the pause and the usual delay to end.
+  Agent mail, service notices and mail in the mailbox keep their priority.
+
 - Accept program input up to the larger of the inline limit and the mailbox byte limit for its priority.
   Use standard input for 128 KiB or more. Linux limits each command argument.
   Long messages and failure notices give the first line and a path to the complete text.

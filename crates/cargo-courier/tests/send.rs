@@ -592,6 +592,40 @@ fn quiet_period_depends_on_recipient_and_priority() -> io::Result<()> {
 }
 
 #[test]
+fn agent_mail_and_program_mail_without_a_pause_stay_urgent() -> io::Result<()> {
+    let reader = ("reader", INBOX, 1_usize);
+    let worker = ("worker:reader/helper", "s00000000003", 2_usize);
+    let program = &["--urgent", "--program=check"][..];
+    for ((to, inbox, row), text, flags, pause) in [
+        (reader, "report", &["--urgent"][..], Some(json!({}))),
+        (reader, "URGENT: report", &[], Some(json!({}))),
+        (reader, "report", &["--urgent", "--human"], Some(json!({}))),
+        (reader, "report", program, Some(Value::Null)),
+        (reader, "report", program, None),
+        (worker, "report", program, Some(json!({}))),
+    ] {
+        let machine = Machine::new(&[])?;
+        if let Some(value) = pause {
+            let path = machine.0.path().join("staff.json");
+            let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            staff["rows"][row]["paused"] = value;
+            fs::write(path, staff.to_string())?;
+        }
+        let output = machine.send(to, text).args(flags).output()?;
+        saved(&output)?;
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("waits for the end of the pause")
+        );
+        let files = entries(&machine.mailbox(inbox).join("new"))?;
+        assert_eq!(files.len(), 1);
+        let mail: Value = serde_json::from_slice(&fs::read(&files[0])?)?;
+        assert_eq!(mail["priority"], "urgent");
+        assert_eq!(due_time(&files[0])?, sent_time(&mail)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn routine_mail_uses_the_earliest_future_routine_due_time() -> io::Result<()> {
     let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=5760")])?;
     let folder = machine.mailbox(INBOX).join("new");

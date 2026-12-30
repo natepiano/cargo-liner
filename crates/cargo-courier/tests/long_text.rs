@@ -136,6 +136,30 @@ fn a_held_key_and_a_full_mailbox_leave_no_extra_text() -> io::Result<()> {
         format!("HELD: {first} for reader has the same key\n")
     );
 
+    let paused = Machine::new(&[])?;
+    let path = paused.0.path().join("staff.json");
+    let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    staff["rows"][1]["paused"] = Value::Bool(true);
+    fs::write(path, staff.to_string())?;
+    let text = format!("first\n{}\r\n", "é".repeat(2048));
+    let urgent = || {
+        paused
+            .send("reader", &text)
+            .args([PROGRAM, "--key=batch", "--urgent"])
+            .output()
+    };
+    let original = support::saved(&urgent()?)?;
+    let inbox = paused.mailbox(INBOX);
+    assert_eq!(only_mail(&inbox)?["priority"], "routine");
+    let file = inbox.join("text").join(format!("{original}.txt"));
+    assert_eq!(fs::read(file)?, text.as_bytes());
+    let held = urgent()?;
+    assert!(held.status.success(), "{held:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&held.stdout),
+        format!("HELD: {original} for reader has the same key\n")
+    );
+
     let machine = Machine::new(&[
         ("body_bytes=4096", "body_bytes=4"),
         ("routine_messages=16", "routine_messages=1"),

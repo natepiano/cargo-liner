@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::config;
@@ -25,10 +26,30 @@ struct MemberFolder {
     state:   Value,
 }
 
+#[derive(Default, Deserialize, Eq, PartialEq)]
+#[serde(from = "Option<IgnoredAny>")]
+pub(crate) enum Pause {
+    #[default]
+    Inactive,
+    Active,
+}
+
+impl From<Option<IgnoredAny>> for Pause {
+    fn from(value: Option<IgnoredAny>) -> Self {
+        if value.is_some() {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct StaffRow {
     pub(crate) id:     StaffId,
     pub(crate) name:   String,
+    #[serde(default)]
+    pub(crate) paused: Pause,
     kind:              String,
     #[serde(default)]
     former_names:      Vec<String>,

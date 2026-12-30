@@ -89,6 +89,12 @@ For program mail, `read` prints `Reply to: unavailable` in single messages and g
 `--urgent` or the exact prefix `URGENT:` makes the message urgent.
 For a director, the prefixes are `URGENT:`, `FAULT:`, `OUTAGE:` and `BLOCKED:` in any letter case.
 The prefix must start at the first character. All other messages have routine priority.
+For a paused agent, `send` saves program mail as routine mail even with an urgent prefix, `--urgent` or `--human`.
+Any value of `paused` in the staff row except `null` means a pause. A missing field means no pause.
+The waiter signals this mail only after the pause and the usual delay end.
+A key still limits repeats. The urgent repeat guard does not apply.
+Agent mail, service notices and mail in the mailbox keep their priority.
+
 Urgent mail and all worker mail are due immediately.
 Routine mail for other recipients waits for their quiet period.
 A producer or test producer uses `producer_batch_minutes`. Other members with a quiet period use `session_batch_minutes`.
@@ -163,12 +169,13 @@ A program that never runs, a stopped program and a wrong command line give no fa
 When the command saves the original mail, it prints one line.
 
 ```text
-SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>[, not live]
+SAVED: <message ID> for <current staff name>, due <YYYY-MM-DD HH:MM zone label>[, not live][, waits for the end of the pause]
 SAVED: <message ID> for <worker name>, due <YYYY-MM-DD HH:MM zone label>[, not in a turn]
 ```
 
 The name comes from the staff record, even when the address uses a former name.
 The due time uses the configured time zone.
+For program mail to a paused agent, `send` adds `, waits for the end of the pause`.
 For a worker, `send` adds `, not in a turn` if the mailbox lacks a live agent process ID in `turn`.
 It then notifies the director unless the director sent the mail or the worker started the program that sent it.
 The program that starts the run must start the worker or tell the director.

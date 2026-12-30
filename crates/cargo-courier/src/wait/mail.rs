@@ -16,7 +16,6 @@ use std::time::UNIX_EPOCH;
 use rustix::fs::OFlags;
 use rustix::fs::inotify;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 
 use super::constants::PRIVATE_FILE_MODE;
 use super::constants::SIGNALED;
@@ -31,6 +30,7 @@ use crate::mailbox::MailName;
 use crate::mailbox::QuietPeriod;
 use crate::outcome;
 use crate::outcome::Problem;
+use crate::routing::Pause;
 
 #[derive(Deserialize)]
 struct Staff {
@@ -40,7 +40,8 @@ struct Staff {
 #[derive(Deserialize)]
 struct Agent {
     id:     String,
-    paused: Option<IgnoredAny>,
+    #[serde(default)]
+    paused: Pause,
 }
 
 pub(super) enum StaffWatch {
@@ -140,7 +141,7 @@ fn paused(path: &Path, id: &str) -> bool {
     staff
         .rows
         .iter()
-        .any(|row| row.id == id && row.paused.is_some())
+        .any(|row| row.id == id && row.paused == Pause::Active)
 }
 
 pub(super) fn now() -> Duration {

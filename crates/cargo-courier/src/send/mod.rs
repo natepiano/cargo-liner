@@ -41,6 +41,7 @@ use crate::outcome::Outcome;
 use crate::outcome::Problem;
 use crate::routing::AmbiguousAgent;
 use crate::routing::Caller;
+use crate::routing::Pause;
 use crate::routing::Staff;
 use crate::routing::StaffRow;
 
@@ -308,7 +309,14 @@ impl Draft<'_> {
         from: Sender,
         human: Flag,
     ) -> Result<(Outcome, String), Problem> {
-        let priority = self.priority;
+        let (priority, pause_suffix) = if recipient.paused == Pause::Active
+            && !recipient.is_worker()
+            && matches!(from.kind(), SenderKind::Program(_))
+        {
+            (Priority::Routine, ", waits for the end of the pause")
+        } else {
+            (self.priority, "")
+        };
         let delay = match priority {
             Priority::Routine if !recipient.is_worker() => recipient.delay_ms(settings),
             _ => 0,
@@ -358,7 +366,7 @@ impl Draft<'_> {
                 Ok((
                     Outcome::Saved,
                     format!(
-                        "{} for {}, due {}{suffix}",
+                        "{} for {}, due {}{suffix}{pause_suffix}",
                         message.id,
                         recipient.name,
                         settings.zone.due(due)

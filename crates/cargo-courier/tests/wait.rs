@@ -17,6 +17,7 @@ use std::os::unix;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process as system_process;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
@@ -30,6 +31,7 @@ use rustix::process;
 use rustix::process::Flock;
 use rustix::process::FlockType;
 use rustix::process::Pid;
+use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -343,6 +345,73 @@ fn pause_or_damage_holds_routine_mail_until_a_staff_rename() -> io::Result<()> {
 }
 
 #[test]
+fn program_mail_waits_for_the_end_of_a_pause() -> io::Result<()> {
+    for (text, flags) in [
+        ("report", &["--urgent"][..]),
+        ("URGENT: report", &[]),
+        ("report", &["--urgent", "--human"]),
+    ] {
+        let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=0.001")])?;
+        let root = machine.0.path();
+        let path = root.join("staff.json");
+        let original = fs::read(&path)?;
+        let mut staff: Value = serde_json::from_slice(&original)?;
+        staff["rows"][1]["paused"] = json!(false);
+        fs::write(&path, staff.to_string())?;
+        let waiter = Running(
+            machine
+                .command(&["wait", "claude", ONE, &system_process::id().to_string()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        watches(waiter.0.id(), 2);
+        let output = machine
+            .command(&["send", "--program=check", "--to", "reader", "--text", text])
+            .args(flags)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output
+                .stdout
+                .ends_with(b", waits for the end of the pause\n"),
+            "{output:?}"
+        );
+        let folder = root.join("state/cargo-courier/mailboxes").join(ONE);
+        let entry = fs::read_dir(folder.join("new"))?
+            .next()
+            .ok_or_else(|| io::Error::other("missing program mail"))??;
+        let mail: Value = serde_json::from_slice(&fs::read(entry.path())?)?;
+        assert_eq!(mail["priority"], "routine");
+        let sent: jiff::Timestamp = mail["sent_at"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing send time"))?
+            .parse()
+            .map_err(io::Error::other)?;
+        let name = entry.file_name();
+        assert!(
+            name.to_string_lossy()
+                .starts_with(&format!("{}-routine-", sent.as_millisecond() + 60))
+        );
+        watches(waiter.0.id(), 3);
+        waiter.idle();
+        let signaled = folder.join("signaled");
+        if signaled.try_exists()? {
+            assert_eq!(fs::read_to_string(&signaled)?, "");
+        }
+        let pending = root.join("pending");
+        fs::write(&pending, original)?;
+        fs::rename(pending, path)?;
+        waiter.signal(1)?;
+        assert_eq!(
+            fs::read_to_string(signaled)?.trim_end(),
+            name.to_string_lossy()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     let mail = Mail::new()?;
     let owner = mail.owner()?;
@@ -381,6 +450,15 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     let replacement = mail.owner()?;
     mail.accounts(&[(BOX, "thread-box", "replacement")])?;
     let next = mail.codex(BOX, &replacement)?;
+    // The next waiter monitors its agent while the first waiter owns the mailbox lock.
+    let owner_line = format!("Pid:\t{}", replacement.0.id());
+    condition::until(|| {
+        let files = fs::read_dir(format!("/proc/{}/fdinfo", next.0.id())).ok()?;
+        files.flatten().find_map(|file| {
+            let info = fs::read_to_string(file.path()).ok()?;
+            info.lines().any(|line| line == owner_line).then_some(())
+        })
+    });
     next.idle();
     let names = fs::read_to_string(mail.mailbox(BOX).join("signaled"))?;
     assert!(!names.lines().any(|name| name == PENDING));

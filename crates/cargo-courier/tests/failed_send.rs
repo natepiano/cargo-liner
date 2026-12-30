@@ -37,7 +37,19 @@ fn failure_machine(case: &str, to: &str) -> io::Result<Machine> {
     let machine = Machine::new(&[("routine_messages=16", "routine_messages=1")])?;
     let mailbox = machine.mailbox(INBOX);
     match case {
-        "full" => {
+        "unknown" => {
+            let path = machine.0.path().join("staff.json");
+            let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            staff["rows"][5]["paused"] = Value::Bool(true);
+            fs::write(path, staff.to_string())?;
+        },
+        "full" | "paused full" => {
+            if case == "paused full" {
+                let path = machine.0.path().join("staff.json");
+                let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+                staff["rows"][1]["paused"] = Value::Bool(true);
+                fs::write(path, staff.to_string())?;
+            }
             support::saved(&machine.send(to, "first").output()?)?;
             fs::write(mailbox.join("full-notice-routine"), "pending")?;
         },
@@ -76,7 +88,7 @@ fn check_delay(machine: &Machine, id: &str, notice: &Value, priority: &str) -> i
     Ok(())
 }
 
-const FAILURES: [(&str, &str, &str, &str, i32, &str); 8] = [
+const FAILURES: [(&str, &str, &str, &str, i32, &str); 9] = [
     (
         "unknown",
         "missing",
@@ -122,6 +134,14 @@ const FAILURES: [(&str, &str, &str, &str, i32, &str); 8] = [
         "reader",
         "report",
         "routine",
+        2,
+        "the routine mailbox for reader (s00000000002) is full (1 messages)",
+    ),
+    (
+        "paused full",
+        "reader",
+        "URGENT: report",
+        "urgent",
         2,
         "the routine mailbox for reader (s00000000002) is full (1 messages)",
     ),

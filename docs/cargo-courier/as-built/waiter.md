@@ -33,7 +33,8 @@ Otherwise, it retries every 100 ms for up to 60 seconds. It exits immediately if
 The waiter watches renames into the mailbox and `new/` before it scans. It lists `new/` before it reads `quiet-until`.
 The waiter and `read` use the same rule for the due time of each message.
 
-- Urgent mail uses the time in its name.
+- Urgent mail uses the time in its name. A later pause does not change the priority.
+- During a pause, `send` saves new program mail for the agent as routine mail. Agent mail and service notices keep their priority.
 - Routine mail uses the later of that time and `quiet-until`.
 - The waiter checks the staff record for due routine mail that can receive a first or second signal. A matching row with a non-null `paused` value holds this mail.
 - A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The pause and the Codex account check share one watch on the staff folder.
