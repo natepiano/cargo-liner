@@ -732,6 +732,25 @@ impl RepositorySnapshot {
             .clone()
     }
 
+    /// Keep the reservation if the comparison needs Git or fails.
+    pub(crate) fn dirty_files_need_protection(
+        &self,
+        trunk: &GitObjectId,
+        head: &GitObjectId,
+        requested: &[&ReservationScopePath],
+    ) -> bool {
+        !requested.is_empty()
+            && trunk != head
+            && !read::dirty_file_changes(
+                self.repository_root(),
+                trunk,
+                head,
+                requested,
+                &self.merge_base_history,
+            )
+            .is_ok_and(|paths| paths.is_empty())
+    }
+
     /// Return the requested dirty paths that remain after the merge and the Git query count.
     pub(crate) fn dirty_file_remainders(
         &self,
