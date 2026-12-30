@@ -13541,6 +13541,19 @@ mod merge_extent {
     }
 
     #[test]
+    fn a_stale_checkpoint_reports_accepted_work_on_the_branch_the_holder_left() {
+        let fixture = Repository::new();
+        claim(&fixture.outsider, "file:b.rs", SECOND_RUN);
+        let id = save_checkpoint_of(&fixture, "file:c.rs", &["c.rs", "b.rs"]);
+        let saved = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        save_cover_files(fixture.trunk(), &["c.rs"]);
+        GIT.run_without_hooks(&fixture.holder, ["switch", "--detach", "main"]);
+        age_claims(fixture.trunk());
+        let kept = assert_board_stage(&fixture, &id, "outstanding");
+        assert_unlanded_work_is_kept(&fixture, &kept, &id, &saved);
+    }
+
+    #[test]
     fn a_stale_checkpoint_protects_a_later_commit_on_the_branch_the_holder_left() {
         let fixture = Repository::new();
         claim(&fixture.outsider, "file:b.rs", SECOND_RUN);
@@ -13675,10 +13688,21 @@ mod merge_extent {
     }
 
     #[test]
+    fn a_stale_cover_ends_when_only_main_committed_a_change_to_the_dirty_file() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
+        GIT.run_without_hooks(&fixture.holder, ["commit", "--allow-empty", "-qm", "empty"]);
+        commit(fixture.trunk(), "tracked.rs", "later work on main\n");
+        write(&fixture.holder, "tracked.rs", "local edit\n");
+        age_claims(fixture.trunk());
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
     fn an_untracked_file_outside_the_scope_does_not_keep_a_stale_cover() {
         let fixture = Repository::new();
         let id = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
-        // The untracked path is absent from both commits and their merge base.
+        // The empty commit preserves the tree of the merge base.
         GIT.run_without_hooks(&fixture.holder, ["commit", "--allow-empty", "-qm", "empty"]);
         write(&fixture.holder, "b.rs", "untracked\n");
         age_claims(fixture.trunk());
@@ -13724,11 +13748,13 @@ mod merge_extent {
         let cover = claim(&fixture.holder, "file:c.rs", FIRST_RUN);
         save_cover_files(&fixture.holder, &["tracked.rs"]);
         write(&fixture.holder, "tracked.rs", "later edit\n");
+        assert_board_stage(&fixture, &cover, "active");
         let baseline = board_command_counts(&fixture, "baseline", &cover);
         assert!(!baseline.is_empty());
         age_claims(fixture.trunk());
         for name in ["first", "second"] {
             let mut counts = board_command_counts(&fixture, name, &cover);
+            assert!(!counts.contains_key("merge-tree"), "{name}: {counts:?}");
             // HolderScopeChanges compares HEAD with the target and with the phase start.
             let comparisons = counts.remove("diff").expect("stale scope comparisons");
             assert_eq!(comparisons, 2, "{name}");

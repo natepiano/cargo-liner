@@ -8525,13 +8525,9 @@ fn append_stale_unchanged_releases(
         else {
             continue;
         };
-        // The checkout extent excludes accepted files on a claim branch that the holder left.
         let share = planned_merge_extent(id, &plan.operations)
             .unwrap_or_else(|| reservation.merge_extent());
-        let key = share.last_observed_key();
-        if share.protects_any(reservation.scopes())
-            || key.is_some_and(|key| key.left_branch.is_some())
-        {
+        if share.protects_any(reservation.scopes()) {
             continue;
         }
         // The holder can move away from its protected commit and delete the claim branch.
@@ -8539,6 +8535,11 @@ fn append_stale_unchanged_releases(
             StaleUnlandedReservation::find(repository, reservation, target, branch)
         {
             plan.action.stale_unlanded.push(unlanded);
+            continue;
+        }
+        // Check left_branch after StaleUnlandedReservation::find so the board keeps the notice.
+        let key = share.last_observed_key();
+        if key.is_some_and(|key| key.left_branch.is_some()) {
             continue;
         }
         let covers = &mut plan.action.covers;

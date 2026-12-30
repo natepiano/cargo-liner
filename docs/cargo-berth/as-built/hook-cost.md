@@ -98,8 +98,9 @@ Uncommitted paths in the other worktree keep their protection without a merge.
 For regular files, `dirty_file_remainders` compares object IDs and modes at both heads and their unique merge base.
 Identical entries or an unchanged acting entry need no Git merge process.
 If the acting commit contains the holder commit, the holder adds no work.
-A path absent from all three trees also adds no work.
-Other missing entries, different changes on both sides or uncertain history require the full comparison.
+The holder also adds no work if its tree matches the merge base tree or the acting tree.
+Otherwise, missing entries, different changes on both sides or uncertain history require the full comparison.
+A directory rename can create a path that all three trees lack.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
 `linear_merge_base` (`git/read.rs`) is a fast search for the merge base. It follows the single parents of both commits.
@@ -504,7 +505,8 @@ The stale scan checks the last reservation that can protect each file in a check
 A plan hold protects only its plan files. Each reservation also protects its work on a claim branch that the holder left.
 If every remaining protected file has a local change, `read::dirty_file_changes` compares the committed entries in the process.
 This check uses no saved merge answer. A failed read or a need for Git keeps the reservation open.
-In a shallow repository, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.
+Shallow repositories and replaced commits can require Git for history reads.
+When history reads need Git, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.
 
 The orphan scan and the stale scan compare each uncovered target tip with the trunk once per pass.
 They never use a stored failure. The saved work warning uses their result when available.

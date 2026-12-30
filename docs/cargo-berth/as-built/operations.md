@@ -669,8 +669,12 @@ comparison. If the read fails or needs Git, the scan keeps the reservation
 and checks again on the next pass. A rename, conflicting edits or multiple
 merge bases can delay release indefinitely.
 
-In a shallow repository, a checkpoint with uncommitted work and a live ordering
-successor can add one `git rev-list` call.
+After a squash, an untracked file can keep the reservation open if the
+target has the same changes but other files differ.
+
+Shallow repositories and replaced commits can require Git for history reads.
+When history reads need Git, a checkpoint with uncommitted work and a live
+ordering successor can add one `git rev-list` call.
 
 The usual rules still apply if the scan cannot read the checkout. The owner
 can end the reservation in these cases.
