@@ -900,6 +900,9 @@ fn apply_transaction_with_policy(
 )]
 mod tests {
     use std::fs;
+    use std::thread;
+    use std::time::Duration;
+    use std::time::Instant;
 
     use super::PreparedRetentionRefTransaction;
     use super::ReservationRetentionRefRepair;
@@ -910,6 +913,8 @@ mod tests {
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
+    use crate::git::timing::GitWork;
+    use crate::git::timing::LAST_EXIT;
     use crate::ids::ReservationId;
 
     #[test]
@@ -981,7 +986,19 @@ mod tests {
             !path.exists(),
             "discarding preparation must not publish the ref"
         );
-        prepare()?.commit()?;
+        let transaction = prepare()?;
+        let idle_start = Instant::now();
+        thread::sleep(Duration::from_millis(2));
+        let idle = idle_start.elapsed();
+        transaction.commit()?;
+        let (lifetime, work) = LAST_EXIT.get();
+        let GitWork::InRequest { total, .. } = work else {
+            return Err("the commit request must stay open until update-ref exits".into());
+        };
+        let elapsed = work.elapsed(lifetime);
+        assert!(total > Duration::ZERO, "the start request must count");
+        assert!(elapsed > total, "the commit request must count");
+        assert!(lifetime - elapsed >= idle, "the idle time must not count");
         assert_eq!(
             fs::read_to_string(path)?.trim(),
             fixture.phase_start_head.to_string()

@@ -1,5 +1,7 @@
 //! Elapsed times of finished Git processes.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -8,6 +10,13 @@ use serde::Serialize;
 use serde::Serializer;
 
 static FINISHED_GIT: Mutex<FinishedGit> = Mutex::new(FinishedGit::EMPTY);
+
+#[cfg(test)]
+thread_local! {
+    // The caller can inspect the child after the final request consumes it.
+    pub(super) static LAST_EXIT: Cell<(Duration, GitWork)> =
+        const { Cell::new((Duration::ZERO, GitWork::Lifetime)) };
+}
 
 /// The time that one finished process contributes to the comparison.
 #[derive(Clone, Copy)]
@@ -83,6 +92,8 @@ impl FinishedGit {
 }
 
 pub(super) fn record_exit(operation: &str, lifetime: Duration, work: GitWork) {
+    #[cfg(test)]
+    LAST_EXIT.set((lifetime, work));
     FINISHED_GIT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

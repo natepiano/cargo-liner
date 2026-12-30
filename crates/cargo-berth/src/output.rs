@@ -8537,6 +8537,15 @@ mod tests {
             .with_caller_alerts(vec![alert])
             .with_alerts(Vec::new());
         assert_eq!(answer.caller_alert_text(), Some(warning));
+        let envelope = serde_json::to_value(&answer)?;
+        let block = &envelope["presentation"]["blocks"][0];
+        assert_eq!(block["summary"], SAVED_WORK_SYSTEM_MESSAGE);
+        assert!(
+            block["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("integration")),
+            "{block}"
+        );
         assert_eq!(
             answer.edit_system_message(&answer.rendered_blocks()),
             SAVED_WORK_SYSTEM_MESSAGE

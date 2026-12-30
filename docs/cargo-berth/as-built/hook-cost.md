@@ -316,8 +316,8 @@ A commit of a holder does not refuse each edit. It refuses an edit when the hold
 `hook/told_record.rs` keeps one record for the repository.
 A successful check or claim can record the alert once per folder and error in 24 hours.
 Two simultaneous checks can both give the alert.
-Plain text from `drift` repeats the alert on each call while the fault remains.
-The Bash hook omits this alert. Neither form of drift records it for the repository.
+Plain text from `drift` shows the alert whenever a call produces it. Drift applies no 24-hour limit to this alert.
+The Bash hook omits this alert.
 The repository record has no entry count or size limit. Each entry expires after 24 hours.
 Parallel writes can lose entries, so a later check can repeat a warning.
 The edit hook sends the complete notice in `additionalContext` without a permission decision.

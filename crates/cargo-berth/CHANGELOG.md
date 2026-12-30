@@ -229,7 +229,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Active holders warn for each uncovered file even after another reservation, unrelated changes or a later target commit.
 - A phase start match suppresses a warning only for equal present entries. A rename on main can still give a warning.
 - Drift leaves hidden unread holder alerts for the next edit or claim.
-- `check` uses the short saved work summary for each successful file comparison, including in `check --json`.
+- In `check`, each saved work warning from a successful comparison uses the short presentation summary. This includes `check --json`.
   The detail names the target branch. An edit keeps the short summary when the check transfers a hold.
 - File warnings describe differences between branches. A failed comparison reports the failure.
 - Cleanup removes stale temporary files from interrupted slow call replacements.

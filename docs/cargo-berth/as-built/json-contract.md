@@ -878,8 +878,9 @@ The message says that the next check compares the file again, and that no reserv
 
 If an unreadable worktree did not reserve a requested file, the command can succeed.
 A successful check or claim reports `holder_unread` once per folder and error in 24 hours for the repository.
-Drift can include this alert in `payload.alerts`. Plain text from `drift` repeats the alert on each call while the fault remains.
-The Bash hook omits this alert. Drift does not start the 24-hour interval.
+Drift can include this alert in `payload.alerts`.
+Plain text from `drift` shows the alert whenever a call produces it. Drift applies no 24-hour limit to this alert.
+The Bash hook omits this alert.
 
 ```json
 {
