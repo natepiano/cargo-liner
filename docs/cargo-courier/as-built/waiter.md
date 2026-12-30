@@ -34,7 +34,9 @@ The waiter watches renames into the mailbox and `new/` before it scans. It lists
 The waiter and `read` use the same rule for the due time of each message.
 
 - Urgent mail uses the time in its name. A later pause does not change the priority.
-- During a pause, `send` saves new program mail for the agent as routine mail. Agent mail and service notices keep their priority.
+- During a pause, `send` saves new mail from agents and programs for the paused agent as routine mail.
+  With `--during-pause`, mail for a paused agent becomes urgent and gets an immediate signal.
+  Mail to workers and service notices keep their priority.
 - Routine mail uses the later of that time and `quiet-until`.
 - The waiter checks the staff record for due routine mail that can receive a first or second signal. A matching row with a non-null `paused` value holds this mail.
 - A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The pause and the Codex account check share one watch on the staff folder.
@@ -63,6 +65,12 @@ The same due time, quiet time and pause rules apply to both signals.
 If other mail triggers a write, a message that must wait keeps its `again` state.
 A user prompt, a generated prompt or `SessionStart` clears all signal states, except for Codex `SessionStart` with source `startup`, `resume` or `clear`.
 After archiving mail, `read` also resets signals if a batch limit leaves names on the due list.
+During a pause, `read` prints only due urgent mail or `No due mail.`
+If routine mail waits, it adds the count of all routine messages.
+The reset for a partial batch still clears all records.
+Otherwise, when a pause holds routine mail, `read` removes only routine records.
+It keeps urgent names and states. It replaces `signaled` only if it removes a routine record.
+After the pause, the waiter can signal due routine mail again, even if it sent two signals before the pause.
 
 The count includes first and second signals in this batch. For example, two messages give this line.
 

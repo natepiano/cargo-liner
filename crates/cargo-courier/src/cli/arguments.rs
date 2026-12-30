@@ -10,6 +10,7 @@ pub(crate) const PROGRAM_OPTION: &str = "--program";
 pub(crate) const TO: &str = "--to";
 pub(crate) const URGENT: &str = "--urgent";
 pub(crate) const TEXT: &str = "--text";
+pub(crate) const DURING_PAUSE: &str = "--during-pause";
 pub(crate) const HUMAN: &str = "--human";
 pub(crate) const KEY: &str = "--key";
 pub(crate) const REPEAT_MINUTES: &str = "--repeat-minutes";
@@ -18,11 +19,12 @@ pub(crate) const STATUS_OPTIONS: [(&str, OptionForm); 3] = [
     (PROGRAM_OPTION, OptionForm::Value),
     (TO, OptionForm::Value),
 ];
-pub(super) const SEND_OPTIONS: [(&str, OptionForm); 7] = [
+pub(super) const SEND_OPTIONS: [(&str, OptionForm); 8] = [
     (KEY, OptionForm::Value),
     (REPEAT_MINUTES, OptionForm::Value),
     (PROGRAM_OPTION, OptionForm::Value),
     (HUMAN, OptionForm::Flag),
+    (DURING_PAUSE, OptionForm::Flag),
     (TO, OptionForm::Value),
     (URGENT, OptionForm::Flag),
     (TEXT, OptionForm::Text),

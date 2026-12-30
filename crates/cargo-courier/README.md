@@ -7,7 +7,7 @@ The program does not start a session or send mail to another machine.
 ## Commands
 
 ```text
-cargo-courier send --to NAME [--program VALUE [--key KEY [--repeat-minutes N]]] [--urgent] [--human] [--text TEXT]
+cargo-courier send --to NAME [--program VALUE [--key KEY [--repeat-minutes N]]] [--urgent] [--human] [--during-pause] [--text TEXT]
 cargo-courier read
 cargo-courier status ID
 cargo-courier status --key KEY --program VALUE --to MEMBER
@@ -89,11 +89,17 @@ For program mail, `read` prints `Reply to: unavailable` in single messages and g
 `--urgent` or the exact prefix `URGENT:` makes the message urgent.
 For a director, the prefixes are `URGENT:`, `FAULT:`, `OUTAGE:` and `BLOCKED:` in any letter case.
 The prefix must start at the first character. All other messages have routine priority.
-For a paused agent, `send` saves program mail as routine mail even with an urgent prefix, `--urgent` or `--human`.
+For a paused agent, `send` saves new mail from agents and programs as routine mail.
+This rule also applies to an urgent prefix, `--urgent` and `--human`.
 Any value of `paused` in the staff row except `null` means a pause. A missing field means no pause.
 The waiter signals this mail only after the pause and the usual delay end.
 A key still limits repeats. The urgent repeat guard does not apply.
-Agent mail, service notices and mail in the mailbox keep their priority.
+Mail to workers, service notices and earlier messages keep their priority.
+
+Use `--during-pause` for a message about the pause itself or an announcement from the user.
+For a paused agent, this option makes mail urgent and due immediately, with or without `--program`.
+Urgent mailbox limits and repeat checks apply. The input limit and failure notices use the original priority.
+The option has no effect for workers or agents without a pause.
 
 Urgent mail and all worker mail are due immediately.
 Routine mail for other recipients waits for their quiet period.
@@ -175,7 +181,7 @@ SAVED: <message ID> for <worker name>, due <YYYY-MM-DD HH:MM zone label>[, not i
 
 The name comes from the staff record, even when the address uses a former name.
 The due time uses the configured time zone.
-For program mail to a paused agent, `send` adds `, waits for the end of the pause`.
+For a paused agent, `send` adds `, waits for the end of the pause` unless you use `--during-pause`.
 For a worker, `send` adds `, not in a turn` if the mailbox lacks a live agent process ID in `turn`.
 It then notifies the director unless the director sent the mail or the worker started the program that sent it.
 The program that starts the run must start the worker or tell the director.
@@ -205,8 +211,16 @@ If `CODEX_THREAD_ID` is absent or empty, `read` uses `CLAUDE_CODE_SESSION_ID`.
 If the variables identify different members, the error names both.
 An identity error stops the command before it prints or moves mail.
 
-During quiet time, `read` prints due urgent mail and leaves routine mail in `new/`.
-If only routine mail waits, it prints `No due mail.`
+During quiet time or a pause, `read` prints only due urgent mail.
+It leaves routine mail unchanged in `new/`, including mail from before the pause.
+With no due urgent mail, it prints `No due mail.`
+During a pause, it adds a final line if any routine mail waits.
+The line counts all routine messages, including those due later.
+For one message, it prints `1 message waits for the end of the pause.`
+For more messages, it prints `N messages wait for the end of the pause.`
+After the pause, the next `read` delivers due mail as usual.
+A pause does not affect a worker's `read` or hook.
+
 The command orders due mail by the time in the file name, then by message ID.
 Before the first message, it prints `Mail from other agents of your user:` and a blank line.
 This introduction does not count toward the byte limit.
@@ -227,6 +241,8 @@ An error in one mail file alone gives exit code 0. A mailbox error stops the com
 
 The command archives the messages it printed after it writes and flushes the output.
 On Linux, `read` resets signals after archiving mail if a batch limit leaves names on the due list.
+Otherwise, when a pause holds routine mail, it clears only routine signal records.
+It keeps urgent signal records even if an archive move fails.
 It moves invalid or oversized mail to `damaged/` under the original name.
 The same rule applies when the ID, priority or recipient does not match.
 The error gives the new path and cause. A successful move frees mailbox capacity.

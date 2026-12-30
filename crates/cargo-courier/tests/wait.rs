@@ -345,12 +345,20 @@ fn pause_or_damage_holds_routine_mail_until_a_staff_rename() -> io::Result<()> {
 }
 
 #[test]
-fn program_mail_waits_for_the_end_of_a_pause() -> io::Result<()> {
+fn urgent_mail_needs_during_pause_for_an_immediate_signal() -> io::Result<()> {
+    let program = "--program=check";
+    let immediate = "--during-pause";
     for (text, flags) in [
-        ("report", &["--urgent"][..]),
-        ("URGENT: report", &[]),
-        ("report", &["--urgent", "--human"]),
+        ("report", &[program, "--urgent"][..]),
+        ("URGENT: report", &[program]),
+        ("report", &[program, "--urgent", "--human"]),
+        ("report", &["--urgent"]),
+        ("report", &["--urgent", immediate]),
+        ("report", &[program, "--urgent", immediate]),
+        ("report", &[immediate]),
+        ("report", &[program, immediate]),
     ] {
+        let waits = !flags.contains(&immediate);
         let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=0.001")])?;
         let root = machine.0.path();
         let path = root.join("staff.json");
@@ -367,41 +375,50 @@ fn program_mail_waits_for_the_end_of_a_pause() -> io::Result<()> {
         );
         watches(waiter.0.id(), 2);
         let output = machine
-            .command(&["send", "--program=check", "--to", "reader", "--text", text])
+            .command(&["send", "--to", "reader", "--text", text])
             .args(flags)
             .output()?;
         assert!(output.status.success(), "{output:?}");
-        assert!(
+        assert_eq!(
             output
                 .stdout
                 .ends_with(b", waits for the end of the pause\n"),
+            waits,
             "{output:?}"
         );
         let folder = root.join("state/cargo-courier/mailboxes").join(ONE);
         let entry = fs::read_dir(folder.join("new"))?
             .next()
-            .ok_or_else(|| io::Error::other("missing program mail"))??;
+            .ok_or_else(|| io::Error::other("missing mail"))??;
         let mail: Value = serde_json::from_slice(&fs::read(entry.path())?)?;
-        assert_eq!(mail["priority"], "routine");
+        let (priority, delay) = if waits {
+            ("routine", 60)
+        } else {
+            ("urgent", 0)
+        };
+        assert_eq!(mail["priority"], priority);
         let sent: jiff::Timestamp = mail["sent_at"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing send time"))?
             .parse()
             .map_err(io::Error::other)?;
         let name = entry.file_name();
+        let due = sent.as_millisecond() + delay;
         assert!(
             name.to_string_lossy()
-                .starts_with(&format!("{}-routine-", sent.as_millisecond() + 60))
+                .starts_with(&format!("{due}-{priority}-"))
         );
-        watches(waiter.0.id(), 3);
-        waiter.idle();
         let signaled = folder.join("signaled");
-        if signaled.try_exists()? {
-            assert_eq!(fs::read_to_string(&signaled)?, "");
+        if waits {
+            watches(waiter.0.id(), 3);
+            waiter.idle();
+            if signaled.try_exists()? {
+                assert_eq!(fs::read_to_string(&signaled)?, "");
+            }
+            let pending = root.join("pending");
+            fs::write(&pending, original)?;
+            fs::rename(pending, path)?;
         }
-        let pending = root.join("pending");
-        fs::write(&pending, original)?;
-        fs::rename(pending, path)?;
         waiter.signal(1)?;
         assert_eq!(
             fs::read_to_string(signaled)?.trim_end(),

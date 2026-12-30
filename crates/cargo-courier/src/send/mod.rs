@@ -6,6 +6,7 @@ use std::io::IsTerminal;
 use std::io::Read;
 use std::path::Path;
 
+use crate::cli::arguments::DURING_PAUSE;
 use crate::cli::arguments::Flag;
 use crate::cli::arguments::HUMAN;
 use crate::cli::arguments::KEY;
@@ -94,7 +95,7 @@ pub(crate) fn agent(
         priority,
         repeat: RepeatPolicy::Standard,
     };
-    draft.deliver(&staff, recipient, settings, from, options.flag(HUMAN))
+    draft.deliver(&staff, recipient, settings, from, options)
 }
 
 struct Draft<'a> {
@@ -186,7 +187,7 @@ pub(crate) fn program(
         let recipient = recipient?;
         staff.check_recipient(recipient, config)?;
         valid?;
-        draft.deliver(&staff, recipient, config, from, options.flag(HUMAN))
+        draft.deliver(&staff, recipient, config, from, options)
     };
     attempt().unwrap_or_else(|problem| {
         let reason = draft.failure_reason(&problem);
@@ -310,22 +311,30 @@ impl Draft<'_> {
         journal::report(self.socket, sender, self.to, problem, &text)
     }
 
+    fn delivery_priority(
+        &self,
+        recipient: &StaffRow,
+        during_pause: Flag,
+    ) -> (Priority, &'static str) {
+        if recipient.paused != Pause::Active || recipient.is_worker() {
+            return (self.priority, "");
+        }
+        match during_pause {
+            Flag::Present => (Priority::Urgent, ""),
+            Flag::Absent => (Priority::Routine, ", waits for the end of the pause"),
+        }
+    }
+
     fn deliver(
         &self,
         staff: &Staff,
         recipient: &StaffRow,
         settings: &Settings,
         from: Sender,
-        human: Flag,
+        options: &ReadArguments,
     ) -> Result<(Outcome, String), Problem> {
-        let (priority, pause_suffix) = if recipient.paused == Pause::Active
-            && !recipient.is_worker()
-            && matches!(from.kind(), SenderKind::Program(_))
-        {
-            (Priority::Routine, ", waits for the end of the pause")
-        } else {
-            (self.priority, "")
-        };
+        let (priority, pause_suffix) =
+            self.delivery_priority(recipient, options.flag(DURING_PAUSE));
         let delay = match priority {
             Priority::Routine if !recipient.is_worker() => recipient.delay_ms(settings),
             _ => 0,
@@ -342,7 +351,7 @@ impl Draft<'_> {
             RepeatPolicy::Standard => {
                 let delivery = match priority {
                     Priority::Routine => Delivery::Routine(delay),
-                    Priority::Urgent if human == Flag::Present => Delivery::Immediate,
+                    Priority::Urgent if options.flag(HUMAN) == Flag::Present => Delivery::Immediate,
                     Priority::Urgent => Delivery::Guarded(settings),
                 };
                 (None, delivery)

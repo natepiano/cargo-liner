@@ -15,9 +15,11 @@ use super::event;
 use crate::constants;
 use crate::constants::LOCK;
 use crate::constants::NEW;
+use crate::identity::Priority;
 use crate::mailbox;
 use crate::mailbox::LockMode;
 use crate::mailbox::MAILBOXES_FOLDER;
+use crate::mailbox::MailName;
 use crate::mailbox::QUIET_UNTIL;
 use crate::message::Timestamp;
 use crate::outcome;
@@ -85,7 +87,28 @@ fn permit_second_signal(folder: &Path, new: &Path, path: &Path) -> Result<(), Pr
     Ok(())
 }
 
-pub(crate) fn reset_after_batch(id: &str) -> Result<(), Problem> { reset(id, QuietTime::Keep) }
+pub(crate) fn reset_after_batch(id: &str, partial: bool) -> Result<(), Problem> {
+    if partial {
+        return reset(id, QuietTime::Keep);
+    }
+    // A pause holds routine mail. An urgent file can still wait after an archive error.
+    let folder = mailbox_path(id)?;
+    let _guard = mailbox::lock(&folder.join(LOCK), LockMode::Create)?;
+    let records = signals::read_state(&folder.join(SIGNALED))?;
+    let mut urgent = String::new();
+    let mut changed = false;
+    for (name, state) in signals::records(&records) {
+        if MailName::try_from(name).is_ok_and(|mail| mail.priority == Priority::Routine) {
+            changed = true;
+        } else {
+            state.append(name, &mut urgent);
+        }
+    }
+    if changed {
+        publish(&folder, TEMPORARY_RESET, SIGNALED, &urgent)?;
+    }
+    Ok(())
+}
 
 pub(super) fn reset(id: &str, quiet: QuietTime) -> Result<(), Problem> {
     let folder = mailbox_path(id)?;

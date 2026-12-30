@@ -71,19 +71,28 @@ fn only_a_program_can_exceed_the_body_limit() -> io::Result<()> {
 
 #[test]
 fn standard_input_uses_the_limit_for_the_original_priority() -> io::Result<()> {
-    for (start, priority, limit) in [("report", "routine", 4096), ("BLOCKED:", "urgent", 2048)] {
+    for (start, priority, limit, delivery) in [
+        ("report", "routine", 4096, "routine"),
+        ("BLOCKED:", "urgent", 2048, "urgent"),
+        ("report", "routine", 4096, "urgent"),
+    ] {
         let machine = Machine::new(&[
             ("body_bytes=4096", "body_bytes=4"),
             ("routine_bytes=131072", "routine_bytes=4096"),
             ("urgent_bytes=65536", "urgent_bytes=2048"),
         ])?;
+        let mut command = machine.command(&["send", "--to", "reader", PROGRAM]);
+        if delivery != priority {
+            let path = machine.0.path().join("staff.json");
+            let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            staff["rows"][1]["paused"] = Value::Bool(true);
+            fs::write(path, staff.to_string())?;
+            command.arg("--during-pause");
+        }
         let file = machine.0.path().join("input");
-        let send = |text: &str| {
+        let mut send = |text: &str| {
             fs::write(&file, text)?;
-            machine
-                .command(&["send", "--to", "reader", PROGRAM])
-                .stdin(File::open(&file)?)
-                .output()
+            command.stdin(File::open(&file)?).output()
         };
         let text = format!("{start}{}", "x".repeat(limit - start.len()));
         let id = support::saved(&send(&text)?)?;
@@ -91,7 +100,7 @@ fn standard_input_uses_the_limit_for_the_original_priority() -> io::Result<()> {
         let saved = inbox.join("text").join(format!("{id}.txt"));
         assert_eq!(fs::read(&saved)?, text.as_bytes());
         let mail = only_mail(&inbox)?;
-        assert_eq!(mail["priority"], priority);
+        assert_eq!(mail["priority"], delivery);
         assert_eq!(
             mail["body"],
             format!(
@@ -115,6 +124,19 @@ fn standard_input_uses_the_limit_for_the_original_priority() -> io::Result<()> {
                 .is_some_and(|body| body.starts_with(&reason)),
             "{notice}"
         );
+        if delivery != priority {
+            // The original priority limits input. The urgent limit must fit the stored preview.
+            let path = machine.0.path().join("conf/send.conf");
+            let settings = fs::read_to_string(&path)?;
+            fs::write(
+                path,
+                settings.replace("urgent_bytes=2048", "urgent_bytes=1"),
+            )?;
+            let full = send(&text)?;
+            refused(&full);
+            assert!(String::from_utf8_lossy(&full.stdout).contains("urgent mailbox"));
+            assert_eq!(only_mail(&inbox)?, mail);
+        }
     }
     Ok(())
 }
@@ -136,7 +158,7 @@ fn a_held_key_and_a_full_mailbox_leave_no_extra_text() -> io::Result<()> {
         format!("HELD: {first} for reader has the same key\n")
     );
 
-    let paused = Machine::new(&[])?;
+    let paused = Machine::new(&[("routine_bytes=131072", "routine_bytes=4096")])?;
     let path = paused.0.path().join("staff.json");
     let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
     staff["rows"][1]["paused"] = Value::Bool(true);

@@ -11,6 +11,8 @@ use std::process::Stdio;
 use std::sync::Barrier;
 use std::thread;
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde_json::Value;
 use serde_json::json;
 use support::entries;
@@ -592,17 +594,53 @@ fn quiet_period_depends_on_recipient_and_priority() -> io::Result<()> {
 }
 
 #[test]
-fn agent_mail_and_program_mail_without_a_pause_stay_urgent() -> io::Result<()> {
+fn a_pause_makes_new_mail_routine_unless_the_sender_uses_during_pause() -> io::Result<()> {
     let reader = ("reader", INBOX, 1_usize);
     let worker = ("worker:reader/helper", "s00000000003", 2_usize);
     let program = &["--urgent", "--program=check"][..];
-    for ((to, inbox, row), text, flags, pause) in [
-        (reader, "report", &["--urgent"][..], Some(json!({}))),
-        (reader, "URGENT: report", &[], Some(json!({}))),
-        (reader, "report", &["--urgent", "--human"], Some(json!({}))),
-        (reader, "report", program, Some(Value::Null)),
-        (reader, "report", program, None),
-        (worker, "report", program, Some(json!({}))),
+    let urgent = &["--urgent"][..];
+    let during = &["--during-pause"][..];
+    let routine_program = &["--program=check", "--during-pause"][..];
+    let urgent_program = &["--program=check", "--during-pause", "--urgent"][..];
+    let paused = || Some(json!({}));
+    let paused_director = (worker.0, worker.1, reader.2);
+    for ((to, inbox, row), text, flags, pause, priority, waits) in [
+        (reader, "report", urgent, paused(), "routine", true),
+        (reader, "URGENT: report", &[], paused(), "routine", true),
+        (
+            reader,
+            "report",
+            &["--urgent", "--human"],
+            paused(),
+            "routine",
+            true,
+        ),
+        (reader, "report", during, paused(), "urgent", false),
+        (reader, "report", routine_program, paused(), "urgent", false),
+        (
+            reader,
+            "report",
+            program,
+            Some(Value::Null),
+            "urgent",
+            false,
+        ),
+        (reader, "report", program, None, "urgent", false),
+        (reader, "report", routine_program, None, "routine", false),
+        (reader, "report", urgent_program, None, "urgent", false),
+        (reader, "report", &[], None, "routine", false),
+        (reader, "report", during, None, "routine", false),
+        (reader, "report", urgent, None, "urgent", false),
+        (
+            reader,
+            "report",
+            &["--urgent", "--during-pause"],
+            None,
+            "urgent",
+            false,
+        ),
+        (worker, "report", program, paused(), "urgent", false),
+        (paused_director, "report", urgent, paused(), "urgent", false),
     ] {
         let machine = Machine::new(&[])?;
         if let Some(value) = pause {
@@ -612,15 +650,28 @@ fn agent_mail_and_program_mail_without_a_pause_stay_urgent() -> io::Result<()> {
             fs::write(path, staff.to_string())?;
         }
         let output = machine.send(to, text).args(flags).output()?;
-        saved(&output)?;
-        assert!(
-            !String::from_utf8_lossy(&output.stdout).contains("waits for the end of the pause")
-        );
+        let id = saved(&output)?;
         let files = entries(&machine.mailbox(inbox).join("new"))?;
         assert_eq!(files.len(), 1);
         let mail: Value = serde_json::from_slice(&fs::read(&files[0])?)?;
-        assert_eq!(mail["priority"], "urgent");
-        assert_eq!(due_time(&files[0])?, sent_time(&mail)?);
+        assert_eq!(mail["priority"], priority);
+        let delay = if priority == "urgent" { 0 } else { 900_000 };
+        let due = due_time(&files[0])?;
+        assert_eq!(due, sent_time(&mail)? + delay);
+        let suffix = ", waits for the end of the pause";
+        let answer = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(answer.contains(suffix), waits, "{output:?}");
+        if inbox == INBOX {
+            let time = Timestamp::from_millisecond(due)
+                .map_err(io::Error::other)?
+                .to_zoned(TimeZone::UTC);
+            let time = time.strftime("%Y-%m-%d %H:%M");
+            let pause = if waits { suffix } else { "" };
+            assert_eq!(
+                answer,
+                format!("SAVED: {id} for reader, due {time} UTC, not live{pause}\n")
+            );
+        }
     }
     Ok(())
 }

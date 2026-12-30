@@ -513,7 +513,7 @@ fn signal_lock_released(root: &Path) -> io::Result<()> {
 }
 
 #[test]
-fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Result<()> {
+fn codex_signals_both_kept_messages_when_the_pause_ends() -> io::Result<()> {
     let _children = own_children();
     let machine = Machine::new(&[("batch.messages=8", "batch.messages=1")])?;
     let root = machine.0.path();
@@ -538,7 +538,7 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
     }
     install_recorder(root)?;
     let input = json!({"hook_event_name":"SessionStart","session_id":SENDER});
-    let agent = Agent::start(&machine, "codex", &input)?;
+    let mut agent = Agent::start(&machine, "codex", &input)?;
     assert_eq!(agent.result(0)?, "");
     let pid = agent.waiter(CODEX_INBOX).as_raw_nonzero();
     let prefix = format!("{pid}|queue|--thread|{SENDER}|--message|");
@@ -561,7 +561,11 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
         .output()?;
     assert!(read.status.success(), "{read:?}");
     assert!(read.stderr.is_empty(), "{read:?}");
-    assert_eq!(fs::read_dir(&new)?.count(), 1);
+    assert_eq!(
+        read.stdout,
+        b"No due mail.\n2 messages wait for the end of the pause.\n"
+    );
+    assert_eq!(fs::read_dir(&new)?.count(), 2);
     // The third watch proves the waiter saw the pause after the reset.
     condition::until(|| {
         let files = fs::read_dir(format!("/proc/{pid}/fdinfo")).ok()?;
@@ -574,13 +578,21 @@ fn codex_signals_the_remaining_routine_message_when_the_pause_ends() -> io::Resu
     assert_eq!(fs::read_to_string(&signaled)?, "");
     assert_eq!(fs::read_to_string(root.join("log"))?, first);
 
+    let tool = json!({"hook_event_name":"PostToolUse","session_id":SENDER});
+    fs::write(root.join("input"), tool.to_string())?;
+    agent.repeat()?;
+    assert_eq!(agent.result(0)?, "");
+    assert_eq!(fs::read_dir(&new)?.count(), 2);
+
     fs::write(&pending, original)?;
     fs::rename(pending, staff)?;
     let both = recorded_signals(root, 2);
-    assert_eq!(both, format!("{first}{prefix}{SIGNAL}"));
+    assert_eq!(both, format!("{first}{first}"));
     signal_lock_released(root)?;
     assert_eq!(fs::read_to_string(root.join("log"))?, both);
-    assert!(new.join(fs::read_to_string(signaled)?.trim_end()).is_file());
+    let records = fs::read_to_string(signaled)?;
+    assert_eq!(records.lines().count(), 2);
+    assert!(records.lines().all(|name| new.join(name).is_file()));
     Ok(())
 }
 

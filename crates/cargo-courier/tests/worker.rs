@@ -174,6 +174,43 @@ fn addresses_select_the_worker_and_idle_notices_keep_priority() -> IoResult<()> 
 }
 
 #[test]
+fn a_paused_worker_gets_routine_mail_from_read_and_the_hook() -> IoResult<()> {
+    let worker = Worker::new("claude")?;
+    let machine = &worker.machine;
+    let path = machine.0.path().join("staff.json");
+    let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    staff["rows"][2]["paused"] = json!({});
+    fs::write(path, staff.to_string())?;
+    let output = machine
+        .send(ADDRESS, "routine")
+        .env_remove("CODEX_THREAD_ID")
+        .arg("--during-pause")
+        .output()?;
+    let id = support::saved(&output)?;
+    let files = worker.new_mail(WORKER)?;
+    assert_eq!(files.len(), 1);
+    let mail: Value = serde_json::from_slice(&fs::read(&files[0])?)?;
+    assert_eq!(mail["priority"], "routine");
+    let read = machine
+        .command(&["read"])
+        .env("CLAUDE_CODE_SESSION_ID", SESSION)
+        .output()?;
+    assert!(read.status.success(), "{read:?}");
+    let text = String::from_utf8_lossy(&read.stdout);
+    assert!(text.contains(&id), "{text}");
+    assert!(!text.contains("end of the pause"), "{text}");
+
+    let first = support::saved(&worker.director_send("first")?)?;
+    let second = support::saved(&worker.director_send("URGENT: second")?)?;
+    let event = "UserPromptSubmit";
+    let text = context(&worker.event(event)?, event)?;
+    assert!(text.contains(&first) && text.contains(&second), "{text}");
+    assert!(!text.contains("end of the pause"), "{text}");
+    assert_eq!(worker.new_mail(WORKER)?, [] as [PathBuf; 0]);
+    Ok(())
+}
+
+#[test]
 fn worker_program_mail_skips_only_the_notice_for_its_own_worker() -> IoResult<()> {
     enum Starter {
         Recipient,

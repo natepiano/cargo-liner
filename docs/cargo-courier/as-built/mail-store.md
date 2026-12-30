@@ -99,12 +99,15 @@ The urgent repeat guard misses a repeated long text because each path differs. A
 Short messages skip steps 9 through 11. A failure after step 11 can leave a text file without a message.
 
 The same lock protects the due time, repeat check, count and rename.
-For a paused agent, `send` saves program mail with routine priority and the usual delay of the agent.
+For a paused agent, `send` saves new mail from agents and programs with routine priority and the usual delay.
 The staff row indicates a pause when `paused` exists and its value differs from `null`.
 This rule overrides `--urgent`, urgent prefixes and `--human`. It leaves key checks in effect.
 The input limit and failure notices use the original priority.
-Agent mail, worker mail, service notices and earlier messages keep their priority.
-For program mail to a paused agent, `send` appends `, waits for the end of the pause` to the `SAVED` answer.
+For a paused agent, `send` appends `, waits for the end of the pause` to the `SAVED` answer.
+With `--during-pause`, `send` makes mail for a paused agent urgent and due immediately.
+It omits the pause from the answer. Urgent mailbox limits, key checks and the urgent repeat guard apply.
+The option has no effect for workers or agents without a pause.
+Mail to workers, service notices and earlier messages keep their priority.
 
 Urgent mail uses the send time.
 For other recipients, routine mail adds the quiet period from `send.conf` to the send time in milliseconds.
@@ -258,6 +261,18 @@ The reader locks the archive directory to exclude a second reader during output.
 It takes the mailbox lock to list due files, move damaged files, archive the batch and reset signals.
 The reader releases the mailbox lock before output.
 When a worker is outside a turn, `send` waits for the reader lock while the hook writes its output.
+The command uses the pause from the same staff row that identifies the reader.
+During a pause, it selects only due urgent mail and leaves all routine files unchanged in `new/`.
+This includes routine mail from before the pause and mail due later.
+The command prints the urgent batch or `No due mail.` first.
+For one routine message, it adds `1 message waits for the end of the pause.`
+For more routine messages, it adds `N messages wait for the end of the pause.`
+On Linux, a successful archive move with due names left clears all signal records.
+Otherwise, when a pause holds routine mail, the reader clears only routine records under the mailbox lock.
+It preserves each urgent name and signal state. It replaces `signaled` only if it removes a routine record.
+After the pause, the next read selects due mail as usual.
+The pause does not affect worker commands or worker hooks.
+
 The reader sorts due names by numeric due time, then message ID.
 It reads the JSON and checks the ID, priority and recipient against the file and mailbox.
 For each file error, the reader reports the operation, path and cause on one line of standard error.
@@ -429,7 +444,7 @@ Paths in this table start at `crates/cargo-courier/`.
 | Starting agent with and without a staff row | `tests/send.rs` · `a_program_keeps_the_conversation_of_the_starting_agent` |
 | Program names and sender forms | `src/message/mod.rs` · `program_names_preserve_the_caller_and_identify_the_outer_program` |
 | Program keys, status by key, time limits and concurrent delivery | `tests/key.rs` |
-| Program mail during a pause | `tests/wait.rs`, `tests/send.rs`, `tests/failed_send.rs` and `tests/long_text.rs` |
+| Agent and program mail during a pause | `tests/wait.rs`, `tests/send.rs`, `tests/failed_send.rs` and `tests/long_text.rs` |
 | Program repeat counts | `tests/send.rs` · `urgent_copies_count_by_program_across_conversations` |
 | Full mailbox after program mail | `tests/notices.rs` · `a_full_mailbox_notice_names_the_program` |
 | Second staff name conflict with valid or invalid settings | `src/cli/command.rs` · `failed_sends_use_the_journal` |

@@ -5,11 +5,14 @@ use crate::config::Settings;
 use crate::hook;
 #[cfg(target_os = "linux")]
 use crate::hook::ContextEvent;
+use crate::identity::Priority;
+use crate::mailbox::MailName;
 use crate::mailbox::Mailbox;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::message::notice;
 use crate::outcome::Problem;
+use crate::routing::Pause;
 use crate::routing::Staff;
 use crate::zone::Zone;
 
@@ -27,14 +30,20 @@ pub(crate) fn group_within_limit(
 pub(crate) fn run(args: &Arguments, settings: &Settings) -> Result<(), Problem> {
     args.read(&[])?.no_words()?;
     let staff = Staff::load()?;
-    let id = &staff.reader()?.id;
-    let mailbox = Mailbox::open(id)?;
-    deliver(&mailbox, settings, DeliveryTarget::Command)
+    let reader = staff.reader()?;
+    let mailbox = Mailbox::open(&reader.id)?;
+    let target = if reader.paused == Pause::Active && !reader.is_worker() {
+        DeliveryTarget::Paused
+    } else {
+        DeliveryTarget::Command
+    };
+    deliver(&mailbox, settings, target)
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum DeliveryTarget {
     Command,
+    Paused,
     #[cfg(target_os = "linux")]
     Worker(ContextEvent),
 }
@@ -42,22 +51,62 @@ pub(crate) enum DeliveryTarget {
 #[cfg(target_os = "linux")]
 const HOOK_BYTES: usize = 10_000;
 
+fn due_mail(mailbox: &Mailbox, target: DeliveryTarget) -> Result<(Vec<MailName>, usize), Problem> {
+    let now = Timestamp::now().unix_millis();
+    let mut held = 0;
+    let names = match target {
+        DeliveryTarget::Command => mailbox.due(now)?,
+        DeliveryTarget::Paused => {
+            // Count future routine mail too. Only urgent mail can enter the batch.
+            let mut names = mailbox.due(u64::MAX)?;
+            names.retain(|name| {
+                if name.priority == Priority::Routine {
+                    held += 1;
+                    false
+                } else {
+                    name.due <= now
+                }
+            });
+            names
+        },
+        #[cfg(target_os = "linux")]
+        DeliveryTarget::Worker(_) => mailbox.due(u64::MAX)?,
+    };
+    Ok((names, held))
+}
+
+fn print_batch(text: &str, held: usize) -> Result<(), Problem> {
+    let batch = if text.is_empty() {
+        "No due mail."
+    } else {
+        text
+    };
+    match held {
+        0 => output::write(batch),
+        1 => output::write(format_args!(
+            "{batch}\n1 message waits for the end of the pause."
+        )),
+        _ => output::write(format_args!(
+            "{batch}\n{held} messages wait for the end of the pause."
+        )),
+    }?;
+    Ok(())
+}
+
 pub(crate) fn deliver(
     mailbox: &Mailbox,
     settings: &Settings,
     target: DeliveryTarget,
 ) -> Result<(), Problem> {
     let _reader = mailbox.lock_reader()?;
-    let (count, bytes, deadline) = match target {
-        DeliveryTarget::Command => (
-            settings.batch.messages,
-            settings.batch.bytes,
-            Timestamp::now().unix_millis(),
-        ),
+    let (count, bytes) = match target {
+        DeliveryTarget::Command | DeliveryTarget::Paused => {
+            (settings.batch.messages, settings.batch.bytes)
+        },
         #[cfg(target_os = "linux")]
-        DeliveryTarget::Worker(_) => (u64::MAX, HOOK_BYTES as u64, u64::MAX),
+        DeliveryTarget::Worker(_) => (u64::MAX, HOOK_BYTES as u64),
     };
-    let mut names = mailbox.due(deadline)?;
+    let (mut names, held) = due_mail(mailbox, target)?;
     names.sort_unstable_by(|left, right| right.cmp(left));
     #[cfg(target_os = "linux")]
     let date = settings.zone.today();
@@ -84,7 +133,7 @@ pub(crate) fn deliver(
         };
         let candidate = format!("{INTRODUCTION}\n\n{body}");
         text = match target {
-            DeliveryTarget::Command => candidate,
+            DeliveryTarget::Command | DeliveryTarget::Paused => candidate,
             #[cfg(target_os = "linux")]
             DeliveryTarget::Worker(event) => {
                 let json = hook::context(event, &candidate);
@@ -108,25 +157,32 @@ pub(crate) fn deliver(
         };
         archive.push(name);
     }
-    if archive.is_empty() {
-        if matches!(target, DeliveryTarget::Command) {
-            output::write("No due mail.")?;
-        }
-        return Ok(());
-    }
-    output::write(text)?;
     let date = match target {
-        DeliveryTarget::Command => settings.zone.today(),
+        DeliveryTarget::Command | DeliveryTarget::Paused => {
+            print_batch(&text, held)?;
+            settings.zone.today()
+        },
         #[cfg(target_os = "linux")]
-        DeliveryTarget::Worker(_) => date,
+        DeliveryTarget::Worker(_) => {
+            if archive.is_empty() {
+                return Ok(());
+            }
+            output::write(text)?;
+            date
+        },
     };
-    let moved = mailbox.keep(&archive, &date)?;
-    if moved == 0 || names.is_empty() {
+    let moved = if archive.is_empty() {
+        0
+    } else {
+        mailbox.keep(&archive, &date)?
+    };
+    let partial = moved > 0 && !names.is_empty();
+    if held == 0 && !partial {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    if matches!(target, DeliveryTarget::Command)
-        && let Err(error) = hook::reset_after_batch(&mailbox.owner().to_string())
+    if matches!(target, DeliveryTarget::Command | DeliveryTarget::Paused)
+        && let Err(error) = hook::reset_after_batch(&mailbox.owner().to_string(), partial)
     {
         output::error(error);
     }

@@ -122,6 +122,36 @@ fn a_program_key_survives_read_and_changes_of_conversation() -> io::Result<()> {
 }
 
 #[test]
+fn during_pause_keeps_key_and_urgent_repeat_checks() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    let path = machine.0.path().join("staff.json");
+    let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    staff["rows"][1]["paused"] = json!({});
+    fs::write(path, staff.to_string())?;
+
+    let keyed = || send(&machine, "batch").arg("--during-pause").output();
+    let id = support::saved(&keyed()?)?;
+    let before = machine.snapshot()?;
+    held(&keyed()?, &id);
+    assert_eq!(machine.snapshot()?, before);
+
+    let urgent = || {
+        machine
+            .send("reader", "another report")
+            .args(["--program=check", "--during-pause"])
+            .output()
+    };
+    support::saved(&urgent()?)?;
+    support::saved(&urgent()?)?;
+    let before = machine.snapshot()?;
+    let third = urgent()?;
+    assert_eq!(third.status.code(), Some(3), "{third:?}");
+    assert!(third.stdout.starts_with(b"HELD: "), "{third:?}");
+    assert_eq!(machine.snapshot()?, before);
+    Ok(())
+}
+
+#[test]
 fn a_key_precedes_capacity_and_human_override() -> io::Result<()> {
     let machine = Machine::new(&[("urgent_messages=8", "urgent_messages=1")])?;
     let id = support::saved(&send(&machine, "batch").arg("--urgent").output()?)?;
