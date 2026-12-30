@@ -1062,7 +1062,7 @@ pub(super) struct UnmergedBranchPaths {
 }
 
 /// The merge of two commits, and the commit that the result is compared with.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub(super) struct MergeComparison {
     pub(super) compared: GitObjectId,
     ours:                GitObjectId,

@@ -29,13 +29,14 @@ The backdrop feature is optional and is not enabled by cargo-port itself.
 | `main.rs` | Calls `tui::run` to start the application. |
 | `tui/terminal/run.rs` | Limits allocator arenas on GNU/Linux. |
 | `config/` | Resolves configuration, validates values, and supplies active configuration. |
-| `cache_paths.rs` | Resolves the application cache root that the CI and lint caches use. |
+| `cache_paths.rs` | Resolves the default and configured cache roots. |
 | `channel.rs` | Supplies the crossbeam channel and selection types. |
-| `ci.rs` | Defines GitHub runs, jobs, status, and repository identities. |
+| `ci.rs` | Defines GitHub runs, jobs, and their status. |
 | `http/` | Owns authentication, requests, quota caches, and service state. |
 | `lint/` | Owns lint workers, triggers, status, history, and cache reclamation. |
 | `project/` | Owns roots, project entries, Cargo metadata, Git data, and visibility. |
 | `scan/` | Discovers projects and schedules metadata and enrichment jobs. |
+| `support/` | Supplies shared functions that normalize branch names and resolve the active cache root. |
 | `watcher/` | Registers subscriptions, filters events, and schedules refreshes. |
 | `scan/discovery.rs` | `enrichment_job` collects Git data, disk usage, language statistics, test counts, and available crates.io metadata. |
 | `crates/tui_pane/src/process_groups.rs` | Checks Unix processes and controls process groups. |

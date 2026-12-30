@@ -1,4 +1,3 @@
-use crate::config;
 use crate::config::CargoPortConfig;
 use crate::constants::APP_NAME;
 use crate::project::AbsolutePath;
@@ -18,12 +17,6 @@ pub(crate) fn configured_app_cache_root_for(cargo_port_config: &CargoPortConfig)
     }
 
     AbsolutePath::resolve_no_canonicalize(&cargo_port_config.cache.root, &default_app_cache_root())
-}
-
-/// Resolve the active app cache root from the process' last good config.
-pub(crate) fn app_cache_root() -> AbsolutePath {
-    let cargo_port_config = config::active_config();
-    configured_app_cache_root_for(&cargo_port_config)
 }
 
 #[cfg(test)]

@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Linked checkouts share one trunk history walk when Git history permits it. The final merge settings checks run in parallel (List 6127).
+
+- Saved merge answers share paths and lists in `merge-answers-v2.json`. The file keeps up to 4,096 answers within 1 MiB and starts with the old answers (List 7507).
+
 - One `cargo-berth release` ends the reservation when the integration target has the work and the reserved files are clean (List 6851).
 
 - The Bash hook states each folder mismatch and each list of unclaimed files once in 24 hours for each session id and agent id, even across session starts.
@@ -82,7 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A drift check removes a file from an active reservation when an earlier drift check added it and the file holds no work: no change in the folder, nothing staged, and no commit since the claim or since the start of the work touches it. The removal needs `HEAD` on the branch that the claim recorded. A file that a claim or `cargo-berth check --path` names, a file with an order, delay or override answer, and the last file always stay. The journal gets one `narrow` record with the list of files for each reservation, and the drift answer has the effect `narrowed`. The Bash hook stays quiet about it. A program from before the record `narrow` cannot read a journal that contains it. So each program that uses the repository must know the record (List 6100).
 
-- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same commits. This includes the check of a merge commit after `git commit`. The answers are in `merge-answers.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge. A version that asks Git or reads its answer in a different way also starts a new merge.
+- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same commits. This includes the check of a merge commit after `git commit`. The answers are in `merge-answers-v2.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge. A version that asks Git or reads its answer in a different way also starts a new merge.
 
 - An ordering refusal that cannot verify the predecessor no longer tells the reader to restore missing Git objects when no object is known to be missing. It gives the `release` command that reads the cause and its repair (List 3093).
 
@@ -225,6 +228,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a squash, a local edit to a regular file that only the target changed no longer keeps the last stale reservation open. The board explains why a reservation stays open and how to end it (List 7343).
 - The stale scan keeps the last reservation for a checkout and target while the target lacks committed changes outside the reserved files (List 7343).
 - Bash hooks reuse saved orphan comparisons when both tips and the merge settings match (List 7315).
 - Saved work checks compare active files with the phase start before they compare them with HEAD.

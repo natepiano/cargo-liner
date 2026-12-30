@@ -170,7 +170,7 @@ It starts no Git process, except one `git rev-list --first-parent` for each inte
 ### Saved merges
 
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
-`SavedMerges` keeps successful merge results and history answers for orphans and saved work warnings in `merge-answers.json` when the settings are certain.
+`SavedMerges` keeps successful merge results and history answers for orphans and saved work warnings in `merge-answers-v2.json` when the settings are certain.
 For live holders, `RepositorySnapshot::unmerged_branch_paths` checks history first.
 If the history read proves that the target contains the head, the check reads no merge settings and saves no entry.
 A shallow repository can require Git even when the target contains the head.
@@ -238,18 +238,26 @@ One checkout needs no worker. Up to eight workers take checkouts from one queue 
 With two or more checkouts, the queue stays unread if no worker starts. A worker panic discards that worker’s results.
 Only unchanged, certain settings permit a save.
 
-A missing, unreadable or damaged file gives no answers, and the next merge replaces it. A failed merge saves nothing.
+The file stores each settings digest, path and ordered path list once.
+Each list contains path numbers. Each answer contains a settings number, the comparison and a list number.
+A command builds each list once and shares it across answers. It indexes answers by settings and comparison.
+Only a request for paths copies the selected list.
+An invalid number or an unreadable file gives no answers. The next successful save replaces the file.
+Only when the new file is absent does a command read `merge-answers.json` for its initial answers.
+The first save writes only the new file. Older programs continue to use the old file.
+A failed merge saves nothing.
 Each `SavedMerges` value writes the file at most once, when its observations end.
 It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
 No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
 When two commands write at one moment, the answers of one of them can be absent. The next request to `SavedMerges::paths` for a missing answer repeats the merge.
 
-The file keeps at most 512 answers and 1 MiB. One answer above 1 MiB is not saved and removes no other answer. Its order is the use order of the compared commits: the commit that receives the merge, or the merge commit.
-A writer moves the answers of each compared commit that it used to the end, and the answers at the start leave first.
-A complete check uses the present target, so the answers for that target stay, and the answers for an old target leave.
-512 is about 110 reservations against the present target, the same number against the target before it, and room for the comparisons between worktrees.
-1 MiB is about 40 paths for each answer.
-`SessionStart` removes the file, and a temporary file of a stopped writer, 24 hours after its last write.
+The 1 MiB limit bounds the encoded bytes that each command reads.
+The 4,096 answer limit leaves room for many worktree heads and bounds the number of answers that a command expands.
+A writer moves the answers for each compared commit that it used to the end.
+It keeps the newest answers first and counts each shared row once.
+An answer that exceeds the byte limit alone removes no other answer.
+A complete check uses the present target, so its answers stay longer than those for an old target.
+`SessionStart` removes each file and each temporary file 24 hours after its last write.
 
 ### Status of the other worktrees
 
@@ -508,9 +516,22 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-The stale scan checks the last reservation that can protect each file in a checkout for its target.
-A plan hold protects only its plan files. Each reservation also protects its work on a claim branch that the holder left.
-If every remaining protected file has a local change, `read::dirty_file_changes` compares the committed entries in the process.
+Each direct `board` call and each screen refresh repeats the scope checks for a stale reservation that still protects committed work. Hook calls skip this scan.
+Each pass can start three Git processes for these checks.
+
+1. The scan runs `git diff <target>...<HEAD>` once per checkout, target commit and holder commit.
+2. It runs `git diff <phase-start>...<HEAD>` for each reservation that reaches the phase check, unless the phase start equals `HEAD`.
+3. It runs `git merge-base --is-ancestor` if the reserved paths have no commit and the phase start differs from the target commit of the claim.
+
+The scan checks the cover before the phase check.
+A commit in the reserved paths or work from before the claim can require remote confirmation.
+A direct `board` call reads each awaited remote branch once. A screen refresh reads no remote branch. A successful read starts another pass, which can repeat both comparisons.
+
+The scan then checks whether the reservation alone protects committed work.
+One other open ordinary reservation for the checkout and target ends this check for all files.
+A plan hold protects only its plan files. The scan ignores reservations that this pass will end.
+The check stops at the first file that only this reservation protects and that has no local edits.
+If only dirty files remain and the commits differ, `read::dirty_file_changes` compares committed entries in the process.
 This check uses no saved merge answer. A failed read or a need for Git keeps the reservation open.
 Shallow repositories and replaced commits can require Git for history reads.
 When history reads need Git, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.
@@ -545,7 +566,7 @@ A failed trunk comparison ends the check for that target.
 With uncertain settings, the same costs apply on each complete check, even without a new commit.
 The warning skips the history walk in that case because it cannot save the result.
 
-For different tips, the warning checks `merge-answers.json` before it walks the history of HEAD.
+For different tips, the warning checks `merge-answers-v2.json` before it walks the history of HEAD.
 Only the warning can reuse a comparison error for the same tips and settings for one hour.
 A saved success takes priority. A saved answer avoids both the walk and the merge.
 One walk serves all holders of the same target tip.

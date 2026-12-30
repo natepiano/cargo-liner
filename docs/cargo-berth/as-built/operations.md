@@ -669,10 +669,19 @@ comparison. If the read fails or needs Git, the scan keeps the reservation
 and checks again on the next pass. A rename, conflicting edits or multiple
 merge bases can delay release indefinitely.
 
-After a squash, an untracked file can keep the reservation open if the
-target has the same changes but other files differ.
+After a squash, the comparison needs readable history and one merge base.
+A local edit alone does not prevent release if all three trees contain
+the regular file and the holder entry matches the base.
+An untracked file can delay release when the holder tree differs from
+both the target tree and the merge base tree.
+The same limit applies to missing entries, symbolic links and submodules.
 
 Shallow repositories and replaced commits can require Git for history reads.
+When these reads need Git and the commits differ, the scan keeps the last
+reservation that protects a dirty file.
+The board explains why the reservation stays open and gives the owner a
+`release --keep-work` command for the live checkout.
+
 When history reads need Git, a checkpoint with uncommitted work and a live
 ordering successor can add one `git rev-list` call.
 

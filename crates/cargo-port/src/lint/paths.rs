@@ -8,12 +8,17 @@ use crate::config::CargoPortConfig;
 use crate::constants::LINTS_CACHE_DIR;
 use crate::constants::LINTS_LATEST_JSON;
 use crate::project::AbsolutePath;
+use crate::support;
 
 /// Canonical cache directory for all per-project lint status files.
 pub fn cache_root() -> AbsolutePath { lint_runs_root() }
 
 /// Cache root for lint runs keyed by project.
-fn lint_runs_root() -> AbsolutePath { cache_paths::app_cache_root().join(LINTS_CACHE_DIR).into() }
+fn lint_runs_root() -> AbsolutePath {
+    support::cache_root::app_cache_root()
+        .join(LINTS_CACHE_DIR)
+        .into()
+}
 
 /// Cache root for project lint runs under the supplied `CargoPortConfig`.
 pub(crate) fn lint_runs_root_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
