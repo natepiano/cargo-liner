@@ -17,7 +17,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::constants::SAVED_STATE_PREPARATION_MESSAGE;
-use super::constants::SAVED_WORK_SYSTEM_MESSAGE;
 use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
@@ -575,37 +574,40 @@ fn render_environment_bypass() -> ExitCode {
             "Cargo-berth could not record the bypass. {cause}. Restore repository write access, then rerun cargo-berth init."
         ),
     };
-    write_allow_notice(
-        BYPASSED_SYSTEM_MESSAGE,
-        &format!("CARGO_BERTH_BYPASS=1 allowed this write without a check. {audit}"),
-    )
+    write_environment_bypass(&format!(
+        "CARGO_BERTH_BYPASS=1 allowed this write without a check. {audit}"
+    ))
 }
 
-/// The stdout object returned when a `PreToolUse` request remains allowed with a notice.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PreToolUseAllowNotice<'detail> {
+struct EnvironmentBypass<'detail> {
     system_message:       &'static str,
-    hook_specific_output: PreToolUseAllowNoticeDetail<'detail>,
+    hook_specific_output: EnvironmentBypassDetail<'detail>,
 }
 
-/// The event-specific authorization carried by a `PreToolUse` allow notice.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PreToolUseAllowNoticeDetail<'detail> {
+struct EnvironmentBypassDetail<'detail> {
     hook_event_name:            &'static str,
     permission_decision:        &'static str,
     permission_decision_reason: &'detail str,
-    /// The text that Claude reads. Claude does not get the reason of an "allow" decision.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    additional_context:         Option<&'detail str>,
 }
 
 /// Map one engine check answer onto the Claude `PreToolUse` hook protocol.
 fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> ExitCode {
     match output_envelope.exit_code() {
-        BerthExit::Clear => render_authorized(output_envelope),
-        BerthExit::LedgerUnreadable => render_fail_open(output_envelope),
+        BerthExit::Clear | BerthExit::LedgerUnreadable => {
+            if let Some((system_message, detail)) = edit_notice(output_envelope) {
+                context_notice::write_context_notice(
+                    HOOK_EVENT_NAME,
+                    &HarnessContinuationStatement::Omitted,
+                    system_message,
+                    &detail,
+                );
+            }
+            ExitCode::SUCCESS
+        },
         BerthExit::BlockedByOverlap
         | BerthExit::BlockedByOrdering
         | BerthExit::UsageError
@@ -623,41 +625,25 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
     }
 }
 
-fn render_authorized(output_envelope: &OutputEnvelope) -> ExitCode {
+fn edit_notice(output_envelope: &OutputEnvelope) -> Option<(&'static str, String)> {
+    let exit = output_envelope.exit_code();
     match output_envelope.presentation() {
-        EnvelopePresentation::RenderedBlocks { blocks }
-            if output_envelope.only_saved_work_notices(blocks.as_slice().len()) =>
-        {
-            context_notice::write_context_notice(
-                HOOK_EVENT_NAME,
-                &HarnessContinuationStatement::Omitted,
-                SAVED_WORK_SYSTEM_MESSAGE,
-                &context_notice::render_blocks(blocks.as_slice()),
-            );
-            ExitCode::SUCCESS
+        EnvelopePresentation::RenderedBlocks { blocks } => {
+            let system_message = if exit == BerthExit::LedgerUnreadable {
+                FAIL_OPEN_SYSTEM_MESSAGE
+            } else {
+                AUTHORIZED_SYSTEM_MESSAGE
+            };
+            Some((
+                system_message,
+                context_notice::render_blocks(blocks.as_slice()),
+            ))
         },
-        EnvelopePresentation::RenderedBlocks { blocks } => write_allow_notice_with_context(
-            AUTHORIZED_SYSTEM_MESSAGE,
-            &context_notice::render_blocks(blocks.as_slice()),
-            output_envelope.caller_alert_text().as_deref(),
-        ),
-        EnvelopePresentation::NothingToShow | EnvelopePresentation::NotProvided => {
-            ExitCode::SUCCESS
-        },
-    }
-}
-
-fn render_fail_open(output_envelope: &OutputEnvelope) -> ExitCode {
-    match output_envelope.presentation() {
-        EnvelopePresentation::NothingToShow => ExitCode::SUCCESS,
-        EnvelopePresentation::RenderedBlocks { blocks } => write_allow_notice(
-            FAIL_OPEN_SYSTEM_MESSAGE,
-            &context_notice::render_blocks(blocks.as_slice()),
-        ),
-        EnvelopePresentation::NotProvided => write_allow_notice(
+        EnvelopePresentation::NotProvided if exit == BerthExit::LedgerUnreadable => Some((
             LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE,
-            &output_envelope.render_text(),
-        ),
+            output_envelope.render_text(),
+        )),
+        EnvelopePresentation::NothingToShow | EnvelopePresentation::NotProvided => None,
     }
 }
 
@@ -676,28 +662,16 @@ fn render_refusal(presentation: &EnvelopePresentation) -> ExitCode {
     ExitCode::from(BLOCKING_EXIT_CODE)
 }
 
-fn write_allow_notice(system_message: &'static str, detail: &str) -> ExitCode {
-    write_allow_notice_with_context(system_message, detail, None)
-}
-
-fn write_allow_notice_with_context(
-    system_message: &'static str,
-    detail: &str,
-    additional_context: Option<&str>,
-) -> ExitCode {
-    let notice = PreToolUseAllowNotice {
-        system_message,
-        hook_specific_output: PreToolUseAllowNoticeDetail {
-            hook_event_name: HOOK_EVENT_NAME,
-            permission_decision: "allow",
+fn write_environment_bypass(detail: &str) -> ExitCode {
+    let notice = EnvironmentBypass {
+        system_message:       BYPASSED_SYSTEM_MESSAGE,
+        hook_specific_output: EnvironmentBypassDetail {
+            hook_event_name:            HOOK_EVENT_NAME,
+            permission_decision:        "allow",
             permission_decision_reason: detail,
-            additional_context,
         },
     };
-    let mut standard_output = std::io::stdout().lock();
-    if serde_json::to_writer(&mut standard_output, &notice).is_ok() {
-        std::mem::drop(standard_output.write_all(b"\n"));
-    }
+    context_notice::publish(&notice);
     ExitCode::SUCCESS
 }
 
@@ -719,8 +693,36 @@ mod tests {
     use std::io::Error;
     use std::path::Path;
 
+    use super::HOOK_EVENT_NAME;
+    use super::HarnessContinuationStatement;
+    use super::context_notice;
     use super::edit_ancestor_failure;
+    use super::edit_notice;
     use crate::ledger::AncestorCanonicalizationError;
+    use crate::output::CommandVerb;
+    use crate::output::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
+    use crate::output::OutputEnvelope;
+
+    #[test]
+    fn an_unreadable_ledger_without_blocks_gives_context_without_a_decision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Init supplies an unreadable ledger without a hook presentation.
+        let envelope =
+            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &Error::other("ledger"));
+        let (summary, detail) = edit_notice(&envelope).ok_or("missing edit notice")?;
+        let notice = serde_json::to_value(context_notice::notice(
+            HOOK_EVENT_NAME,
+            &HarnessContinuationStatement::Omitted,
+            summary,
+            &detail,
+        ))?;
+        let answer = &notice["hookSpecificOutput"];
+        assert_eq!(notice["systemMessage"], LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE);
+        assert_eq!(answer["additionalContext"], envelope.render_text());
+        assert!(answer.get("permissionDecision").is_none());
+        assert!(answer.get("permissionDecisionReason").is_none());
+        Ok(())
+    }
 
     #[test]
     fn unavailable_edit_ancestor_names_the_path_and_filesystem_error() {

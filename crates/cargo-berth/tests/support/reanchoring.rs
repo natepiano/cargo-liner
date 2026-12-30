@@ -752,11 +752,15 @@ pub(super) fn an_edit_of_a_free_file_continues_beside_a_refused_ref() {
     assert!(edit.status.success(), "{edit:?}");
     let response = json_output(&edit);
     let answer = &response["hookSpecificOutput"];
-    assert_eq!(answer["permissionDecision"], "allow", "{response}");
-    let reason = answer["permissionDecisionReason"]
+    assert!(answer.get("permissionDecision").is_none(), "{response}");
+    assert!(
+        answer.get("permissionDecisionReason").is_none(),
+        "{response}"
+    );
+    let context = answer["additionalContext"]
         .as_str()
         .expect("the answer should have a notice");
-    amend.assert_text_names_the_lock(reason);
+    amend.assert_text_names_the_lock(context);
     assert!(!amend.has_ended());
 }
 

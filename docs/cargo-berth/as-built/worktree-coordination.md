@@ -330,8 +330,10 @@ Payload parts are domain types with named absent cases, never a bare `Option<T>`
 
 `EngineAnswerOccasion` — `DirectInvocation`, `CompletedBashCall`, `OpeningSession` — is recorded once per process by the hook that owns it, and the first record stands. The verb decides which words a condition gets; the occasion decides which event those words name, because `check`, `board`, and `drift` are each shared between a hook and a person running the verb by hand.
 
-**`hook pre-tool-use`** is the only blocking event. A silent allow produces no output.
-The hook writes allow notices to stdout and refusals to stderr. A refusal returns exit 2.
+**`hook pre-tool-use`** is the only blocking event. A silent check produces no output.
+The hook writes notices to stdout. A notice gives no permission decision or reason.
+Only `CARGO_BERTH_BYPASS=1` returns `permissionDecision: "allow"` with a reason.
+The hook writes refusals to stderr and exits with code 2.
 An overlap refusal lists each holder's reservation ID, branch and activity on one line.
 It includes shared scopes only when they differ from the requested scopes.
 Each numbered answer includes its command. The envelope and a blocked `claim` retain all holder details.

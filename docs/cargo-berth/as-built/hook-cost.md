@@ -310,7 +310,11 @@ A pass that read each holder makes no second read, so the usual check has no add
 
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
 
-`hook/told_record.rs` keeps the alert in one record for the repository. Thus the repository gets the same folder and error one time in 24 hours. Two checks at one moment can both give it. The record gets the alert only after the change is permitted, so a check or a claim that fails does not use it. The edit hook gives the alert in `additionalContext`, because Claude does not get the reason of an "allow" decision.
+`hook/told_record.rs` keeps one record for the repository.
+The repository gets the same folder and error once in 24 hours.
+Two simultaneous checks can both give the alert.
+Only a successful check or claim records the alert.
+The edit hook sends the complete notice in `additionalContext` without a permission decision.
 The key is the complete text of the alert. An error text that names a different file or object gives a new alert. If the record is not writable, each permitted change shows the alert. If the clock goes back, the alert stays silent until 24 hours after the recorded time.
 
 Known limits of the second read:

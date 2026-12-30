@@ -11,7 +11,6 @@ use crate::git::FailedGitRead;
 use crate::git::HolderFilesRead;
 use crate::git::HolderFilesRequest;
 use crate::git::RepositorySnapshot;
-use crate::hook;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger::ClaimHeadSnapshot;
@@ -141,9 +140,7 @@ impl CallerAlerts {
             return answer;
         }
         self.alerts.retain_mut(|alert| {
-            alert.retain_untold(self.acting, self.path_case, |keys| {
-                hook::tell_repository_once(&self.ledger_directory, keys)
-            })
+            alert.retain_untold(self.acting, self.path_case, &self.ledger_directory)
         });
         answer.with_caller_alerts(self.alerts)
     }

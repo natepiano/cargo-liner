@@ -22,8 +22,10 @@ use super::constants::READER_FILE_SUFFIX;
 use super::constants::REPOSITORY_RECORD_NAME;
 use super::constants::TOLD_RECORD_FILE_PREFIX;
 use super::process_binding::HarnessSessionIdentityAvailability;
+use crate::constants::NAMED_UNREAD_HOLDER_FILES;
 use crate::git::FAILED_MERGES_FILE;
 use crate::git::SAVED_MERGES_FILE;
+use crate::ids::ReservationScopePath;
 use crate::ledger::FINISHED_HISTORY_RETENTION;
 use crate::ledger::WorktreeContext;
 use crate::ledger::publication;
@@ -188,6 +190,11 @@ impl ToldRecordFile {
         told_record_file
     }
 
+    fn record_line(&mut self, line: String, now: SystemTime) {
+        self.lines.insert(line.clone());
+        self.stated_at.insert(line, now);
+    }
+
     /// Drop the lines of `detail` that the record at `record_path` has, and record the rest.
     fn tell_once(
         ledger_directory: &Path,
@@ -221,8 +228,7 @@ impl ToldRecordFile {
                 text.push('\n');
             }
             text.push_str(line);
-            told_record_file.lines.insert((*line).to_owned());
-            told_record_file.stated_at.insert((*line).to_owned(), now);
+            told_record_file.record_line((*line).to_owned(), now);
         }
         told_record_file
             .incursions
@@ -243,6 +249,36 @@ pub(crate) fn tell_repository_once(ledger_directory: &Path, detail: &str) -> Unt
         NoticeDetail::new(detail, &[]),
         &ToldIncursions::default(),
     )
+}
+
+/// Keep every untold file for the count. Record only the names that the warning prints.
+pub(crate) fn retain_untold_files(
+    ledger_directory: &Path,
+    files: &mut Vec<ReservationScopePath>,
+    key: impl Fn(&ReservationScopePath) -> String,
+) {
+    let path = repository_record_path(ledger_directory);
+    let now = SystemTime::now();
+    remove_stale_records(ledger_directory, now);
+    let mut record = ToldRecordFile::read_unexpired(&path, ToldRecordFile::empty(None, None), now);
+    let mut named = Vec::with_capacity(NAMED_UNREAD_HOLDER_FILES);
+    files.retain(|file| {
+        let line = key(file);
+        if record.lines.contains(&line) {
+            return false;
+        }
+        if named.len() < NAMED_UNREAD_HOLDER_FILES {
+            named.push(line);
+        }
+        true
+    });
+    if named.is_empty() {
+        return;
+    }
+    for line in named {
+        record.record_line(line, now);
+    }
+    publication::publish_record(&path, &record);
 }
 
 /// Read the current repository lines without recording a request.

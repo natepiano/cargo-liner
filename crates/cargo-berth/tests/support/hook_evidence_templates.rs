@@ -82,14 +82,81 @@ pub(super) const SAVED_LANE: LedgerTemplate = LedgerTemplate {
     ..INCURSION_ANSWERED_LOST_EVIDENCE
 };
 
-pub(super) const SAVED_FOLDER: LedgerTemplate = LedgerTemplate {
-    repository: RepositoryTemplate {
-        name: "hook-saved-folder",
-        build: build_saved_folder,
-        ..SAVED_LANE.repository
-    },
-    ..SAVED_LANE
-};
+const fn saved_history(name: &'static str, build: fn(&Path)) -> LedgerTemplate {
+    LedgerTemplate {
+        repository: RepositoryTemplate {
+            name,
+            build,
+            ..SAVED_LANE.repository
+        },
+        ..SAVED_LANE
+    }
+}
+
+pub(super) const SAVED_FILE: LedgerTemplate = saved_history("hook-saved-file", |root| {
+    CONFIGURED_REPOSITORY.restore_into(root);
+    let built = prepare_saved_lane(root, "src/a.rs", "src/a.rs", |_| Ok(()), |_, _| Ok(()));
+    assert!(built.is_ok(), "saved file failed: {built:?}");
+    let other = hook_repository::commit_fixture_file(&saved_peer(root), "src/b.rs");
+    assert!(other.is_ok(), "second file failed: {other:?}");
+    advance_integration(root);
+});
+
+pub(super) const RESET_HOLDER: LedgerTemplate = saved_history("hook-reset-holder", |root| {
+    SAVED_LANE.restore_into(root);
+    GIT.run_without_hooks(&saved_peer(root), ["reset", "--hard", TRUNK_BRANCH]);
+});
+
+pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |root| {
+    SAVED_LANE_WITH_HELD_FILE.restore_into(root);
+    let baseline = hook_repository::begin_bash(root, "reader");
+    assert!(baseline.is_ok(), "held file baseline failed: {baseline:?}");
+});
+
+pub(super) const SAVED_WITH_SPARE: LedgerTemplate = saved_history("hook-saved-spare", |root| {
+    SAVED_LANE.restore_into(root);
+    let spare = IntegrationRepository::recorded_checkout(root, "spare");
+    let added = hook_repository::add_named_worktree(root, "spare", &spare);
+    assert!(added.is_ok(), "spare checkout failed: {added:?}");
+});
+
+pub(super) const BUSY_SPARE: LedgerTemplate = saved_history("hook-busy-spare", |root| {
+    SAVED_WITH_SPARE.restore_into(root);
+    let spare = IntegrationRepository::recorded_checkout(root, "spare");
+    let claim = hook_repository::claim_path(&spare, "busy.rs", "spare");
+    assert!(claim.is_ok(), "spare claim failed: {claim:?}");
+});
+
+pub(super) const ACTIVE_LANE: LedgerTemplate = saved_history("hook-active-lane", |root| {
+    SAVED_LANE.restore_into(root);
+    let active = IntegrationRepository::recorded_checkout(root, "active");
+    GIT.add_worktree_without_hooks(root, &active, "active", "integration");
+    let claim = hook_repository::copy_configuration(root, &active)
+        .and_then(|()| claim_for_integration(&active, "active.rs", "active"));
+    assert!(claim.is_ok(), "active claim failed: {claim:?}");
+});
+
+pub(super) const ACTIVE_READER: LedgerTemplate = saved_history("hook-active-reader", |root| {
+    ACTIVE_LANE.restore_into(root);
+    let claim = hook_repository::claim_path(root, "active.rs", "reader");
+    assert!(claim.is_ok(), "reader claim failed: {claim:?}");
+});
+
+pub(super) const LANDED_ACTIVE: LedgerTemplate = saved_history("hook-landed-active", |root| {
+    ACTIVE_LANE.restore_into(root);
+    let landed = land_active(root);
+    assert!(landed.is_ok(), "active commit failed: {landed:?}");
+});
+
+pub(super) fn land_active(root: &Path) -> TestResult {
+    let active = IntegrationRepository::recorded_checkout(root, "active");
+    hook_repository::commit_fixture_file(&active, "active.rs")?;
+    GIT.run_without_hooks(root, ["branch", "-f", "integration", "active"]);
+    Ok(())
+}
+
+pub(super) const SAVED_FOLDER: LedgerTemplate =
+    saved_history("hook-saved-folder", build_saved_folder);
 
 fn build_saved_folder(root: &Path) {
     CONFIGURED_REPOSITORY.restore_into(root);
@@ -105,29 +172,22 @@ fn build_saved_folder(root: &Path) {
         },
     );
     assert!(built.is_ok(), "saved folder failed: {built:?}");
+    let other = IntegrationRepository::recorded_checkout(root, "other");
+    let added = hook_repository::add_named_worktree(root, "other", &other);
+    assert!(added.is_ok(), "other checkout failed: {added:?}");
 }
 
-pub(super) const SAVED_LANE_WITH_HELD_FILE: LedgerTemplate = LedgerTemplate {
-    repository: RepositoryTemplate {
-        name: "hook-saved-lane-with-held-file",
-        build: |root| build_saved_lane(root, hold_incoming),
-        ..SAVED_LANE.repository
-    },
-    ..SAVED_LANE
-};
+pub(super) const SAVED_LANE_WITH_HELD_FILE: LedgerTemplate =
+    saved_history("hook-saved-lane-with-held-file", |root| {
+        build_saved_lane(root, hold_incoming)
+    });
 
-pub(super) const TWO_SAVED_RESERVATIONS: LedgerTemplate = LedgerTemplate {
-    repository: RepositoryTemplate {
-        name: "hook-two-saved-reservations",
-        build: |root| {
-            SAVED_LANE.restore_into(root);
-            let built = save_second_reservation(root);
-            assert!(built.is_ok(), "second reservation failed: {built:?}");
-        },
-        ..SAVED_LANE.repository
-    },
-    ..SAVED_LANE
-};
+pub(super) const TWO_SAVED_RESERVATIONS: LedgerTemplate =
+    saved_history("hook-two-saved-reservations", |root| {
+        SAVED_LANE.restore_into(root);
+        let built = save_second_reservation(root);
+        assert!(built.is_ok(), "second reservation failed: {built:?}");
+    });
 
 fn build_saved_lane(root: &Path, before_save: impl FnOnce(&Path) -> TestResult) {
     CONFIGURED_REPOSITORY.restore_into(root);
@@ -137,7 +197,7 @@ fn build_saved_lane(root: &Path, before_save: impl FnOnce(&Path) -> TestResult) 
     assert!(built.is_ok(), "saved lane failed: {built:?}");
 }
 
-pub(super) fn hold_incoming(root: &Path) -> TestResult {
+fn hold_incoming(root: &Path) -> TestResult {
     hook_repository::claim_path(root, "incoming.rs", "reader").map(drop)
 }
 
@@ -145,7 +205,7 @@ pub(super) fn saved_peer(root: &Path) -> PathBuf {
     IntegrationRepository::recorded_checkout(root, "peer")
 }
 
-pub(super) fn prepare_saved_lane(
+fn prepare_saved_lane(
     root: &Path,
     file: &str,
     scope: &str,

@@ -39,11 +39,19 @@ use absent_holder_templates::MERGED_ACTIVE_HOLDER;
 use absent_holder_templates::SWITCHED_BRANCH_HOLDER;
 use edges_fixtures::FULLY_LANDED_PREDECESSOR;
 use edges_fixtures::PARTLY_LANDED_PREDECESSOR;
+use hook_evidence_templates::ACTIVE_LANE;
+use hook_evidence_templates::ACTIVE_READER;
+use hook_evidence_templates::BUSY_SPARE;
+use hook_evidence_templates::HELD_BASH;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
+use hook_evidence_templates::LANDED_ACTIVE;
+use hook_evidence_templates::RESET_HOLDER;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
+use hook_evidence_templates::SAVED_FILE;
 use hook_evidence_templates::SAVED_FOLDER;
 use hook_evidence_templates::SAVED_LANE;
 use hook_evidence_templates::SAVED_LANE_WITH_HELD_FILE;
+use hook_evidence_templates::SAVED_WITH_SPARE;
 use hook_evidence_templates::TWO_SAVED_RESERVATIONS;
 use integration_templates::ACTIVE_BEFORE_LATER_PHASE;
 use integration_templates::ACTIVE_WITH_LATER_PHASE_AND_MISSING_TARGET;
@@ -422,6 +430,7 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
         ])
         .chain(STARTING_REPOSITORIES.iter().copied())
         .chain(round_two_histories())
+        .chain(SAVED_WORK_HISTORIES)
         .chain(prepared_lock_tests::PREPARED_LOCK_REPOSITORIES)
         .chain(GATE_SLOW_HISTORIES.iter().copied())
         .chain(EDGES_SLOW_HISTORIES.iter().copied())
@@ -462,7 +471,24 @@ const fn cached_history(mut template: LedgerTemplate, build: fn(&Path)) -> Ledge
     template
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 92] {
+const SAVED_WORK_HISTORIES: [LedgerTemplate; 12] = [
+    cached_history(SAVED_LANE, |root| SAVED_LANE.restore_into(root)),
+    cached_history(ACTIVE_LANE, |root| ACTIVE_LANE.restore_into(root)),
+    ACTIVE_READER,
+    LANDED_ACTIVE,
+    HELD_BASH,
+    RESET_HOLDER,
+    SAVED_FILE,
+    cached_history(SAVED_WITH_SPARE, |root| SAVED_WITH_SPARE.restore_into(root)),
+    BUSY_SPARE,
+    SAVED_FOLDER,
+    cached_history(SAVED_LANE_WITH_HELD_FILE, |root| {
+        SAVED_LANE_WITH_HELD_FILE.restore_into(root)
+    }),
+    TWO_SAVED_RESERVATIONS,
+];
+
+const fn round_two_histories() -> [LedgerTemplate; 88] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -525,10 +551,6 @@ const fn round_two_histories() -> [LedgerTemplate; 92] {
         RELEASE_ENROLLMENT,
         INCURSION_ANSWERED_LOST_EVIDENCE,
         REWRITTEN_TRUNK_LOST_EVIDENCE,
-        cached_history(SAVED_LANE, |root| SAVED_LANE.restore_into(root)),
-        SAVED_FOLDER,
-        SAVED_LANE_WITH_HELD_FILE,
-        TWO_SAVED_RESERVATIONS,
         DRAINED_SPLIT_SWITCHED_CHECKPOINT,
         MISSING_TARGET_CHECKPOINT,
         ADVANCED_TARGET_CHECKPOINT,

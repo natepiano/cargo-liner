@@ -1,7 +1,6 @@
 //! Durable alerts derived from retained journal state and current git evidence.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
@@ -21,6 +20,7 @@ use crate::git::GitError;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::ReferenceLookup;
+use crate::hook;
 use crate::hook::UntoldDetail;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -236,8 +236,14 @@ impl Alert {
         &mut self,
         acting: WorktreeId,
         case: PathCase,
-        tell: impl FnOnce(&str) -> UntoldDetail,
+        ledger_directory: &Path,
     ) -> bool {
+        let tell = |detail: &str| {
+            matches!(
+                hook::tell_repository_once(ledger_directory, detail),
+                UntoldDetail::Untold(_)
+            )
+        };
         let Self::UncoveredWork {
             reservation_id,
             target,
@@ -245,24 +251,18 @@ impl Alert {
             ..
         } = self
         else {
-            return matches!(tell(&self.to_string()), UntoldDetail::Untold(_));
+            return tell(&self.to_string());
         };
         let UncoveredComparison::Changed { files } = comparison else {
             let key = format!(
                 "uncovered_work {acting} {reservation_id} {} failed",
                 target.reference()
             );
-            return matches!(tell(&key), UntoldDetail::Untold(_));
+            return tell(&key);
         };
-        let key = |file: &ReservationScopePath| {
+        hook::retain_untold_files(ledger_directory, files, |file| {
             Self::file_key(acting, *reservation_id, target, file, case)
-        };
-        let keys = files.iter().map(&key).collect::<Vec<_>>().join("\n");
-        let UntoldDetail::Untold(untold) = tell(&keys) else {
-            return false;
-        };
-        let remaining = untold.text.lines().collect::<BTreeSet<_>>();
-        files.retain(|file| remaining.contains(key(file).as_str()));
+        });
         !files.is_empty()
     }
 
@@ -1379,7 +1379,9 @@ mod tests {
     use super::OrphanedOutstandingAlert;
     use super::RecoverabilityVerdict;
     use super::RetentionRefStatus;
+    use super::UncoveredComparison;
     use super::remove_reservation_from_alerts;
+    use crate::constants::NAMED_UNREAD_HOLDER_FILES;
     use crate::edge::JudgedTargetTip;
     use crate::edge::RepositoryReservationEvidence;
     use crate::edge::TargetObservation;
@@ -1395,11 +1397,48 @@ mod tests {
     use crate::reservation::ProtectedReservationTip;
     use crate::reservation::ReleaseDisposition;
     use crate::reservation::RewrittenIntegrationTrunkCommit;
+    use crate::scope::PathCase;
     use crate::worktree::WorktreeLiveness;
 
     const CARRYING_COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const PROTECTED_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const TRUNK_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn a_saved_work_warning_records_only_the_files_it_names() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let acting = WorktreeId::new();
+        let names = (0..=NAMED_UNREAD_HOLDER_FILES)
+            .map(|index| format!("file-{index}.rs"))
+            .collect::<Vec<_>>();
+        let alert = Alert::UncoveredWork {
+            reservation_id: ReservationId::new(),
+            worktree:       "/holder".parse()?,
+            target:         IntegrationTarget::from_branch_argument("integration")?,
+            trunk:          IntegrationTarget::from_branch_argument("main")?,
+            comparison:     UncoveredComparison::Changed {
+                files: names
+                    .iter()
+                    .map(|name| name.parse())
+                    .collect::<Result<_, _>>()?,
+            },
+        };
+        let warning = || {
+            let mut next = alert.clone();
+            next.retain_untold(acting, PathCase::Sensitive, directory.path())
+                .then(|| next.to_string())
+        };
+        let (first, rest) = names.split_at(NAMED_UNREAD_HOLDER_FILES);
+        for expected in [format!("{} and 1 more", first.join(", ")), rest.join(", ")] {
+            let text = warning().ok_or("missing saved work warning")?;
+            assert!(
+                text.starts_with(&format!("WARNING: {expected} also changed")),
+                "{text}"
+            );
+        }
+        assert_eq!(warning(), None);
+        Ok(())
+    }
 
     #[test]
     fn orphan_resolution_action() -> Result<(), Box<dyn Error>> {
