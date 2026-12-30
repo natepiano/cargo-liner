@@ -1034,13 +1034,18 @@ fn next_never_waives_at_a_later_held_judgment() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_scope_rank_and_footprint_for_decisions() -> TestResult<()> {
-    compare_groups([
-        "decision-scope-and-rank",
-        "decision-rank-exemption",
-        "decision-structure-and-busy",
-        "decision-unsynced-and-footprint",
-    ])
+fn next_checks_decision_scope_rank_structure_and_busy_files() -> TestResult<()> {
+    compare_groups(["decision-scope-and-rank", "decision-structure-and-busy"])
+}
+
+#[test]
+fn next_checks_decision_rank_exemptions() -> TestResult<()> {
+    compare_group("decision-rank-exemption")
+}
+
+#[test]
+fn next_checks_decision_sync_and_footprint() -> TestResult<()> {
+    compare_group("decision-unsynced-and-footprint")
 }
 
 #[test]
@@ -1372,15 +1377,21 @@ fn next_checks_a_stored_finding_against_its_commit_history() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_the_holding_judgment_for_a_stored_finding() -> TestResult<()> {
+fn next_checks_the_rule_pin_fingerprint_and_file_scope_of_a_holding_judgment() -> TestResult<()> {
     compare_groups([
         "stored-site-holder-pin-and-fingerprint",
-        "stored-site-holder-ancestry",
-        "stored-site-holder-removal",
-        "stored-site-manifest-inputs",
-        "stored-site-explicit-inputs",
         "stored-site-file-scope",
     ])
+}
+
+#[test]
+fn next_checks_the_history_of_a_holding_judgment() -> TestResult<()> {
+    compare_groups(["stored-site-holder-ancestry", "stored-site-holder-removal"])
+}
+
+#[test]
+fn next_checks_manifest_and_explicit_inputs_of_a_holding_judgment() -> TestResult<()> {
+    compare_groups(["stored-site-manifest-inputs", "stored-site-explicit-inputs"])
 }
 
 #[test]
@@ -1567,7 +1578,15 @@ fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()>
     let root = fixture.path();
     for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
-        compare_case_with_work_tree(root, case, Some(&work_tree))?;
+        let store = tempfile::tempdir_in(root)?;
+        let _ = compare_case_with_environment(
+            root,
+            case,
+            [
+                (STATE_DIRECTORY, store.path()),
+                ("GIT_WORK_TREE", &work_tree),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -1615,28 +1634,31 @@ fn next_reads_wal_with_an_alternate_home() -> TestResult<()> {
 
 #[test]
 fn next_reads_staff_from_the_remote_authority() -> TestResult<()> {
-    compare_group("remote-staff")?;
     let fixture = test_process::private_directory("style-remote-change-");
     let root = fixture.path();
-    let case = oracle_cases(root, "remote-staff")?
-        .into_iter()
-        .find(|case| case.name == "legacy-decision-from-natedev")
+    let mut cases = oracle_cases(root, "remote-staff")?;
+    let index = cases
+        .iter()
+        .position(|case| case.name == "legacy-decision-from-natedev")
         .ok_or("missing remote case")?;
-    let directory = root.join(case.name);
+    let case = cases.remove(index);
+    for other in cases {
+        compare_case(root, other)?;
+    }
+    let directory = root.join(&case.name);
+    let unit = case.unit.clone();
     let store = root.join("store");
-    let request = || -> TestResult<Output> {
-        let mut command = next_command(root, &directory, &case.unit, StaffSource::Remote)?;
-        Ok(test_process::output(command.env(STATE_DIRECTORY, &store))?)
-    };
-    assert!(request()?.status.success());
+    let first = compare_case_with_environment(root, case, [(STATE_DIRECTORY, store.as_path())])?;
+    assert!(first.status.success());
     let database = Connection::open(store.join("repo/selection.sqlite"))?;
     check_stored_workspace(&database)?;
     fs::remove_file(directory.join("bin/staff-snapshot.json"))?;
-    let changed = request()?;
+    let mut command = next_command(root, &directory, &unit, StaffSource::Remote)?;
+    let changed = test_process::output(command.env(STATE_DIRECTORY, &store))?;
     assert!(!changed.status.success());
     assert_eq!(
         changed,
-        run_next(root, &directory, &case.unit, StaffSource::Remote)?
+        run_next(root, &directory, &unit, StaffSource::Remote)?
     );
     Ok(())
 }
@@ -2840,7 +2862,9 @@ fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
 }
 
 fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
-    compare_case_with_work_tree(root, case, None)
+    let store = tempfile::tempdir_in(root)?;
+    let _ = compare_case_with_environment(root, case, [(STATE_DIRECTORY, store.path())])?;
+    Ok(())
 }
 
 // Some saved rank waits omit the waiting family. Fill it from the unit's ordered ranks.
@@ -2861,11 +2885,11 @@ fn add_waiting_family(directory: &Path, notes: &mut [Value]) -> TestResult<()> {
     Ok(())
 }
 
-fn compare_case_with_work_tree(
+fn compare_case_with_environment<'a>(
     root: &Path,
     case: NextCase,
-    git_work_tree: Option<&Path>,
-) -> TestResult<()> {
+    environment: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> TestResult<Output> {
     let NextCase {
         name,
         unit,
@@ -2874,7 +2898,8 @@ fn compare_case_with_work_tree(
         expected,
     } = case;
     let directory = root.join(&name);
-    let output = run_read_only_next(root, &directory, &name, &unit, staff_source, git_work_tree)?;
+    let mut command = next_command(root, &directory, &unit, staff_source)?;
+    let output = run_read_only_next(command.envs(environment), &directory, &name)?;
 
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     if let ExpectedResult::Refusal {
@@ -2895,7 +2920,7 @@ fn compare_case_with_work_tree(
                     .all(|fragment| diagnostic.contains(fragment)),
             "{name}: expected {expected:?} in {diagnostic}"
         );
-        return Ok(());
+        return Ok(output);
     }
     let mut reply: Map<String, Value> =
         serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -2964,7 +2989,7 @@ fn compare_case_with_work_tree(
         },
         ExpectedResult::Refusal { .. } => return Err("a refusal cannot return a reply".into()),
     }
-    Ok(())
+    Ok(output)
 }
 
 fn check_sync_wait(
@@ -3007,21 +3032,10 @@ fn check_decisions_read(
     Ok(())
 }
 
-fn run_read_only_next(
-    root: &Path,
-    directory: &Path,
-    name: &str,
-    unit: &str,
-    staff_source: StaffSource,
-    git_work_tree: Option<&Path>,
-) -> TestResult<Output> {
+fn run_read_only_next(command: &mut Command, directory: &Path, name: &str) -> TestResult<Output> {
     let mut before = BTreeMap::new();
     read_entries(directory, &mut before)?;
-    let mut command = next_command(root, directory, unit, staff_source)?;
-    if let Some(work_tree) = git_work_tree {
-        command.env("GIT_WORK_TREE", work_tree);
-    }
-    let output = next_with_fresh_state(root, &mut command)?;
+    let output = test_process::output(command)?;
     let mut after = BTreeMap::new();
     read_entries(directory, &mut after)?;
     assert!(after == before, "{name}: next changed its input files");
