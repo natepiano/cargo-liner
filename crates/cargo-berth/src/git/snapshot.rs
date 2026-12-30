@@ -3,6 +3,7 @@
 const RESOLVE_WORKTREE_DIRECTORY: &str = "resolve the worktree directory";
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -42,6 +43,7 @@ use super::error;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::failed_merge::FailedMerges;
+use super::history;
 use super::merge_base::SharedHistory;
 use super::merge_settings::MergeSettings;
 use super::object::CommitAvailability;
@@ -193,6 +195,42 @@ struct TrunkAncestryKey {
 
 type TrunkAncestryFacts = HashMap<TrunkAncestryKey, Arc<RepositoryFact<ResolvedTrunkAncestry>>>;
 
+#[derive(Eq, Hash, PartialEq)]
+struct SharedTrunk {
+    common:  PathBuf,
+    objects: PathBuf,
+    trunk:   GitObjectId,
+}
+
+impl SharedTrunk {
+    fn identify(reader: &CommitRepositoryReader<'_>, trunk: &GitObjectId) -> Option<Self> {
+        let RepositoryRead::InProcess(repository) = history::history_repository(reader).ok()?
+        else {
+            return None;
+        };
+        let objects = repository.objects.store_ref();
+        // The open finds only the standard replacement refs, not a configured prefix.
+        if objects.replacements().next().is_some() {
+            return None;
+        }
+        Some(Self {
+            common:  repository.common_dir().canonicalize().ok()?,
+            objects: objects.path().canonicalize().ok()?,
+            trunk:   trunk.clone(),
+        })
+    }
+}
+
+#[derive(Default)]
+enum TrunkWalk {
+    #[default]
+    Unread,
+    Shared(Arc<HashSet<GitObjectId>>),
+    PerCheckout,
+}
+
+type TrunkWalks = HashMap<SharedTrunk, Arc<Mutex<TrunkWalk>>>;
+
 type BranchPathFacts = HashMap<BranchPathKey, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
 type HeadMergeDiffs = HashMap<GitObjectId, Arc<RepositoryFact<Arc<GitReply>>>>;
 type HandMergedPathFacts = HashMap<GitObjectId, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
@@ -238,6 +276,7 @@ pub(crate) struct RepositorySnapshot {
     hand_merged_paths:     Arc<Mutex<HandMergedPathFacts>>,
     head_merge_diff:       Arc<Mutex<HeadMergeDiffs>>,
     trunk_ancestry:        Arc<Mutex<TrunkAncestryFacts>>,
+    trunk_walks:           Arc<Mutex<TrunkWalks>>,
     merge_sessions:        Arc<Mutex<HashMap<PathBuf, Arc<Mutex<BranchMergeSession>>>>>,
     saved_merges:          Arc<SavedMerges>,
     merge_base_history:    Arc<Mutex<SharedHistory>>,
@@ -270,6 +309,7 @@ impl RepositorySnapshot {
             head_merge_diff: Arc::new(Mutex::new(HashMap::new())),
             hand_merged_paths: Arc::new(Mutex::new(HashMap::new())),
             trunk_ancestry: Arc::new(Mutex::new(HashMap::new())),
+            trunk_walks: Arc::default(),
             merge_sessions: Arc::new(Mutex::new(HashMap::new())),
             merge_base_history: Arc::new(Mutex::new(SharedHistory::default())),
             head: Arc::new(RepositoryFact::unread()),
@@ -289,6 +329,7 @@ impl RepositorySnapshot {
             head_merge_diff:       Arc::clone(&self.head_merge_diff),
             hand_merged_paths:     Arc::clone(&self.hand_merged_paths),
             trunk_ancestry:        Arc::clone(&self.trunk_ancestry),
+            trunk_walks:           Arc::clone(&self.trunk_walks),
             merge_sessions:        Arc::clone(&self.merge_sessions),
             saved_merges:          Arc::clone(&self.saved_merges),
             merge_base_history:    Arc::clone(&self.merge_base_history),
@@ -493,6 +534,48 @@ impl RepositorySnapshot {
         })
     }
 
+    /// Commit IDs determine a complete walk. A read failure belongs to one checkout.
+    fn trunk_walk(
+        &self,
+        checkout: &Path,
+        trunk: &GitObjectId,
+    ) -> Result<ResolvedTrunkAncestry, GitError> {
+        let reader = CommitRepositoryReader::new(checkout);
+        let read = || ResolvedTrunkAncestry::read(&reader, checkout, trunk);
+        let Some(key) = SharedTrunk::identify(&reader, trunk) else {
+            return read();
+        };
+        let walk = self
+            .trunk_walks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut state = walk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            TrunkWalk::Shared(ancestors) => {
+                Ok(ResolvedTrunkAncestry::Reachable(Arc::clone(ancestors)))
+            },
+            TrunkWalk::PerCheckout => {
+                drop(state);
+                read()
+            },
+            TrunkWalk::Unread => {
+                let result = read();
+                *state = match &result {
+                    Ok(ResolvedTrunkAncestry::Reachable(ancestors)) => {
+                        TrunkWalk::Shared(Arc::clone(ancestors))
+                    },
+                    _ => TrunkWalk::PerCheckout,
+                };
+                result
+            },
+        }
+    }
+
     /// Whether the history of `trunk` has `commit`. The read starts no Git process.
     ///
     /// `false` is no proof, because a history that needs Git also gives it.
@@ -507,7 +590,7 @@ impl RepositorySnapshot {
             trunk:    trunk.clone(),
         };
         let fact = RepositoryFact::shared(&self.trunk_ancestry, key);
-        let ancestry = fact.read(|| ResolvedTrunkAncestry::read(checkout, trunk))?;
+        let ancestry = fact.read(|| self.trunk_walk(checkout, trunk))?;
         Ok(matches!(
             ancestry,
             ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(commit)
@@ -874,12 +957,17 @@ fn literal_pathspec(path: &ReservationScopePath, path_case: PathCase) -> String 
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::Error;
+    use std::path::PathBuf;
+    use std::thread;
 
     use super::RepositorySnapshot;
     use crate::git::HeadAttachment;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
+    use crate::test_work::ReaderStart;
+    use crate::test_work::WorkCounter;
 
     #[test]
     fn removed_holder_names_the_worktree_directory() -> FixtureResult {
@@ -1095,6 +1183,205 @@ mod tests {
             1,
             "one walk per resolved trunk tip"
         );
+        Ok(())
+    }
+
+    fn linked_checkout(fixture: &PatchEquivalenceFixture, path: PathBuf) -> FixtureResult<PathBuf> {
+        fixture.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            "--no-checkout",
+            path.to_str().ok_or("linked path is not UTF-8")?,
+        ])?;
+        Ok(path)
+    }
+
+    #[test]
+    fn linked_checkouts_share_one_trunk_walk_for_two_heads() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = linked_checkout(&fixture, directory.path().join("linked"))?;
+        fixture.write("second", "second")?;
+        let second = fixture.commit("second")?;
+        fixture.write("trunk", "trunk")?;
+        let trunk = fixture.commit("trunk")?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let work = WorkCounter::start();
+        assert!(snapshot.trunk_history_has(fixture.root(), &trunk, &fixture.phase_start_head)?);
+        assert!(snapshot.trunk_history_has(&linked, &trunk, &second)?);
+        assert_eq!(work.finish().history_reads, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_checkouts_share_a_separate_walk_for_each_trunk() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = linked_checkout(&fixture, directory.path().join("linked"))?;
+        let first = &fixture.phase_start_head;
+        fixture.write("middle", "middle")?;
+        let middle = fixture.commit("middle")?;
+        fixture.write("last", "last")?;
+        let last = fixture.commit("last")?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let work = WorkCounter::start();
+        for checkout in [fixture.root(), linked.as_path()] {
+            assert!(!snapshot.trunk_history_has(checkout, first, &middle)?);
+            assert!(snapshot.trunk_history_has(checkout, &last, &middle)?);
+        }
+        assert_eq!(work.finish().history_reads, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn four_parallel_checkouts_share_one_trunk_walk() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let mut checkouts = vec![fixture.root().to_owned()];
+        for name in ["one", "two", "three"] {
+            checkouts.push(linked_checkout(&fixture, directory.path().join(name))?);
+        }
+        let snapshot = &RepositorySnapshot::discover(fixture.root())?;
+        let trunk = &fixture.phase_start_head;
+        let start = &ReaderStart::new(checkouts.len());
+        thread::scope(|scope| -> FixtureResult {
+            let mut readers = Vec::new();
+            for checkout in &checkouts {
+                readers.push(scope.spawn(move || {
+                    let work = WorkCounter::start();
+                    start.wait();
+                    let answer = snapshot.trunk_history_has(checkout, trunk, trunk);
+                    (answer, work.finish().history_reads)
+                }));
+            }
+            let mut reads = 0;
+            for reader in readers {
+                let (answer, count) = reader.join().map_err(|_| "history worker panicked")?;
+                assert!(answer?);
+                reads += count;
+            }
+            assert_eq!(reads, 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn separate_repositories_read_the_same_trunk_twice() -> FixtureResult {
+        let first = PatchEquivalenceFixture::new()?;
+        let second = PatchEquivalenceFixture::new()?;
+        let trunk = &first.phase_start_head;
+        assert_eq!(trunk, &second.phase_start_head);
+        let snapshot = RepositorySnapshot::discover(first.root())?;
+        let work = WorkCounter::start();
+        for checkout in [first.root(), second.root()] {
+            assert!(snapshot.trunk_history_has(checkout, trunk, trunk)?);
+        }
+        assert_eq!(work.finish().history_reads, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_trunk_walk_does_not_decide_for_another_checkout() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = linked_checkout(&fixture, directory.path().join("linked"))?;
+        fixture.write("trunk", "trunk")?;
+        let trunk = fixture.commit("trunk")?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let parent = &fixture.phase_start_head;
+        let name = parent.to_string();
+        let object = fixture
+            .root()
+            .join(".git/objects")
+            .join(&name[..2])
+            .join(&name[2..]);
+        let hidden = object.with_extension("hidden");
+        fs::rename(&object, &hidden)?;
+        assert!(
+            snapshot
+                .trunk_history_has(fixture.root(), &trunk, parent)
+                .is_err()
+        );
+        fs::rename(hidden, object)?;
+        assert!(snapshot.trunk_history_has(&linked, &trunk, parent)?);
+        assert!(
+            snapshot
+                .trunk_history_has(fixture.root(), &trunk, parent)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn check_override_after_shared_walk(
+        install: impl FnOnce(&PatchEquivalenceFixture, &str) -> std::io::Result<()>,
+    ) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = linked_checkout(&fixture, directory.path().join("linked"))?;
+        let parent = &fixture.phase_start_head;
+        fixture.write("trunk", "trunk")?;
+        let trunk = fixture.commit("trunk")?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let work = WorkCounter::start();
+        assert!(snapshot.trunk_history_has(fixture.root(), &trunk, parent)?);
+        install(&fixture, &trunk.to_string())?;
+        assert!(!snapshot.trunk_history_has(&linked, &trunk, parent)?);
+        assert_eq!(work.finish().history_reads, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_graft_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            fixture.write(".git/info/grafts", &format!("{trunk}\n"))
+        })
+    }
+
+    #[test]
+    fn a_new_replacement_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            fixture.git(&["replace", "--graft", trunk])
+        })
+    }
+
+    #[test]
+    fn a_configured_replacement_prefix_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            let standard = format!("refs/replace/{trunk}");
+            fixture.git(&["replace", "--graft", trunk])?;
+            fixture.git(&["update-ref", &format!("refs/custom/{trunk}"), &standard])?;
+            fixture.git(&["update-ref", "-d", &standard])?;
+            // gix 0.89 loads replacement refs when this setting is false.
+            fixture.git(&["config", "core.useReplaceRefs", "false"])?;
+            fixture.git(&["config", "gitoxide.objects.replaceRefBase", "refs/custom/"])
+        })
+    }
+
+    #[test]
+    fn a_new_shallow_boundary_prevents_reuse_of_a_shared_walk() -> FixtureResult {
+        check_override_after_shared_walk(|fixture, trunk| {
+            fixture.write(".git/shallow", &format!("{trunk}\n"))
+        })
+    }
+
+    #[test]
+    fn grafts_keep_trunk_reads_local_to_each_checkout() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = linked_checkout(&fixture, directory.path().join("linked"))?;
+        let trunk = &fixture.phase_start_head;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        fs::create_dir_all(fixture.root().join(".git/info"))?;
+        fs::write(
+            fixture.root().join(".git/info/grafts"),
+            format!("{trunk}\n"),
+        )?;
+        let work = WorkCounter::start();
+        for checkout in [fixture.root(), linked.as_path()] {
+            assert!(!snapshot.trunk_history_has(checkout, trunk, trunk)?);
+        }
+        assert_eq!(work.finish().history_reads, 2);
         Ok(())
     }
 

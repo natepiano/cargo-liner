@@ -43,9 +43,17 @@ pub(super) fn read(
     root: &Path,
     expression: &str,
 ) -> Result<RepositoryRead<CommitHistory>, GitError> {
+    read_with(&CommitRepositoryReader::new(root), root, expression)
+}
+
+/// Keep the repository that passed the checkout's history checks for the walk.
+pub(super) fn read_with(
+    reader: &CommitRepositoryReader<'_>,
+    root: &Path,
+    expression: &str,
+) -> Result<RepositoryRead<CommitHistory>, GitError> {
     #[cfg(test)]
     test_work::record(Work::HistoryRead);
-    let reader = CommitRepositoryReader::new(root);
     let target = match reader.commit(expression)? {
         RepositoryRead::InProcess(CommitObjectResolution::Resolved(target)) => target,
         RepositoryRead::InProcess(_) => {
@@ -56,7 +64,7 @@ pub(super) fn read(
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
     Ok(
-        match walk_parents(&reader, vec![object_id(root, &target)?])? {
+        match walk_parents(reader, vec![object_id(root, &target)?])? {
             RepositoryRead::InProcess(parents) => {
                 RepositoryRead::InProcess(CommitHistory { target, parents })
             },
@@ -100,7 +108,7 @@ fn object_id(root: &Path, commit: &GitObjectId) -> Result<ObjectId, GitError> {
         .map_err(|error| read::failure(root, "read history object id", error))
 }
 
-fn history_repository<'a>(
+pub(super) fn history_repository<'a>(
     reader: &'a CommitRepositoryReader<'_>,
 ) -> Result<RepositoryRead<&'a Repository>, GitError> {
     let repository = match reader.repository()? {

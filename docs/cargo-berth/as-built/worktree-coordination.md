@@ -21,7 +21,40 @@ The edit check reads loose or packed target refs without a lock.
 
 ### Storage
 
-All coordination state lives in a `cargo-berth` directory under the repository's common git dir, so every worktree of one repository shares one ledger and a clone gets a fresh one. `ledger/constants.rs` names the layout:
+All checkouts share the ledger in `<common Git directory>/cargo-berth/`.
+The main checkout uses `main-worktree/` there.
+A linked checkout uses `worktrees/<name>/`, where Git assigns the name of its administrative directory.
+The table calls either directory `<entry>`.
+
+The Git directory of each checkout holds the authoritative identity and the only run marker.
+Older programs can use both files.
+A clone gets a new ledger.
+
+Git creates `commondir` when it registers a linked checkout.
+Its modification time gives the birth mark in seconds and nanoseconds.
+The mark needs nanosecond precision.
+Checks on both machines confirmed this precision on ext4 (natedev) and APFS (the Mac).
+A zero nanosecond part means the mark is unknown.
+For such a checkout the pass saves no identity, and an older record gives no recovery.
+The main checkout needs no mark.
+
+If the Git identity file disappears, the registry uses the saved identity when the mark matches.
+The registry writes nothing.
+A call in that checkout can restore the Git file with the same identity.
+A missing `commondir` stops recovery for a linked checkout.
+A different mark or a missing entry gives a new identity.
+An invalid entry or a read error stops recovery.
+Creation checks the mark again after publication.
+If the mark changes, creation removes its own file and reports failure.
+
+Only a complete reconciliation updates entry identities under the ledger lock.
+It skips matching records.
+For a repair, it reads the Git identity between two equal marks.
+It removes baselines of other identities and publishes the new record.
+It removes a linked entry only when Git's registration directory is absent.
+The main entry stays.
+The journal keeps the original identity of each open reservation.
+Quick edit answers skip this work.
 
 | File | Role |
 | --- | --- |
@@ -37,12 +70,13 @@ All coordination state lives in a `cargo-berth` directory under the repository's
 | `replay-checkpoint.json.<uuid v7>.tmp` | Uniquely named staging path for the rename that publishes a replay checkpoint. |
 | `mutation.lock` | The single file lock every mutating verb takes. |
 | `repo-instance-id` | Identifies the ledger's repository instance. |
-| `cargo-berth-worktree-id` | Per-worktree identity file, written in the worktree's git dir. |
-| `cargo-berth-run-id` | Coordination-run marker, plus a `retiring` suffix during teardown. |
+| `<entry>/identity.json` | Copy of `cargo-berth-worktree-id` with the registration time for a linked checkout. |
+| `cargo-berth-run-id` | Run marker in the Git directory. Removal uses a `retiring` suffix. |
+| `<entry>/bash-<identity>.json` | Bash comparison baseline and its lock. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received, and the facts of each incursion line. `hook-told-repository.json` has the `holder_unread` alerts that the repository received. |
 | `hook-quiet-<reader>.json` | The state digest, the time and the foreign-held files of the last quiet answer to one hook reader. Disposable cache. |
-| `merge-answers.json` | The paths of earlier `git merge-tree` answers, for each pair of commits and merge settings. Disposable cache. |
+| `merge-answers-v2.json` | Saved merge answers share paths and lists. The first save uses answers from `merge-answers.json` if the new file is absent. |
 | `merge-failures.json` | The merge commits whose repeated merge failed in the last hour, so that a `PostToolUse` call does not wait for the same merge again. Disposable cache. |
 | `gate-targets` | Sorted recorded targets of non-released reservations other than the trunk, one full ref per line; the `reference-transaction` hook's shell filter, rewritten from replay. |
 
@@ -523,7 +557,19 @@ The hook emits nothing for background launches with `tool_input.run_in_backgroun
 
 Drift keeps the commit comparisons from `f828a9c82`.
 For foreground Bash calls, the hook filters only the dirty paths.
-It locks `cargo-berth-bash.json` in the worktree's Git directory.
+The hook reads `cargo-berth-worktree-id` first.
+Without a readable identity, the hook skips the comparison.
+The old Git file `cargo-berth-bash.json` is newer when it exists: an older program wrote it, or a rename failed.
+The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.
+After a failed rename, the hook uses the old file if it is still there.
+After a successful rename, the first Bash call with an older program has no Git baseline.
+That call can miss a rewrite after `--keep-work`.
+The older program does not update `<entry>/bash-<identity>.json`.
+When you return to the new program, the first Bash call can compare against stale contents if the Git baseline is absent.
+It can report a rewrite that did not occur or miss a rewrite.
+The hook locks the baseline file directly.
+This file can exist before the first complete pass writes `identity.json`.
+Without a baseline, drift can miss a rewrite of a path that its fingerprint already lists.
 The hook records a missing file, unknown content or a Git blob hash of the file contents or symbolic link target.
 A content read failure affects only that path.
 The hook reuses the hash when file type, size, inode, modification time and status change time (`ctime`) match.
@@ -565,7 +611,10 @@ Without a prior baseline, the hook marks each match as `Unknown`. This entry nei
 The hook restores earlier Edit marks. Later marks take precedence.
 It never restores files that left the saved list because they became clean or vanished.
 It can bring back the Edit mark of such a file. Without the fingerprint, a later shell write to that file then gives no collision stop.
-If the lock, read or write fails during the restore, the hook removes `cargo-berth-bash.json` without waiting.
+If the hook saved no baseline, a retry changes no files.
+If an update or restore fails, the hook discards all baselines for that checkout.
+This rule also applies when the update cannot read the Git identity.
+The hook removes `cargo-berth-bash.json` and each `<entry>/bash-*.json` without waiting.
 If removal fails, the hook tries to empty the file.
 A hook widening selects a reservation only if the session owns it or maps to its run.
 

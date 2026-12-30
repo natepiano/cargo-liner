@@ -109,7 +109,7 @@ impl<'reader> ObservedState<'reader> {
 
     /// Whether the check left a baseline for the next Bash call.
     pub(super) fn has_baseline(&self) -> bool {
-        bash_observation::has_baseline(self.worktree_context.administrative_directory())
+        bash_observation::has_baseline(&self.worktree_context)
     }
 
     fn note_path(&self) -> PathBuf {

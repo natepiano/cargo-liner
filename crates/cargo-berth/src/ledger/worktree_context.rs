@@ -598,7 +598,10 @@ fn read_git_administrative_layout(
     let common_directory_file = worktree_administrative_directory.join("commondir");
     let contents = match fs::read_to_string(&common_directory_file) {
         Ok(contents) => contents,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && !worktree_administrative_directory.join("gitdir").is_file() =>
+        {
             return Ok(GitAdministrativeLayout::Main);
         },
         Err(error) => {

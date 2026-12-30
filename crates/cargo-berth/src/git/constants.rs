@@ -458,13 +458,14 @@ pub(super) const FAILED_MERGE_LIFETIME: Duration = Duration::from_hours(1);
 /// The most merge commits that one call compares with Git's own merge. Each new one can take
 /// seconds in a large repository.
 pub(super) const MAXIMUM_JUDGED_MERGES: usize = 8;
-/// An average of 2 KiB for each answer, which is about 40 paths. A check reads the file one time.
+/// Bound the bytes that a check reads from the ledger.
 pub(super) const MAXIMUM_SAVED_BYTES: usize = 1024 * 1024;
-/// About 110 reservations of a large repository against the present target, the same number against
-/// the target before it, and room for the comparisons between worktrees.
-pub(super) const MAXIMUM_SAVED_MERGES: usize = 512;
-/// The saved merges of this repository. A temporary file has the same prefix.
-pub(crate) const SAVED_MERGES_FILE: &str = "merge-answers.json";
+/// Leave room for many worktree heads and bound the number of answers that a check expands.
+pub(super) const MAXIMUM_SAVED_MERGES: usize = 4096;
+/// Older programs still write this file.
+pub(crate) const OLD_SAVED_MERGES_FILE: &str = "merge-answers.json";
+/// The saved merges with shared paths and lists. Temporary files have the same prefix.
+pub(crate) const SAVED_MERGES_FILE: &str = "merge-answers-v2.json";
 /// The first bytes of a script. A script can start any Git, so its own identity is not enough.
 pub(super) const SCRIPT_START: [u8; 2] = *b"#!";
 /// Settings of a merge that no file or configuration shows.

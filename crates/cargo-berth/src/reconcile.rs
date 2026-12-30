@@ -103,6 +103,7 @@ use crate::kept_work;
 use crate::ledger;
 use crate::ledger::BypassOccurrenceTime;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::CheckoutEntry;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
@@ -1899,6 +1900,7 @@ struct ReconciliationAction {
     path_case:                     ReconciledPathCase,
     journal:                       PathBuf,
     active_holders:                Vec<ActiveHolder>,
+    common_git_directory:          PathBuf,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
     covers:                        TargetCovers,
     uncovered_paths:               UncoveredPaths,
@@ -5199,6 +5201,7 @@ fn build_plan_from_observations(
             path_case: ReconciledPathCase::Unavailable,
             journal: worktree_context.journal_path(),
             active_holders: active_reservation_holders(reservations),
+            common_git_directory: common_git_directory.to_owned(),
             cover_marker_publications: Vec::new(),
             covers: TargetCovers::default(),
             uncovered_paths: UncoveredPaths::default(),
@@ -9404,6 +9407,10 @@ impl ReconciliationAction {
         git::remove_landed_kept_work(&self.repository_root, &self.landed_kept_work);
         permit::update_branch_rewrite_markers(&self.updated_rewrite_markers)?;
         permit::delete_branch_rewrite_markers(&self.completed_rewrite_markers)?;
+        for item in &self.marker_contexts {
+            item.repair_entry();
+        }
+        CheckoutEntry::sweep(&self.common_git_directory);
         Self::finish_cover_markers(
             &self.marker_contexts,
             &self.active_holders,

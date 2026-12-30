@@ -699,6 +699,33 @@ When the scan cannot verify the saved work on the target, `board`, `claim` and `
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
 
+### Repository copies that change file times
+
+List 7478 row A keeps each identity when the copy includes its Git identity file.
+If the copy omits these files, or after row B, a changed `commondir` time gives a linked checkout a new identity.
+Old reservations can remain open under the previous identity.
+
+1. Check the old reservations with `cargo-berth board`.
+2. Confirm that the work landed or that you no longer need it.
+3. Run `cargo-berth resolve <id> --retire-orphan --why <reason>` for each such orphan.
+
+### First Bash call after a way back
+
+If the new program moved the old baseline, the older program has no baseline for its first Bash call in that checkout.
+That call can miss a rewrite of a file you released with `--keep-work`.
+When you return to the new program, the first Bash call can compare files with an old baseline.
+It can miss a rewrite or report a rewrite that did not occur.
+Later calls give correct results when the program can save the baseline.
+
+### Damaged checkout entry
+
+The error names `<entry>/identity.json`.
+
+1. If Git's `cargo-berth-worktree-id` is readable, take no action. The next complete pass repairs the entry.
+2. Otherwise, remove only the named `identity.json`.
+3. Run `cargo-berth board` in that checkout. It assigns a new identity when the Git identity file is absent.
+4. Follow the steps above for repository copies that change file times. Reservations of the old identity stay open.
+
 ### Saved work without a cover
 
 A claim, a widening, an edit check or a Bash hook can warn about work on a target without a confirmed cover.
