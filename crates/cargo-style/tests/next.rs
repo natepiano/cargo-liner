@@ -1876,7 +1876,11 @@ fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
         answers.sync_to(&tip)?;
         answers.check_follow_memo(FollowMemoResult::Replaced)?;
         Ok(())
-    })?;
+    })
+}
+
+#[test]
+fn follow_memos_record_the_dependency_for_both_replayed_renames() -> TestResult<()> {
     with_follow_memo(check_replayed_rename_reads)
 }
 
@@ -2641,8 +2645,7 @@ impl NextFixture<'_> {
 
     #[track_caller]
     fn check_follow_memo(&self, expected: FollowMemoResult) -> TestResult<()> {
-        let warm = self.next(self.unit)?;
-        let fresh = self.next_without_store()?;
+        let (warm, fresh) = self.next_pair()?;
         assert_eq!(warm.status, fresh.status);
         assert_eq!(warm.stderr, fresh.stderr);
         assert_eq!(warm.stdout, fresh.stdout);
@@ -2753,6 +2756,13 @@ impl NextFixture<'_> {
         Ok(test_process::output(
             command.env(STATE_DIRECTORY, self.store),
         )?)
+    }
+
+    fn next_pair(&self) -> TestResult<(Output, Output)> {
+        let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
+        let warm = TestProcess::start(command.env(STATE_DIRECTORY, self.store))?;
+        let fresh = self.next_without_store()?;
+        Ok((warm.output_with_input(&[])?, fresh))
     }
 
     fn next_without_store(&self) -> TestResult<Output> {
@@ -3345,8 +3355,7 @@ fn read_entries(directory: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Tes
     Ok(())
 }
 
-#[test]
-fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
+fn with_decision_store(check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>) -> TestResult<()> {
     let fixture = test_process::private_directory("style-decision-observations-");
     let root = fixture.path();
     let case = oracle_cases(root, "decision-stores")?
@@ -3361,80 +3370,106 @@ fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
         store: &root.join("store"),
         sync_refs: OnceLock::new(),
     };
-    let folder = directory.join("former-proposals");
-    let decision = folder.join("decision.md");
-    let text = fs::read_to_string(&decision)?;
-    let registry = directory.join("showrunners/review-folders");
-    let owner = fs::read_dir(&registry)?
-        .next()
-        .ok_or("missing owner")??
-        .path();
-    let registration = owner.join("proposal.json");
-    let original = fs::read(&registration)?;
-    let check = || -> TestResult<()> {
-        let fresh = answers.next_without_store()?;
-        assert!(
-            fresh.status.success(),
-            "{}",
-            String::from_utf8_lossy(&fresh.stderr)
-        );
-        let warm = answers.next(answers.unit)?;
-        assert_eq!(warm, fresh);
-        Ok(())
-    };
-    check()?;
-    answers.check_observation_store()?;
+    check(&answers)
+}
 
-    fs::write(&decision, text.replace("status: open", "status: shut"))?;
-    check()?;
-    let replacement = folder.join("replacement");
-    fs::write(&replacement, &text)?;
-    fs::rename(&replacement, &decision)?;
-    check()?;
-    let added = folder.join("added.md");
-    fs::write(&added, "ordinary text")?;
-    check()?;
-    fs::write(&added, &text)?;
-    check()?;
-    let nested = folder.join("archive/2026/12");
-    fs::create_dir_all(&nested)?;
-    let moved = nested.join("moved.md");
-    fs::rename(&added, &moved)?;
-    check()?;
-    fs::remove_file(&moved)?;
-    check()?;
-    let target = directory.join("target");
-    fs::write(&target, "before")?;
-    symlink(&target, &added)?;
-    check()?;
-    fs::write(&target, "after!")?;
-    check()?;
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
-    check()?;
-    fs::remove_file(&target)?;
-    check()?;
-    fs::write(&registration, "[]")?;
-    check()?;
-    fs::write(&registration, original)?;
-    check()?;
-    let extra = directory.join("extra");
-    fs::create_dir(&extra)?;
-    fs::write(extra.join("extra.md"), text)?;
-    fs::write(
-        root.join("production.md"),
-        format!("- **Proposals:** `{}`", extra.display()),
-    )?;
-    check()?;
-    let database = answers.database()?;
-    for sql in [
-        "UPDATE observed_input SET value = X'ff'",
-        "UPDATE observed_input SET digest = zeroblob(32)",
-        "UPDATE observed_input SET program_version = 'old'",
-    ] {
-        assert!(database.execute(sql, [])? > 0);
-        check()?;
-    }
-    check_missing_and_damaged_manifest(&answers, &database)
+#[test]
+fn decision_file_changes_match_a_fresh_scan() -> TestResult<()> {
+    with_decision_store(|answers| {
+        let directory = answers.directory;
+        let folder = directory.join("former-proposals");
+        let decision = folder.join("decision.md");
+        let text = fs::read_to_string(&decision)?;
+        answers.check_decision_scan()?;
+        answers.check_observation_store()?;
+
+        fs::write(&decision, text.replace("status: open", "status: shut"))?;
+        answers.check_decision_scan()?;
+        let replacement = folder.join("replacement");
+        fs::write(&replacement, &text)?;
+        fs::rename(&replacement, &decision)?;
+        answers.check_decision_scan()?;
+        let added = folder.join("added.md");
+        fs::write(&added, "ordinary text")?;
+        answers.check_decision_scan()?;
+        fs::write(&added, &text)?;
+        answers.check_decision_scan()?;
+        let nested = folder.join("archive/2026/12");
+        fs::create_dir_all(&nested)?;
+        let moved = nested.join("moved.md");
+        fs::rename(&added, &moved)?;
+        answers.check_decision_scan()?;
+        fs::remove_file(&moved)?;
+        answers.check_decision_scan()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn decision_links_registration_and_damaged_inputs_match_a_fresh_scan() -> TestResult<()> {
+    with_decision_store(|answers| {
+        let directory = answers.directory;
+        let folder = directory.join("former-proposals");
+        let text = fs::read_to_string(folder.join("decision.md"))?;
+        let added = folder.join("added.md");
+        // The seed request reads the empty archive before the link exists. added.md is absent.
+        fs::create_dir_all(folder.join("archive/2026/12"))?;
+        let seed = answers.next(answers.unit)?;
+        assert!(
+            seed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&seed.stderr)
+        );
+        let registry = directory.join("showrunners/review-folders");
+        let owner = fs::read_dir(&registry)?
+            .next()
+            .ok_or("missing owner")??
+            .path();
+        let registration = owner.join("proposal.json");
+        let original = fs::read(&registration)?;
+        let target = directory.join("target");
+        fs::write(&target, "before")?;
+        symlink(&target, &added)?;
+        answers.check_decision_scan()?;
+        fs::write(&target, "after!")?;
+        answers.check_decision_scan()?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
+        answers.check_decision_scan()?;
+        fs::remove_file(&target)?;
+        answers.check_decision_scan()?;
+        fs::write(&registration, "[]")?;
+        answers.check_decision_scan()?;
+        fs::write(&registration, original)?;
+        answers.check_decision_scan()?;
+        let extra = directory.join("extra");
+        fs::create_dir(&extra)?;
+        fs::write(extra.join("extra.md"), text)?;
+        fs::write(
+            answers.root.join("production.md"),
+            format!("- **Proposals:** `{}`", extra.display()),
+        )?;
+        let fresh = answers.check_decision_scan()?;
+        // Only observed_input changes. The three repairs have the same fresh answer.
+        let database = answers.database()?;
+        for sql in [
+            "UPDATE observed_input SET value = X'ff'",
+            "UPDATE observed_input SET digest = zeroblob(32)",
+            "UPDATE observed_input SET program_version = 'old'",
+        ] {
+            assert!(database.execute(sql, [])? > 0);
+            assert_decision_scan(&answers.next(answers.unit)?, &fresh);
+        }
+        check_missing_and_damaged_manifest(answers, &database)
+    })
+}
+
+fn assert_decision_scan(warm: &Output, fresh: &Output) {
+    assert!(
+        fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    assert_eq!(warm, fresh);
 }
 
 fn check_missing_and_damaged_manifest(
@@ -3447,18 +3482,24 @@ fn check_missing_and_damaged_manifest(
     let object = repo.join(".git/objects").join(prefix).join(suffix);
     check_stored_workspace(database)?;
     fs::remove_file(&object)?;
-    let missing = answers.next(answers.unit)?;
+    let (missing, fresh) = answers.next_pair()?;
     assert!(!missing.status.success());
-    assert_eq!(missing, answers.next_without_store()?);
+    assert_eq!(missing, fresh);
     check_stored_workspace(database)?;
     fs::write(object, b"damaged")?;
-    let damaged = answers.next(answers.unit)?;
+    let (damaged, fresh) = answers.next_pair()?;
     assert!(!damaged.status.success());
-    assert_eq!(damaged, answers.next_without_store()?);
+    assert_eq!(damaged, fresh);
     Ok(())
 }
 
 impl NextFixture<'_> {
+    fn check_decision_scan(&self) -> TestResult<Output> {
+        let (warm, fresh) = self.next_pair()?;
+        assert_decision_scan(&warm, &fresh);
+        Ok(fresh)
+    }
+
     fn check_observation_store(&self) -> TestResult<()> {
         let database = self.database()?;
         let count = |table: &str| {
@@ -3475,7 +3516,8 @@ impl NextFixture<'_> {
              CREATE TRIGGER removed AFTER DELETE ON observed_input BEGIN INSERT INTO observation_writes VALUES ('delete'); END;"
         )?;
         // More files can pass the stamp margin between requests. Only new rows may appear.
-        assert_eq!(self.next(self.unit)?, self.next_without_store()?);
+        let (warm, fresh) = self.next_pair()?;
+        assert_eq!(warm, fresh);
         assert_eq!(count("observation_writes WHERE kind != 'insert'")?, 0);
         let removed = database.execute("DELETE FROM observed_input", [])?;
         database.execute_batch("DELETE FROM observation_writes;")?;
