@@ -239,12 +239,17 @@ mod tests {
         Ok(())
     }
 
+    fn write_full_record(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+        let full = b"0\n".repeat(usize::try_from(MAXIMUM_SLOW_CALL_BYTES)? / 2);
+        fs::write(path, &full)?;
+        Ok(full)
+    }
+
     #[test]
     fn parallel_replacements_keep_complete_lines() -> Result<(), Box<dyn Error>> {
         let directory = tempdir()?;
         let path = directory.path().join(SLOW_CALL_FILE_NAME);
-        let full = b"0\n".repeat(usize::try_from(MAXIMUM_SLOW_CALL_BYTES)? / 2);
-        fs::write(&path, &full)?;
+        let full = write_full_record(&path)?;
         let ready = Barrier::new(2);
         let root = directory.path();
         thread::scope(|scope| {
@@ -273,8 +278,7 @@ mod tests {
         let directory = tempdir()?;
         let root = directory.path();
         let path = root.join(SLOW_CALL_FILE_NAME);
-        let full = b"0\n".repeat(usize::try_from(MAXIMUM_SLOW_CALL_BYTES)? / 2);
-        fs::write(&path, &full)?;
+        let full = write_full_record(&path)?;
         // The file permits an append, but the directory refuses the temporary file.
         let permissions = fs::metadata(root)?.permissions();
         fs::set_permissions(root, fs::Permissions::from_mode(0o500))?;

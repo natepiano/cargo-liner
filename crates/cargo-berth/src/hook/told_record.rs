@@ -36,6 +36,7 @@ use crate::session;
 use crate::session::HarnessSessionId;
 use crate::told_incursion::ToldIncursions;
 
+const TEMPORARY_FILE_SUFFIX: &str = ".tmp";
 /// How long a record may go unwritten before `SessionStart` removes it.
 const TOLD_RECORD_RETENTION: Duration = FINISHED_HISTORY_RETENTION;
 /// The FNV-1a 64-bit offset basis the record file name starts from.
@@ -471,8 +472,9 @@ fn current_ledger_directory() -> Option<PathBuf> {
         .map(|worktree_context| worktree_context.ledger_directory())
 }
 
-/// Remove stale reader records, merge records and temporary files after [`TOLD_RECORD_RETENTION`].
-/// Keep the published slow call record regardless of its age.
+/// Remove stale [`HookReader`] records, [`SAVED_MERGES_FILE`] and [`FAILED_MERGES_FILE`].
+/// Remove their temporary files after the same [`TOLD_RECORD_RETENTION`] interval.
+/// For [`SLOW_CALL_FILE_NAME`], remove only stale temporary files.
 fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(ledger_directory) else {
         return;
@@ -486,7 +488,7 @@ fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
                 || name
                     .strip_prefix(SLOW_CALL_FILE_NAME)
                     .and_then(|suffix| suffix.strip_prefix('.'))
-                    .and_then(|suffix| suffix.strip_suffix(".tmp"))
+                    .and_then(|suffix| suffix.strip_suffix(TEMPORARY_FILE_SUFFIX))
                     .is_some_and(|id| Uuid::parse_str(id).is_ok())
         });
         let stale = entry
@@ -527,6 +529,7 @@ mod tests {
     use super::READER_FILE_SUFFIX;
     use super::SAVED_MERGES_FILE;
     use super::SLOW_CALL_FILE_NAME;
+    use super::TEMPORARY_FILE_SUFFIX;
     use super::TOLD_RECORD_RETENTION;
     use super::ToldRecordFile;
     use super::UntoldDetail;
@@ -858,13 +861,18 @@ mod tests {
         let ledger_directory = TempDir::new().expect("a scratch ledger directory");
         let now = SystemTime::now();
         let expired = now - TOLD_RECORD_RETENTION - Duration::from_secs(60);
-        let slow_temporary = format!("{SLOW_CALL_FILE_NAME}.{}.tmp", Uuid::now_v7());
-        let temporary_saved_merges_file = format!("{SAVED_MERGES_FILE}.leftover.tmp");
+        let slow_temporary = format!(
+            "{SLOW_CALL_FILE_NAME}.{}{TEMPORARY_FILE_SUFFIX}",
+            Uuid::now_v7()
+        );
+        let temporary_saved_merges_file =
+            format!("{SAVED_MERGES_FILE}.leftover{TEMPORARY_FILE_SUFFIX}");
+        let temporary_reader = format!("hook-told-stale.json.leftover{TEMPORARY_FILE_SUFFIX}");
         let stale_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}stale{READER_FILE_SUFFIX}");
         let fresh_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}fresh{READER_FILE_SUFFIX}");
         let paths = [
             ("hook-told-stale.json", expired, false),
-            ("hook-told-stale.json.leftover.tmp", expired, false),
+            (temporary_reader.as_str(), expired, false),
             ("hook-told-fresh.json", now, true),
             (stale_quiet_note.as_str(), expired, false),
             (fresh_quiet_note.as_str(), now, true),

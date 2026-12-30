@@ -506,6 +506,7 @@ mod tests {
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::HistoryCommit;
+    use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::git::read::GitReadRequirement;
@@ -522,7 +523,7 @@ mod tests {
         let moved = fixture.commit("move target")?;
         let absent = "src/new.rs".parse::<ReservationScopePath>()?;
         for target in [start, &moved] {
-            let mut files = vec![fixture::PRIMARY_PATH.parse()?, absent.clone()];
+            let mut files = vec![PRIMARY_PATH.parse()?, absent.clone()];
             super::retain_changes_since_start(fixture.root(), start, target, &mut files);
             assert_eq!(files.as_slice(), std::slice::from_ref(&absent));
         }
@@ -532,7 +533,7 @@ mod tests {
     #[test]
     fn an_unreadable_phase_start_keeps_the_warning_file() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
-        let file = fixture::PRIMARY_PATH.parse::<ReservationScopePath>()?;
+        let file = PRIMARY_PATH.parse::<ReservationScopePath>()?;
         let mut files = vec![file.clone()];
         super::retain_changes_since_start(
             fixture.root(),

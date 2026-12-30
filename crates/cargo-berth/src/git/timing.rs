@@ -18,7 +18,9 @@ thread_local! {
         const { Cell::new((Duration::ZERO, GitWork::Lifetime)) };
 }
 
-/// The time that one finished process contributes to the comparison.
+/// `slowest_git` uses the sum of request times for each persistent process.
+/// It uses the full lifetime for each other process.
+/// `git_ms` sums all finished process lifetimes, including idle time between requests.
 #[derive(Clone, Copy)]
 pub(super) enum GitWork {
     Lifetime,
@@ -31,6 +33,25 @@ pub(super) enum GitWork {
 }
 
 impl GitWork {
+    /// Exclude idle time even if the reader receives no request.
+    pub(super) const fn start_requests(&mut self) { *self = Self::Requests(Duration::ZERO); }
+
+    /// A request that ends the process stays open until the exit record.
+    pub(super) const fn begin_request(&mut self, lifetime: Duration) {
+        if let Self::Requests(total) = *self {
+            *self = Self::InRequest {
+                total,
+                start: lifetime,
+            };
+        }
+    }
+
+    pub(super) const fn end_request(&mut self, lifetime: Duration) {
+        if matches!(self, Self::InRequest { .. }) {
+            *self = Self::Requests(self.elapsed(lifetime));
+        }
+    }
+
     pub(super) const fn elapsed(self, lifetime: Duration) -> Duration {
         match self {
             Self::Lifetime => lifetime,

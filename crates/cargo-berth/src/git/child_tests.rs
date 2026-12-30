@@ -185,8 +185,12 @@ mod tests {
                 to_value(&finished_git)?,
                 json!({"git_ms": 0, "slowest_git": null})
             );
-            for (operation, elapsed) in order {
-                finished_git.record(operation, Duration::from_millis(elapsed), GitWork::Lifetime);
+            for (operation, lifetime) in order {
+                finished_git.record(
+                    operation,
+                    Duration::from_millis(lifetime),
+                    GitWork::Lifetime,
+                );
             }
             assert_eq!(
                 to_value(&finished_git)?,

@@ -341,24 +341,11 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     #[must_use]
     pub(super) fn command(&self) -> &str { self.child_description.text() }
 
-    /// Exclude idle time even if the reader receives no request.
-    pub(super) const fn start_requests(&mut self) { self.work = GitWork::Requests(Duration::ZERO); }
+    pub(super) const fn start_requests(&mut self) { self.work.start_requests(); }
 
-    /// A request that ends the process stays open until the exit record.
-    pub(super) fn begin_request(&mut self) {
-        if let GitWork::Requests(total) = self.work {
-            self.work = GitWork::InRequest {
-                total,
-                start: self.started.elapsed(),
-            };
-        }
-    }
+    pub(super) fn begin_request(&mut self) { self.work.begin_request(self.started.elapsed()); }
 
-    pub(super) fn end_request(&mut self) {
-        if matches!(self.work, GitWork::InRequest { .. }) {
-            self.work = GitWork::Requests(self.work.elapsed(self.started.elapsed()));
-        }
-    }
+    pub(super) fn end_request(&mut self) { self.work.end_request(self.started.elapsed()); }
 
     /// Count each request through its reply or error, before the caller can stop the process.
     pub(super) fn request<T>(
