@@ -74,6 +74,7 @@ pub(crate) use constants::FAILED_MERGES_FILE;
 pub(crate) use constants::GIT_DIR_PREFIX;
 pub(crate) use constants::GIT_IGNORE_MISSING_ARG;
 pub(crate) use constants::GIT_LOCAL_BRANCH_REF_PREFIX;
+pub(crate) use constants::OLD_SAVED_MERGES_FILE;
 pub(crate) use constants::SAVED_MERGES_FILE;
 pub(crate) use constants::UNUSED_ENTRY_REMOVAL_ADVICE;
 pub(crate) use discovery::hooks_directory;

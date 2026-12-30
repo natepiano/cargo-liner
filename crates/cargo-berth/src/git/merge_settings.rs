@@ -44,7 +44,7 @@ pub(super) struct UncertainSetting;
 
 /// A digest of the [`AnswerForm`], the Git program, the configuration and the attributes that one
 /// checkout merges with.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub(super) struct MergeSettings(pub(super) [u8; 32]);
 
 impl MergeSettings {
