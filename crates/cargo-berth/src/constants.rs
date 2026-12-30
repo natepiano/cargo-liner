@@ -96,6 +96,7 @@ pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;
 
 // slow calls
 pub(crate) const MAXIMUM_SLOW_CALL_BYTES: u64 = 1_048_576;
+pub(crate) const RETAINED_SLOW_CALL_BYTES: u64 = MAXIMUM_SLOW_CALL_BYTES / 2;
 pub(crate) const SLOW_CALL_FILE_NAME: &str = "slow-calls.jsonl";
 pub(crate) const SLOW_CALL_LIMIT: Duration = Duration::from_secs(2);
 pub(crate) const SLOW_CALL_LIMIT_ENVIRONMENT: &str = "CARGO_BERTH_SLOW_CALL_MS";

@@ -62,8 +62,8 @@ pub(crate) use accepted_files::path_differences;
 pub(crate) use accepted_files::replayed_change;
 pub(crate) use accepted_files::rewritten_accepted_files;
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
-pub(crate) use child::FinishedGit;
 pub(crate) use child::GIT_PROCESSES;
+pub(crate) use child::timing::FinishedGit;
 pub(crate) use command::GitReply;
 #[cfg(test)]
 pub(crate) use command::command_fixture;

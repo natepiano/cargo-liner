@@ -22,7 +22,6 @@ mod tests {
     use rustix::process::Signal;
     use rustix::process::WaitId;
     use rustix::process::WaitIdOptions;
-    use serde_json::Value;
     use serde_json::json;
     use serde_json::to_value;
 
@@ -31,8 +30,8 @@ mod tests {
     use super::ChildProcess;
     use super::DRAINS_AFTER_CLEANUP;
     use super::DrainScheduling;
-    use super::FinishedGit;
     use super::NEXT_DRAIN;
+    use super::timing::FinishedGit;
     use super::with_spawn_lock;
     use crate::git::constants::GIT_COMMAND_DEADLINE;
     use crate::git::constants::GIT_CONFIG_COMMAND;
@@ -177,17 +176,23 @@ mod tests {
         let mut reverse = processes;
         reverse.reverse();
         for order in [processes, reverse] {
-            let mut finished = FinishedGit::EMPTY;
-            assert_eq!(to_value(&finished.slowest_git)?, Value::Null);
-            for (operation, ms) in order {
-                finished.record(operation, Duration::from_millis(ms));
+            let mut finished_git = FinishedGit::EMPTY;
+            assert_eq!(
+                to_value(&finished_git)?,
+                json!({"git_ms": 0, "slowest_git": null})
+            );
+            for (operation, elapsed) in order {
+                finished_git.record(operation, Duration::from_millis(elapsed));
             }
             assert_eq!(
-                to_value(&finished)?,
+                to_value(&finished_git)?,
                 json!({"git_ms": 6, "slowest_git": {"operation": GIT_MERGE_TREE_COMMAND, "ms": 3}})
             );
-            finished.record("--version", Duration::from_millis(4));
-            assert_eq!(to_value(finished)?["slowest_git"]["operation"], "version");
+            finished_git.record("--version", Duration::from_millis(4));
+            assert_eq!(
+                to_value(finished_git)?["slowest_git"]["operation"],
+                "version"
+            );
         }
         Ok(())
     }

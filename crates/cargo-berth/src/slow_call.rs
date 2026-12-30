@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::to_vec;
 
 use crate::constants::MAXIMUM_SLOW_CALL_BYTES;
+use crate::constants::RETAINED_SLOW_CALL_BYTES;
 use crate::constants::SLOW_CALL_FILE_NAME;
 use crate::constants::SLOW_CALL_LIMIT;
 use crate::constants::SLOW_CALL_LIMIT_ENVIRONMENT;
@@ -143,7 +144,7 @@ fn append(directory: &Path, line: &[u8]) {
         return;
     }
     let replacement = [newest_lines(&bytes), line].concat();
-    // Replacement can lose a line from a parallel call.
+    // `publish_bytes` can lose a line from a parallel call to `append`.
     ledger::publication::publish_bytes(&path, &replacement);
 }
 
@@ -152,11 +153,11 @@ fn newest_lines(bytes: &[u8]) -> &[u8] {
         return &[];
     };
     let complete = &bytes[..=last];
-    let half = usize::try_from(MAXIMUM_SLOW_CALL_BYTES / 2).unwrap_or(usize::MAX);
+    let half = usize::try_from(RETAINED_SLOW_CALL_BYTES).unwrap_or(usize::MAX);
     if complete.len() <= half {
         return complete;
     }
-    // Start one byte before the cutoff to keep a line that fits exactly.
+    // `tail` includes the preceding byte so a newline there preserves the first complete line.
     let tail = &complete[last - half..];
     tail.splitn(2, |&byte| byte == b'\n')
         .nth(1)
@@ -198,14 +199,15 @@ mod tests {
     fn an_exact_fit_fills_the_file_then_the_next_write_keeps_half() -> Result<(), Box<dyn Error>> {
         let directory = tempdir()?;
         let path = directory.path().join(SLOW_CALL_FILE_NAME);
-        let half = usize::try_from(MAXIMUM_SLOW_CALL_BYTES / 2)?;
+        let maximum = usize::try_from(MAXIMUM_SLOW_CALL_BYTES)?;
+        let half = usize::try_from(RETAINED_SLOW_CALL_BYTES)?;
         let line = b"[2]\n";
         let next = b"[]\n";
         for boundary in ["0\n", "123\n"] {
             let mut expected = b"0\n".repeat((half - 2) / 2);
             expected.extend_from_slice(boundary.as_bytes());
             let start = expected.len();
-            expected.extend(b"1\n".repeat((2 * half - start - line.len()) / 2));
+            expected.extend(b"1\n".repeat((maximum - start - line.len()) / 2));
             fs::write(&path, &expected)?;
             append(directory.path(), line);
             expected.extend_from_slice(line);

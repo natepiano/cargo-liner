@@ -1,5 +1,8 @@
 // Deadlines and process-group ownership shared by Git and fixture commands.
 
+#[path = "timing.rs"]
+pub(super) mod timing;
+
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -19,8 +22,6 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -34,8 +35,6 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::Signal;
-use serde::Serialize;
-use serde::Serializer;
 
 use super::constants::CHILD_EXIT;
 use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
@@ -50,56 +49,6 @@ use super::constants::TERMINATION_DEADLINE;
 use super::with_spawn_lock;
 
 pub(crate) static GIT_PROCESSES: AtomicU64 = AtomicU64::new(0);
-static FINISHED_GIT: Mutex<FinishedGit> = Mutex::new(FinishedGit::EMPTY);
-
-#[derive(Clone, Serialize)]
-pub(crate) struct FinishedGit {
-    #[serde(rename = "git_ms", serialize_with = "serialize_milliseconds")]
-    total:       Duration,
-    slowest_git: SlowestGit,
-}
-
-impl FinishedGit {
-    const EMPTY: Self = Self {
-        total:       Duration::ZERO,
-        slowest_git: SlowestGit::NoProcess,
-    };
-
-    pub(crate) fn snapshot() -> Self {
-        FINISHED_GIT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn record(&mut self, operation: &str, elapsed: Duration) {
-        self.total += Duration::from_micros(microseconds(elapsed));
-        self.slowest_git.record(operation, elapsed);
-    }
-}
-
-#[derive(Clone, Serialize)]
-#[serde(untagged)]
-enum SlowestGit {
-    NoProcess,
-    Finished {
-        operation: String,
-        #[serde(rename = "ms", serialize_with = "serialize_milliseconds")]
-        elapsed:   Duration,
-    },
-}
-
-impl SlowestGit {
-    fn record(&mut self, operation: &str, elapsed: Duration) {
-        if matches!(self, Self::Finished { elapsed: longest, .. } if *longest >= elapsed) {
-            return;
-        }
-        *self = Self::Finished {
-            operation: operation.trim_start_matches('-').to_owned(),
-            elapsed,
-        };
-    }
-}
 
 #[cfg(test)]
 enum DrainScheduling {
@@ -118,11 +67,32 @@ thread_local! {
 }
 
 enum ChildDescription {
-    Other(String),
+    Untimed(String),
     Git {
         text:      String,
         operation: Range<usize>,
     },
+}
+
+impl ChildDescription {
+    fn text(&self) -> &str {
+        match self {
+            Self::Untimed(text) | Self::Git { text, .. } => text,
+        }
+    }
+
+    fn record_spawn(&self) {
+        if matches!(self, Self::Git { .. }) {
+            GIT_PROCESSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_exit(&mut self, started: Instant) {
+        if let Self::Git { text, operation } = self {
+            timing::record_exit(&text[operation.clone()], started.elapsed());
+            *self = Self::Untimed(mem::take(text));
+        }
+    }
 }
 
 impl From<&Command> for ChildDescription {
@@ -133,7 +103,7 @@ impl From<&Command> for ChildDescription {
                 .map(|arg| arg.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(" ");
-            return Self::Other(description);
+            return Self::Untimed(description);
         }
         let operation = command
             .get_args()
@@ -157,7 +127,7 @@ impl From<&Command> for ChildDescription {
 /// Omit revisions and path arguments from Git diagnostics.
 pub(super) fn description(command: &Command) -> String {
     match ChildDescription::from(command) {
-        ChildDescription::Other(text) | ChildDescription::Git { text, .. } => text,
+        ChildDescription::Untimed(text) | ChildDescription::Git { text, .. } => text,
     }
 }
 
@@ -227,24 +197,14 @@ impl ChildDeadline {
     }
 }
 
-#[derive(Default)]
-enum GitTiming {
-    #[default]
-    Inactive,
-    Running {
-        started:   Instant,
-        operation: Range<usize>,
-    },
-}
-
 /// An owned child and process group, stopped and reaped on every exit path.
 pub(super) struct ChildProcess<Cleanup: DescendantCleanup = OwnedProcessGroup> {
-    git_timing: GitTiming,
-    child:      Child,
-    command:    String,
-    cleanup:    GroupCleanup,
-    group:      Cleanup,
-    output_eof: Vec<OwnedFd>,
+    child:             Child,
+    child_description: ChildDescription,
+    started:           Instant,
+    cleanup:           GroupCleanup,
+    group:             Cleanup,
+    output_eof:        Vec<OwnedFd>,
 }
 
 /// The descendants an owner may terminate when its child exits or times out.
@@ -323,18 +283,11 @@ impl ChildProcess<OwnedProcessGroup> {
     /// # Errors
     /// Returns the operating system's spawn error.
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
-        let description = ChildDescription::from(&*command);
+        let child_description = ChildDescription::from(&*command);
         let started = Instant::now();
         let child = command.process_group(0).spawn()?;
-        let mut process = match description {
-            ChildDescription::Other(text) => Self::from_child(child, text, OwnedProcessGroup),
-            ChildDescription::Git { text, operation } => {
-                GIT_PROCESSES.fetch_add(1, Ordering::Relaxed);
-                let mut process = Self::from_child(child, text, OwnedProcessGroup);
-                process.git_timing = GitTiming::Running { started, operation };
-                process
-            },
-        };
+        child_description.record_spawn();
+        let mut process = Self::new(child, child_description, started, OwnedProcessGroup);
         // Keep close-on-exec read handles even when a drain or protocol worker
         // owns the original streams. EOF is a kernel fact, not worker progress.
         for pipe in process
@@ -352,12 +305,27 @@ impl ChildProcess<OwnedProcessGroup> {
 
 impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// Adopt a child with its command description and explicit group ownership.
+    #[cfg(test)]
     #[must_use]
-    pub(super) const fn from_child(child: Child, command: String, group: Cleanup) -> Self {
+    pub(super) fn from_child(child: Child, command: String, group: Cleanup) -> Self {
+        Self::new(
+            child,
+            ChildDescription::Untimed(command),
+            Instant::now(),
+            group,
+        )
+    }
+
+    const fn new(
+        child: Child,
+        child_description: ChildDescription,
+        started: Instant,
+        group: Cleanup,
+    ) -> Self {
         Self {
             child,
-            command,
-            git_timing: GitTiming::Inactive,
+            child_description,
+            started,
             cleanup: GroupCleanup::Required,
             group,
             output_eof: Vec::new(),
@@ -369,13 +337,13 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
 
     /// Describe the command in a timeout diagnostic.
     #[must_use]
-    pub(super) fn command(&self) -> &str { &self.command }
+    pub(super) fn command(&self) -> &str { self.child_description.text() }
 
     /// Limit the collection of this command's output. Create it before the wait for the exit,
     /// so that the exit and the output share one time limit.
     #[must_use]
     pub(super) fn output_deadline(&self, duration: Duration) -> ChildDeadline {
-        ChildDeadline::new(&self.command, OUTPUT_END, duration)
+        ChildDeadline::new(self.command(), OUTPUT_END, duration)
     }
 
     /// Wait for exit without letting a stalled child block the caller indefinitely.
@@ -383,24 +351,14 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// # Errors
     /// Returns a named timeout or an operating system wait error.
     pub(super) fn wait(&mut self, duration: Duration) -> io::Result<ExitStatus> {
-        let result = wait_for_exit(&mut self.child, &self.command, duration);
+        let result = wait_for_exit(&mut self.child, self.child_description.text(), duration);
         if result.is_err() {
             self.terminate(TERMINATION_DEADLINE);
             self.stop();
         } else {
-            self.record_git_exit();
+            self.child_description.record_exit(self.started);
         }
         result
-    }
-
-    fn record_git_exit(&mut self) {
-        if let GitTiming::Running { started, operation } = mem::take(&mut self.git_timing) {
-            let elapsed = started.elapsed();
-            FINISHED_GIT
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .record(&self.command[operation], elapsed);
-        }
     }
 
     /// Let a late child remove its lock files before `stop` kills it. A stopped child handles
@@ -409,7 +367,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         if self.group.owns_process_group() {
             signal_group(self.child.id(), Signal::TERM);
             signal_group(self.child.id(), Signal::CONT);
-            let _ = wait_for_exit(&mut self.child, &self.command, duration);
+            let _ = wait_for_exit(&mut self.child, self.child_description.text(), duration);
         }
     }
 
@@ -507,7 +465,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         self.group.stop_descendants(self.child.id());
         let end = Instant::now() + REAP_DEADLINE;
         if matches!(check_exit_until(&mut self.child, end), Ok(Some(_))) {
-            self.record_git_exit();
+            self.child_description.record_exit(self.started);
             self.cleanup = GroupCleanup::Completed;
             #[cfg(test)]
             for continued in DRAINS_AFTER_CLEANUP.take() {
@@ -521,10 +479,8 @@ impl<Cleanup: DescendantCleanup> Drop for ChildProcess<Cleanup> {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn microseconds(elapsed: Duration) -> u64 { u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX) }
-
 pub(super) fn add_microseconds(total: &AtomicU64, elapsed: Duration) {
-    total.fetch_add(microseconds(elapsed), Ordering::Relaxed);
+    total.fetch_add(timing::microseconds(elapsed), Ordering::Relaxed);
 }
 
 fn signal_group(group: u32, signal: Signal) {
@@ -655,7 +611,7 @@ impl OutputPipe {
                 Err(error) => return Err(error.into()),
             }
         }
-        let bytes = std::mem::take(bytes);
+        let bytes = mem::take(bytes);
         *self = Self::Complete(bytes);
         Ok(())
     }
@@ -724,13 +680,6 @@ fn collect_output(
         }
     })
     .map(CommandOutputPipes::Both)
-}
-
-fn serialize_milliseconds<S: Serializer>(
-    elapsed: &Duration,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_u128(elapsed.as_millis())
 }
 
 /// Run a command with bounded exit and output waits.
