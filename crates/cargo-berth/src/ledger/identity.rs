@@ -215,13 +215,13 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::super::constants::LEDGER_DIRECTORY_NAME;
     use super::Path;
     use super::validate_repositories;
     use super::worktree_identity;
     use crate::ids::RepoInstanceId;
     use crate::ids::WorktreeId;
     use crate::ids::WorktreeKind;
+    use crate::ledger::constants::LEDGER_DIRECTORY_NAME;
 
     #[test]
     fn a_read_only_ledger_keeps_the_git_file_answers() -> std::io::Result<()> {

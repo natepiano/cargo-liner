@@ -9,6 +9,7 @@ use std::process::Output;
 use super::hook_repository;
 use super::hook_repository::CONFIGURED_REPOSITORY;
 use super::hook_repository::TRUNK_BRANCH;
+use super::support;
 use crate::fixtures;
 use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::GitDriver;
@@ -119,10 +120,7 @@ pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |ro
         // in file contents. File names keep the old ID. Use HELD_FINGERPRINT and
         // HELD_BASELINE so the fixture can restore both files under the new ID.
         fs::rename(reader_fingerprint(root)?, root.join(HELD_FINGERPRINT))?;
-        fs::rename(
-            super::support::bash_baseline(root)?,
-            root.join(HELD_BASELINE),
-        )?;
+        fs::rename(support::bash_baseline(root)?, root.join(HELD_BASELINE))?;
         Ok(())
     });
     assert!(baseline.is_ok(), "held file baseline failed: {baseline:?}");

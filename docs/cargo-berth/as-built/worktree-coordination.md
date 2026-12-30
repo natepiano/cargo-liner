@@ -559,7 +559,7 @@ Without a readable identity, it leaves both baseline paths alone.
 Only an older program writes the old Git file `cargo-berth-bash.json`, so that file is newer when it exists.
 The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.
 After a failed rename, the hook uses the old file if it is still there.
-After a way back to an older program, the first Bash call of a checkout has no baseline there. That call can miss a rewrite of a file that was released with `--keep-work`.
+After a successful rename and a way back to an older program, the first Bash call of a checkout has no baseline there. That call can miss a rewrite of a file that was released with `--keep-work`.
 The hook locks the baseline file directly.
 This file can exist before the first complete pass writes `identity.json`.
 Without a baseline, drift can miss a rewrite of a path that its fingerprint already lists.
