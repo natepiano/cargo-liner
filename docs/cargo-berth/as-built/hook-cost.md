@@ -97,20 +97,24 @@ On a Bash read or a call without a reporting reservation, the hook compares only
 Uncommitted paths in the other worktree keep their protection without a merge.
 For regular files, `dirty_file_remainders` compares object IDs and modes at both heads and their unique merge base.
 Identical entries or an unchanged acting entry need no Git merge process.
-Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
+If the acting commit contains the holder commit, the holder adds no work.
+The holder also adds no work if its tree matches the merge base tree or the acting tree.
+Otherwise, missing entries, different changes on both sides or uncertain history require the full comparison.
+A directory rename can create a path that all three trees lack.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
 `linear_merge_base` (`git/read.rs`) is a fast search for the merge base. It follows the single parents of both commits.
 At a merge commit, the search stops on that side only. The other side continues, if necessary to its first commit.
 When that search finds no base, `SharedHistory` (`git/merge_base.rs`) reads the parent links of both commits.
 `RepositorySnapshot` keeps these links for the call, so `SharedHistory` reads each commit one time.
-A failed read adds nothing and stops only its own comparison, which then uses the full merge.
+A failed read adds nothing and stops only its own comparison. The full comparison can still use a saved merge.
 `holders_with_merges_share_one_read_of_each_commit` counts the commits that `SharedHistory` reads.
 
-The limit of one read is true only for `SharedHistory`. These reads are not shared, and that test does not count them:
+The limit of one read applies only to `SharedHistory`. The test excludes these reads.
 
 - The fast search starts again for each holder. If the holder branch has a merge commit near its tip, the search can read a long linear history of the acting branch each time. A merge commit in the acting branch has the same effect on the history of the holder.
-- When `SharedHistory` finds no single base, `unmerged_branch_paths` reads the ancestors of the acting commit one more time.
+- When `SharedHistory` finds no single base, `unmerged_branch_paths` checks ancestry before it reads saved merges.
+  The snapshot shares this history for the same checkout and acting commit during the call.
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
@@ -163,8 +167,10 @@ It starts no Git process, except one `git rev-list --first-parent` for each inte
 ### Saved merges
 
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
-`SavedMerges` (`git/saved_merge.rs`) therefore keeps the paths of each successful merge in `merge-answers.json` in the ledger directory.
-`RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
+`SavedMerges` keeps successful merge results and history answers for orphans and saved work warnings in `merge-answers.json` when the settings are certain.
+For live holders, `RepositorySnapshot::unmerged_branch_paths` checks history first.
+If the history read proves that the target contains the head, the check reads no merge settings and saves no entry.
+A shallow repository can require Git even when the target contains the head.
 `RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
 Even a clean two-parent merge at `HEAD` can start one `git merge-tree` comparison when the combined diff omits a queried file.
 Write selection queries committed files of the phase. Incursion attribution queries committed files with a foreign holder.
@@ -229,7 +235,7 @@ A missing, unreadable or damaged file gives no answers, and the next merge repla
 A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
 It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
 No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
-When two commands write at one moment, the answers of one of them can be absent. The next check that needs them merges again.
+When two commands write at one moment, the answers of one of them can be absent. The next request to `SavedMerges::paths` for a missing answer repeats the merge.
 
 The file keeps at most 512 answers and 1 MiB. One answer above 1 MiB is not saved and removes no other answer. Its order is the use order of the compared commits: the commit that receives the merge, or the merge commit.
 A writer moves the answers of each compared commit that it used to the end, and the answers at the start leave first.
@@ -306,14 +312,17 @@ After a failed holder read, drift checks committed files outside widening separa
 It uses the prepared history and starts no Git process. An unresolved check requires another full comparison.
 See [worktree-coordination.md](worktree-coordination.md) for the conditions and limits.
 
-A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. An alert reads and writes the told record one time.
+A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. All visible caller alerts share one read and at most one write of the repository record.
 
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
 
 `hook/told_record.rs` keeps one record for the repository.
-The repository gets the same folder and error once in 24 hours.
+A successful check or claim can record the alert once per folder and error in 24 hours.
 Two simultaneous checks can both give the alert.
-A successful check, claim or drift can record the alert.
+Plain text from `drift` shows the alert whenever a call produces it. Drift applies no 24-hour limit to this alert.
+The Bash hook omits this alert.
+The repository record has no entry count or size limit. Each entry expires after 24 hours.
+Parallel writes can lose entries, so a later check can repeat a warning.
 The edit hook sends the complete notice in `additionalContext` without a permission decision.
 The key is the complete text of the alert. An error text that names a different file or object gives a new alert. If the record is not writable, each permitted change shows the alert. If the clock goes back, the alert stays silent until 24 hours after the recorded time.
 
@@ -492,25 +501,67 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
+Each direct `board` call and each screen refresh repeats the scope checks for a stale reservation that still protects committed work. Hook calls skip this scan.
+Each pass can start three Git processes for these checks.
+
+1. The scan runs `git diff <target>...<HEAD>` once per checkout, target commit and holder commit.
+2. It runs `git diff <phase-start>...<HEAD>` for each reservation that reaches the phase check, unless the phase start equals `HEAD`.
+3. It runs `git merge-base --is-ancestor` if the reserved paths have no commit and the phase start differs from the target commit of the claim.
+
+The scan checks the cover before the phase check.
+A commit in the reserved paths or work from before the claim can require remote confirmation.
+A direct `board` call reads each awaited remote branch once. A screen refresh reads no remote branch. A successful read starts another pass, which can repeat both comparisons.
+
+The scan then checks whether the reservation alone protects committed work.
+One other open ordinary reservation for the checkout and target ends this check for all files.
+A plan hold protects only its plan files. The scan ignores reservations that this pass will end.
+The check stops at the first file that only this reservation protects and that has no local edits.
+If only dirty files remain and the commits differ, `read::dirty_file_changes` compares committed entries in the process.
+This check uses no saved merge answer. A failed read or a need for Git keeps the reservation open.
+Shallow repositories and replaced commits can require Git for history reads.
+When history reads need Git, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.
+
 The orphan scan and the stale scan compare each uncovered target tip with the trunk once per pass.
 They never use a stored failure. The saved work warning uses their result when available.
-The warning skips exact files that this worktree already heard about in the last 24 hours.
+The warning skips each file that the record names for this worktree, reservation and target in the last 24 hours.
+Only the first three names in the notice enter the record. The JSON list can contain more files.
 Without an eligible overlap, it starts no Git process.
 
-Only a matching file needs a second comparison of the target with the acting HEAD.
-If HEAD equals the trunk tip, the first comparison suffices.
-When the warning makes both comparisons, they share one merge batch.
-The stale scan uses its own batch. If it supplies the trunk comparison, a different acting HEAD can require another batch.
-Equal tips need no process.
-A fatal error can start a new batch. Each pair can need one `git diff` if the internal read fails.
+The warning reads the repository record for previous notices when it finds an eligible file.
+It reads the record again before it records visible alerts. It writes all new entries together.
+For active holders, the warning checks the phase start before HEAD.
+All holders share one repository reader for these tree and history checks.
+Each holder with matching files needs its phase start tree and the target tree.
+Equal tips need only one tree. An empty list needs no tree.
 
-The warning uses `merge-answers.json` when both tips and the merge settings match.
+The table counts warning merges per target when only the acting HEAD changes.
+It assumes that the trunk comparison has a saved answer unless the settings prevent reuse.
+
+| State | Trunk merges | HEAD merges per new commit |
+| --- | ---: | ---: |
+| A. HEAD contains the target tip and the settings permit reuse | 0 | 0 |
+| B. The phase start check removes all files | 0 | 0 |
+| Files remain and history cannot prove that HEAD contains the target tip | 0 | 1 |
+| C. Uncertain settings and a matching file after the phase start check | 1 | 1 |
+| C. Uncertain settings and no matching file after the phase start check | 1 | 0 |
+
+Equal tips need no merge. If HEAD equals the trunk tip, the trunk answer suffices.
+When the trunk or target moves, a new trunk comparison can cost one merge.
+A failed trunk comparison ends the check for that target.
+With uncertain settings, the same costs apply on each complete check, even without a new commit.
+The warning skips the history walk in that case because it cannot save the result.
+
+For different tips, the warning checks `merge-answers.json` before it walks the history of HEAD.
 Only the warning can reuse a comparison error for the same tips and settings for one hour.
-A saved success takes priority. Uncertain settings prevent reuse.
-With saved answers, the warning starts no Git process on a repeated call.
+A saved success takes priority. A saved answer avoids both the walk and the merge.
+One walk serves all holders of the same target tip.
+It stops at the target and skips commits with a lower known generation.
+Without generation data, a missing target can cost a full walk of all reachable commits.
+A failed read or a read that needs Git leaves the decision to the merge.
+The warning saves a successful answer, including an empty result from history, when the settings permit reuse.
 
-Each pass still checks the claim branch of an eligible orphan against its target to protect later commits.
-This separate check can start `git merge-tree` when the tips differ and the history does not prove ancestry.
+Both comparisons share one merge batch. The stale scan uses its own batch.
+A fatal error can start a new batch. Each pair can need one `git diff` if the internal read fails.
 
 A pass prepares its answer outside the ledger lock.
 If another process changes the journal before the pass acquires the lock, the pass prepares again.
@@ -815,8 +866,13 @@ An orphan is a reservation whose worktree is removed.
 This section is about an `Active` orphan whose last observation proved that nothing remained to merge.
 While its target has no cover and its target commit differs from the trunk commit, a Bash hook keeps the orphan open.
 There is one exception. A Bash hook that needs a new reservation at the reservation limit can end the orphan, if the target changed none of its reserved files.
-Each complete reconciliation that can read the target and has not already planned its release compares its claim branch with the target again (`orphan_branch_work` in `reconcile.rs`).
-Without a claim branch, it compares the last recorded HEAD. If the read of the branch fails, it makes no comparison.
+Each complete reconciliation checks the claim branch against the target unless it already plans a release or cannot read the target.
+Without a claim branch, it compares the last recorded HEAD. A failed branch read stops this comparison.
+`orphan_branch_work` calls `RepositorySnapshot::unmerged_orphan_paths`. All orphans share the root checkout and its merge settings.
+After the branch lookup, equal tips need no history read or merge.
+For different tips, a saved answer with matching commits and settings avoids the history read and merge.
+Otherwise, the check reads the target history. If the target contains the head, the answer has no paths.
+Otherwise, the check uses the merge session. A failed read saves nothing.
 
 A comparison on December 30, 2026 made 300 pairs of the same hook call in a copy of the cargo-liner repository.
 Install 20 ended two such orphans before the measurement. Install 21 kept them, so it had 17 open reservations and install 20 had 15.
@@ -879,7 +935,14 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 - `git_processes` counts Git processes that started.
   `git_ms` sums the lifetimes of finished processes, including idle time between requests.
   `slowest_git` gives the `operation` and elapsed `ms` of the slowest finished Git process.
+  It sums request times separately for each object reader, merge batch and prepared `git update-ref --stdin` transaction.
+  For a prepared transaction, it counts the start request through its reply and the commit request through process exit.
+  It excludes the wait for the ledger lock between these requests.
+  For readers and merge batches, each request runs from the send to the reply or error.
+  For each other process, it compares the full lifetime.
   It excludes options, paths and revisions. It is `null` if no Git process finished.
+  The line does not show whether a Git process still ran when the recorder took the measurement.
+  After a gate timeout, the line can omit the slowest process.
 - `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
   `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
   The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
@@ -909,7 +972,9 @@ The recorder ignores write errors. It appends a line directly if the file stays 
 Otherwise, it reads the file and keeps the newest complete lines that fit in 512 KiB.
 It skips any incomplete final line and adds the new line last.
 It writes a temporary file and renames it to replace the old file in one operation.
-It takes no file lock and requests no disk sync. Replacement can lose a line from a parallel call.
+It takes no file lock and requests no disk sync. Replacement can lose lines from parallel calls.
+The cleanup of stale records removes temporary files from interrupted replacements after 24 hours.
+It keeps the published slow call file.
 
 - The write has no time limit and can start while the worker still holds the mutation lock after a gate timeout.
 - A partial write on a full disk leaves a broken line that can also contain the next record.

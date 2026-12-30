@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -17,16 +16,16 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::Serialize;
+use uuid::Uuid;
 
 use super::constants::QUIET_NOTE_FILE_PREFIX;
 use super::constants::READER_FILE_SUFFIX;
 use super::constants::REPOSITORY_RECORD_NAME;
 use super::constants::TOLD_RECORD_FILE_PREFIX;
 use super::process_binding::HarnessSessionIdentityAvailability;
-use crate::constants::NAMED_UNREAD_HOLDER_FILES;
+use crate::constants::SLOW_CALL_FILE_NAME;
 use crate::git::FAILED_MERGES_FILE;
 use crate::git::SAVED_MERGES_FILE;
-use crate::ids::ReservationScopePath;
 use crate::ledger::FINISHED_HISTORY_RETENTION;
 use crate::ledger::WorktreeContext;
 use crate::ledger::publication;
@@ -34,6 +33,7 @@ use crate::session;
 use crate::session::HarnessSessionId;
 use crate::told_incursion::ToldIncursions;
 
+const TEMPORARY_FILE_SUFFIX: &str = ".tmp";
 /// How long a record may go unwritten before `SessionStart` removes it.
 const TOLD_RECORD_RETENTION: Duration = FINISHED_HISTORY_RETENTION;
 /// The FNV-1a 64-bit offset basis the record file name starts from.
@@ -252,35 +252,24 @@ pub(crate) fn tell_repository_once(ledger_directory: &Path, detail: &str) -> Unt
     )
 }
 
-/// Keep the first spelling of each untold path in `files` for the count.
-/// `ToldRecordFile` records only the first `NAMED_UNREAD_HOLDER_FILES` keys.
-pub(crate) fn retain_untold_files(
+/// Record the new lines of all visible caller alerts in one write.
+pub(crate) fn retain_untold_files<T>(
     ledger_directory: &Path,
-    files: &mut Vec<ReservationScopePath>,
-    key: impl Fn(&ReservationScopePath) -> String,
-) {
+    retain: impl FnOnce(&BTreeSet<String>, &mut BTreeSet<String>) -> T,
+) -> T {
     let path = repository_record_path(ledger_directory);
     let now = SystemTime::now();
     remove_stale_records(ledger_directory, now);
-    let mut told_record_file =
-        ToldRecordFile::read_unexpired(&path, ToldRecordFile::empty(None, None), now);
-    let mut unnamed = HashSet::new();
-    let mut named = 0;
-    files.retain(|file| {
-        let line = key(file);
-        if told_record_file.lines.contains(&line) {
-            return false;
+    let mut record = ToldRecordFile::read_unexpired(&path, ToldRecordFile::empty(None, None), now);
+    let mut added = BTreeSet::new();
+    let answer = retain(&record.lines, &mut added);
+    if !added.is_empty() {
+        for line in added {
+            record.record_line(line, now);
         }
-        if named == NAMED_UNREAD_HOLDER_FILES {
-            return unnamed.insert(line);
-        }
-        told_record_file.record_line(line, now);
-        named += 1;
-        true
-    });
-    if named > 0 {
-        publication::publish_record(&path, &told_record_file);
+        publication::publish_record(&path, &record);
     }
+    answer
 }
 
 /// Read the current repository lines without recording a request.
@@ -469,8 +458,9 @@ fn current_ledger_directory() -> Option<PathBuf> {
         .map(|worktree_context| worktree_context.ledger_directory())
 }
 
-/// Remove every file of a [`HookReader`], [`SAVED_MERGES_FILE`] and [`FAILED_MERGES_FILE`],
-/// temporary ones included, last written before [`TOLD_RECORD_RETENTION`].
+/// Remove stale [`HookReader`] records, [`SAVED_MERGES_FILE`] and [`FAILED_MERGES_FILE`].
+/// Remove their temporary files after the same [`TOLD_RECORD_RETENTION`] interval.
+/// For [`SLOW_CALL_FILE_NAME`], remove only stale temporary files.
 fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(ledger_directory) else {
         return;
@@ -481,6 +471,11 @@ fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
                 || name.starts_with(QUIET_NOTE_FILE_PREFIX)
                 || name.starts_with(SAVED_MERGES_FILE)
                 || name.starts_with(FAILED_MERGES_FILE)
+                || name
+                    .strip_prefix(SLOW_CALL_FILE_NAME)
+                    .and_then(|suffix| suffix.strip_prefix('.'))
+                    .and_then(|suffix| suffix.strip_suffix(TEMPORARY_FILE_SUFFIX))
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
         });
         let stale = entry
             .metadata()
@@ -512,12 +507,15 @@ mod tests {
     use serde::Deserialize;
     use serde::Serialize;
     use tempfile::TempDir;
+    use uuid::Uuid;
 
     use super::FAILED_MERGES_FILE;
     use super::HookReader;
     use super::QUIET_NOTE_FILE_PREFIX;
     use super::READER_FILE_SUFFIX;
     use super::SAVED_MERGES_FILE;
+    use super::SLOW_CALL_FILE_NAME;
+    use super::TEMPORARY_FILE_SUFFIX;
     use super::TOLD_RECORD_RETENTION;
     use super::ToldRecordFile;
     use super::UntoldDetail;
@@ -849,18 +847,26 @@ mod tests {
         let ledger_directory = TempDir::new().expect("a scratch ledger directory");
         let now = SystemTime::now();
         let expired = now - TOLD_RECORD_RETENTION - Duration::from_secs(60);
-        let temporary_saved_merges_file = format!("{SAVED_MERGES_FILE}.leftover.tmp");
+        let slow_temporary = format!(
+            "{SLOW_CALL_FILE_NAME}.{}{TEMPORARY_FILE_SUFFIX}",
+            Uuid::now_v7()
+        );
+        let temporary_saved_merges_file =
+            format!("{SAVED_MERGES_FILE}.leftover{TEMPORARY_FILE_SUFFIX}");
+        let temporary_reader = format!("hook-told-stale.json.leftover{TEMPORARY_FILE_SUFFIX}");
         let stale_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}stale{READER_FILE_SUFFIX}");
         let fresh_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}fresh{READER_FILE_SUFFIX}");
         let paths = [
             ("hook-told-stale.json", expired, false),
-            ("hook-told-stale.json.leftover.tmp", expired, false),
+            (temporary_reader.as_str(), expired, false),
             ("hook-told-fresh.json", now, true),
             (stale_quiet_note.as_str(), expired, false),
             (fresh_quiet_note.as_str(), now, true),
             (SAVED_MERGES_FILE, now, true),
             (temporary_saved_merges_file.as_str(), expired, false),
             (FAILED_MERGES_FILE, expired, false),
+            (slow_temporary.as_str(), expired, false),
+            (SLOW_CALL_FILE_NAME, expired, true),
             ("journal.ndjson", expired, true),
         ];
         for (name, modified, _) in paths {

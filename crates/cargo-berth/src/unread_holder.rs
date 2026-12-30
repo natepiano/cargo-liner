@@ -11,6 +11,8 @@ use crate::git::FailedGitRead;
 use crate::git::HolderFilesRead;
 use crate::git::HolderFilesRequest;
 use crate::git::RepositorySnapshot;
+use crate::hook;
+use crate::hook::UntoldDetail;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger::ClaimHeadSnapshot;
@@ -134,14 +136,30 @@ impl CallerAlerts {
 
     /// Show the alerts on an answer that permits the change.
     ///
-    /// Each key expires after 24 hours. A failed change records nothing.
+    /// Keep hidden alerts in the payload. Only a visible alert starts the 24-hour interval.
     pub(crate) fn show_on(mut self, answer: OutputEnvelope) -> OutputEnvelope {
         if answer.exit_code() != BerthExit::Clear {
             return answer;
         }
-        self.alerts.retain_mut(|alert| {
-            alert.retain_untold(self.acting, self.path_case, &self.ledger_directory)
-        });
+        let visible = |alert: &Alert| answer.shows_caller_alert(alert);
+        if !self.alerts.iter().any(visible) {
+            return answer.with_caller_alerts(self.alerts);
+        }
+        if let [alert @ Alert::HolderUnread { .. }] = self.alerts.as_slice() {
+            if matches!(
+                hook::tell_repository_once(&self.ledger_directory, &alert.to_string()),
+                UntoldDetail::NothingNew
+            ) {
+                return answer;
+            }
+        } else {
+            hook::retain_untold_files(&self.ledger_directory, |known, added| {
+                self.alerts.retain_mut(|alert| {
+                    !visible(alert)
+                        || alert.retain_untold(self.acting, self.path_case, known, added)
+                });
+            });
+        }
         answer.with_caller_alerts(self.alerts)
     }
 }
@@ -523,9 +541,38 @@ mod tests {
     use serde_json::Error;
     use serde_json::json;
 
+    use super::CallerAlerts;
     use super::protects_all;
+    use crate::alert::Alert;
+    use crate::drift::test_support;
+    use crate::exit::BerthExit;
+    use crate::hook;
+    use crate::ids::ReservationId;
+    use crate::ids::WorktreeId;
     use crate::ledger::ReservationScope;
     use crate::scope::PathCase;
+
+    #[test]
+    fn drift_keeps_a_hidden_alert_untold() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let alert = Alert::HolderUnread {
+            worktree:     "/holder".parse()?,
+            reservations: vec![ReservationId::new()],
+            failure:      "unreadable index".to_owned(),
+        };
+        let alerts = CallerAlerts {
+            alerts:           vec![alert.clone()],
+            ledger_directory: directory.path().to_owned(),
+            acting:           WorktreeId::new(),
+            path_case:        PathCase::Sensitive,
+        };
+        let report = test_support::permitted_report(&json!({"status": "not_needed"}), &json!([]))?;
+        let answer = alerts.show_on(test_support::drift_envelope(report));
+        assert_eq!(answer.exit_code(), BerthExit::Clear);
+        assert_eq!(answer.caller_alert_text(), None);
+        assert!(!hook::repository_lines(directory.path()).contains(&alert.to_string()));
+        Ok(())
+    }
 
     #[test]
     fn a_protected_file_does_not_protect_its_complete_folder() -> Result<(), Error> {

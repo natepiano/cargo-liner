@@ -1358,7 +1358,8 @@ fn unique_merge_base(
     })
 }
 
-/// Compare only regular files with one base. Git resolves missing paths and conflicting edits.
+/// Compare regular files with one merge base. A directory rename can create a missing path.
+/// Git resolves missing entries and conflicting edits when the trees differ.
 pub(super) fn dirty_file_changes(
     root: &Path,
     acting: &GitObjectId,
@@ -1378,6 +1379,10 @@ pub(super) fn dirty_file_changes(
     let local = oid(acting)?;
     let foreign = oid(holder)?;
     let base = unique_merge_base(&repository, local, foreign, shared_history)?;
+    // When the merge base is the holder commit, the target contains that commit.
+    if base == foreign {
+        return Ok(Vec::new());
+    }
     let tree = |id: ObjectId| {
         repository
             .find_commit(id)
@@ -1385,6 +1390,9 @@ pub(super) fn dirty_file_changes(
             .map_err(|_| MergeRequired)
     };
     let [base, acting, holder] = [tree(base)?, tree(local)?, tree(foreign)?];
+    if holder.id == base.id || holder.id == acting.id {
+        return Ok(Vec::new());
+    }
     let mut changes = Vec::new();
     for &path in requested {
         let entry = |tree: &Tree<'_>| {
@@ -1397,7 +1405,8 @@ pub(super) fn dirty_file_changes(
         };
         let original = entry(&base)?;
         let local = entry(&acting)?;
-        if entry(&holder)? != local {
+        let foreign = entry(&holder)?;
+        if foreign != original && foreign != local {
             if local != original {
                 return Err(MergeRequired);
             }
@@ -2238,6 +2247,26 @@ mod tests {
                 "{acting} and {holder}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_file_changes_require_a_merge_for_missing_paths_unless_the_trees_match() -> FixtureResult
+    {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        fixture.write("old/b.rs", "holder work")?;
+        let holder = fixture.commit("holder change")?;
+        let history = Mutex::new(SharedHistory::default());
+        let missing = "new/b.rs".parse()?;
+        assert!(dirty_file_changes(fixture.root(), base, &holder, &[&missing], &history).is_err());
+
+        let target = fixture.amend("same tree on the target")?;
+        let added = "old/b.rs".parse()?;
+        assert!(
+            dirty_file_changes(fixture.root(), &target, &holder, &[&added], &history)
+                .is_ok_and(|paths| paths.is_empty())
+        );
         Ok(())
     }
 

@@ -85,11 +85,16 @@ pub(crate) fn publish_bytes(record_path: &Path, bytes: &[u8]) {
         return;
     };
     let temporary_path = record_path.with_file_name(format!("{file_name}.{}.tmp", Uuid::now_v7()));
-    if fs::write(&temporary_path, bytes)
-        .and_then(|()| fs::rename(&temporary_path, record_path))
+    publish_bytes_via(record_path, &temporary_path, bytes);
+}
+
+/// Write the bytes to a new temporary path before replacing the record.
+pub(crate) fn publish_bytes_via(record_path: &Path, temporary_path: &Path, bytes: &[u8]) {
+    if fs::write(temporary_path, bytes)
+        .and_then(|()| fs::rename(temporary_path, record_path))
         .is_err()
     {
-        std::mem::drop(fs::remove_file(&temporary_path));
+        std::mem::drop(fs::remove_file(temporary_path));
     }
 }
 

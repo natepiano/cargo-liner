@@ -1,8 +1,8 @@
-//! The paths of finished branch merges, saved beside the ledger for the next call.
+//! [`SavedMerges`] saves merge results and orphan history answers beside the ledger.
 //!
 //! The commits of the [`MergeComparison`] and the [`MergeSettings`] decide the answer, so it stays
 //! correct after the call that made it. If a setting has no cheap and certain value, the answer
-//! comes from Git and is not saved.
+//! applies only to the current call.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -30,7 +30,7 @@ use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::publication;
 
-/// One finished merge and the paths that it gave.
+/// The paths from one successful comparison.
 #[derive(Clone, Deserialize, Serialize)]
 struct SavedMerge {
     settings:         MergeSettings,
@@ -56,7 +56,7 @@ impl SavedMerge {
 struct OperationMerges {
     /// The file as the first question found it.
     saved:         Option<Vec<SavedMerge>>,
-    /// The merges of this operation, each with the checkout that Git merged in.
+    /// The comparisons of this operation and their checkouts.
     added:         Vec<(PathBuf, SavedMerge)>,
     /// The commits that this operation compared merges with.
     used_compared: HashSet<GitObjectId>,
@@ -101,7 +101,7 @@ impl SavedMerges {
         }
     }
 
-    /// Give the saved paths of this comparison, or merge and keep the paths of a successful merge.
+    /// Return the saved paths or save a successful answer from a history check or a merge.
     ///
     /// A merge process reads the settings one time, when it starts. Each merge in a checkout comes
     /// through this function, so the settings of the key are read before that process starts.
@@ -109,10 +109,10 @@ impl SavedMerges {
         &self,
         checkout: &Path,
         merge_comparison: &MergeComparison,
-        merge: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
+        compare: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let Ok(settings) = self.settings(checkout, MergeSettings::present) else {
-            return merge();
+            return compare();
         };
         if let Some(paths) = self.known_paths(settings, merge_comparison) {
             return Ok(UnmergedBranchPaths {
@@ -120,7 +120,7 @@ impl SavedMerges {
                 git_queries: 0,
             });
         }
-        let answer = merge()?;
+        let answer = compare()?;
         self.operation_merges().added.push((
             checkout.to_owned(),
             SavedMerge {
@@ -261,11 +261,13 @@ mod tests {
     use super::read_saved;
     use super::save;
     use crate::git::RepositorySnapshot;
+    use crate::git::WarningHistory;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
+    use crate::test_work::WorkCounter;
 
     /// The checks of these worktrees fill the file more than one time.
     const ACTING: [usize; 5] = [10, 11, 12, 13, 14];
@@ -339,6 +341,47 @@ mod tests {
 
     fn scope_paths(paths: &[&str]) -> Result<Vec<ReservationScopePath>, Box<dyn Error>> {
         paths.iter().map(|path| Ok(path.parse()?)).collect()
+    }
+
+    #[test]
+    fn a_later_call_skips_history_only_for_an_orphan_in_the_target() -> FixtureResult {
+        let branches = Branches::new()?;
+        let repository = &branches.repository;
+        let head = &repository.phase_start_head;
+        assert_eq!(branches.starts(&branches.trunk, head, &[])?, 0);
+        assert!(!branches.saved_file().try_exists()?);
+
+        let check = |target: &GitObjectId, reads: usize| -> FixtureResult {
+            let work = WorkCounter::start();
+            let snapshot = RepositorySnapshot::discover(repository.root())?;
+            let (paths, queries) = snapshot.unmerged_orphan_paths(target, head)?;
+            assert_eq!(paths, Vec::<ReservationScopePath>::new());
+            assert_eq!(queries, 0);
+            assert_eq!(work.finish().history_reads, reads);
+            Ok(())
+        };
+        check(&branches.trunk, 1)?;
+        check(&branches.trunk, 0)?;
+        repository.write("moved.txt", "moved")?;
+        check(&repository.commit("move target")?, 1)
+    }
+
+    #[test]
+    fn a_saved_warning_comparison_skips_the_second_history_read() -> FixtureResult {
+        let branches = Branches::new()?;
+        let root = branches.repository.root();
+        let target = &branches.repository.phase_start_head;
+        for reads in [1, 0] {
+            let snapshot = RepositorySnapshot::discover(root)?;
+            let history = WarningHistory::new(root);
+            let work = WorkCounter::start();
+            let paths = snapshot.uncovered_paths(&branches.trunk, target, || {
+                history.contains(&branches.trunk, target)
+            })?;
+            assert_eq!(paths, Vec::<ReservationScopePath>::new());
+            assert_eq!(work.finish().history_reads, reads);
+        }
+        Ok(())
     }
 
     #[test]
