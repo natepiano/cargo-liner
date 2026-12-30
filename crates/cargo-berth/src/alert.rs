@@ -1,5 +1,7 @@
 //! Durable alerts derived from retained journal state and current git evidence.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
@@ -10,6 +12,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::constants::NAMED_UNREAD_HOLDER_FILES;
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositoryReservationEvidence;
 use crate::edge::TargetObservation;
@@ -18,12 +21,15 @@ use crate::git::GitError;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::ReferenceLookup;
+use crate::hook::UntoldDetail;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
+use crate::ledger::ReservationScope;
 use crate::output::EngineAnswerOccasion;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::ProtectedReservationTip;
@@ -33,6 +39,7 @@ use crate::reservation::ReservationEvidenceState;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
+use crate::scope::PathCase;
 use crate::worktree::WorktreeLiveness;
 
 /// The JSON gives the target and the reservations only.
@@ -131,6 +138,24 @@ impl CoverCause {
     }
 }
 
+/// The comparison of saved work with the trunk.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum UncoveredComparison {
+    /// The target and the trunk differ in the requested files.
+    Changed {
+        /// The paths of the files that can conflict.
+        files: Vec<ReservationScopePath>,
+    },
+    /// The comparison failed before it could identify the changed files.
+    Failed {
+        /// The holder scopes that overlap the request.
+        scopes: Vec<ReservationScope>,
+        /// The comparison error in one line.
+        error:  String,
+    },
+}
+
 /// A persistent coordination condition that remains until journal state resolves it.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "alert")]
@@ -171,6 +196,19 @@ pub(crate) enum Alert {
         /// The error of the read, in one line.
         failure:      String,
     },
+    /// A permitted change can conflict with saved work on a target without a cover.
+    UncoveredWork {
+        /// The reservation that saved the work.
+        reservation_id: ReservationId,
+        /// The folder of the holder worktree.
+        worktree:       CanonicalWorktreeRoot,
+        /// The branch that received the work.
+        target:         IntegrationTarget,
+        /// The repository trunk.
+        trunk:          IntegrationTarget,
+        /// The result of comparing the target with the trunk.
+        comparison:     UncoveredComparison,
+    },
     /// A released reservation no longer has affirmative integration evidence.
     LostIntegrationEvidence(LostIntegrationEvidenceAlert),
     /// A protected reservation has no validated worktree holder.
@@ -178,6 +216,61 @@ pub(crate) enum Alert {
 }
 
 impl Alert {
+    pub(crate) fn file_key(
+        acting: WorktreeId,
+        id: ReservationId,
+        target: &IntegrationTarget,
+        file: &ReservationScopePath,
+        case: PathCase,
+    ) -> String {
+        format!(
+            "uncovered_work {acting} {id} {} file {:?}",
+            target.reference(),
+            file_identity(file, case)
+        )
+    }
+
+    /// Each entry for `Alert::file_key` expires separately.
+    /// The failure key cannot match a file named `failed`.
+    pub(crate) fn retain_untold(
+        &mut self,
+        acting: WorktreeId,
+        case: PathCase,
+        tell: impl FnOnce(&str) -> UntoldDetail,
+    ) -> bool {
+        let Self::UncoveredWork {
+            reservation_id,
+            target,
+            comparison,
+            ..
+        } = self
+        else {
+            return matches!(tell(&self.to_string()), UntoldDetail::Untold(_));
+        };
+        let UncoveredComparison::Changed { files } = comparison else {
+            let key = format!(
+                "uncovered_work {acting} {reservation_id} {} failed",
+                target.reference()
+            );
+            return matches!(tell(&key), UntoldDetail::Untold(_));
+        };
+        let key = |file: &ReservationScopePath| {
+            Self::file_key(acting, *reservation_id, target, file, case)
+        };
+        let keys = files.iter().map(&key).collect::<Vec<_>>().join("\n");
+        let UntoldDetail::Untold(untold) = tell(&keys) else {
+            return false;
+        };
+        let remaining = untold.text.lines().collect::<BTreeSet<_>>();
+        files.retain(|file| remaining.contains(key(file).as_str()));
+        !files.is_empty()
+    }
+
+    /// These alerts address the caller that can change the files.
+    pub(crate) const fn for_caller(&self) -> bool {
+        matches!(self, Self::HolderUnread { .. } | Self::UncoveredWork { .. })
+    }
+
     /// A failed target read takes precedence over a failed holder read.
     pub(crate) const fn concerns_holder(&self, target: &TargetObservation) -> bool {
         match self {
@@ -216,6 +309,7 @@ impl Alert {
     fn reservation_id(&self) -> ReservationId {
         match self {
             Self::TargetMissing { reservation_id, .. }
+            | Self::UncoveredWork { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => *reservation_id,
             Self::TargetUncovered {
                 waiting_reservations,
@@ -256,6 +350,7 @@ impl Alert {
     const fn reservation_ids(&self) -> &[ReservationId] {
         match self {
             Self::TargetMissing { reservation_id, .. }
+            | Self::UncoveredWork { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => {
                 std::slice::from_ref(reservation_id)
             },
@@ -280,6 +375,7 @@ impl Alert {
             | Self::TargetUncovered { .. }
             | Self::MergeExtentUnavailable { .. }
             | Self::HolderUnread { .. }
+            | Self::UncoveredWork { .. }
             | Self::LostIntegrationEvidence(_) => 0,
             Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
                 match orphaned_outstanding_alert.branch_ref_status {
@@ -316,6 +412,14 @@ impl Alert {
             ),
             Self::MergeExtentUnavailable { reservation_id, .. } => format!(
                 "cargo-berth could not observe the merge extent of reservation {reservation_id}, which keeps its previous protection"
+            ),
+            Self::UncoveredWork {
+                comparison: UncoveredComparison::Failed { .. },
+                ..
+            } => "cargo-berth could not compare the target with the trunk.".to_owned(),
+            Self::UncoveredWork { target, .. } => format!(
+                "Your change can conflict with work on {}.",
+                target.short_name()
             ),
             Self::HolderUnread { worktree, .. } => {
                 format!("cargo-berth could not read the work of the worktree {worktree}")
@@ -356,6 +460,28 @@ impl Display for Alert {
                 formatter,
                 "Reservation {reservation_id} retains its previous merge protection: {failure}."
             ),
+            Self::UncoveredWork {
+                reservation_id,
+                worktree,
+                target,
+                trunk,
+                comparison,
+            } => {
+                let target = target.short_name();
+                let trunk = trunk.short_name();
+                match comparison {
+                    UncoveredComparison::Changed { files } => write!(
+                        formatter,
+                        "WARNING: {} also changed in reservation {reservation_id} of {worktree}. That work is on {target}, and {trunk} does not have it. No reservation protects it. Your change can conflict with it when {target} merges.",
+                        named_files(files.iter())
+                    ),
+                    UncoveredComparison::Failed { scopes, error } => write!(
+                        formatter,
+                        "WARNING: Reservation {reservation_id} reserves {}. cargo-berth cannot compare {target} with {trunk}. The comparison failed. {error}. Your change can conflict with the reserved work.",
+                        named_scopes(scopes).replace(['\r', '\n'], " ")
+                    ),
+                }
+            },
             Self::HolderUnread {
                 worktree, failure, ..
             } => write!(
@@ -404,6 +530,35 @@ impl Display for Alert {
                 orphaned_outstanding_alert.recoverability,
             ),
         }
+    }
+}
+
+pub(crate) fn file_identity(path: &ReservationScopePath, case: PathCase) -> Cow<'_, str> {
+    match case {
+        PathCase::Sensitive => Cow::Borrowed(path.as_str()),
+        PathCase::Insensitive => Cow::Owned(
+            ReservationScope::file(path.clone())
+                .component_keys(case)
+                .join("/"),
+        ),
+    }
+}
+
+pub(crate) fn named_scopes(scopes: &[ReservationScope]) -> String {
+    named_files(scopes.iter().map(|scope| &scope.path))
+}
+
+/// Limit the number of file names in a warning.
+fn named_files<'a>(paths: impl ExactSizeIterator<Item = &'a ReservationScopePath>) -> String {
+    let others = paths.len().saturating_sub(NAMED_UNREAD_HOLDER_FILES);
+    let names = paths
+        .take(NAMED_UNREAD_HOLDER_FILES)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match others {
+        0 => names,
+        _ => format!("{names} and {others} more"),
     }
 }
 
@@ -505,7 +660,7 @@ impl AlertRouting {
     pub(crate) fn route(&self, alerts: Vec<Alert>) -> Vec<Alert> {
         alerts
             .into_iter()
-            .filter(|alert| self.delivers(alert.reservation_ids()))
+            .filter(|alert| alert.for_caller() || self.delivers(alert.reservation_ids()))
             .collect()
     }
 

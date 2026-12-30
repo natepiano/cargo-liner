@@ -847,6 +847,18 @@ error. Repair that cause first, then repeat the command. For example, the lock
 file `earlier-claims.lock` cannot be opened. No other field carries the cause.
 See [worktree-coordination.md](worktree-coordination.md).
 
+A permitted `claim`, `check` or `drift` can include an alert with `kind = "uncovered_work"` in `payload.alerts`.
+Its `data` gives the holder's `reservation_id` and `worktree`, the `target`, the `trunk` and the `comparison`.
+When `comparison.status` is `"changed"`, `comparison.files` lists the matching file paths as strings.
+A merge of the target into the trunk would change these files or cause a conflict.
+The check excludes files that a merge into the acting HEAD would leave unchanged.
+If that second comparison fails, the list keeps the matches from the trunk comparison.
+It omits files that this worktree heard about for this reservation and target in the last 24 hours.
+When the trunk comparison fails, `comparison.status` is `"failed"` and `comparison.scopes` lists the overlapping holder scopes.
+In that case, `comparison.error` gives the error on one line.
+The failure has its own 24-hour limit for this worktree, reservation and target. It does not suppress a later file alert.
+The alert does not change the exit code.
+
 `check`, `claim` and `drift` return `status = "holder_unread"` and `exit_code = 6` when a failed holder read alone prevents acquisition.
 Git can fail to read the worktree or its target branch. The worktree can also move during the check.
 The second read can find work in a requested file that no reservation protects yet.

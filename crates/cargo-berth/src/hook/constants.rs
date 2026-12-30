@@ -12,6 +12,14 @@ pub(super) const REFERENCE_FILES: [&str; 2] = ["packed-refs", REFERENCE_TABLE_LI
 /// The list of the reference tables of one Git directory, in the reftable format.
 pub(super) const REFERENCE_TABLE_LIST: &str = "reftable/tables.list";
 
+// holder notices
+pub(super) const HOLDER_UNREAD_NOTICE_HEADING: &str =
+    "cargo-berth could not check another worktree.";
+pub(super) const SAVED_WORK_SYSTEM_MESSAGE: &str =
+    "cargo-berth found a possible conflict with saved work.";
+pub(super) const UNCOVERED_WORK_NOTICE_HEADING: &str =
+    "cargo-berth found work in another worktree.";
+
 // quiet answer
 /// The longest time one quiet answer stands without a complete check.
 pub(super) const NOTE_LIFETIME: Duration = Duration::from_mins(5);

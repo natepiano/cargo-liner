@@ -697,7 +697,7 @@ fn board_alert(
             reservation_id: *reservation_id,
             failure:        failure.clone(),
         },
-        Alert::HolderUnread { .. } => return Ok(None),
+        Alert::HolderUnread { .. } | Alert::UncoveredWork { .. } => return Ok(None),
         Alert::LostIntegrationEvidence(lost_evidence) => BoardAlert::LostIntegrationEvidence {
             reservation_id:  lost_evidence.reservation_id(),
             protected_tip:   lost_evidence.protected_tip().clone(),

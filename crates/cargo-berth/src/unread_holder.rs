@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::alert;
 use crate::alert::Alert;
-use crate::constants::NAMED_UNREAD_HOLDER_FILES;
 use crate::edge::TargetObservation;
 use crate::exit::BerthExit;
 use crate::git::FailedGitRead;
@@ -12,7 +12,6 @@ use crate::git::HolderFilesRead;
 use crate::git::HolderFilesRequest;
 use crate::git::RepositorySnapshot;
 use crate::hook;
-use crate::hook::UntoldDetail;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger::ClaimHeadSnapshot;
@@ -82,16 +81,16 @@ pub(crate) enum DriftFileJudgment {
     #[default]
     Clear,
     /// The call has at least one alert and no shared file.
-    Alerts(UnreadHolderAlerts),
+    Alerts(CallerAlerts),
     /// The call wrote a file that both units hold.
     SharedFiles {
         message: String,
-        alerts:  UnreadHolderAlerts,
+        alerts:  CallerAlerts,
     },
     /// A committed file needs another comparison. Other files can still widen the reservation.
     Recheck {
         message: String,
-        alerts:  UnreadHolderAlerts,
+        alerts:  CallerAlerts,
     },
     /// `RefusalCause::ReadFailed` or `RefusalCause::HeadMoved` blocks acquisition.
     Withheld(UnreadHolderRefusal),
@@ -113,27 +112,40 @@ impl DriftFileJudgment {
 
 /// The alerts of one request, until the answer to that request is known.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct UnreadHolderAlerts {
+pub(crate) struct CallerAlerts {
     pub(crate) alerts: Vec<Alert>,
     ledger_directory:  PathBuf,
+    acting:            WorktreeId,
+    path_case:         PathCase,
 }
 
-impl UnreadHolderAlerts {
+impl CallerAlerts {
+    pub(crate) fn new(
+        report: &ReconciliationReport,
+        repository: &RepositorySnapshot,
+        alerts: Vec<Alert>,
+    ) -> Self {
+        Self {
+            alerts,
+            ledger_directory: repository.context().ledger_directory(),
+            acting: report.invoking_worktree(),
+            path_case: report.warning_path_case(),
+        }
+    }
+
     /// Show the alerts on an answer that permits the change.
     ///
-    /// The repository gets each alert one time in 24 hours. A change that fails after the judgment
-    /// records nothing, so the next try shows the alert.
+    /// Each key expires after 24 hours. A failed change records nothing.
     pub(crate) fn show_on(mut self, answer: OutputEnvelope) -> OutputEnvelope {
         if answer.exit_code() != BerthExit::Clear {
             return answer;
         }
-        self.alerts.retain(|alert| {
-            matches!(
-                hook::tell_repository_once(&self.ledger_directory, &alert.to_string()),
-                UntoldDetail::Untold(_)
-            )
+        self.alerts.retain_mut(|alert| {
+            alert.retain_untold(self.acting, self.path_case, |keys| {
+                hook::tell_repository_once(&self.ledger_directory, keys)
+            })
         });
-        answer.with_unread_holders(self.alerts)
+        answer.with_caller_alerts(self.alerts)
     }
 }
 
@@ -217,11 +229,8 @@ pub(crate) fn judge(
     repository: &RepositorySnapshot,
     reservations: &ReservationFacts,
     requested: &ReservationScopeSet,
-) -> Result<UnreadHolderAlerts, UnreadHolderRefusal> {
-    let mut judged = UnreadHolderAlerts {
-        alerts:           Vec::new(),
-        ledger_directory: repository.context().ledger_directory(),
-    };
+) -> Result<CallerAlerts, UnreadHolderRefusal> {
+    let mut judged = CallerAlerts::new(report, repository, Vec::new());
     if report.unread_holders.is_empty() {
         return Ok(judged);
     }
@@ -355,7 +364,7 @@ fn judge_holder(
     let error = match read {
         HolderFilesRead::Clean | HolderFilesRead::Absent => return Ok(None),
         HolderFilesRead::Changed => {
-            let names = named_files(&files.scopes);
+            let names = alert::named_scopes(&files.scopes);
             let affected = if files.scopes.len() == 1 {
                 names
             } else {
@@ -382,7 +391,7 @@ fn judge_holder(
             };
             return Err(files.refusal(RefusalCause::HeadMoved, format!(
                 "The worktree {worktree} changed its HEAD while cargo-berth checked {}.{failed_read} {outcome} Try again.",
-                named_files(&files.scopes)
+                alert::named_scopes(&files.scopes)
             )));
         },
         HolderFilesRead::NotReadable(error) if &error == failure => one_line(&failure.to_string()),
@@ -396,7 +405,7 @@ fn judge_holder(
             failure:      error,
         }));
     }
-    let names = named_files(&declared);
+    let names = alert::named_scopes(&declared);
     let message = match target_tip {
         TargetObservation::Missing
         | TargetObservation::ObjectUnknown
@@ -440,7 +449,7 @@ pub(crate) fn judge_writes(
         {
             notices.push(format!(
                 "cargo-berth cannot verify the shared files {} in {}. {}.",
-                named_files(&files.shared),
+                alert::named_scopes(&files.shared),
                 holder.worktree_root(),
                 one_line(&failure.to_string())
             ));
@@ -490,10 +499,7 @@ pub(crate) fn judge_writes(
     if notices.is_empty() && alerts.is_empty() && rechecks.is_empty() {
         return DriftFileJudgment::Clear;
     }
-    let alerts = UnreadHolderAlerts {
-        alerts,
-        ledger_directory: repository.context().ledger_directory(),
-    };
+    let alerts = CallerAlerts::new(report, repository, alerts);
     if !rechecks.is_empty() {
         notices.extend(rechecks);
         DriftFileJudgment::Recheck {
@@ -510,22 +516,10 @@ pub(crate) fn judge_writes(
     }
 }
 
-/// Name some of the files, so that a large request gives a short text.
-fn named_files(scopes: &[ReservationScope]) -> String {
-    let names = scopes
-        .iter()
-        .take(NAMED_UNREAD_HOLDER_FILES)
-        .map(|scope| scope.path.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    match scopes.len().saturating_sub(NAMED_UNREAD_HOLDER_FILES) {
-        0 => names,
-        others => format!("{names} and {others} more"),
-    }
-}
-
 /// The told record compares complete lines, so an error must be one line.
-fn one_line(error: &str) -> String { error.split_whitespace().collect::<Vec<_>>().join(" ") }
+pub(crate) fn one_line(error: &str) -> String {
+    error.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 #[cfg(test)]
 mod tests {

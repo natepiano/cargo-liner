@@ -41,6 +41,8 @@ const GIT: GitDriver = GitDriver {
     optional_locks:      OptionalLocks::Taken,
     cleared_environment: &[],
 };
+/// The trunk branch every fixture repository configures.
+pub(super) const TRUNK_BRANCH: &str = "main";
 pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 
 /// A Git repository with one commit and no cargo-berth state.
@@ -386,4 +388,18 @@ pub(super) fn run_post_tool_use_with_ambient_session(
         &serde_json::to_vec(payload)?,
         ambient_session,
     )
+}
+
+pub(super) fn commit_fixture_file(root: &Path, path: &str) -> TestResult {
+    fs::write(root.join(path), "new file\n")?;
+    GIT.run_without_hooks(root, ["add", path]);
+    GIT.run_without_hooks(root, ["commit", "-qm", path]);
+    Ok(())
+}
+
+pub(super) fn claim_path(root: &Path, path: &str, session: &str) -> TestResult<String> {
+    let claimed =
+        run_berth_with_session(root, &["claim", &format!("file:{path}"), "--json"], session)?;
+    require_success(&claimed, "claim")?;
+    claimed_reservation_id(&claimed)
 }

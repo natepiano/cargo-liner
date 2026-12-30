@@ -488,12 +488,22 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-The orphan scan and the stale scan share the comparison of uncovered targets with the trunk.
-Only a direct `board`, a board refresh or a claim that needs space in a full ledger pays this cost.
-Ordinary hooks, `drift`, `claim` and `check` skip this comparison.
-Equal tips need no process. Other tips share one `git merge-tree --stdin` process per preparation.
-A fatal error can start a new batch for the next tip.
-Each distinct tip needs at most one `git diff` if the internal comparison cannot read the merge result.
+The orphan scan and the stale scan compare each uncovered target tip with the trunk once per pass.
+They never use a stored failure. The saved work warning uses their result when available.
+The warning skips exact files that this worktree already heard about in the last 24 hours.
+Without an eligible overlap, it starts no Git process.
+
+Only a matching file needs a second comparison of the target with the acting HEAD.
+If HEAD equals the trunk tip, the first comparison suffices.
+When the warning makes both comparisons, they share one merge batch.
+The stale scan uses its own batch. If it supplies the trunk comparison, a different acting HEAD can require another batch.
+Equal tips need no process.
+A fatal error can start a new batch. Each pair can need one `git diff` if the internal read fails.
+
+The warning uses `merge-answers.json` when both tips and the merge settings match.
+Only the warning can reuse a comparison error for the same tips and settings for one hour.
+A saved success takes priority. Uncertain settings prevent reuse.
+With saved answers, the warning starts no Git process on a repeated call.
 
 Each pass still checks the claim branch of an eligible orphan against its target to protect later commits.
 This separate check can start `git merge-tree` when the tips differ and the history does not prove ancestry.
