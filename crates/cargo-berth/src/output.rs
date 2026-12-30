@@ -5570,10 +5570,15 @@ impl OutputEnvelope {
         self,
         reservations: &[StaleUnlandedReservation],
     ) -> Self {
-        self.with_notices(
-            "A stale reservation stays open.",
-            stale_unlanded_notices(reservations),
-        )
+        let heading = if reservations
+            .iter()
+            .all(|item| matches!(item.protection, StaleProtection::Released(_)))
+        {
+            "A stale reservation still protects released work."
+        } else {
+            "A stale reservation stays open."
+        };
+        self.with_notices(heading, stale_unlanded_notices(reservations))
     }
 
     /// State the commits of ended reservations that only a cargo-berth ref keeps.
@@ -6668,7 +6673,6 @@ pub(crate) fn stale_unlanded_notices(reservations: &[StaleUnlandedReservation]) 
                 protection,
                 target,
             } = reservation;
-            let target = target.reference();
             let reason = match protection {
                 StaleProtection::Released(tip) => {
                     return format!(
@@ -6676,20 +6680,15 @@ pub(crate) fn stale_unlanded_notices(reservations: &[StaleUnlandedReservation]) 
                         unproved_work_exits(*reservation_id)
                     );
                 },
-                StaleProtection::Committed { first, others } => {
-                    let files = match others.len() {
-                        0 => first.to_string(),
-                        1 => format!("{first} and 1 other file"),
-                        count => format!("{first} and {count} other files"),
-                    };
-                    format!("It is the last reservation that protects committed work that {target} lacks in {files}.")
+                StaleProtection::Committed(path) => {
+                    format!("It is the last reservation that protects committed work that {target} lacks, for example in {path}.")
                 },
                 StaleProtection::Undecided => {
                     format!("The comparison could not determine whether {target} has the committed work.")
                 },
             };
             format!(
-                "Reservation {reservation_id} is stale. {reason} To end it and keep the branch, run `cargo-berth release {reservation_id} --keep-work --why deferred` in the holder checkout."
+                "Reservation {reservation_id} is stale. {reason} To end it and keep the commit, run `cargo-berth release {reservation_id} --keep-work --why deferred` in the holder checkout."
             )
         })
         .collect()

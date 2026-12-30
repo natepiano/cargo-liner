@@ -501,16 +501,22 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-Each stale scan runs one `git diff <target>...<HEAD>` per checkout, target commit and holder commit that reaches the scope check.
-The scan needs this comparison even when it keeps the reservation. It checks the reserved files before it issues a notice.
-The scan also checks work on a claim branch that the holder left.
+Each board call repeats the scope checks for a stale reservation that still protects committed work.
+Each pass can start two Git processes for these checks.
 
-One other open ordinary reservation for the checkout and target ends the last reservation check for all files.
+1. The scan runs `git diff <target>...<HEAD>` once per checkout, target commit and holder commit.
+2. It runs `git diff <phase-start>...<HEAD>` for each reservation that reaches the phase check, unless the phase start equals `HEAD`.
+
+The scan checks the cover before the phase check.
+A commit in the reserved paths or work from before the claim can require remote confirmation.
+The board reads each awaited remote branch once. A successful read starts another pass, which can repeat both comparisons.
+
+The scan then checks whether the reservation alone protects committed work.
+One other open ordinary reservation for the checkout and target ends this check for all files.
 A plan hold protects only its plan files. The scan ignores reservations that this pass will end.
-For the remaining dirty files, `read::dirty_file_changes` compares committed entries in the process when the commits differ.
+The check stops at the first file that only this reservation protects and that has no local edits.
+If only dirty files remain and the commits differ, `read::dirty_file_changes` compares committed entries in the process.
 This check uses no saved merge answer. A failed read or a need for Git keeps the reservation open.
-When this check keeps the reservation, the scan skips the cover check, the phase comparison and remote confirmation for that reservation.
-Otherwise, the phase comparison can add one `git diff` per reservation when the phase start differs from `HEAD`.
 Shallow repositories and replaced commits can require Git for history reads.
 When history reads need Git, a checkpoint with uncommitted work and a live ordering successor can add one `git rev-list` call.
 
