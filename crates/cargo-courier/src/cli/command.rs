@@ -162,17 +162,28 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::io;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixDatagram;
     use std::path::Path;
     use std::process::ExitCode;
+    use std::sync::Barrier;
+    use std::thread;
 
+    use rustix::fs as unix_fs;
+    use rustix::fs::CWD;
+    use rustix::fs::Mode;
     use serde_json::Value;
 
     use super::Arguments;
     use super::send_mail;
     use crate::config::MAX_BODY_BYTES;
+    use crate::journal;
     use crate::machine::Machine;
+    use crate::message::SenderKind;
     use crate::outcome::Outcome;
+    use crate::outcome::Problem;
+
+    const MARK: &str = "cargo-courier-phone-alert";
 
     fn check_entry(receiver: &UnixDatagram, to: &str, body: &str, reason: &str) -> io::Result<()> {
         let mut data = vec![0; 20_000];
@@ -249,6 +260,146 @@ mod tests {
         fs::write("staff.json", staff)
     }
 
+    fn reset_alert() -> io::Result<()> {
+        fs::write(MARK, "")?;
+        fs::write("alerts", "")
+    }
+
+    fn check_alert(to: &str, reason: &str) -> io::Result<()> {
+        let reason: String = reason.chars().take(200).collect();
+        assert_eq!(
+            fs::read_to_string("alerts")?,
+            format!(
+                "--channel\nmail\n--value\nprogram=check\n--value\nrecipient={to}\n--value\nreason={reason}\n"
+            )
+        );
+        Ok(())
+    }
+
+    fn check_concurrent_reports(
+        report: &(impl Fn() -> io::Result<()> + Sync),
+        expected: &str,
+    ) -> io::Result<()> {
+        reset_alert()?;
+        let start = Barrier::new(2);
+        let together = || {
+            start.wait();
+            report()
+        };
+        thread::scope(|scope| {
+            let other = scope.spawn(together);
+            together()?;
+            other
+                .join()
+                .map_err(|_| io::Error::other("report thread failed"))?
+        })?;
+        assert_eq!(fs::read_to_string("alerts")?, expected);
+
+        reset_alert()?;
+        for pipe in ["started", "release"] {
+            unix_fs::mkfifoat(CWD, pipe, Mode::RUSR | Mode::WUSR)?;
+        }
+        fs::write(
+            "alert",
+            "#!/bin/sh\nprintf ready > \"$HOME/started\"\nread -r done < \"$HOME/release\"\n",
+        )?;
+        thread::scope(|scope| {
+            let active = scope.spawn(report);
+            let ready = fs::read_to_string("started")?;
+            let lock = fs::File::open(MARK).map(|file| file.try_lock());
+            fs::write("release", "done\n")?;
+            assert_eq!(ready, "ready");
+            assert!(lock?.is_ok(), "the command holds the mark lock");
+            active
+                .join()
+                .map_err(|_| io::Error::other("report thread failed"))?
+        })
+    }
+
+    fn check_phone_faults(receiver: &UnixDatagram, socket: &Path) -> io::Result<()> {
+        let mark = Path::new(MARK);
+        let reason = format!("bad\n{}", "é".repeat(201));
+        let problem = Problem::Refused(reason.clone());
+        let report = || -> io::Result<()> {
+            let (outcome, detail) = journal::report(
+                socket,
+                SenderKind::Program("check"),
+                "two words",
+                &problem,
+                "private body",
+            );
+            assert!(matches!(outcome, Outcome::Refused));
+            assert_eq!(
+                detail,
+                format!("{reason}. The text is in the system journal")
+            );
+            let mut data = [0; 1024];
+            let size = receiver.recv(&mut data)?;
+            assert!(data[..size].ends_with(b"private body\n"));
+            Ok(())
+        };
+        let diagnostic = |expected: &str| -> io::Result<()> {
+            let mut data = [0; 1024];
+            let size = receiver.recv(&mut data)?;
+            let entry = String::from_utf8_lossy(&data[..size]);
+            assert!(entry.contains(expected), "{entry}");
+            Ok(())
+        };
+
+        reset_alert()?;
+        report()?;
+        report()?;
+        let expected = format!(
+            "--channel\nmail\n--value\nprogram=check\n--value\nrecipient=two words\n--value\nreason=bad {}\n",
+            "é".repeat(196)
+        );
+        assert_eq!(fs::read_to_string("alerts")?, expected);
+
+        fs::rename(mark, "prior-mark")?;
+        fs::create_dir(mark)?;
+        report()?;
+        assert_eq!(fs::read_to_string("alerts")?, expected.repeat(2));
+        fs::rename(mark, "blocked-mark")?;
+
+        check_concurrent_reports(&report, &expected)?;
+        reset_alert()?;
+        fs::write("alert", "#!/bin/sh\nexit 7\n")?;
+        report()?;
+        diagnostic("command ended with")?;
+        assert_eq!(mark.metadata()?.len(), 0);
+        fs::rename("alert", "unused")?;
+        report()?;
+        diagnostic("cannot start command")?;
+        assert_eq!(mark.metadata()?.len(), 0);
+
+        fs::write("alert", "#!/bin/sh\nprintf ready > \"$HOME/gate\"\n")?;
+        fs::set_permissions("alert", fs::Permissions::from_mode(0o700))?;
+        fs::rename("conf/send.conf", "saved-send.conf")?;
+        report()?;
+        assert_eq!(mark.metadata()?.len(), 0);
+        fs::rename("saved-send.conf", "conf/send.conf")?;
+
+        // The script cannot finish until the test opens the other end of the pipe.
+        unix_fs::mkfifoat(CWD, "gate", Mode::RUSR | Mode::WUSR)?;
+        fs::write("conf/waits.conf", "size.short.seconds=invalid\n")?;
+        report()?;
+        diagnostic("no time limit")?;
+        assert!(mark.metadata()?.len() > 0);
+        assert_eq!(fs::read_to_string("gate")?, "ready");
+        Ok(())
+    }
+
+    fn private_alert_command(root: &Path) -> io::Result<()> {
+        for key in ["XDG_RUNTIME_DIR", "HOME"] {
+            assert_eq!(env::var_os(key).as_deref(), Some(root.as_os_str()));
+        }
+        fs::write(
+            "alert",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HOME/alerts\"\n",
+        )?;
+        fs::set_permissions("alert", fs::Permissions::from_mode(0o700))
+    }
+
     #[test]
     fn failed_sends_use_the_journal() -> io::Result<()> {
         let long = format!("first\n{}\r\n", "é".repeat(8192));
@@ -282,10 +433,14 @@ mod tests {
             env::var_os("STAFF_FILE"),
             Some(root.join("staff.json").into_os_string())
         );
+        private_alert_command(&root)?;
         let journal = Path::new("journal");
         let receiver = UnixDatagram::bind(journal)?;
         receiver.set_nonblocking(true)?;
         check_name_conflicts(&receiver, journal, &long)?;
+        let first = fs::read_to_string("alerts")?;
+        assert_eq!(first.lines().count(), 8);
+        assert!(first.contains("program=writer\n"));
         let send = |to: &str, text: &str, socket: &Path| {
             let args = Arguments::new(
                 ["--program=check", "--to", to, "--text", text]
@@ -315,12 +470,20 @@ mod tests {
             "report",
             "the routine mailbox for monitor (s00000000005) is full (1 messages)",
         )?;
+        let alerts = fs::read_to_string("alerts")?;
+        assert_eq!(alerts.lines().count(), 16);
+        assert!(alerts.starts_with(&first));
+        assert!(alerts.contains("recipient=monitor\n"));
         let boxes = root.join("state/cargo-courier/mailboxes");
         fs::rename(&boxes, root.join("saved"))?;
         fs::write(boxes, "blocked")?;
+        reset_alert()?;
         check("missing", "report", "unknown address missing")?;
+        check_alert("missing", "unknown address missing")?;
         for body in ["report", long.as_str()] {
+            reset_alert()?;
             let (outcome, detail) = send("missing", body, Path::new("absent"))?;
+            check_alert("missing", "unknown address missing")?;
             assert!(matches!(outcome, Outcome::Refused));
             assert_eq!(
                 detail,
@@ -334,6 +497,9 @@ mod tests {
             staff.display(),
             io::Error::from(rustix::io::Errno::NOENT)
         );
-        check("reader", &format!("first\n{}", "é".repeat(8189)), &reason)
+        reset_alert()?;
+        check("reader", &format!("first\n{}", "é".repeat(8189)), &reason)?;
+        check_alert("reader", &reason)?;
+        check_phone_faults(&receiver, journal)
     }
 }

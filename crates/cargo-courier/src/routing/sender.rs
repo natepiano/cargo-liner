@@ -15,6 +15,7 @@ use crate::identity::Family;
 use crate::identity::NativeId;
 use crate::message::Sender;
 use crate::message::SenderIdentity;
+use crate::message::SenderKind;
 use crate::outcome::Problem;
 
 const CLAUDE: &str = "CLAUDE_CODE_SESSION_ID";
@@ -126,6 +127,15 @@ impl Caller {
             (Err(ConversationError::NoSession), None) => Err(Problem::Refused(format!(
                 "Only an agent or a program can send. An agent needs a valid ID in {CODEX} or {CLAUDE}. A program needs {PROGRAM_OPTION} VALUE."
             ))),
+        }
+    }
+
+    pub(crate) fn unresolved_kind(&self) -> SenderKind<'_> {
+        match self {
+            Self::Agent(_) => SenderKind::Agent,
+            Self::Program(name) | Self::StartedProgram(name, _) | Self::InvalidStarter(name, _) => {
+                SenderKind::Program(&name.0)
+            },
         }
     }
 

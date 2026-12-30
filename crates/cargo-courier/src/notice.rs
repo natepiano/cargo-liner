@@ -246,7 +246,7 @@ pub(crate) fn clear_settings() -> Result<(), Problem> {
     clear(&constants::state_root().map_err(Problem::refuse)?.join(MARK))
 }
 
-fn clear(path: &Path) -> Result<(), Problem> {
+pub(crate) fn clear(path: &Path) -> Result<(), Problem> {
     match mailbox::lock(path, LockMode::Existing) {
         Ok(mark) => {
             if outcome::at("inspect", path, mark.metadata())?.len() != 0 {

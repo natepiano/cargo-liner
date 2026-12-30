@@ -15,8 +15,12 @@
 - Send the reason and text of a failed or refused program send to the alert duty holder.
   A key limits repeat notices for each program and each `--to` address.
   Older versions with key support move failure notices with a key to `damaged/`.
-  If the notice fails, use the Linux journal or standard error. Nobody receives an alert about a journal entry.
+  If the notice fails, use the Linux journal or standard error.
   Absent programs, stopped programs and invalid command lines give no failure notice.
+
+- Add `courier.alert.phone_command` to `send.conf` before installation.
+  If both mailboxes fail, start one phone alert until the next successful program delivery.
+  A command failure permits a retry. A timeout keeps the mark.
 
 - Give `--program` a name or a file path in `send` and `status`.
   Both commands derive a lowercase name and add `-program` for a current or former staff name.

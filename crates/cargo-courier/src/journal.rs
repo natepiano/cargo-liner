@@ -8,13 +8,29 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use crate::constants::PROGRAM;
+use crate::message::SenderKind;
+use crate::outcome;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
+use crate::phone_alert;
 
 pub(crate) const SOCKET: &str = "/run/systemd/journal/socket";
 
-pub(crate) fn report(socket: &Path, problem: &Problem, text: &str) -> (Outcome, String) {
+pub(crate) fn error(socket: &Path, text: &str) {
+    destination(socket, &outcome::one_line(text), &mut io::stderr().lock());
+}
+
+pub(crate) fn report(
+    socket: &Path,
+    sender: SenderKind<'_>,
+    to: &str,
+    problem: &Problem,
+    text: &str,
+) -> (Outcome, String) {
     let destination = destination(socket, text, &mut io::stderr().lock());
+    if let SenderKind::Program(program) = sender {
+        phone_alert::send(socket, program, to, problem);
+    }
     problem.undelivered(destination)
 }
 

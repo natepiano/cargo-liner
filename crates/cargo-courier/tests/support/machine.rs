@@ -52,6 +52,7 @@ courier.mailbox.routine_bytes=131072
 courier.mailbox.urgent_messages=8
 courier.mailbox.urgent_bytes=65536
 courier.alert.duty=mail-alerts
+courier.alert.phone_command=~/alert --channel mail
 producer_batch_minutes=15
 session_batch_minutes=15
 "
@@ -150,6 +151,7 @@ session_batch_minutes=15
             .env_clear()
             .current_dir(root)
             .env("HOME", root)
+            .env("XDG_RUNTIME_DIR", root)
             .env("PATH", root)
             .env("XDG_STATE_HOME", root.join("state"))
             .env("STAFF_FILE", root.join("staff.json"))

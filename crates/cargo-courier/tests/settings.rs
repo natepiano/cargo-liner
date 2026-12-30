@@ -63,6 +63,12 @@ fn notices(machine: &Machine, recipient: &str, count: usize) -> io::Result<Vec<P
 fn both_commands_name_each_missing_or_invalid_setting() -> io::Result<()> {
     for (file, key, value, invalid) in [
         ("send.conf", "courier.batch.messages", "8", "zero"),
+        (
+            "send.conf",
+            "courier.alert.phone_command",
+            "~/alert --channel mail",
+            "",
+        ),
         ("send.conf", "producer_batch_minutes", "15", "0.0009"),
         ("send.conf", "session_batch_minutes", "15", "0"),
         ("send.conf", "session_batch_minutes", "15", "5000000000"),

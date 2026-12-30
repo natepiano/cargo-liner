@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::fs::File;
-use std::io;
 use std::io::BufReader;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -10,10 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
-use std::process::Stdio;
-use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use rustix::io::Errno;
 use rustix::process;
@@ -26,6 +22,8 @@ use super::mail::StaffWatch;
 use super::waiter;
 use crate::constants;
 use crate::identity::StaffId;
+use crate::limited_command;
+use crate::limited_command::Completion;
 use crate::outcome;
 use crate::outcome::Problem;
 use crate::routing::CodexAccount;
@@ -144,52 +142,13 @@ pub(super) enum QueueResult {
 pub(super) fn signal(home: &Path, thread: &str, count: usize, limit: Duration) -> QueueResult {
     let mut command = Command::new("codex");
     end_with_parent(&mut command);
-    let mut child = match command
+    command
         .env("CODEX_HOME", home)
         .args(["queue", "--thread", thread, "--message"])
-        .arg(waiter::message(count))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => return QueueResult::Failed(outcome::failed("start command", error).into()),
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return QueueResult::Queued;
-                }
-                let error = io::Error::other(format!("command ended with {status}"));
-                return QueueResult::Failed(error.into());
-            },
-            Ok(None) if start.elapsed() < limit => {
-                thread::sleep(Duration::from_millis(10));
-            },
-            result => {
-                let stopped = child.kill();
-                let collected = child.wait();
-                if let Err(error) = result {
-                    return QueueResult::Failed(outcome::failed("check command", error).into());
-                }
-                // The queue may have accepted the signal even if cleanup fails.
-                let error = if let Err(error) = collected {
-                    outcome::failed("collect command", error)
-                } else if let Err(error) = stopped {
-                    outcome::failed("stop command", error)
-                } else if limit.subsec_nanos() == 0 {
-                    io::Error::other(format!("command exceeded {} seconds", limit.as_secs()))
-                } else {
-                    io::Error::other(format!(
-                        "command exceeded {} milliseconds",
-                        limit.as_millis()
-                    ))
-                };
-                return QueueResult::TimedOut(error.into());
-            },
-        }
+        .arg(waiter::message(count));
+    match limited_command::run(&mut command, limit) {
+        Completion::Success => QueueResult::Queued,
+        Completion::Failed(error) => QueueResult::Failed(error),
+        Completion::TimedOut(error) => QueueResult::TimedOut(error),
     }
 }

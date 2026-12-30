@@ -342,10 +342,36 @@ For a repeated notice, the ID identifies the first match.
 If the staff file is unreadable, the command cannot identify the holder.
 The command uses the journal if it cannot identify the holder, name the sender or save the notice.
 Linux sends one native datagram to `/run/systemd/journal/socket` with binary `MESSAGE`, `PRIORITY=3` and `SYSLOG_IDENTIFIER=cargo-courier`.
-The answer adds `. The text is in the system journal`. Nobody receives an alert about the entry.
+The answer adds `. The text is in the system journal`.
 On a socket error or another operating system, the command writes the reason and text to standard error.
 If the write succeeds, the answer names standard error. Otherwise it adds `. The text is lost`.
 A program that never runs, a stopped program and an invalid command line give no failure notice.
+
+## Phone alerts
+
+After the journal or standard error attempt, `journal::report` requests a phone alert for program mail.
+It also requests the alert if both writes fail. The answer and exit code stay the same.
+A successful failure notice needs no alert. Agent mail never starts the command.
+
+The settings loader requires a nonempty `courier.alert.phone_command` in `send.conf`.
+The alert reads that line independently. An unreadable file or a missing or empty command prevents the alert.
+The command splits at spaces without a shell. A leading `~/` in the first word uses `HOME`.
+The program appends `--value` before each of `program=NAME`, `recipient=ADDRESS` and `reason=TEXT`.
+Each pair uses two arguments. Each value has at most 200 Unicode characters on one line.
+The program uses the original address and the delivery error. It excludes the message body.
+If the staff lookup fails or the name remains in use, the command uses the program name before the staff check.
+
+The mark is `cargo-courier-phone-alert` under the absolute `XDG_RUNTIME_DIR` or `/run/user/<uid>`.
+The sender checks the mark under an exclusive lock. A nonempty mark suppresses another alert.
+The sender writes a unique ID and releases the lock before it starts the command.
+If the sender cannot open or write the mark, it starts the command anyway.
+The next saved program message empties an existing mark. Agent mail, notices and held messages preserve it.
+
+The alert and the Codex signal share the command runner. All three standard streams use the null device.
+A start error or an unsuccessful exit clears only the mark with the same ID.
+At the `size.short.seconds` limit, the runner stops and collects the child. The mark remains because the alert can already have reached the person.
+The alert reads this limit separately from `waits.conf`. Without a valid limit, it starts the command without waiting and keeps the mark.
+The journal records command errors, timeouts and missing limits. If the journal fails, standard error receives the diagnostic.
 
 ## Settings faults
 
@@ -384,6 +410,7 @@ Paths in this table start at `crates/cargo-courier/`.
 | Invariant | Check |
 | --- | --- |
 | Long program text, limits, notices and worker delivery | `tests/long_text.rs` |
+| Phone command, runtime mark and timeout | `tests/phone_alert.rs`, `tests/settings.rs`, `src/cli/command.rs` and `src/limited_command.rs` |
 | Failed program sends and journal fallback | `tests/failed_send.rs` · `src/cli/command.rs` |
 | Program paths, wrappers and staff names | `tests/send.rs` · `program_files_give_sender_names` |
 | Program option, invalid ID and name limits | `tests/send.rs` · `invalid_program_calls_save_no_mail` |

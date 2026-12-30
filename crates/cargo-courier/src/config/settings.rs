@@ -39,6 +39,15 @@ fn host_key(host: &str) -> String { host.split('.').next().unwrap_or(host).to_as
 
 fn host_name() -> String { host_key(&rustix::system::uname().nodename().to_string_lossy()) }
 
+pub(crate) fn phone_command() -> Result<String, SettingFault> {
+    SettingReader::open(&directory()?, SEND, &host_name())?.phone_command()
+}
+
+pub(crate) fn command_seconds() -> Result<u64, SettingFault> {
+    SettingReader::open(&directory()?, "waits.conf", &host_name())?
+        .count("size.short.seconds", u64::MAX)
+}
+
 pub(crate) fn notice_duty() -> Result<String, SettingFault> {
     SettingReader::open(&directory()?, SEND, &host_name())?.duty()
 }
@@ -84,6 +93,7 @@ impl Settings {
         let routine = limits(Priority::Routine)?;
         let urgent = limits(Priority::Urgent)?;
         let duty = send.duty()?;
+        send.phone_command()?;
         let producer_delay_ms = send.parse("producer_batch_minutes", rule::delay_ms)?;
         let session_delay_ms = send.parse("session_batch_minutes", rule::delay_ms)?;
         let guard = SettingReader::open(&folder, "send_repeat_guard.conf", &host)?;
@@ -95,8 +105,7 @@ impl Settings {
             }
             Ok(n)
         })?;
-        let signal_seconds = SettingReader::open(&folder, "waits.conf", &host)?
-            .count("size.short.seconds", u64::MAX)?;
+        let signal_seconds = command_seconds()?;
         let zone = SettingReader::open(&folder, "user_zone.conf", &host)?
             .parse("zone", |name| {
                 Zone::read(name, &constants::zone_folders()).map_err(|error| error.to_string())

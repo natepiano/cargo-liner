@@ -161,7 +161,7 @@ A different address gives a separate notice.
 Without a key, each failure gives a notice. A `HELD` send gives none.
 
 If the command cannot create or deliver the notice, Linux uses the system journal.
-The answer adds `. The text is in the system journal`. Nobody receives an alert about a journal entry.
+The answer adds `. The text is in the system journal`. The phone alert does not change the answer.
 Other systems and Linux journal errors send the reason and text to standard error.
 If this write fails, the answer adds `. The text is lost`.
 A program that never runs, a stopped program and a wrong command line give no failure notice.
@@ -392,7 +392,36 @@ The identity has a `kind`. A `staff` identity has `staff_id` and `native_id`.
 A `session` identity has only `native_id` with its kind.
 Program mail uses `session` for a known conversation. Otherwise it uses `unavailable` with the reason `service_notice`.
 
+## Phone alerts for undelivered program mail
+
+If neither the recipient nor the alert holder receives program mail, `send` tries the journal and then standard error.
+It also starts the phone command, even if both writes fail. Agent mail never starts this command.
+If `send.conf` is unreadable or the command is missing or empty, there is no phone alert.
+A fault in another setting does not prevent the alert.
+
+For example, set `courier.alert.phone_command=~/bin/alert --channel mail`.
+The command uses spaces between arguments. Only the first word expands a leading `~/`.
+The program starts the command without a shell. It appends these arguments.
+
+```text
+--value program=NAME --value recipient=ADDRESS --value reason=TEXT
+```
+
+Each value occupies one argument with its key. Each value uses one line of at most 200 characters.
+The command receives no message body. It uses null streams for input, output and errors.
+
+The first fault sets `cargo-courier-phone-alert` in the runtime folder.
+The program uses an absolute `$XDG_RUNTIME_DIR` or falls back to `/run/user/<uid>`.
+Without a usable runtime folder, each fault gives an alert.
+The next successful program delivery clears the mark. Agent mail, notices and `HELD` results leave it unchanged.
+A start error or an unsuccessful exit permits another attempt. A timeout keeps the mark.
+Without a valid `size.short.seconds`, the program starts the command without waiting and keeps the mark.
+The journal or standard error records command failures and a missing time limit.
+
 ## Settings
+
+Add `courier.alert.phone_command` to `send.conf` before you install this version.
+Each command that requires settings refuses to work without this line.
 
 The commands `send`, `read` and `status` require the settings below.
 `hook` reports a settings fault. Only a Claude member with waiter support can start a waiter without settings.
@@ -418,11 +447,12 @@ Use whole numbers for counts and sizes. A positive integer can be at most 18,446
 | | `courier.mailbox.urgent_messages` | 1 to 512 messages |
 | | `courier.mailbox.urgent_bytes` | Positive number of file bytes |
 | | `courier.alert.duty` | Nonempty duty name |
+| | `courier.alert.phone_command` | Nonempty command line for a phone alert |
 | | `producer_batch_minutes` | At least 0.001 minutes, up to `jiff::Timestamp::MAX.as_millisecond() / 2` milliseconds |
 | | `session_batch_minutes` | Same range as for producers |
 | `send_repeat_guard.conf` | `window_seconds` | Whole seconds, at least 1 |
 | | `repeat_count` | Whole number, at least 3 |
-| `waits.conf` | `size.short.seconds` | Whole seconds for one Codex signal, at least 1 |
+| `waits.conf` | `size.short.seconds` | Whole seconds for one Codex signal or phone alert, at least 1 |
 | `user_zone.conf` | `zone` | Name of an available zone file, such as `UTC` |
 | `machines.conf` | `aliases` | One or more machine aliases separated by spaces |
 | | `<alias>.hosts` | One or more host names for each alias, separated by spaces |

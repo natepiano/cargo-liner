@@ -39,6 +39,7 @@ use crate::notice;
 use crate::outcome;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
+use crate::phone_alert;
 use crate::routing::AmbiguousAgent;
 use crate::routing::Caller;
 use crate::routing::Pause;
@@ -169,8 +170,8 @@ pub(crate) fn program(
             let problem = conversation
                 .err()
                 .unwrap_or_else(|| settings.err().map_or(error, Problem::refuse));
-            let text = draft_for(RecipientRole::Director).0.failure_text(&problem);
-            return journal::report(socket, &problem, &text);
+            let (draft, _) = draft_for(RecipientRole::Director);
+            return draft.report(caller.unresolved_kind(), &problem);
         },
     };
     let recipient = staff.intended_recipient(to, caller);
@@ -190,21 +191,29 @@ pub(crate) fn program(
     };
     attempt().unwrap_or_else(|problem| {
         let reason = draft.failure_reason(&problem);
-        let notice = caller
-            .sender(&staff, AmbiguousAgent::UseAddress)
-            .and_then(|sender| {
-                notice::undelivered(
-                    &staff,
-                    settings,
-                    sender.failure_notice(to),
-                    draft.priority,
-                    &reason,
-                    &draft.body,
-                    draft.repeat,
-                )
-            });
-        notice.map_or_else(
-            |_| journal::report(socket, &problem, &format!("{reason}{}", draft.body.full())),
+        let report = |sender| {
+            journal::report(
+                socket,
+                sender,
+                to,
+                &problem,
+                &format!("{reason}{}", draft.body.full()),
+            )
+        };
+        let Ok(sender) = caller.sender(&staff, AmbiguousAgent::UseAddress) else {
+            return report(caller.unresolved_kind());
+        };
+        notice::undelivered(
+            &staff,
+            settings,
+            sender.clone().failure_notice(to),
+            draft.priority,
+            &reason,
+            &draft.body,
+            draft.repeat,
+        )
+        .map_or_else(
+            |_| report(sender.kind()),
             |destination| problem.undelivered(format_args!("in {destination}")),
         )
     })
@@ -297,8 +306,9 @@ impl Draft<'_> {
         format!("{line}\n\n")
     }
 
-    fn failure_text(&self, problem: &Problem) -> String {
-        format!("{}{}", self.failure_reason(problem), self.body.full())
+    fn report(&self, sender: SenderKind<'_>, problem: &Problem) -> (Outcome, String) {
+        let text = format!("{}{}", self.failure_reason(problem), self.body.full());
+        journal::report(self.socket, sender, self.to, problem, &text)
     }
 
     fn deliver(
@@ -357,6 +367,9 @@ impl Draft<'_> {
             &self.body,
         )? {
             StoreResult::Saved(due) => {
+                if matches!(message.from.kind(), SenderKind::Program(_)) {
+                    phone_alert::clear();
+                }
                 notice::clear_full(&mailbox, priority);
                 let suffix = if recipient.is_worker() {
                     live::worker_suffix(&mailbox, staff, recipient, settings, &message)
@@ -389,11 +402,7 @@ impl Draft<'_> {
                         .is_ok_and(|holder| holder.id == recipient.id)
                 {
                     let problem = Problem::Refused(detail);
-                    return Ok(journal::report(
-                        self.socket,
-                        &problem,
-                        &self.failure_text(&problem),
-                    ));
+                    return Ok(self.report(message.from.kind(), &problem));
                 }
                 if message.from.kind() == SenderKind::Agent
                     && let Err(error) = notice::full(&mailbox, staff, settings, &message, &detail)

@@ -70,7 +70,7 @@ impl From<NativeId> for Sender {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SenderKind<'a> {
     Agent,
     Program(&'a str),

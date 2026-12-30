@@ -51,6 +51,16 @@ impl<'a> SettingReader<'a> {
         self.parse(key, |text| rule::count(text, max))
     }
 
+    pub(super) fn phone_command(&self) -> Result<String, SettingFault> {
+        self.parse("courier.alert.phone_command", |text| {
+            if text.trim().is_empty() {
+                Err("the phone command is empty".to_owned())
+            } else {
+                Ok(text.to_owned())
+            }
+        })
+    }
+
     pub(super) fn duty(&self) -> Result<String, SettingFault> {
         self.parse("courier.alert.duty", |text| {
             if text.is_empty() {
