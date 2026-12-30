@@ -57,7 +57,7 @@ use reply::RuleTally;
 use rusqlite::Connection;
 use serde::de::IgnoredAny;
 use summary::CellSummary;
-use summary::LedgerDependency;
+use summary::SelectionKeys;
 use summary::SummaryInputs;
 use summary::SummaryRequest;
 pub(crate) use ticket::TicketCoverage;
@@ -68,7 +68,8 @@ pub(crate) use self::reply::Cell;
 pub(crate) use self::reply::CellState;
 use crate::constants::CHECKOUT_FLAG;
 use crate::constants::FINDING_RULES_FLAG;
-use crate::constants::UNCOVERED;
+use crate::fact_store::CachedCells;
+use crate::fact_store::CellSnapshot;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::TreeBlobs;
@@ -297,7 +298,6 @@ impl CoverageFilter {
             &ledger,
             &SummaryRequest::coverage(self),
             &SummaryInputs {
-                ledger:     LedgerDependency::Revision,
                 membership: &membership,
                 rules:      &rules.digest,
                 synced_tip: &synced_tip,
@@ -376,7 +376,11 @@ impl CoverageFilter {
                 Ok(selected)
             },
             RuleFilter::Named(requested) => {
-                let base = rule_snapshot::base_rule(requested);
+                let base = if native.discoveries(requested).next().is_some() {
+                    requested.as_str()
+                } else {
+                    rule_snapshot::base_rule(requested)
+                };
                 let current = native.rule(base)?;
                 if current.policy.tier == Tier::Unclassified && requested == base {
                     return Ok(Vec::new());
@@ -386,19 +390,11 @@ impl CoverageFilter {
                     .get_key_value(base)
                     .ok_or_else(|| CoverageError::MissingRulePolicy(base.to_owned()))?;
                 rule.check_native(identity, current)?;
-                if requested.ends_with(UNCOVERED) && !rule.has_uncovered() {
+                if !CoverageComponent::for_rule(identity, rule).any(|part| part.id() == requested) {
                     return Err(CoverageError::UnknownRule(requested.clone()));
                 }
                 Ok(vec![(identity.as_str(), rule)])
             },
-        }
-    }
-
-    /// A request that names the uncovered part of a rule reports only that part.
-    fn includes(&self, component: &CoverageComponent<'_>) -> bool {
-        match &self.rule_filter {
-            RuleFilter::Named(id) if id.ends_with(UNCOVERED) => id == component.id(),
-            RuleFilter::All | RuleFilter::Named(_) => true,
         }
     }
 
@@ -455,13 +451,12 @@ impl CoverageFilter {
                 (identity, rule),
             )?;
             let discoveries: Vec<_> = native.discoveries(identity).collect();
-            let base = CoverageComponent::base(identity, rule);
-            let uncovered = rule
-                .has_uncovered()
-                .then(|| CoverageComponent::uncovered(identity));
-            let components = std::iter::once(base)
-                .chain(uncovered)
-                .filter(|component| self.includes(component));
+            let components = CoverageComponent::for_rule(identity, rule).filter(|component| {
+                match &self.rule_filter {
+                    RuleFilter::All => true,
+                    RuleFilter::Named(id) => id == identity || id == component.id(),
+                }
+            });
             for component in components {
                 let paths = discoveries.iter().flat_map(|definition| {
                     membership.paths(&component, &definition.reach, rule.policy.input_scope)
@@ -519,39 +514,84 @@ fn project_with_lints(
     inputs: CoverageInputs<'_>,
     lint_inputs: &LintInputs,
 ) -> Result<Vec<Cell>, CoverageError> {
-    let summary = CellSummary::new(
-        &ledger,
-        &SummaryRequest::Cells,
-        &SummaryInputs {
-            ledger:     LedgerDependency::CellContent {
-                sites:   inputs.sites,
-                catalog: inputs.catalog,
-            },
-            membership: inputs.sites.summary_key(),
-            rules:      &inputs.pins.digest()?,
-            synced_tip: &ledger.sync.commit,
-        },
-        lint_inputs,
-    )?;
-    if let Some(stored) = summary.cached(source)? {
-        if let Ok(cells) = serde_json::from_slice(&stored) {
-            Reuse::Cells.hit();
-            return Ok(cells);
+    let SelectionKeys::Keyed(keys) = summary::selection_inputs(&ledger, inputs, lint_inputs)?
+    else {
+        Reuse::Cells.miss(Miss::Unkeyed);
+        return calculate_cells(ledger, source, inputs, lint_inputs, RuleFilter::All);
+    };
+    let CellSnapshot::Read {
+        rows: mut saved,
+        removed,
+    } = source.rule_cells(&keys)
+    else {
+        Reuse::Cells.miss(Miss::Unavailable);
+        return calculate_cells(ledger, source, inputs, lint_inputs, RuleFilter::All);
+    };
+    source.remove_cells(removed);
+    let mut miss = None;
+    let mut cells = Vec::new();
+    for (rule, definition) in &inputs.catalog.rules {
+        if definition.policy.tier == Tier::Unclassified {
+            continue;
         }
-        Reuse::Cells.miss(Miss::InvalidData);
+        let request = serde_json::to_string(&SummaryRequest::Cells { rule })?;
+        let stored = saved
+            .remove(&request)
+            .unwrap_or(CachedCells::Missing(Miss::NoEntry));
+        let reason = match source.validate_cells(stored)? {
+            CachedCells::Missing(reason) => reason,
+            CachedCells::Found(row) => {
+                let components: Vec<_> = CoverageComponent::for_rule(rule, definition).collect();
+                if let Ok(group) = serde_json::from_slice::<Vec<Cell>>(&row.summary)
+                    && group
+                        .iter()
+                        .all(|cell| components.iter().any(|part| part.id() == cell.rule))
+                {
+                    cells.extend(group);
+                    continue;
+                }
+                Miss::InvalidData
+            },
+        };
+        let _ = miss.get_or_insert(reason);
+        let group = calculate_cells(
+            CoverageLedger::read(ledger.connection, &ledger.sync.commit)?,
+            source,
+            inputs,
+            lint_inputs,
+            RuleFilter::Named(rule.clone()),
+        )?;
+        source.store_cells(&request, &keys[&request], serde_json::to_vec(&group)?);
+        cells.extend(group);
     }
-    let filter = CoverageFilter {
-        rule_filter:  RuleFilter::All,
-        crate_filter: CrateFilter::WholeRepository,
-        detail:       ReplyDetail::WithCells,
-    };
-    let report = filter.report(ledger, source, inputs, lint_inputs)?;
-    let cells = match report.cells {
-        CellProjection::IncludeCells(cells) => cells,
-        CellProjection::CountsOnly => Vec::new(),
-    };
-    summary.store(source, serde_json::to_vec(&cells)?);
+    if let Some(reason) = miss {
+        Reuse::Cells.miss(reason);
+    } else {
+        Reuse::Cells.hit();
+    }
+    // An uncovered component can sort after the next base rule.
+    cells.sort_unstable_by(|a, b| (&a.rule, &a.path).cmp(&(&b.rule, &b.path)));
     Ok(cells)
+}
+
+fn calculate_cells(
+    ledger: CoverageLedger<'_>,
+    source: &mut FindingSource<'_>,
+    inputs: CoverageInputs<'_>,
+    lint_inputs: &LintInputs,
+    rule_filter: RuleFilter,
+) -> Result<Vec<Cell>, CoverageError> {
+    let filter = CoverageFilter {
+        rule_filter,
+        crate_filter: CrateFilter::WholeRepository,
+        detail: ReplyDetail::WithCells,
+    };
+    Ok(
+        match filter.report(ledger, source, inputs, lint_inputs)?.cells {
+            CellProjection::IncludeCells(cells) => cells,
+            CellProjection::CountsOnly => Vec::new(),
+        },
+    )
 }
 
 pub(crate) struct BaseJudgments<'a> {

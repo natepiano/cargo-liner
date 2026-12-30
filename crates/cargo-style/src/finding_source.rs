@@ -42,6 +42,7 @@ use crate::fact_store::CachedCells;
 use crate::fact_store::CachedCodeIdentity;
 use crate::fact_store::CachedFact;
 use crate::fact_store::CellRow;
+use crate::fact_store::CellSnapshot;
 use crate::fact_store::FactCache;
 use crate::fact_store::FollowMemo;
 use crate::fact_store::MemoUpdate;
@@ -110,7 +111,8 @@ pub(crate) struct FindingSource<'a> {
     pending_diffs:     HashMap<(String, String), BTreeSet<String>>,
     names:             HashMap<(String, String, SearchFiles), NamingMatches>,
     /// Cell summaries to store after the ledger snapshot proves consistent.
-    pending_cells:     Vec<PendingCells>,
+    pending_cells:     Vec<CellRow>,
+    removed_cells:     Vec<(String, Vec<u8>)>,
     pending_code:      HashMap<String, BlobCodeIdentity>,
     follow_memos:      FollowMemoWrites,
     cell_reads:        CellReadRecord,
@@ -225,14 +227,6 @@ pub(crate) enum CommitResolution {
     Unresolved,
 }
 
-/// A cell summary that waits for its ledger snapshot to prove consistent.
-struct PendingCells {
-    request: String,
-    key:     String,
-    reads:   String,
-    summary: Vec<u8>,
-}
-
 /// Whether every commit resolution that a stored summary read gives the same commit now.
 enum RecordedCommits {
     Unchanged,
@@ -331,6 +325,7 @@ impl<'a> FindingSource<'a> {
             pending_diffs: HashMap::new(),
             names: HashMap::new(),
             pending_cells: Vec::new(),
+            removed_cells: Vec::new(),
             pending_code: HashMap::new(),
             cell_reads: CellReadRecord::Idle,
             follow_memos: FollowMemoWrites::Inactive,
@@ -640,26 +635,42 @@ impl<'a> FindingSource<'a> {
         request: &str,
         key: &str,
     ) -> Result<Option<Vec<u8>>, FindingSourceFailure> {
+        let saved =
+            stage_times::during!(Stage::Cache, || self.fact_cache.lookup_cells(request, key));
+        match self.validate_cells(saved)? {
+            CachedCells::Found(stored) => Ok(Some(stored.summary)),
+            CachedCells::Missing(reason) => {
+                Reuse::Cells.miss(reason);
+                Ok(None)
+            },
+        }
+    }
+
+    pub(crate) fn rule_cells(&mut self, keys: &BTreeMap<String, String>) -> CellSnapshot {
+        stage_times::during!(Stage::Cache, || self.fact_cache.rule_cells(keys))
+    }
+
+    pub(crate) fn remove_cells(&mut self, removed: Vec<(String, Vec<u8>)>) {
+        self.removed_cells.extend(removed);
+    }
+
+    /// Start a separate Git proof for each calculation, including a repair after a failed read.
+    pub(crate) fn validate_cells(
+        &mut self,
+        saved: CachedCells,
+    ) -> Result<CachedCells, FindingSourceFailure> {
         self.cell_reads = CellReadRecord::Recording {
             revisions:        BTreeSet::new(),
             comparison_blobs: BTreeSet::new(),
         };
         if !self.can_memo_history() {
-            Reuse::Cells.miss(Miss::UnstableHistory);
-            return Ok(None);
+            return Ok(CachedCells::Missing(Miss::UnstableHistory));
         }
-        let stored =
-            match stage_times::during!(Stage::Cache, || self.fact_cache.lookup_cells(request, key))
-            {
-                CachedCells::Found(stored) => stored,
-                CachedCells::Missing(reason) => {
-                    Reuse::Cells.miss(reason);
-                    return Ok(None);
-                },
-            };
+        let CachedCells::Found(stored) = saved else {
+            return Ok(saved);
+        };
         let Ok(reads) = serde_json::from_str::<CellReads>(&stored.reads) else {
-            Reuse::Cells.miss(Miss::InvalidData);
-            return Ok(None);
+            return Ok(CachedCells::Missing(Miss::InvalidData));
         };
         if matches!(
             self.confirm_commits(reads.commits)?,
@@ -669,10 +680,9 @@ impl<'a> FindingSource<'a> {
             .iter()
             .all(|blob| matches!(self.blob_reader.raw_bytes(blob), Ok(Some(_))))
         {
-            Reuse::Cells.miss(Miss::GitChanged);
-            return Ok(None);
+            return Ok(CachedCells::Missing(Miss::GitChanged));
         }
-        Ok(Some(stored.summary))
+        Ok(CachedCells::Found(stored))
     }
 
     /// Record one blob that a code comparison needs.
@@ -711,7 +721,7 @@ impl<'a> FindingSource<'a> {
         }) else {
             return;
         };
-        self.pending_cells.push(PendingCells {
+        self.pending_cells.push(CellRow {
             request: request.to_owned(),
             key: key.to_owned(),
             reads,
@@ -788,9 +798,8 @@ impl<'a> FindingSource<'a> {
     /// Confirm fixed commit resolutions for a follow memo.
     pub(crate) fn confirm_follow_commits(
         &mut self,
-        mut commits: BTreeMap<String, CommitResolution>,
+        commits: BTreeMap<String, CommitResolution>,
     ) -> bool {
-        commits.retain(|revision, expected| self.commits.get(revision) != Some(expected));
         matches!(
             self.confirm_commits(commits),
             Ok(RecordedCommits::Unchanged)
@@ -841,6 +850,7 @@ impl<'a> FindingSource<'a> {
         let result = stage_times::during!(Stage::Ledger, || {
             LedgerSnapshot::read_projection(ledger, |connection| {
                 self.pending_cells.clear();
+                self.removed_cells.clear();
                 if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
                     *rows = PendingMemos::default();
                 }
@@ -849,7 +859,8 @@ impl<'a> FindingSource<'a> {
         });
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
-        let store_cells = store_history && !self.pending_cells.is_empty();
+        let store_cells =
+            store_history && (!self.pending_cells.is_empty() || !self.removed_cells.is_empty());
         let other_writes = store_cells || !self.pending_code.is_empty();
         let store_memos =
             if store_history && let FollowMemoWrites::Collecting { unit, rows } = &follow_memos {
@@ -872,14 +883,7 @@ impl<'a> FindingSource<'a> {
                     writer.store_memos(&unit, &rows);
                 }
                 if store_cells {
-                    for pending in self.pending_cells.drain(..) {
-                        writer.store_cells(&CellRow {
-                            request: &pending.request,
-                            key:     &pending.key,
-                            reads:   &pending.reads,
-                            summary: &pending.summary,
-                        });
-                    }
+                    writer.store_cells(&self.pending_cells, &self.removed_cells);
                 }
                 writer.store_code_identities(&std::mem::take(&mut self.pending_code));
                 writer.finish();
@@ -888,12 +892,19 @@ impl<'a> FindingSource<'a> {
         result
     }
 
-    /// Resolve each recorded revision again with one batch read, and keep the resolutions
-    /// when all of them still hold.
+    /// Share each resolution across cached and calculated rules, even after a miss.
     fn confirm_commits(
         &mut self,
-        recorded: BTreeMap<String, CommitResolution>,
+        mut recorded: BTreeMap<String, CommitResolution>,
     ) -> Result<RecordedCommits, FindingSourceFailure> {
+        if recorded.iter().any(|(revision, expected)| {
+            self.commits
+                .get(revision)
+                .is_some_and(|actual| actual != expected)
+        }) {
+            return Ok(RecordedCommits::Changed);
+        }
+        recorded.retain(|revision, _| !self.commits.contains_key(revision));
         if recorded.is_empty() {
             return Ok(RecordedCommits::Unchanged);
         }
@@ -919,27 +930,29 @@ impl<'a> FindingSource<'a> {
         let response = successful("cat-file", output)?;
         let response = git_text("cat-file", &response)?;
         let mut lines = response.lines();
-        for (revision, resolution) in &recorded {
+        let mut result = RecordedCommits::Unchanged;
+        for (revision, expected) in recorded {
             let Some(line) = lines.next() else {
                 return Ok(RecordedCommits::Changed);
             };
-            let holds = match resolution {
-                CommitResolution::Resolved(commit) => line == commit,
-                CommitResolution::Unresolved => line
-                    .strip_prefix(revision.as_str())
-                    .is_some_and(|rest| rest == "^{commit} missing"),
-            };
-            if !holds {
+            let actual = if line.strip_prefix(&revision) == Some("^{commit} missing") {
+                CommitResolution::Unresolved
+            } else if matches!(line.len(), 40 | 64)
+                && line.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                CommitResolution::Resolved(line.to_owned())
+            } else {
                 return Ok(RecordedCommits::Changed);
+            };
+            if actual != expected {
+                result = RecordedCommits::Changed;
             }
+            let _ = self.commits.insert(revision, actual);
         }
         if lines.next().is_some() {
             return Ok(RecordedCommits::Changed);
         }
-        for (revision, resolution) in recorded {
-            let _ = self.commits.entry(revision).or_insert(resolution);
-        }
-        Ok(RecordedCommits::Unchanged)
+        Ok(result)
     }
 
     pub(crate) fn tree(&mut self, commit: &str) -> Result<&TreeBlobs, FindingSourceFailure> {
@@ -2196,6 +2209,48 @@ mod tests {
             source.line_count(&blob),
             Err(FindingSourceFailure::SourceEncoding(refused)) if refused == blob
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rules_share_a_branch_resolution_after_a_move() -> Result<(), Box<dyn Error>> {
+        let directory = test_process::private_directory("cargo-style-rule-branch-");
+        let repo = directory.path();
+        let first = initialize_history(repo)?;
+        fs::write(repo.join("source.rs"), "pub fn changed() {}\n")?;
+        let second = commit_history(repo)?;
+        let branch = "refs/heads/selection";
+        let saved = |id: &str| {
+            BTreeMap::from([(branch.to_owned(), CommitResolution::Resolved(id.to_owned()))])
+        };
+        for (start, end) in [(&first, &second), (&second, &first)] {
+            let _ = history_git(repo, ["update-ref", branch, start])?;
+            let mut calculated = FindingSource::open(repo)?;
+            let mut cached = FindingSource::open(repo)?;
+            assert_eq!(
+                calculated.resolve_commit(branch)?,
+                &CommitResolution::Resolved(start.clone())
+            );
+            assert!(matches!(
+                cached.confirm_commits(saved(start))?,
+                RecordedCommits::Unchanged
+            ));
+            let _ = history_git(repo, ["update-ref", branch, end])?;
+            for source in [&mut calculated, &mut cached] {
+                assert!(matches!(
+                    source.confirm_commits(saved(end))?,
+                    RecordedCommits::Changed
+                ));
+                assert!(matches!(
+                    source.confirm_commits(saved(start))?,
+                    RecordedCommits::Unchanged
+                ));
+                assert_eq!(
+                    source.resolve_commit(branch)?,
+                    &CommitResolution::Resolved(start.clone())
+                );
+            }
+        }
         Ok(())
     }
 

@@ -321,17 +321,19 @@ fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
         case.name
     );
 
-    // The reply observes the new revision while the projection keeps the same row.
-    let row_id = || {
-        Connection::open(&database)?.query_row("SELECT rowid FROM cell_summaries", [], |row| {
-            row.get::<_, i64>(0)
-        })
+    // The reply observes the new revision while each request keeps its row.
+    let row_ids = || -> rusqlite::Result<BTreeMap<String, i64>> {
+        let store = Connection::open(&database)?;
+        let mut statement = store.prepare("SELECT request,rowid FROM cell_summaries")?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
     };
-    let original = row_id()?;
+    let original = row_ids()?;
     set_ledger_revision(&ledger, 2)?;
     observe_revision(&mut case.reply, &json!({ "revision": 2 }));
     compare_case(root, &state, &case)?;
-    assert_eq!(row_id()?, original, "{}", case.name);
+    assert_eq!(row_ids()?, original, "{}", case.name);
     assert_eq!(stored_summaries(&database)?, filled, "{}", case.name);
 
     compare_changed_judgment(root, &state, &ledger, &case, &filled)
@@ -364,14 +366,19 @@ fn compare_changed_judgment(
     );
     let rekeyed = stored_summaries(&state.join("repo").join(FACT_DATABASE_NAME))?;
     assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
+    assert!(filled.len() > 1);
+    let mut changed = 0;
     for (after, before) in rekeyed.iter().zip(filled) {
         assert_eq!(after.request, before.request, "{}", case.name);
-        assert_ne!(
-            after.key, before.key,
-            "{}: the changed judgment kept the same key",
-            case.name
-        );
+        let request: Value = serde_json::from_str(&after.request)?;
+        if request["rule"] == "local:docs/style/structure.md" {
+            assert_ne!(after.key, before.key);
+            changed += 1;
+        } else {
+            assert_eq!(after, before);
+        }
     }
+    assert_eq!(changed, 1);
     assert_eq!(
         rekeyed,
         stored_summaries(&empty.join("repo").join(FACT_DATABASE_NAME))?,

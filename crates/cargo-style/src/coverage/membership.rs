@@ -18,6 +18,11 @@ pub(super) enum CoverageComponent<'a> {
 }
 
 impl<'a> CoverageComponent<'a> {
+    pub(super) fn for_rule(id: &'a str, rule: &CoverageRule) -> impl Iterator<Item = Self> {
+        std::iter::once(Self::base(id, rule))
+            .chain(rule.has_uncovered().then(|| Self::uncovered(id)))
+    }
+
     pub(super) const fn base(id: &'a str, rule: &CoverageRule) -> Self {
         Self::Base {
             id,
