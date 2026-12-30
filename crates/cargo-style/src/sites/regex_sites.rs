@@ -14,6 +14,7 @@ use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 use std::string::FromUtf8Error;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -42,6 +43,7 @@ use crate::finding_source::FindingSourceFailure;
 use crate::outside_reads;
 use crate::source_lines;
 use crate::support::digest_encoding;
+use crate::tip_reads;
 
 pub(super) struct RegexTool {
     executable:        PathBuf,
@@ -367,12 +369,23 @@ pub(super) fn python_matches(searches: &[PythonSearch<'_>]) -> Result<Vec<bool>,
 
 /// The selected Python executable, which decides the semantics of Python patterns.
 pub(super) fn python_identity() -> Result<PathBuf, RegexFailure> {
-    Ok(outside_reads::canonicalize(&exclusion_python()?)?)
+    Ok(outside_reads::canonicalize(exclusion_python()?)?)
 }
 
-/// Select Python as `scripts/lib/py` does: try `CLAUDE_PYTHON`, then each known `python3`, and
-/// take the first one that is 3.12 or newer.
-fn exclusion_python() -> Result<PathBuf, RegexFailure> {
+fn exclusion_python() -> Result<&'static Path, RegexFailure> {
+    static PYTHON: OnceLock<PathBuf> = OnceLock::new();
+    // Each request memo must record the outside input even when PYTHON holds the path.
+    tip_reads::outside();
+    if let Some(python) = PYTHON.get() {
+        return Ok(python);
+    }
+    let python = select_python()?;
+    Ok(PYTHON.get_or_init(|| python))
+}
+
+/// Try `CLAUDE_PYTHON` first, then each known `python3`, as `scripts/lib/py` does.
+/// Select the first interpreter with Python 3.12 or later.
+fn select_python() -> Result<PathBuf, RegexFailure> {
     let configured = outside_reads::var_os(CLAUDE_PYTHON)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);

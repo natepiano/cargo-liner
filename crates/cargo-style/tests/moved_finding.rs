@@ -34,14 +34,22 @@ enum Change {
 
 #[test]
 fn next_keeps_a_finding_open_when_its_file_disappears() -> TestResult<()> {
-    for change in [
-        Change::Module,
-        Change::Split,
-        Change::Rename,
-        Change::Include,
-        Change::Removal,
-    ] {
-        check_change(&change).map_err(|error| format!("{change:?}: {error}"))?;
+    check_changes(&[Change::Removal])
+}
+
+#[test]
+fn next_keeps_a_finding_open_when_the_file_becomes_a_module_or_splits() -> TestResult<()> {
+    check_changes(&[Change::Module, Change::Split])
+}
+
+#[test]
+fn next_keeps_a_finding_open_when_code_moves_to_a_renamed_function_or_include() -> TestResult<()> {
+    check_changes(&[Change::Rename, Change::Include])
+}
+
+fn check_changes(changes: &[Change]) -> TestResult<()> {
+    for change in changes {
+        check_change(change).map_err(|error| format!("{change:?}: {error}"))?;
     }
     Ok(())
 }
@@ -92,46 +100,50 @@ fn check_change(change: &Change) -> TestResult<()> {
 }
 
 #[test]
-fn a_filed_file_rename_waits_for_each_missing_source() -> TestResult<()> {
+fn a_filed_file_rename_waits_for_a_missing_source() -> TestResult<()> {
     const RENAME: &str = "Rename other.rs to group.rs.";
-    for (missing, destination, instruction) in [
-        (FILE, "nested/other.rs", RENAME),
-        (FILE, "group.rs", RENAME),
-        (TESTS, "group_tests.rs", PAIR),
-    ] {
-        let fixture = test_process::private_directory("cargo-style-missing-file-rename-");
-        let root = fixture.path();
-        restore(root, "next/follow-withdrawals")?;
-        let directory = root.join(MISSING);
-        let repo = directory.join("repo");
-        fs::write(repo.join(TESTS), OTHER)?;
-        let judged = commit(&repo, "Read the files before the rename")?;
-        let src = repo.join("crates/alpha/src");
-        fs::create_dir(src.join("nested"))?;
-        fs::rename(repo.join(missing), src.join(destination))?;
-        let ledger = sync_change(&directory, "Move one rename source")?;
-        ledger.execute(
-            "UPDATE tickets SET base = ?1, files = json_array(?2)",
-            [judged.as_str(), FILE],
-        )?;
-        let filed = ledger.execute(
-            "UPDATE held_findings SET path=?1, anchor_commit=?2, kind='rename',
+    check_missing_source(FILE, "nested/other.rs", RENAME)?;
+    check_missing_source(FILE, "group.rs", RENAME)
+}
+
+#[test]
+fn a_filed_file_rename_waits_for_a_missing_companion() -> TestResult<()> {
+    check_missing_source(TESTS, "group_tests.rs", PAIR)
+}
+
+fn check_missing_source(missing: &str, destination: &str, instruction: &str) -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-missing-file-rename-");
+    let root = fixture.path();
+    restore(root, "next/follow-withdrawals")?;
+    let directory = root.join(MISSING);
+    let repo = directory.join("repo");
+    fs::write(repo.join(TESTS), OTHER)?;
+    let judged = commit(&repo, "Read the files before the rename")?;
+    let src = repo.join("crates/alpha/src");
+    fs::create_dir(src.join("nested"))?;
+    fs::rename(repo.join(missing), src.join(destination))?;
+    let ledger = sync_change(&directory, "Move one rename source")?;
+    ledger.execute(
+        "UPDATE tickets SET base = ?1, files = json_array(?2)",
+        [judged.as_str(), FILE],
+    )?;
+    let filed = ledger.execute(
+        "UPDATE held_findings SET path=?1, anchor_commit=?2, kind='rename',
              before='other.rs', after=?3 WHERE state='filed'",
-            [FILE, &judged, instruction],
-        )?;
-        assert_eq!(filed, 1);
-        let reply = assert_wait_on_unchanged_ledger(
-            root,
-            &directory,
-            &ledger,
-            FILE,
-            &format!("{missing} is gone. Its code may have moved and needs a new reading."),
-        )?;
-        let effects = reply["effects"].as_array().ok_or("missing effects")?;
-        assert!(effects.iter().all(|effect| effect["kind"] != "renumber"));
-        let notes = reply["notes"].as_array().ok_or("missing notes")?;
-        assert!(notes.iter().all(|note| note["kind"] != "follow"));
-    }
+        [FILE, &judged, instruction],
+    )?;
+    assert_eq!(filed, 1);
+    let reply = assert_wait_on_unchanged_ledger(
+        root,
+        &directory,
+        &ledger,
+        FILE,
+        &format!("{missing} is gone. Its code may have moved and needs a new reading."),
+    )?;
+    let effects = reply["effects"].as_array().ok_or("missing effects")?;
+    assert!(effects.iter().all(|effect| effect["kind"] != "renumber"));
+    let notes = reply["notes"].as_array().ok_or("missing notes")?;
+    assert!(notes.iter().all(|note| note["kind"] != "follow"));
     Ok(())
 }
 

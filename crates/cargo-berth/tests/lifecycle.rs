@@ -3007,7 +3007,6 @@ mod merge_extent {
     use std::path::Path;
     use std::path::PathBuf;
     use std::process::Output;
-    use std::time::Instant;
 
     use serde_json::Value;
     use serde_json::json;
@@ -3070,12 +3069,15 @@ mod merge_extent {
     use super::integration_templates::LONE_UNIT_WITH_FOREIGN_FILE;
     use super::integration_templates::LONE_UNIT_WITH_ONE_FILE_LANDED;
     use super::integration_templates::LONE_UNIT_WITH_PHASE_WORK;
+    use super::integration_templates::MERGE_REQUESTER;
     use super::integration_templates::MERGED_TRUNK_ONLY;
     use super::integration_templates::MERGED_TRUNK_WITH_OWN_WORK;
     use super::integration_templates::MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS;
     use super::integration_templates::NEWER_TRUNK;
     use super::integration_templates::NEXT_PHASE_AFTER_LANDED_CHECKPOINT;
-    use super::integration_templates::PENDING_TRUNK_MERGE;
+    use super::integration_templates::PENDING_INTEGRATION_MERGE;
+    use super::integration_templates::PENDING_REQUESTER;
+    use super::integration_templates::PENDING_SIDE_MERGE;
     use super::integration_templates::PHASES_OF_ONE_BASE_MIXED_WORK;
     use super::integration_templates::SAME_SESSION_MIXED_WORK;
     use super::integration_templates::SAVED_HOLDER;
@@ -3292,14 +3294,19 @@ mod merge_extent {
     }
 
     #[test]
-    fn merging_only_trunk_leaves_the_merge_extent_empty_and_the_foreign_file_clear() {
+    fn merging_only_trunk_leaves_the_foreign_file_clear() {
         let repo = IntegrationRepository::from_recorded_template(MERGED_TRUNK_ONLY);
-        let id = fs::read_to_string(repo.root().join(INTEGRATION_STATE))
-            .expect("lane reservation id should read");
-        let requester = repo.recorded_lane("merge-requester");
+        let requester = repo.recorded_lane(MERGE_REQUESTER);
         let checked = repo.run(&requester, &["check", "file:foreign.txt", "--json"]);
         fixtures::assert_success(&checked);
         assert_eq!(json(&checked)["status"], "clear");
+    }
+
+    #[test]
+    fn merging_only_trunk_leaves_the_merge_extent_empty() {
+        let repo = IntegrationRepository::from_recorded_template(MERGED_TRUNK_ONLY);
+        let id = fs::read_to_string(repo.root().join(INTEGRATION_STATE))
+            .expect("lane reservation id should read");
         let observed = repo.board();
         assert_eq!(
             snapshot(&observed, &id)["merge_extent"]["status"],
@@ -3309,92 +3316,153 @@ mod merge_extent {
     }
 
     #[test]
-    fn a_pending_integration_merge_allows_the_later_trunk_change() {
-        assert_pending_trunk_merge_protection("integration", MergePathProtection::Allowed, &[]);
-    }
-
-    #[test]
-    fn a_pending_side_merge_protects_the_side_file_and_the_later_trunk_change() {
-        assert_pending_trunk_merge_protection(
-            "side",
+    fn a_pending_integration_merge_protects_the_conflicted_file() {
+        assert_pending_merge_path(
+            PENDING_INTEGRATION_MERGE,
+            "conflict.txt",
             MergePathProtection::Protected,
-            &["side.txt"],
         );
     }
 
+    #[test]
+    fn a_pending_integration_merge_protects_the_manual_edit() {
+        assert_pending_merge_path(
+            PENDING_INTEGRATION_MERGE,
+            "manual.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_integration_merge_protects_the_branch_edit() {
+        assert_pending_merge_path(
+            PENDING_INTEGRATION_MERGE,
+            "own.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_integration_merge_protects_the_staged_edit() {
+        assert_pending_merge_path(
+            PENDING_INTEGRATION_MERGE,
+            "staged.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_integration_merge_allows_the_imported_file() {
+        assert_pending_merge_path(
+            PENDING_INTEGRATION_MERGE,
+            "imported.txt",
+            MergePathProtection::Allowed,
+        );
+    }
+
+    #[test]
+    fn a_pending_integration_merge_allows_the_later_trunk_change() {
+        assert_pending_merge_path(
+            PENDING_INTEGRATION_MERGE,
+            "later.txt",
+            MergePathProtection::Allowed,
+        );
+    }
+
+    #[test]
+    fn a_pending_side_merge_protects_the_conflicted_file() {
+        assert_pending_merge_path(
+            PENDING_SIDE_MERGE,
+            "conflict.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_side_merge_protects_the_manual_edit() {
+        assert_pending_merge_path(
+            PENDING_SIDE_MERGE,
+            "manual.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_side_merge_protects_the_branch_edit() {
+        assert_pending_merge_path(
+            PENDING_SIDE_MERGE,
+            "own.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_side_merge_protects_the_staged_edit() {
+        assert_pending_merge_path(
+            PENDING_SIDE_MERGE,
+            "staged.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_side_merge_allows_the_imported_file() {
+        assert_pending_merge_path(
+            PENDING_SIDE_MERGE,
+            "imported.txt",
+            MergePathProtection::Allowed,
+        );
+    }
+
+    #[test]
+    fn a_pending_side_merge_protects_the_later_trunk_change() {
+        assert_pending_merge_path(
+            PENDING_SIDE_MERGE,
+            "later.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[test]
+    fn a_pending_side_merge_protects_the_side_file() {
+        assert_pending_merge_path(
+            PENDING_SIDE_MERGE,
+            "side.txt",
+            MergePathProtection::Protected,
+        );
+    }
+
+    #[derive(Clone, Copy)]
     enum MergePathProtection {
         Allowed,
         Protected,
     }
 
-    fn start_pending_merge(repo: &IntegrationRepository, parent: &str) {
-        let lane = repo.recorded_lane("pending-merge-lane");
-        let merge = fixtures::git_command(env!("CARGO_BIN_EXE_cargo-berth"))
-            .args(["merge", "--no-ff", "--no-commit", parent])
-            .current_dir(&lane)
-            .output()
-            .expect("pending merge should run");
-        assert_eq!(
-            merge.status.code(),
-            Some(1),
-            "the merge should have a conflict"
-        );
-        repo.commit_file(&repo.integration, "later.txt", "second\n", "advance target");
-        fs::write(lane.join("staged.txt"), "lane edit\n").expect("staged edit should write");
-        repo.git(&lane, &["add", "staged.txt"]);
-        fs::write(lane.join("manual.txt"), "manual branch work\n")
-            .expect("manual edit should write");
-    }
-
-    fn assert_pending_trunk_merge_protection(
-        parent: &str,
-        later: MergePathProtection,
-        side_paths: &[&str],
+    fn assert_pending_merge_path(
+        template: LedgerTemplate,
+        path: &str,
+        protection: MergePathProtection,
     ) {
-        let repo = IntegrationRepository::from_recorded_template(PENDING_TRUNK_MERGE);
-        start_pending_merge(&repo, parent);
+        let repo = IntegrationRepository::from_recorded_template(template);
         let id = fs::read_to_string(repo.root().join(INTEGRATION_STATE))
             .expect("lane reservation id should read");
-        let requester = repo.recorded_lane("pending-merge-requester");
-        for (path, protection) in [
-            ("conflict.txt", MergePathProtection::Protected),
-            ("manual.txt", MergePathProtection::Protected),
-            ("own.txt", MergePathProtection::Protected),
-            ("staged.txt", MergePathProtection::Protected),
-            ("imported.txt", MergePathProtection::Allowed),
-            ("later.txt", later),
-        ]
-        .into_iter()
-        .chain(
-            side_paths
-                .iter()
-                .map(|&path| (path, MergePathProtection::Protected)),
-        ) {
-            let start = Instant::now();
-            let checked = repo.run(&requester, &["check", &format!("file:{path}"), "--json"]);
-            eprintln!(
-                "pending merge row {path}: {:.3}s",
-                start.elapsed().as_secs_f64()
-            );
-            match protection {
-                MergePathProtection::Allowed => {
-                    fixtures::assert_success(&checked);
-                    assert_eq!(json(&checked)["status"], "clear", "{path}");
-                },
-                MergePathProtection::Protected => {
-                    let answer = json(&checked);
-                    assert!(!checked.status.success(), "{parent} {path}: {answer}");
-                    assert_eq!(
-                        answer["status"], "blocked_by_overlap",
-                        "{parent} {path}: {answer}"
-                    );
-                    assert_eq!(
-                        answer["blocked_by"],
-                        serde_json::json!([id]),
-                        "{parent} {path}: {answer}"
-                    );
-                },
-            }
+        let requester = repo.recorded_lane(PENDING_REQUESTER);
+        let checked = repo.run(&requester, &["check", &format!("file:{path}"), "--json"]);
+        match protection {
+            MergePathProtection::Allowed => {
+                fixtures::assert_success(&checked);
+                assert_eq!(json(&checked)["status"], "clear", "{path}");
+            },
+            MergePathProtection::Protected => {
+                let answer = json(&checked);
+                assert!(!checked.status.success(), "{path}: {answer}");
+                assert_eq!(answer["status"], "blocked_by_overlap", "{path}: {answer}");
+                assert_eq!(
+                    answer["blocked_by"],
+                    serde_json::json!([id]),
+                    "{path}: {answer}"
+                );
+            },
         }
     }
 
@@ -3564,7 +3632,7 @@ mod merge_extent {
             let repo = IntegrationRepository::from_recorded_template(MERGED_TRUNK_WITH_OWN_WORK);
             let id = fs::read_to_string(repo.root().join(INTEGRATION_STATE))
                 .expect("lane reservation id should read");
-            let requester = repo.recorded_lane("merge-requester");
+            let requester = repo.recorded_lane(MERGE_REQUESTER);
             let checked = repo.run(&requester, &["check", "file:shared.txt", "--json"]);
             assert!(!checked.status.success(), "{}", json(&checked));
             assert!(json(&checked).to_string().contains(&id));
