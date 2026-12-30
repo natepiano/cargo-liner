@@ -92,11 +92,19 @@ done
             .stdin(Stdio::piped())
             .spawn()?;
         let agent = Self { child, root };
-        let status = fs::read_to_string(format!("/proc/{}/status", agent.child.id()))?;
-        assert_eq!(
-            status.lines().next(),
-            Some(format!("Name:\t{name}").as_str())
-        );
+        let path = format!("/proc/{}/status", agent.child.id());
+        let expected = format!("Name:\t{name}");
+        let mut status = Ok(String::new());
+        // spawn() can return before Linux sets the new process name.
+        let ready = until(|| {
+            status = fs::read_to_string(&path);
+            let old_name = status
+                .as_ref()
+                .is_ok_and(|text| text.lines().next() != Some(expected.as_str()));
+            (!old_name).then_some(())
+        });
+        assert_eq!(status?.lines().next(), Some(expected.as_str()));
+        ready?;
         Ok(agent)
     }
 
