@@ -31,7 +31,7 @@ use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::publication;
 
-type SharedPaths = Arc<[ReservationScopePath]>;
+type SharedPaths = Arc<[Arc<ReservationScopePath>]>;
 
 /// The paths from one successful comparison.
 struct SavedMerge {
@@ -53,7 +53,7 @@ impl From<OldMerge> for SavedMerge {
         Self {
             settings:         old.settings,
             merge_comparison: old.comparison,
-            paths:            old.paths.into(),
+            paths:            old.paths.into_iter().map(Arc::new).collect(),
         }
     }
 }
@@ -84,13 +84,14 @@ struct MergeFile {
 
 /// Check even the lists that no answer uses.
 fn decode(file: MergeFile) -> Option<Vec<SavedMerge>> {
+    let paths = file.paths.into_iter().map(Arc::new).collect::<Vec<_>>();
     let mut lists = Vec::with_capacity(file.lists.len());
     for row in file.lists {
-        let paths = row
+        let list = row
             .into_iter()
-            .map(|number| file.paths.get(number.0).cloned())
+            .map(|number| paths.get(number.0).cloned())
             .collect::<Option<SharedPaths>>()?;
-        lists.push(paths);
+        lists.push(list);
     }
     file.answers
         .into_iter()
@@ -117,6 +118,7 @@ fn encode(merges: &[SavedMerge]) -> MergeFile {
     let mut settings = HashMap::new();
     let mut paths = HashMap::new();
     let mut lists = HashMap::new();
+    let mut allocations = HashMap::new();
     for merge in merges.iter().rev().take(MAXIMUM_SAVED_MERGES) {
         let previous = (file.settings.len(), file.paths.len(), file.lists.len());
         let setting = settings.entry(merge.settings).or_insert_with(|| {
@@ -125,24 +127,30 @@ fn encode(merges: &[SavedMerge]) -> MergeFile {
             file.settings.push(merge.settings);
             number
         });
-        let list = lists.entry(merge.paths.as_ref()).or_insert_with(|| {
-            let number = ListNumber(file.lists.len());
-            let row = merge
-                .paths
-                .iter()
-                .map(|path| {
-                    *paths.entry(path).or_insert_with(|| {
-                        let index = PathNumber(file.paths.len());
-                        bytes += entry_bytes(path);
-                        file.paths.push(path.clone());
-                        index
-                    })
+        // Each merge keeps its list alive until encoding ends.
+        let list = allocations
+            .entry(Arc::as_ptr(&merge.paths))
+            .or_insert_with(|| {
+                *lists.entry(merge.paths.as_ref()).or_insert_with(|| {
+                    let number = ListNumber(file.lists.len());
+                    let row = merge
+                        .paths
+                        .iter()
+                        .map(|path| {
+                            let path = path.as_ref();
+                            *paths.entry(path).or_insert_with(|| {
+                                let index = PathNumber(file.paths.len());
+                                bytes += entry_bytes(path);
+                                file.paths.push(path.clone());
+                                index
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    bytes += entry_bytes(&row);
+                    file.lists.push(row);
+                    number
                 })
-                .collect::<Vec<_>>();
-            bytes += entry_bytes(&row);
-            file.lists.push(row);
-            number
-        });
+            });
         let answer = Answer {
             settings:   *setting,
             comparison: merge.merge_comparison.clone(),
@@ -258,7 +266,7 @@ impl SavedMerges {
         };
         if let Some(paths) = self.known_paths(settings, merge_comparison) {
             return Ok(UnmergedBranchPaths {
-                paths:       paths.to_vec(),
+                paths:       paths.iter().map(|path| path.as_ref().clone()).collect(),
                 git_queries: 0,
             });
         }
@@ -268,7 +276,7 @@ impl SavedMerges {
             SavedMerge {
                 settings,
                 merge_comparison: merge_comparison.clone(),
-                paths: SharedPaths::from(answer.paths.as_slice()),
+                paths: answer.paths.iter().cloned().map(Arc::new).collect(),
             },
         ));
         Ok(answer)
@@ -350,7 +358,12 @@ fn read_saved(file: &Path) -> Vec<SavedMerge> {
         fs::read(file.with_file_name(OLD_SAVED_MERGES_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<OldMerge>>(&bytes).ok())
-            .map(|old| old.into_iter().map(SavedMerge::from).collect())
+            .map(|old| {
+                old.into_iter()
+                    .map(SavedMerge::from)
+                    .filter(fits_alone)
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }
@@ -407,6 +420,8 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use serde_json::Value;
+
     use super::ListNumber;
     use super::MAXIMUM_SAVED_BYTES;
     use super::MAXIMUM_SAVED_MERGES;
@@ -420,7 +435,6 @@ mod tests {
     use super::SavedMerge;
     use super::SavedMerges;
     use super::SettingsNumber;
-    use super::SharedPaths;
     use super::UncertainSetting;
     use crate::git::RepositorySnapshot;
     use crate::git::WarningHistory;
@@ -589,7 +603,10 @@ mod tests {
         // A changed answer in the file shows that the next call reads it.
         let mut saved = super::read_saved(&branches.saved_file());
         assert_eq!(saved.len(), 1);
-        saved[0].paths = scope_paths(&["saved.txt"])?.into();
+        saved[0].paths = scope_paths(&["saved.txt"])?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
         fs::write(
             branches.saved_file(),
             serde_json::to_vec(&super::encode(&saved))?,
@@ -809,7 +826,7 @@ mod tests {
             let merges = (FIRST_HEAD..FIRST_HEAD + count)
                 .map(|head| {
                     let mut answer = merge(target, head, 1)?;
-                    answer.paths = SharedPaths::from(paths.as_slice());
+                    answer.paths = paths.iter().cloned().map(Arc::new).collect();
                     Ok(answer)
                 })
                 .collect::<FixtureResult<Vec<_>>>()?;
@@ -823,16 +840,21 @@ mod tests {
         assert_eq!(heads_into(&file, 10)?, 57);
         assert_eq!(heads_into(&file, 11)?, 57);
         assert!(size(&file)? < MAXIMUM_SAVED_BYTES);
-        let record: MergeFile = serde_json::from_slice(&fs::read(file)?)?;
+        let bytes = fs::read(file)?;
+        let record: MergeFile = serde_json::from_slice(&bytes)?;
         assert_eq!(record.paths, paths);
         assert_eq!(record.settings.len(), 1);
         assert_eq!(record.lists.len(), 1);
-        let saved = super::decode(record).ok_or("invalid number")?;
+        let mut saved = super::decode(record).ok_or("invalid number")?;
         assert!(
             saved
                 .iter()
                 .all(|answer| Arc::ptr_eq(&answer.paths, &saved[0].paths))
         );
+        assert_eq!(serde_json::to_vec(&super::encode(&saved))?, bytes);
+        saved[0].paths = Arc::from(&saved[1].paths[..1]);
+        let distinct = super::decode(super::encode(&saved)).ok_or("invalid number")?;
+        assert!(Arc::ptr_eq(&distinct[0].paths[0], &distinct[1].paths[0]));
         Ok(())
     }
 
@@ -840,26 +862,68 @@ mod tests {
     fn the_first_save_keeps_old_answers_and_separates_the_writers() -> FixtureResult {
         let branches = Branches::new()?;
         let file = branches.saved_file();
-        let old = file.with_file_name(OLD_SAVED_MERGES_FILE);
-        let answer = OldMerge {
-            settings:   MergeSettings::present(branches.repository.root())
-                .map_err(|_| "settings")?,
-            comparison: MergeComparison::into_trunk(&branches.trunk, &branches.head),
-            paths:      scope_paths(&["branch.txt"])?,
+        let old = file.with_file_name("merge-answers.json");
+        let settings = MergeSettings::present(branches.repository.root())
+            .map_err(|_| "settings")?
+            .0;
+        let answer = |trunk: &GitObjectId| {
+            serde_json::json!({
+                "settings": settings,
+                "comparison": {"compared": trunk.to_string(), "ours": trunk.to_string(),
+                               "theirs": branches.head.to_string()},
+                "paths": ["branch.txt"]
+            })
         };
-        let original = serde_json::to_vec(&[answer])?;
+        let original = serde_json::to_vec(&[answer(&branches.trunk)])?;
         fs::write(&old, &original)?;
         assert_eq!(branches.branch_starts()?, 0);
         assert!(!file.try_exists()?);
         branches.repository.write("moved.txt", "moved")?;
         let moved = branches.repository.commit("moved")?;
-        assert_eq!(branches.starts(&moved, &branches.head, &["branch.txt"])?, 1);
+        let new_pair = || branches.starts(&moved, &branches.head, &["branch.txt"]);
+        assert_eq!(new_pair()?, 1);
         assert_eq!(fs::read(&old)?, original);
         let current = fs::read(&file)?;
-        fs::write(&old, serde_json::to_vec(&[old_merge(1, 2, 1)?])?)?;
+        assert_eq!(super::read_saved(&file).len(), 2);
+
+        // The old reader must repeat the merge for the new pair.
+        let mut rows: Vec<Value> = serde_json::from_slice(&fs::read(&old)?)?;
+        let next = answer(&moved);
+        assert!(
+            !rows.iter().any(|row| row["settings"] == next["settings"]
+                && row["comparison"] == next["comparison"])
+        );
+        branches.repository.git(&[
+            "merge-tree",
+            "--write-tree",
+            &moved.to_string(),
+            &branches.head.to_string(),
+        ])?;
+        rows.push(next);
+        fs::write(&old, serde_json::to_vec(&rows)?)?;
         assert_eq!(fs::read(&file)?, current);
         assert_eq!(branches.branch_starts()?, 0);
+        assert_eq!(new_pair()?, 0);
         assert_eq!(super::read_saved(&file).len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn an_oversized_import_keeps_the_small_answers() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join(SAVED_MERGES_FILE);
+        let mut large = old_merge(2, 3, 1)?;
+        large.paths = (0..20_000)
+            .map(|number| format!("{number:047}").parse::<ReservationScopePath>())
+            .collect::<Result<_, _>>()?;
+        let old = serde_json::to_vec(&[old_merge(1, 2, 1)?, large, old_merge(1, 3, 1)?])?;
+        assert!(old.len() < MAXIMUM_SAVED_BYTES);
+        fs::write(file.with_file_name("merge-answers.json"), old)?;
+        let initial = super::read_saved(&file);
+        super::save(&file, vec![merge(3, 4, 1)?], &HashSet::new(), initial);
+        assert_eq!(heads_into(&file, 1)?, 2);
+        assert_eq!(heads_into(&file, 2)?, 0);
+        assert_eq!(heads_into(&file, 3)?, 1);
         Ok(())
     }
 
