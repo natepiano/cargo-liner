@@ -251,6 +251,7 @@ const STALE_SESSION_REJECTION_KIND: &str = "stale_session_mapping";
 const WORKTREE_OCCUPANCY_REJECTION_KIND: &str = "worktree_held_by_another_run";
 const CORRUPT_JOURNAL_RECORD: &[u8] = b"this journal record is not JSON\n";
 const ENGINE_VERSION_PATH: &str = ".git/cargo-berth/engine-version";
+const FAILED_MERGES_PATH: &str = ".git/cargo-berth/merge-failures.json";
 const FAIL_OPEN_SENTENCE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
 const FRONT_END_CORPUS_JSON: &str = include_str!("fixtures/front_end_corpus.json");
 const GIT_BINARY: &str = "git";
@@ -259,7 +260,7 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LARGE_JOURNAL_BYTES: usize = 300 * 1_024;
 const LOCK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 const MUTATION_LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
-/// The warning lasts one day. The quiet note expires earlier.
+/// The warning lasts one day. `NOTE_LIFETIME` makes the quiet note expire earlier.
 const ONE_DAY_SECONDS: i64 = 24 * 60 * 60;
 const PAUSED_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
@@ -281,6 +282,7 @@ const RESERVATION_LIMIT_SUMMARY: &str =
 const RETIRED_MISSING_PRESENTATION_DIAGNOSTIC: &str =
     "the engine returned a blocking check answer without a presentation";
 const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
+const SAVED_MERGES_PATH: &str = ".git/cargo-berth/merge-answers.json";
 const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
 const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
@@ -6882,11 +6884,7 @@ fn assert_dirty_merge_warning(workless: &WorklessMismatch, head: &str) -> TestRe
         !commands.lines().any(|line| line.starts_with("merge-tree ")),
         "{commands}"
     );
-    assert!(
-        !root
-            .join(".git/cargo-berth/merge-failures.json")
-            .try_exists()?
-    );
+    assert!(!root.join(FAILED_MERGES_PATH).try_exists()?);
     Ok(())
 }
 
@@ -6952,7 +6950,7 @@ fn a_merge_that_git_cannot_repeat_states_the_mismatch() -> TestResult {
     assert_quiet_post_tool_use(&failing_hook()?)?;
     assert_eq!(fs::read_to_string(&starts)?.lines().count(), 1);
 
-    fs::remove_file(root.join(".git/cargo-berth/merge-failures.json"))?;
+    fs::remove_file(root.join(FAILED_MERGES_PATH))?;
     assert_quiet_post_tool_use(&failing_hook()?)?;
     assert_eq!(fs::read_to_string(&starts)?.lines().count(), 2);
     Ok(())
@@ -6982,7 +6980,7 @@ fn the_hook_and_drift_share_the_merge_of_a_merge_commit() -> TestResult {
     commit_on_main("first\n2\n3\n4\n5\n6\n7\n8\nmain\n")?;
     assert!(merge_main(&workless.issuing, "--no-edit")?);
     let merge = git_revision(&workless.issuing, "HEAD")?;
-    let saved_merges = root.join(".git/cargo-berth/merge-answers.json");
+    let saved_merges = root.join(SAVED_MERGES_PATH);
     let is_answer = |answer: &Value| answer["comparison"]["compared"] == merge.as_str();
     let saved =
         || -> TestResult<Vec<Value>> { Ok(serde_json::from_slice(&fs::read(&saved_merges)?)?) };
@@ -11844,7 +11842,7 @@ fn a_git_script_and_a_graft_file_save_no_merge() -> TestResult {
         &directory.path().join(GIT_BINARY),
         &format!("#!/bin/sh\nexec '{}' \"$@\"\n", git_binary()?),
     );
-    let saved_merges = root.join(".git/cargo-berth/merge-answers.json");
+    let saved_merges = root.join(SAVED_MERGES_PATH);
     for (name, value, saves) in [
         ("PATH", path_with_first(directory.path())?, false),
         (
@@ -15368,7 +15366,7 @@ fn expire_saved_notice(root: &Path, id: &str) -> TestResult {
 }
 
 fn clear_saved_merges(root: &Path) -> TestResult {
-    let file = root.join(".git/cargo-berth/merge-answers.json");
+    let file = root.join(SAVED_MERGES_PATH);
     if file.try_exists()? {
         fs::remove_file(&file)?;
     }
@@ -15568,14 +15566,34 @@ fn bash_warns_when_an_active_holder_lands_without_a_cover() -> TestResult {
 
 #[test]
 fn full_drift_warns_when_an_active_holder_lands_without_a_cover() -> TestResult {
-    let (lane, active, _directory, id) = active_lane()?;
-    let root = lane.root();
-    claim_path(root, "active.rs", "reader")?;
-    land_active(root, &active)?;
-    fs::write(root.join("active.rs"), "reader change\n")?;
-    let drift = run_berth_with_session(root, &["drift", "--full", "--json"], "reader")?;
-    assert_eq!(saved_warnings(&drift)?[0]["reservation_id"], id);
-    assert_run_still_active(root, &id);
+    for (unmerged_file, expected_warnings) in [(None, 1), (Some("other.rs"), 0)] {
+        let (lane, active, _directory, id) = active_lane()?;
+        let root = lane.root();
+        claim_path(root, "active.rs", "reader")?;
+        if let Some(file) = unmerged_file {
+            let widen = run_berth_with_session(
+                &active,
+                &["claim", "--reservation", &id, file, "--json"],
+                "active",
+            )?;
+            require_success(&widen, "widen the active reservation")?;
+            commit_fixture_file(&active, file)?;
+            commit_fixture_file(&lane.peer, "active.rs")?;
+            hook_evidence_templates::advance_integration(root);
+            GIT.run_without_hooks(&active, ["switch", "--detach", "integration"]);
+        } else {
+            land_active(root, &active)?;
+        }
+        fs::write(root.join("active.rs"), "reader change\n")?;
+        let drift = run_berth_with_session(root, &["drift", "--full", "--json"], "reader")?;
+        let warnings = saved_warnings(&drift)?;
+        assert_eq!(warnings.len(), expected_warnings, "{warnings:?}");
+        for warning in warnings {
+            assert_eq!(warning["reservation_id"], id);
+            assert_eq!(warning["comparison"]["files"], json!(["active.rs"]));
+        }
+        assert_run_still_active(root, &id);
+    }
     Ok(())
 }
 
@@ -15628,7 +15646,7 @@ fn an_edit_in_an_unheld_file_warns_after_the_target_moves() -> TestResult {
     assert!(notice["systemMessage"].is_string(), "{notice}");
     for words in [
         "WARNING",
-        "main does not have it",
+        &format!("{TRUNK_BRANCH} does not have it"),
         "No reservation protects it",
     ] {
         assert!(context.contains(words), "{context}");
@@ -15869,9 +15887,7 @@ fn a_stale_scan_repeats_a_failed_warning_comparison() -> TestResult {
     assert_eq!(first[0]["comparison"]["status"], "failed");
     age_reservations(root, &[&lane.id])?;
     clear_saved_merges(root)?;
-    let failures: Vec<Value> = from_slice(&fs::read(
-        root.join(".git/cargo-berth/merge-failures.json"),
-    )?)?;
+    let failures: Vec<Value> = from_slice(&fs::read(root.join(FAILED_MERGES_PATH))?)?;
     let trunk = git_revision(root, TRUNK_BRANCH)?;
     let target = git_revision(root, "integration")?;
     assert!(
@@ -15951,8 +15967,7 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0]["reservation_id"], lane.id);
     assert_eq!(warnings[0]["comparison"]["status"], "failed");
-    let saved: Vec<Value> =
-        from_slice(&fs::read(root.join(".git/cargo-berth/merge-answers.json"))?)?;
+    let saved: Vec<Value> = from_slice(&fs::read(root.join(SAVED_MERGES_PATH))?)?;
     let trunk = git_revision(root, TRUNK_BRANCH)?;
     assert!(
         saved.iter().any(|entry| {
@@ -15980,7 +15995,7 @@ fn a_failed_target_comparison_warns_with_its_error() -> TestResult {
         .ok_or_else(|| failure(format!("missing warning in {answer}")))?;
     assert_eq!(detail.lines().count(), 1, "{detail}");
     assert!(
-        detail.contains("cannot compare integration with main"),
+        detail.contains(&format!("cannot compare integration with {TRUNK_BRANCH}")),
         "{detail}"
     );
     assert!(

@@ -25,7 +25,6 @@ use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
 use crate::scope::PathCase;
 use crate::scope::ScopeContainmentIndex;
-use crate::uncovered_work;
 
 /// A change that stops because of a holder worktree.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,7 +116,7 @@ pub(crate) struct CallerAlerts {
     pub(crate) alerts: Vec<Alert>,
     ledger_directory:  PathBuf,
     acting:            WorktreeId,
-    case:              PathCase,
+    path_case:         PathCase,
 }
 
 impl CallerAlerts {
@@ -130,7 +129,7 @@ impl CallerAlerts {
             alerts,
             ledger_directory: repository.context().ledger_directory(),
             acting: report.invoking_worktree(),
-            case: uncovered_work::path_case(report),
+            path_case: report.warning_path_case(),
         }
     }
 
@@ -142,7 +141,7 @@ impl CallerAlerts {
             return answer;
         }
         self.alerts.retain_mut(|alert| {
-            alert.retain_untold(self.acting, self.case, |keys| {
+            alert.retain_untold(self.acting, self.path_case, |keys| {
                 hook::tell_repository_once(&self.ledger_directory, keys)
             })
         });

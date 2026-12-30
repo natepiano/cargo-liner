@@ -137,21 +137,23 @@ pub(crate) struct ClaimCapacityRecovery {
 impl ClaimCapacityRecovery {
     pub(crate) fn latest_or<'a>(
         &'a mut self,
-        initial: &'a ReconciliationReport,
-    ) -> &'a ReconciliationReport {
+        initial: &'a mut ReconciliationReport,
+    ) -> &'a mut ReconciliationReport {
         let Some((latest, earlier)) = self.reports.split_last_mut() else {
             return initial;
         };
         // Capacity recovery defers merged run endings. Keep the waits that it did not check.
         let reservations = latest.journal_snapshot.reservations();
-        for report in std::iter::once(initial).chain(earlier.iter()) {
+        for report in std::iter::once(&*initial).chain(earlier.iter()) {
             latest
                 .covers
                 .waiting
                 .extend(report.covers.waiting.iter().copied().filter(|id| {
-                    reservations
-                        .reservation(*id)
-                        .is_ok_and(Reservation::is_unreleased)
+                    report.repository_snapshot.recorded_target(*id)
+                        == latest.repository_snapshot.recorded_target(*id)
+                        && reservations
+                            .reservation(*id)
+                            .is_ok_and(Reservation::is_unreleased)
                 }));
         }
         latest
@@ -204,7 +206,7 @@ pub(crate) fn execute(
             return OutputEnvelope::ledger_unreadable(CommandVerb::Claim, &error);
         },
     };
-    let reconciliation_report =
+    let mut reconciliation_report =
         match reconcile::reconcile_with_upstream_reads(&invocation_directory) {
             Ok(Enrollment::Enrolled(reconciliation_report)) => reconciliation_report,
             Ok(Enrollment::Unconfigured {
@@ -230,12 +232,12 @@ pub(crate) fn execute(
     } = &claim_request;
     let answer_recovery = answer_recovery.clone();
     let reservation_selection = *reservation_selection;
+    let target_upstreams = reconciliation_report.target_upstreams.clone();
     let mut observations = ClaimObservations {
-        report:            &reconciliation_report,
+        report:            &mut reconciliation_report,
         capacity_recovery: ClaimCapacityRecovery::default(),
         caller_alerts:     None,
     };
-    let target_upstreams = reconciliation_report.target_upstreams.clone();
     let answer = claim_acquisition_output(
         acquire(claim_request, recovery_command_line, &mut observations),
         reservation_selection,
@@ -261,7 +263,7 @@ pub(crate) fn execute(
 
 /// What one explicit claim reads beside its own transaction.
 struct ClaimObservations<'report> {
-    report:            &'report ReconciliationReport,
+    report:            &'report mut ReconciliationReport,
     capacity_recovery: ClaimCapacityRecovery,
     caller_alerts:     Option<CallerAlerts>,
 }
@@ -270,7 +272,7 @@ impl ClaimObservations<'_> {
     fn judge_saved_work(&mut self, context: &ClaimValidationContext, scopes: &ReservationScopeSet) {
         let report = self.capacity_recovery.latest_or(self.report);
         let warnings =
-            uncovered_work::judge(report, &context.repository, || scopes.as_slice().into());
+            uncovered_work::judge(report, &context.repository, |_| scopes.as_slice().into());
         if !warnings.is_empty() {
             self.caller_alerts
                 .get_or_insert_with(|| CallerAlerts::new(report, &context.repository, Vec::new()))
@@ -3824,8 +3826,9 @@ fn acquire_named(
         .reservation(reservation_id)
         .map_or(&context.repository_trunk, |reservation| {
             reservation.target().or_trunk(&context.repository_trunk)
-        });
-    observations.judge_unread_holders(&context, target, &scopes)?;
+        })
+        .clone();
+    observations.judge_unread_holders(&context, &target, &scopes)?;
     let intent = NamedClaimIntent::from_policy(&context.answer_policy);
     let result = ledger.transact_with_committed_action_and_consume_locked_outcome(
         actor.worktree_id,

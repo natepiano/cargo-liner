@@ -334,7 +334,7 @@ fn reconcile_and_retry(
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> OutputEnvelope {
-    let reconciliation_report = match reconcile::reconcile_for_check(repository, ledger) {
+    let mut reconciliation_report = match reconcile::reconcile_for_check(repository, ledger) {
         Ok(Enrollment::Enrolled(reconciliation_report)) => reconciliation_report,
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
@@ -381,10 +381,10 @@ fn reconcile_and_retry(
                         ledger,
                     );
                     if answer.checked_run().is_some() {
-                        let report = capacity_recovery.latest_or(&reconciliation_report);
+                        let report = capacity_recovery.latest_or(&mut reconciliation_report);
                         alerts
                             .alerts
-                            .extend(uncovered_work::judge(report, repository, || {
+                            .extend(uncovered_work::judge(report, repository, |_| {
                                 retried_decision.scopes.as_slice().into()
                             }));
                     }

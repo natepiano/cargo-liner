@@ -882,7 +882,7 @@ fn judge_drift_files(
 
 fn finish_drift_output(
     mut output_envelope: OutputEnvelope,
-    reconciliation_report: ReconciliationReport,
+    mut reconciliation_report: ReconciliationReport,
     mut capacity_recovery: ClaimCapacityRecovery,
     repository: &RepositorySnapshot,
     selection: DriftReservationSelection,
@@ -896,7 +896,7 @@ fn finish_drift_output(
         && output_envelope.exit_code() == BerthExit::Clear
         && matches!(output_envelope.drift_check_end(), DriftCheckEnd::Completed)
     {
-        let report = capacity_recovery.latest_or(&reconciliation_report);
+        let report = capacity_recovery.latest_or(&mut reconciliation_report);
         let alerts = uncovered_work::judge_drift(report, repository);
         if !alerts.is_empty() {
             output_envelope =

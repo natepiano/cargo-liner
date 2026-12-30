@@ -1,7 +1,6 @@
 //! Shared liveness, evidence, retention-ref, and marker reconciliation.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -232,7 +231,7 @@ pub(crate) struct ReconciliationReport {
     /// Target branches that this pass read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
     pub(crate) covers:                        TargetCovers,
-    pub(crate) uncovered_paths:               RefCell<UncoveredPaths>,
+    pub(crate) uncovered_paths:               UncoveredPaths,
     /// The holders whose files this pass did not observe.
     pub(crate) unread_holders:                UnreadHolders,
     /// Mapping publication returned by the requesting reconciliation transaction.
@@ -252,6 +251,13 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
+    pub(crate) const fn warning_path_case(&self) -> PathCase {
+        match self.path_case {
+            ReconciledPathCase::Known(case) => case,
+            ReconciledPathCase::Unavailable => PathCase::Insensitive,
+        }
+    }
+
     /// Whether this reservation is an empty orphan that waits for a board and holds a refused
     /// scope.
     pub(crate) fn can_check_orphan_retirement(
@@ -5271,13 +5277,13 @@ fn complete_reconciliation_plan(
         &plan.action.repository_snapshot,
         &plan.action.object_reader,
     );
-    record_holder_heads(context, reservations, &extents, plan);
+    plan.operations.extend(extents.operations);
+    record_holder_heads(context, reservations, &extents.observed_by_holder, plan);
     list_rewritten_commits(context, &mut plan.action);
     plan.action
         .unrecorded_commits
         .write_refs(&plan.action.repository_root, reservations);
     plan.action.unread_holders = extents.unread_by_holder;
-    plan.operations.extend(extents.operations);
     let policy = PathCase::read(context.repository.context().common_git_directory());
     let path_case = policy.as_ref().copied().ok();
     plan.action.path_case =
@@ -5390,7 +5396,7 @@ fn end_planned_releases(
 fn record_holder_heads(
     context: &ReconciliationEvidenceContext<'_>,
     reservations: &RetainedReservationSet,
-    extents: &MergeExtentReconciliation,
+    observed_by_holder: &HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
     plan: &mut ReconciliationPlan,
 ) {
     let snapshot = &plan.action.repository_snapshot;
@@ -5404,15 +5410,21 @@ fn record_holder_heads(
             reservation.actor().worktree,
             snapshot.recorded_target(reservation.id()).clone(),
         );
-        if let Some(extent) = extents.observed_by_holder.get(&holder) {
+        if observed_by_holder.contains_key(&holder) {
             // Drift defers run endings. Equal tips prove the landing without a history read.
             if matches!(context.holder_status_read, HolderStatusRead::JudgedFiles(_))
                 && matches!(context.merged_run_endings, MergedRunEndings::Defer)
                 && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
                 && !reservation.is_plan_shrink()
                 && plan.action.covers.decision(&holder.1).check().is_err()
-                && let Some((key, head)) =
-                    merged_run_head(reservation, reservations, extent, context, snapshot)
+                && let Some((key, head)) = merged_run_head(
+                    reservation,
+                    reservations,
+                    planned_merge_extent(reservation.id(), &plan.operations)
+                        .unwrap_or_else(|| reservation.merge_extent()),
+                    context,
+                    snapshot,
+                )
                 && head == key.trunk
                 && matches!(snapshot.targets().get(&holder.1), Some(TargetObservation::Resolved(tip)) if *tip == head)
                 && run_did_work(reservation, key)
@@ -9403,7 +9415,7 @@ impl ReconciliationAction {
             stale_unlanded: self.stale_unlanded,
             target_upstreams: self.target_upstreams,
             covers: self.covers,
-            uncovered_paths: RefCell::new(self.uncovered_paths),
+            uncovered_paths: self.uncovered_paths,
             unread_holders: self.unread_holders,
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,

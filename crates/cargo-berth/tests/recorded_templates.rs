@@ -455,8 +455,8 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-// Setup publishes its directory after all builds finish. Copy shared histories from
-// the builder's cache so each history builds once.
+// Setup publishes its directory after all builds finish. Until then, `LedgerTemplate::restore_into`
+// copies shared histories from the builder's cache so each history builds once.
 const fn cached_history(mut template: LedgerTemplate, build: fn(&Path)) -> LedgerTemplate {
     template.repository.build = build;
     template

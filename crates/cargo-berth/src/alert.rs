@@ -215,17 +215,6 @@ pub(crate) enum Alert {
     OrphanedOutstanding(OrphanedOutstandingAlert),
 }
 
-pub(crate) fn file_identity(path: &ReservationScopePath, case: PathCase) -> Cow<'_, str> {
-    match case {
-        PathCase::Sensitive => Cow::Borrowed(path.as_str()),
-        PathCase::Insensitive => Cow::Owned(
-            ReservationScope::file(path.clone())
-                .component_keys(case)
-                .join("/"),
-        ),
-    }
-}
-
 impl Alert {
     pub(crate) fn file_key(
         acting: WorktreeId,
@@ -241,7 +230,8 @@ impl Alert {
         )
     }
 
-    /// Give each file its own clock. The failure key cannot match a file named `failed`.
+    /// Each entry for `Alert::file_key` expires separately.
+    /// The failure key cannot match a file named `failed`.
     pub(crate) fn retain_untold(
         &mut self,
         acting: WorktreeId,
@@ -540,6 +530,17 @@ impl Display for Alert {
                 orphaned_outstanding_alert.recoverability,
             ),
         }
+    }
+}
+
+pub(crate) fn file_identity(path: &ReservationScopePath, case: PathCase) -> Cow<'_, str> {
+    match case {
+        PathCase::Sensitive => Cow::Borrowed(path.as_str()),
+        PathCase::Insensitive => Cow::Owned(
+            ReservationScope::file(path.clone())
+                .component_keys(case)
+                .join("/"),
+        ),
     }
 }
 

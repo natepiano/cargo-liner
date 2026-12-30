@@ -15,7 +15,6 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationScope;
 use crate::ledger::ScopeKind;
 use crate::reconcile::CoverState;
-use crate::reconcile::ReconciledPathCase;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::UncoveredPaths;
 use crate::reservation::Reservation;
@@ -93,10 +92,10 @@ fn pending<'a, 'files>(
 
 /// Use the open merge extents even when the Bash fingerprint shows no change.
 pub(crate) fn judge_drift(
-    report: &ReconciliationReport,
+    report: &mut ReconciliationReport,
     repository: &RepositorySnapshot,
 ) -> Vec<Alert> {
-    judge(report, repository, || {
+    judge(report, repository, |report| {
         let acting = report.invoking_worktree();
         let reservations = report.journal_snapshot.reservations();
         let mut files = Vec::new();
@@ -112,22 +111,29 @@ pub(crate) fn judge_drift(
     })
 }
 
-pub(crate) const fn path_case(report: &ReconciliationReport) -> PathCase {
-    match report.path_case {
-        ReconciledPathCase::Known(case) => case,
-        ReconciledPathCase::Unavailable => PathCase::Insensitive,
-    }
-}
-
 /// Only files that the target would change on the trunk need a comparison with HEAD.
 pub(crate) fn judge<'files>(
+    report: &mut ReconciliationReport,
+    repository: &RepositorySnapshot,
+    requested: impl FnOnce(&ReconciliationReport) -> Cow<'files, [ReservationScope]>,
+) -> Vec<Alert> {
+    let mut uncovered_paths = std::mem::take(&mut report.uncovered_paths);
+    let alerts = compare_pending(report, repository, &mut uncovered_paths, || {
+        requested(report)
+    });
+    report.uncovered_paths = uncovered_paths;
+    alerts
+}
+
+fn compare_pending<'files>(
     report: &ReconciliationReport,
     repository: &RepositorySnapshot,
+    uncovered_paths: &mut UncoveredPaths,
     requested: impl FnOnce() -> Cow<'files, [ReservationScope]>,
 ) -> Vec<Alert> {
     let snapshot = &report.repository_snapshot;
     let trunk = snapshot.repository_trunk_target();
-    let case = path_case(report);
+    let case = report.warning_path_case();
     let requested = LazyCell::new(requested);
     let known = LazyCell::new(|| hook::repository_lines(&repository.context().ledger_directory()));
     let acting = report.invoking_worktree();
@@ -135,9 +141,6 @@ pub(crate) fn judge<'files>(
         known.contains(&Alert::file_key(acting, holder.id(), target, path, case))
     };
     let work = pending(report, case, told, || requested.as_ref());
-    let Ok(mut uncovered_paths) = report.uncovered_paths.try_borrow_mut() else {
-        return Vec::new();
-    };
     let tip = |branch: &IntegrationTarget| match snapshot.targets().get(branch) {
         Some(TargetObservation::Resolved(id)) => Ok(id),
         Some(TargetObservation::ExtentOnly(id)) if branch != trunk => Ok(id),
