@@ -8305,7 +8305,7 @@ fn orphan_branch_work(
         Ok(None) => proved_empty.head.clone(),
         Err(_) => return OrphanBranchWork::Unknown,
     };
-    let Ok((paths, path_queries)) = repository.unmerged_branch_paths(root, target, &tip) else {
+    let Ok((paths, path_queries)) = repository.unmerged_orphan_paths(target, &tip) else {
         return OrphanBranchWork::Unknown;
     };
     git_cost.path_queries += path_queries;
@@ -10482,11 +10482,8 @@ mod tests {
 
         /// Reconcile the change one time, then store a checkpoint of the complete journal.
         pub(crate) fn new() -> Result<Self, Box<dyn std::error::Error>> {
-            let directory =
-                fixtures::copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
+            let directory = drift_repository()?;
             let root = directory.path();
-            Ledger::initialize(root)?;
-            BerthConfig::exclude_from_git(&root.join(".git"))?;
             let worktree_context = WorktreeContext::discover(root)?;
             let worktree = ledger::worktree_identity(
                 worktree_context.administrative_directory(),
@@ -10524,6 +10521,15 @@ mod tests {
                 None,
             )
         }
+    }
+
+    fn drift_repository() -> Result<TempDir, Box<dyn Error>> {
+        let directory =
+            fixtures::copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
+        let root = directory.path();
+        Ledger::initialize(root)?;
+        BerthConfig::exclude_from_git(&root.join(".git"))?;
+        Ok(directory)
     }
 
     fn build_changed_file_seed(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -10576,11 +10582,8 @@ mod tests {
 
     #[test]
     fn bash_drift_reuses_orphan_history_until_either_tip_moves() -> Result<(), Box<dyn Error>> {
-        let directory =
-            fixtures::copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
+        let directory = drift_repository()?;
         let root = directory.path();
-        Ledger::initialize(root)?;
-        BerthConfig::exclude_from_git(&root.join(".git"))?;
         let parent = TempDir::new()?;
         let orphan = parent.path().join("orphan");
         fixture_git(root, &["branch", "integration"])?;

@@ -511,37 +511,76 @@ impl RepositorySnapshot {
         ))
     }
 
-    /// Share paths across retries and holders with the same commits. Return the number of Git
-    /// queries this call starts. Check [`SavedMerges`] before reading history or merging.
-    /// The commit IDs fix the history, so saved paths stay valid if a parent becomes unreadable.
+    /// Check history before reading merge settings for a live checkout.
+    /// [`SavedMerges`] keeps only the merge results of these comparisons across calls.
     pub(crate) fn unmerged_branch_paths(
         &self,
         checkout: &Path,
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
+        self.branch_paths(checkout, trunk, head, || {
+            self.history_or_merge(checkout, trunk, head, || {
+                self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head))
+            })
+        })
+    }
+
+    /// All orphans share the root checkout. Check [`SavedMerges`] before reading history there.
+    /// The commit IDs fix the history, so saved paths stay valid if a parent becomes unreadable.
+    pub(crate) fn unmerged_orphan_paths(
+        &self,
+        target: &GitObjectId,
+        head: &GitObjectId,
+    ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
+        let root = self.repository_root();
+        self.branch_paths(root, target, head, || {
+            let merge_comparison = MergeComparison::into_trunk(target, head);
+            self.saved_merges.paths(root, &merge_comparison, || {
+                self.history_or_merge(root, target, head, || {
+                    self.run_merge(root, &merge_comparison)
+                })
+            })
+        })
+    }
+
+    fn history_or_merge(
+        &self,
+        checkout: &Path,
+        trunk: &GitObjectId,
+        head: &GitObjectId,
+        merge: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
+    ) -> Result<UnmergedBranchPaths, GitError> {
+        if self.trunk_history_has(checkout, trunk, head)? {
+            return Ok(UnmergedBranchPaths {
+                paths:       Vec::new(),
+                git_queries: 0,
+            });
+        }
+        merge()
+    }
+
+    /// Share paths across retries and holders with the same commits in one checkout.
+    /// Count only the Git queries that this caller starts.
+    fn branch_paths(
+        &self,
+        checkout: &Path,
+        trunk: &GitObjectId,
+        head: &GitObjectId,
+        compare: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
+    ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
         if trunk == head {
             return Ok((Vec::new(), 0));
         }
-        let checkout = canonical_checkout(checkout)?;
         let key = BranchPathKey {
-            checkout: checkout.clone(),
+            checkout: canonical_checkout(checkout)?,
             trunk:    trunk.clone(),
             head:     head.clone(),
         };
         let fact = RepositoryFact::shared(&self.branch_paths, key);
         let mut queries = 0;
         let paths = fact.read(|| {
-            let merge_comparison = MergeComparison::into_trunk(trunk, head);
-            let observation = self.saved_merges.paths(&checkout, &merge_comparison, || {
-                if self.trunk_history_has(&checkout, trunk, head)? {
-                    return Ok(UnmergedBranchPaths {
-                        paths:       Vec::new(),
-                        git_queries: 0,
-                    });
-                }
-                self.run_merge(&checkout, &merge_comparison)
-            })?;
+            let observation = compare()?;
             queries = observation.git_queries;
             Ok(observation.paths)
         })?;

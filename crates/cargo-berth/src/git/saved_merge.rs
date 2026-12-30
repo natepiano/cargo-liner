@@ -1,4 +1,4 @@
-//! [`SavedMerges`] saves paths from history checks and merges beside the ledger for the next call.
+//! [`SavedMerges`] saves merge results and orphan history answers beside the ledger.
 //!
 //! The commits of the [`MergeComparison`] and the [`MergeSettings`] decide the answer, so it stays
 //! correct after the call that made it. If a setting has no cheap and certain value, the answer
@@ -101,7 +101,7 @@ impl SavedMerges {
         }
     }
 
-    /// Return the saved paths or save a successful answer from a history check or a merge.
+    /// Return the saved paths or save a successful answer from an orphan history check or a merge.
     ///
     /// A merge process reads the settings one time, when it starts. Each merge in a checkout comes
     /// through this function, so the settings of the key are read before that process starts.
@@ -343,13 +343,19 @@ mod tests {
     }
 
     #[test]
-    fn a_later_call_skips_history_for_a_head_in_the_target() -> FixtureResult {
+    fn a_later_call_skips_history_only_for_an_orphan_in_the_target() -> FixtureResult {
         let branches = Branches::new()?;
         let repository = &branches.repository;
         let head = &repository.phase_start_head;
+        assert_eq!(branches.starts(&branches.trunk, head, &[])?, 0);
+        assert!(!branches.saved_file().try_exists()?);
+
         let check = |target: &GitObjectId, reads: usize| -> FixtureResult {
             let work = WorkCounter::start();
-            assert_eq!(branches.starts(target, head, &[])?, 0);
+            let snapshot = RepositorySnapshot::discover(repository.root())?;
+            let (paths, queries) = snapshot.unmerged_orphan_paths(target, head)?;
+            assert_eq!(paths, Vec::<ReservationScopePath>::new());
+            assert_eq!(queries, 0);
             assert_eq!(work.finish().history_reads, reads);
             Ok(())
         };
