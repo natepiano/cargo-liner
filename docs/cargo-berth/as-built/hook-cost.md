@@ -803,9 +803,10 @@ Give the share of calls above 500 ms in each later measurement.
 
 ### Orphans that stay open on a target without a cover
 
-An orphan is an `Active` reservation whose worktree is removed.
-While its target is not the trunk and has no cover, a Bash hook keeps the orphan open.
-Each complete reconciliation compares its claim branch with the target again (`orphan_branch_work` in `reconcile.rs`).
+An orphan is a reservation whose worktree is removed.
+This section is about an `Active` orphan whose last observation proved that nothing remained to merge.
+While its target has no cover and its target commit differs from the trunk commit, a Bash hook keeps the orphan open.
+Each complete reconciliation that can read the target and has not already planned its release compares its claim branch with the target again (`orphan_branch_work` in `reconcile.rs`).
 
 A comparison on December 30, 2026 made 300 pairs of the same hook call in a copy of the cargo-liner repository.
 Install 20 ended two such orphans before the measurement. Install 21 kept them, so it had 17 open reservations and install 20 had 15.
@@ -818,7 +819,7 @@ Install 20 ended two such orphans before the measurement. Install 21 kept them, 
 
 The added processor time is the median of the pair differences. The load was between 25 and 148.
 The source shows this comparison as the additional work, but its own time is not measured.
-The cargo-liner board had no such orphan on that day.
+At 15:49 UTC+07 on that day, the cargo-liner board had no such orphan.
 
 ## Why
 
