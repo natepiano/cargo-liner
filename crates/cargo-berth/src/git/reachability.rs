@@ -73,6 +73,7 @@ use super::parent_graph::ParentGraph;
 use super::patch::HistoricalIntegrationCandidateDiscovery;
 use super::patch::ScopedPatchTargetHistory;
 use super::read;
+use super::read::CommitRepositoryReader;
 use super::read::RepositoryRead;
 use super::refs::HeadAttachment;
 use super::refs::IntegrationProofRef;
@@ -1130,7 +1131,7 @@ fn observe_unmerged_branch_paths(
             git_queries: 0,
         });
     }
-    let ancestry = ResolvedTrunkAncestry::read(root, trunk)?;
+    let ancestry = ResolvedTrunkAncestry::read(&CommitRepositoryReader::new(root), root, trunk)?;
     if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
         return Ok(UnmergedBranchPaths {
             paths:       Vec::new(),
@@ -1142,15 +1143,20 @@ fn observe_unmerged_branch_paths(
 
 /// Supported ancestry for one resolved trunk; unsupported history keeps Git's merge semantics.
 pub(super) enum ResolvedTrunkAncestry {
-    Reachable(HashSet<GitObjectId>),
+    Reachable(Arc<HashSet<GitObjectId>>),
     RequiresGit,
 }
 
 impl ResolvedTrunkAncestry {
-    pub(super) fn read(root: &Path, trunk: &GitObjectId) -> Result<Self, GitError> {
-        match history::read(root, &trunk.to_string())? {
+    pub(super) fn read(
+        reader: &CommitRepositoryReader<'_>,
+        root: &Path,
+        trunk: &GitObjectId,
+    ) -> Result<Self, GitError> {
+        match history::read_with(reader, root, &trunk.to_string())? {
             RepositoryRead::InProcess(history) => {
-                Ok(Self::Reachable(history.parents.into_keys().collect()))
+                let ancestors = history.parents.into_keys().collect();
+                Ok(Self::Reachable(Arc::new(ancestors)))
             },
             RepositoryRead::GitRequired(_) => Ok(Self::RequiresGit),
         }

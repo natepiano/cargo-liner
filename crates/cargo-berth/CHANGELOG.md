@@ -66,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Linked checkouts share one trunk history walk when Git history permits it. The final merge settings checks run in parallel (List 6127).
 - One `cargo-berth release` ends the reservation when the integration target has the work and the reserved files are clean (List 6851).
 
 - The Bash hook states each folder mismatch and each list of unclaimed files once in 24 hours for each session id and agent id, even across session starts.

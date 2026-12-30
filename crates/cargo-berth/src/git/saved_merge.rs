@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::panic;
+use std::panic::RefUnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
+use std::thread;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -26,6 +29,7 @@ use super::merge_settings::MergeSettings;
 use super::merge_settings::UncertainSetting;
 use super::reachability::MergeComparison;
 use super::reachability::UnmergedBranchPaths;
+use crate::constants::CONCURRENT_HOLDER_OBSERVATIONS;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::publication;
@@ -168,32 +172,58 @@ impl SavedMerges {
             .clone();
         *settings_cell.get_or_init(|| read(checkout))
     }
-}
 
-impl Drop for SavedMerges {
-    /// Save the merges of the operation. A setting that changed since the first question leaves
-    /// the answers of its checkout uncertain, so they are not saved.
-    fn drop(&mut self) {
+    /// Read each checkout with new answers once more. Keep the order of the added answers.
+    fn save_certain(
+        &mut self,
+        read: impl Fn(&Path) -> Result<MergeSettings, UncertainSetting> + Sync + RefUnwindSafe,
+    ) {
         let OperationMerges {
-            added,
+            mut added,
             used_compared,
             ..
         } = std::mem::take(&mut *self.operation_merges());
-        let mut settings = HashMap::new();
-        let certain = added
+        let checkouts = added
+            .iter()
+            .map(|(checkout, _)| checkout.as_path())
+            .collect::<HashSet<_>>()
             .into_iter()
-            .filter(|(checkout, merge)| {
-                *settings
-                    .entry(checkout.clone())
-                    .or_insert_with(|| MergeSettings::present(checkout))
-                    == Ok(merge.settings)
-            })
-            .map(|(_, merge)| merge)
             .collect::<Vec<_>>();
-        if !certain.is_empty() {
+        let mut settings = HashMap::with_capacity(checkouts.len());
+        let read = &read;
+        for batch in checkouts.chunks(CONCURRENT_HOLDER_OBSERVATIONS) {
+            if let &[checkout] = batch {
+                if let Ok(Ok(value)) = panic::catch_unwind(|| read(checkout)) {
+                    settings.insert(checkout.to_owned(), value);
+                }
+                continue;
+            }
+            thread::scope(|scope| {
+                let mut readers = Vec::with_capacity(batch.len());
+                for &checkout in batch {
+                    if let Ok(reader) =
+                        thread::Builder::new().spawn_scoped(scope, move || read(checkout))
+                    {
+                        readers.push((checkout, reader));
+                    }
+                }
+                for (checkout, reader) in readers {
+                    if let Ok(Ok(value)) = reader.join() {
+                        settings.insert(checkout.to_owned(), value);
+                    }
+                }
+            });
+        }
+        added.retain(|(checkout, merge)| settings.get(checkout) == Some(&merge.settings));
+        if !added.is_empty() {
+            let certain = added.into_iter().map(|(_, merge)| merge).collect();
             save(&self.file, certain, &used_compared);
         }
     }
+}
+
+impl Drop for SavedMerges {
+    fn drop(&mut self) { self.save_certain(MergeSettings::present); }
 }
 
 /// Read the saved merges. A file that is not readable or not valid has none.
@@ -494,6 +524,48 @@ mod tests {
             Ok(slow),
             "one read for each checkout"
         );
+        Ok(())
+    }
+
+    fn two_checkouts(directory: &Path) -> FixtureResult<SavedMerges> {
+        let saved = SavedMerges::new(directory);
+        saved.operation_merges().added = vec![
+            (directory.join("first"), merge(OLD_TARGET, FIRST_HEAD, 1)?),
+            (directory.join("second"), merge(TARGET, FIRST_HEAD, 1)?),
+        ];
+        Ok(saved)
+    }
+
+    #[test]
+    fn only_the_checkout_with_unchanged_settings_saves_its_answer() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let mut saved = two_checkouts(directory.path())?;
+        saved.save_certain(|checkout| {
+            Ok(if checkout.ends_with("first") {
+                MergeSettings([1; 32])
+            } else {
+                MergeSettings([0; 32])
+            })
+        });
+        assert_eq!(heads_into(&saved.file, OLD_TARGET)?, 0);
+        assert_eq!(heads_into(&saved.file, TARGET)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn second_settings_reads_run_together() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let mut saved = two_checkouts(directory.path())?;
+        let barrier = Barrier::new(2);
+        let caller = std::thread::current().id();
+        saved.save_certain(|_| {
+            if std::thread::current().id() == caller {
+                return Err(UncertainSetting);
+            }
+            barrier.wait();
+            Ok(MergeSettings([0; 32]))
+        });
+        assert_eq!(read_saved(&saved.file).len(), 2);
         Ok(())
     }
 
