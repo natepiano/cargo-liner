@@ -2930,12 +2930,12 @@ mod slow_calls {
         let root = repository.path();
         for count in 1..=2 {
             let trace = root.join(format!(".git/board-{count}.events"));
-            let output = berth_command(BERTH_EXECUTABLE)
+            let mut command = berth_command(BERTH_EXECUTABLE);
+            command
                 .current_dir(root)
                 .args(["board", "--json"])
-                .env(LIMIT_ENVIRONMENT, "0")
-                .env("GIT_TRACE2_EVENT", &trace)
-                .output()
+                .env(LIMIT_ENVIRONMENT, "0");
+            let (output, events) = fixtures::capture_git_events(&mut command, &trace)
                 .expect("run the board with Git tracing");
             assert_success(&output);
             let lines = records(root);
@@ -2945,7 +2945,6 @@ mod slow_calls {
             assert_eq!(line["call"], "board");
             let slowest = &line["slowest_git"];
             let operation = slowest["operation"].as_str().expect("Git operation");
-            let events = fs::read_to_string(trace).expect("read the Git trace");
             assert!(
                 events.lines().any(|event| {
                     let event: Value = from_str(event).expect("Git trace event");

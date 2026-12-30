@@ -850,7 +850,7 @@ With a current engine and a held file, the usual edit hook enters three steps wi
 `EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
 A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
 Each Git process adds two clock reads. Each successful status read inside the program adds four.
-When a Git process ends, the recorder compares its time with the longest time under a mutex.
+When a Git process ends, the recorder updates the total and maximum times under one mutex.
 It copies the operation name only when the process sets a new maximum.
 
 ### Missing or incomplete records

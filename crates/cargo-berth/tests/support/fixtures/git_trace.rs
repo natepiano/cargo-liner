@@ -85,6 +85,31 @@ impl Error for GitTraceError {
     }
 }
 
+/// Run a command and return its raw Git trace events.
+///
+/// # Errors
+/// Returns a command or trace read error.
+pub fn capture_git_events(
+    command: &mut FixtureCommand,
+    events_path: &Path,
+) -> Result<(Output, String), GitTraceError> {
+    let output = command
+        .env(GIT_TRACE2_EVENT_ENVIRONMENT, events_path)
+        .output()
+        .map_err(GitTraceError::Command)?;
+    let events = match fs::read_to_string(events_path) {
+        Ok(events) => events,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(GitTraceError::TraceRead {
+                path: events_path.to_owned(),
+                source,
+            });
+        },
+    };
+    Ok((output, events))
+}
+
 /// Capture Git invocations without a shell wrapper.
 ///
 /// # Errors
@@ -94,20 +119,7 @@ pub fn capture_git_trace(
     trace_path: &Path,
 ) -> Result<Output, GitTraceError> {
     let events_path = trace_path.with_extension("events");
-    let output = command
-        .env(GIT_TRACE2_EVENT_ENVIRONMENT, &events_path)
-        .output()
-        .map_err(GitTraceError::Command)?;
-    let events = match fs::read_to_string(&events_path) {
-        Ok(events) => events,
-        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
-        Err(source) => {
-            return Err(GitTraceError::TraceRead {
-                path: events_path,
-                source,
-            });
-        },
-    };
+    let (output, events) = capture_git_events(command, &events_path)?;
     let mut commands = String::new();
     for line in events.lines() {
         let parse_error = |source| GitTraceError::TraceParse {

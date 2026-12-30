@@ -79,6 +79,7 @@ pub(crate) fn publish_record(record_path: &Path, record: &impl Serialize) {
     }
 }
 
+/// Replace a disposable record atomically without a file lock or disk sync.
 pub(crate) fn publish_bytes(record_path: &Path, bytes: &[u8]) {
     let Some(file_name) = record_path.file_name().and_then(|name| name.to_str()) else {
         return;

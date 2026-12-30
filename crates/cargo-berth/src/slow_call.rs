@@ -9,7 +9,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -24,13 +23,11 @@ use crate::constants::SLOW_CALL_LIMIT;
 use crate::constants::SLOW_CALL_LIMIT_ENVIRONMENT;
 use crate::gate_timing;
 use crate::gate_timing::CallTime;
-use crate::git::GIT_MICROSECONDS;
+use crate::git::FinishedGit;
 use crate::git::GIT_PROCESSES;
-use crate::git::SLOWEST_GIT;
 use crate::git::STATUS_MICROSECONDS;
 use crate::git::STATUS_PROCESSOR_MICROSECONDS;
 use crate::git::STATUS_READS;
-use crate::git::SlowestGit;
 use crate::ids::RecordedAt;
 use crate::ledger;
 
@@ -51,8 +48,8 @@ struct SlowCall {
     holders:             Option<usize>,
     reserved_files:      Option<usize>,
     git_processes:       u64,
-    git_ms:              u128,
-    slowest_git:         SlowestGit,
+    #[serde(flatten)]
+    finished_git:        FinishedGit,
     status_reads:        u64,
     status_ms:           u128,
     status_processor_ms: u128,
@@ -100,10 +97,7 @@ fn record_if_slow(
     let Some(time) = measure() else { return };
     let milliseconds = |microseconds| Duration::from_micros(microseconds).as_millis();
     let counts = RESERVATIONS.get();
-    let slowest_git = SLOWEST_GIT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let finished_git = FinishedGit::snapshot();
     let record = SlowCall {
         ended_at,
         call,
@@ -111,8 +105,7 @@ fn record_if_slow(
         holders: counts.map(|counts| counts.holders),
         reserved_files: counts.map(|counts| counts.reserved_files),
         git_processes: GIT_PROCESSES.load(Ordering::Relaxed),
-        git_ms: milliseconds(GIT_MICROSECONDS.load(Ordering::Relaxed)),
-        slowest_git,
+        finished_git,
         status_reads: STATUS_READS.load(Ordering::Relaxed),
         status_ms: milliseconds(STATUS_MICROSECONDS.load(Ordering::Relaxed)),
         status_processor_ms: milliseconds(STATUS_PROCESSOR_MICROSECONDS.load(Ordering::Relaxed)),
@@ -240,25 +233,6 @@ mod tests {
             append(directory.path(), b"{}\n");
             assert_eq!(fs::read_link(&path)?, target);
             assert_eq!(fs::read(&target)?, bytes);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn the_longest_git_process_wins_in_either_order() -> Result<(), Box<dyn Error>> {
-        let processes = [("config", 1), ("log", 2), ("merge-tree", 3)];
-        let mut reverse = processes;
-        reverse.reverse();
-        for order in [processes, reverse] {
-            let mut slowest = SlowestGit::NoProcess;
-            assert_eq!(serde_json::to_value(&slowest)?, serde_json::Value::Null);
-            for (operation, ms) in order {
-                slowest.record(operation, Duration::from_millis(ms));
-            }
-            assert_eq!(
-                serde_json::to_value(slowest)?,
-                serde_json::json!({"operation": "merge-tree", "ms": 3})
-            );
         }
         Ok(())
     }

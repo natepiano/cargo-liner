@@ -22,15 +22,22 @@ mod tests {
     use rustix::process::Signal;
     use rustix::process::WaitId;
     use rustix::process::WaitIdOptions;
+    use serde_json::Value;
+    use serde_json::json;
+    use serde_json::to_value;
 
     use super::CHILD_EXIT;
     use super::ChildDeadline;
     use super::ChildProcess;
     use super::DRAINS_AFTER_CLEANUP;
     use super::DrainScheduling;
+    use super::FinishedGit;
     use super::NEXT_DRAIN;
     use super::with_spawn_lock;
     use crate::git::constants::GIT_COMMAND_DEADLINE;
+    use crate::git::constants::GIT_CONFIG_COMMAND;
+    use crate::git::constants::GIT_LOG_COMMAND;
+    use crate::git::constants::GIT_MERGE_TREE_COMMAND;
 
     type ExitWait = fn(&mut Child, Duration) -> io::Result<ExitStatus>;
 
@@ -157,6 +164,31 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert!(!lock.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_longest_git_process_wins_in_either_order() -> Result<(), Box<dyn Error>> {
+        let processes = [
+            (GIT_CONFIG_COMMAND, 1),
+            (GIT_LOG_COMMAND, 2),
+            (GIT_MERGE_TREE_COMMAND, 3),
+        ];
+        let mut reverse = processes;
+        reverse.reverse();
+        for order in [processes, reverse] {
+            let mut finished = FinishedGit::EMPTY;
+            assert_eq!(to_value(&finished.slowest_git)?, Value::Null);
+            for (operation, ms) in order {
+                finished.record(operation, Duration::from_millis(ms));
+            }
+            assert_eq!(
+                to_value(&finished)?,
+                json!({"git_ms": 6, "slowest_git": {"operation": GIT_MERGE_TREE_COMMAND, "ms": 3}})
+            );
+            finished.record("--version", Duration::from_millis(4));
+            assert_eq!(to_value(finished)?["slowest_git"]["operation"], "version");
+        }
         Ok(())
     }
 
