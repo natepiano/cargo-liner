@@ -484,10 +484,10 @@ const SAVED_WORK_HISTORIES: [LedgerTemplate; 13] = [
     BUSY_SPARE,
     SAVED_FOLDER,
     cached_history(HELD_BEFORE_CHECKPOINT, |root| {
-        HELD_BEFORE_CHECKPOINT.restore_into(root)
+        HELD_BEFORE_CHECKPOINT.restore_into(root);
     }),
     cached_history(SAVED_LANE_WITH_HELD_FILE, |root| {
-        SAVED_LANE_WITH_HELD_FILE.restore_into(root)
+        SAVED_LANE_WITH_HELD_FILE.restore_into(root);
     }),
     TWO_SAVED_RESERVATIONS,
 ];
