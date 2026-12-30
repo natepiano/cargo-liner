@@ -4,6 +4,11 @@ use std::time::Duration;
 /// The worktree's own Git file that holds the baseline.
 pub(super) const BASELINE_FILE: &str = "cargo-berth-bash.json";
 
+// edit notices
+pub(super) const BYPASS_SYSTEM_MESSAGE: &str =
+    "CARGO_BERTH_BYPASS=1 skipped cargo-berth for this edit.";
+pub(super) const FAIL_OPEN_SYSTEM_MESSAGE: &str = "cargo-berth could not establish edit safety.";
+
 // git references
 /// The directories under the common Git directory that hold branches and remote branches.
 pub(super) const BRANCH_DIRECTORIES: [&str; 2] = ["refs/heads", "refs/remotes"];

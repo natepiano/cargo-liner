@@ -168,10 +168,12 @@ This rule includes nested repositories. The hook exits 0 without output or
 journal changes. It refuses edits to the `cargo-berth` folder in that Git
 directory with exit 2. Use cargo-berth commands to change those files.
 
-For ordinary edits, the hook allows the edit silently or writes an allow
-notice to standard output. It writes refusals to standard error and exits 2.
-When `check` exits 4, the hook allows the edit. It stays silent for an
-unconfigured repository and reports an unreadable configured ledger.
+The edit hook gives no permission decision or reason. It writes notices to standard output.
+With `CARGO_BERTH_BYPASS=1`, it skips the check and reports the audit result.
+It writes refusals to standard error and exits 2.
+When `check` exits 4, the hook normally exits 0.
+It stays silent for an unconfigured repository and reports an unreadable configured ledger.
+If the hook cannot prepare the saved state in time, it refuses the edit and exits 2.
 If the engine omits the refusal detail, the hook blocks the edit and reports the error.
 
 The edit check covers only Claude Code's `Edit`, `Write`, and `NotebookEdit`

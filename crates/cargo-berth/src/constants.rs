@@ -84,6 +84,11 @@ pub(crate) const RELEASE_PASSES_ENVIRONMENT: &str = "CARGO_BERTH_TEST_RELEASE_PA
 /// With the value `1`, a command judges merges only by the local copy of the remote branch.
 pub(crate) const NO_REMOTE_READ_ENVIRONMENT: &str = "CARGO_BERTH_NO_REMOTE_READ";
 
+// saved work
+/// The edit hook uses this summary for each saved work warning.
+pub(crate) const SAVED_WORK_SYSTEM_MESSAGE: &str =
+    "cargo-berth found a possible conflict with saved work.";
+
 // session and worktree mismatch
 /// The number of characters in a commit ID in a mismatch warning.
 pub(crate) const COMMIT_ID_CHARACTERS: usize = 12;
@@ -96,6 +101,7 @@ pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;
 
 // slow calls
 pub(crate) const MAXIMUM_SLOW_CALL_BYTES: u64 = 1_048_576;
+pub(crate) const RETAINED_SLOW_CALL_BYTES: u64 = MAXIMUM_SLOW_CALL_BYTES / 2;
 pub(crate) const SLOW_CALL_FILE_NAME: &str = "slow-calls.jsonl";
 pub(crate) const SLOW_CALL_LIMIT: Duration = Duration::from_secs(2);
 pub(crate) const SLOW_CALL_LIMIT_ENVIRONMENT: &str = "CARGO_BERTH_SLOW_CALL_MS";
