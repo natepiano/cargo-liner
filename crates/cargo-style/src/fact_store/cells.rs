@@ -53,7 +53,10 @@ impl FactCache {
     pub(crate) fn rule_cells(&mut self, keys: &BTreeMap<String, String>) -> CellSnapshot {
         if matches!(self, Self::Unavailable(CacheFailure::MissingStore { .. })) {
             return CellSnapshot::Read {
-                rows:    BTreeMap::new(),
+                rows:    keys
+                    .keys()
+                    .map(|key| (key.clone(), CachedCells::Missing(Miss::Unavailable)))
+                    .collect(),
                 removed: Vec::new(),
             };
         }
