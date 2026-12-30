@@ -168,8 +168,8 @@ fn commit_tree<'repo>(
         .ok()
 }
 
-/// Keep a file for the active holder warning unless both commits prove the same entry.
-/// Two absent entries agree. A change in mode alone keeps the file.
+/// Remove a file only when both commits have the same object ID and mode at that path.
+/// A rename on main or a damaged tree can make the path appear absent in both commits.
 pub(crate) fn retain_changes_since_start(
     root: &Path,
     start: &GitObjectId,
@@ -187,7 +187,12 @@ pub(crate) fn retain_changes_since_start(
         return;
     };
     if start == target {
-        files.retain(|path| tree_entry_version(&first, path).is_err());
+        files.retain(|path| {
+            !matches!(
+                tree_entry_version(&first, path),
+                Ok(TreeEntryVersion::Present(..))
+            )
+        });
         return;
     }
     let Some(last) = commit_tree(repository, root, target) else {
@@ -196,7 +201,7 @@ pub(crate) fn retain_changes_since_start(
     files.retain(|path| {
         !matches!(
             (tree_entry_version(&first, path), tree_entry_version(&last, path)),
-            (Ok(before), Ok(after)) if before == after
+            (Ok(before @ TreeEntryVersion::Present(..)), Ok(after)) if before == after
         )
     });
 }
@@ -508,6 +513,21 @@ mod tests {
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
     use crate::test_work::WorkCounter;
+
+    #[test]
+    fn only_equal_present_entries_leave_the_warning_list() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let start = &fixture.phase_start_head;
+        fixture.write("other.rs", "other change")?;
+        let moved = fixture.commit("move target")?;
+        let absent = "src/new.rs".parse::<ReservationScopePath>()?;
+        for target in [start, &moved] {
+            let mut files = vec![fixture::PRIMARY_PATH.parse()?, absent.clone()];
+            super::retain_changes_since_start(fixture.root(), start, target, &mut files);
+            assert_eq!(files.as_slice(), std::slice::from_ref(&absent));
+        }
+        Ok(())
+    }
 
     #[test]
     fn an_unreadable_phase_start_keeps_the_warning_file() -> FixtureResult {

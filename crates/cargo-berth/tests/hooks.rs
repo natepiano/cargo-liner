@@ -15596,6 +15596,31 @@ fn drift_warns_after_the_target_moves_beyond_active_work() -> TestResult {
 }
 
 #[test]
+fn a_claim_warns_at_the_new_name_after_main_renames_a_landed_file() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    fs::create_dir_all(root.join("src"))?;
+    commit_fixture_file(root, "src/old.rs")?;
+    GIT.run_without_hooks(root, ["branch", "integration"]);
+    let (_directory, peer) = add_worktree(&repository, "peer")?;
+    let id = hook_evidence_templates::claim_for_integration(&peer, "tree:src", HOLDER_SESSION)?;
+    fs::write(peer.join("src/old.rs"), "holder change\n")?;
+    GIT.run_without_hooks(&peer, ["commit", "-qam", "edit old file"]);
+    hook_evidence_templates::advance_integration(root);
+
+    GIT.run_without_hooks(root, ["mv", "src/old.rs", "src/new.rs"]);
+    GIT.run_without_hooks(root, ["commit", "-qm", "rename on main"]);
+    GIT.run_without_hooks(root, ["switch", "-qc", "reader"]);
+    let claim = run_berth_with_session(root, &["claim", "src/new.rs", "--json"], "reader")?;
+    let warnings = saved_warnings(&claim)?;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["reservation_id"], id);
+    assert_eq!(warnings[0]["comparison"]["files"], json!(["src/new.rs"]));
+    assert_run_still_active(root, &id);
+    Ok(())
+}
+
+#[test]
 fn a_claim_omits_a_target_file_unchanged_since_the_active_phase_start() -> TestResult {
     let lane = SavedLane::from_template(SAVED_WITH_SPARE)?;
     let root = lane.root();
@@ -16044,7 +16069,8 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
     let root = lane.root();
     let second = IntegrationRepository::recorded_checkout(root, "spare");
     let other_target = root.join(".git/refs/heads/other-target");
-    fs::copy(root.join(TRUNK_REFERENCE_PATH), &other_target)?;
+    let trunk = GIT.stdout(root, ["rev-parse", TRUNK_BRANCH]);
+    fs::write(&other_target, format!("{}\n", trunk.trim()))?;
     let claim = run_berth_with_session(
         &second,
         &["claim", "incoming.rs", "--target", "other-target", "--json"],
@@ -16086,7 +16112,7 @@ fn a_second_holder_with_the_same_checkpoint_does_not_hide_a_failed_comparison() 
     assert_eq!(warnings[0]["reservation_id"], lane.id);
     assert_eq!(warnings[0]["comparison"]["status"], "failed");
     let saved: Vec<Value> = from_slice(&fs::read(root.join(SAVED_MERGES_PATH))?)?;
-    let trunk = fs::read_to_string(root.join(TRUNK_REFERENCE_PATH))?;
+    let trunk = GIT.stdout(root, ["rev-parse", TRUNK_BRANCH]);
     assert!(
         saved.iter().any(|entry| {
             entry["comparison"]["ours"] == trunk.trim()
