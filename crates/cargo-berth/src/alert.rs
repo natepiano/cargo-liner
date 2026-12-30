@@ -1,5 +1,6 @@
 //! Durable alerts derived from retained journal state and current git evidence.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
@@ -152,21 +153,6 @@ pub(crate) enum UncoveredComparison {
     },
 }
 
-impl UncoveredComparison {
-    fn warning_parts(&self, target: &str, trunk: &str) -> (String, String) {
-        match self {
-            Self::Changed { files } => (
-                named_files(files.iter()),
-                format!(", and {trunk} does not have it."),
-            ),
-            Self::Failed { scopes, error } => (
-                named_scopes(scopes),
-                format!(". cargo-berth cannot compare {target} with {trunk}: {error}."),
-            ),
-        }
-    }
-}
-
 /// A persistent coordination condition that remains until journal state resolves it.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "alert")]
@@ -227,23 +213,36 @@ pub(crate) enum Alert {
 }
 
 impl Alert {
-    pub(crate) fn uncovered_key(
+    /// Give each file its own clock. The failure key cannot match a file named `failed`.
+    pub(crate) fn retain_untold(
+        &mut self,
         acting: WorktreeId,
-        id: ReservationId,
-        target: &IntegrationTarget,
-    ) -> String {
-        format!("uncovered_work {acting} {id} {}", target.reference())
-    }
-
-    pub(crate) fn told_line(&self, acting: WorktreeId) -> String {
-        match self {
-            Self::UncoveredWork {
-                reservation_id,
-                target,
-                ..
-            } => Self::uncovered_key(acting, *reservation_id, target),
-            _ => self.to_string(),
-        }
+        tell: impl FnOnce(&str) -> Option<String>,
+    ) -> bool {
+        let Self::UncoveredWork {
+            reservation_id,
+            target,
+            comparison,
+            ..
+        } = self
+        else {
+            return tell(&self.to_string()).is_some();
+        };
+        let key = format!(
+            "uncovered_work {acting} {reservation_id} {}",
+            target.reference()
+        );
+        let UncoveredComparison::Changed { files } = comparison else {
+            return tell(&format!("{key} failed")).is_some();
+        };
+        let file_key = |path: &ReservationScopePath| format!("{key} file {:?}", path.as_str());
+        let keys = files.iter().map(file_key).collect::<Vec<_>>().join("\n");
+        let Some(untold) = tell(&keys) else {
+            return false;
+        };
+        let remaining = untold.lines().collect::<BTreeSet<_>>();
+        files.retain(|file| remaining.contains(file_key(file).as_str()));
+        !files.is_empty()
     }
 
     /// These alerts address the caller that can change the files.
@@ -393,6 +392,10 @@ impl Alert {
             Self::MergeExtentUnavailable { reservation_id, .. } => format!(
                 "cargo-berth could not observe the merge extent of reservation {reservation_id}, which keeps its previous protection"
             ),
+            Self::UncoveredWork {
+                comparison: UncoveredComparison::Failed { .. },
+                ..
+            } => "cargo-berth could not compare the target with the trunk.".to_owned(),
             Self::UncoveredWork { target, .. } => format!(
                 "Your change can conflict with work on {}.",
                 target.short_name()
@@ -445,11 +448,18 @@ impl Display for Alert {
             } => {
                 let target = target.short_name();
                 let trunk = trunk.short_name();
-                let (names, comparison) = comparison.warning_parts(target, trunk);
-                write!(
-                    formatter,
-                    "WARNING: {names} also changed in reservation {reservation_id} of {worktree}. That work is on {target}{comparison} No reservation protects it. Your change can conflict with it when {target} merges."
-                )
+                match comparison {
+                    UncoveredComparison::Changed { files } => write!(
+                        formatter,
+                        "WARNING: {} also changed in reservation {reservation_id} of {worktree}. That work is on {target}, and {trunk} does not have it. No reservation protects it. Your change can conflict with it when {target} merges.",
+                        named_files(files.iter())
+                    ),
+                    UncoveredComparison::Failed { scopes, error } => write!(
+                        formatter,
+                        "WARNING: Reservation {reservation_id} reserves {}. cargo-berth cannot compare {target} with {trunk}. The comparison failed. {error}. Your change can conflict with the reserved work.",
+                        named_scopes(scopes).replace(['\r', '\n'], " ")
+                    ),
+                }
             },
             Self::HolderUnread {
                 worktree, failure, ..

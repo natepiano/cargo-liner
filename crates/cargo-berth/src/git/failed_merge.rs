@@ -21,6 +21,8 @@ struct FailedMerge {
     #[serde(rename = "comparison")]
     merge_comparison: MergeComparison,
     failed_at:        SystemTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostic:       Option<String>,
 }
 
 impl FailedMerge {
@@ -54,11 +56,23 @@ impl FailedMerges {
     /// Add a merge that failed now. When two writers replace the file at one moment, the entry of
     /// the first is absent, and its merge starts one more time.
     pub(super) fn add(&self, merge_comparison: MergeComparison) {
+        self.record(merge_comparison, None);
+    }
+
+    pub(super) fn diagnostic(&self, comparison: &MergeComparison) -> Option<String> {
+        self.recent()
+            .into_iter()
+            .find(|failed| failed.merge_comparison == *comparison)?
+            .diagnostic
+    }
+
+    pub(super) fn record(&self, merge_comparison: MergeComparison, diagnostic: Option<String>) {
         let mut merges = self.recent();
         merges.retain(|failed| failed.merge_comparison != merge_comparison);
         merges.push(FailedMerge {
             merge_comparison,
             failed_at: SystemTime::now(),
+            diagnostic,
         });
         publication::publish_record(&self.file, &merges);
     }
@@ -103,6 +117,7 @@ mod tests {
         .map(|(merge_comparison, failed_at)| FailedMerge {
             merge_comparison: merge_comparison.clone(),
             failed_at,
+            diagnostic: None,
         });
         fs::write(&failed_merges.file, serde_json::to_vec(&merges)?)?;
         assert!(!failed_merges.contains(&old));

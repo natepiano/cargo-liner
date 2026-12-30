@@ -620,6 +620,33 @@ impl RepositorySnapshot {
         })
     }
 
+    /// Reuse the merge of the target into the trunk. A later success replaces a recent failure.
+    pub(crate) fn uncovered_paths(
+        &self,
+        trunk: &GitObjectId,
+        target: &GitObjectId,
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        if trunk == target {
+            return Ok(Vec::new());
+        }
+        let comparison = MergeComparison::into_trunk(trunk, target);
+        let failed = FailedMerges::new(&self.context.ledger_directory());
+        let root = self.repository_root();
+        if let Some(diagnostic) = failed.diagnostic(&comparison)
+            && !self
+                .saved_merges
+                .contains(&canonical_checkout(root)?, &comparison)
+        {
+            return Err(GitError::RepositoryReadFailed {
+                activity: "compare the uncovered target with the trunk",
+                diagnostic,
+            });
+        }
+        self.merge_paths(root, &comparison)
+            .map(|answer| answer.paths)
+            .inspect_err(|error| failed.record(comparison, Some(error.to_string())))
+    }
+
     /// Take the saved answer of an earlier call, or merge in this checkout.
     fn merge_paths(
         &self,

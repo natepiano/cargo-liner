@@ -661,15 +661,24 @@ Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-be
 ### Saved work without a cover
 
 A claim, a widening, an edit check or a Bash hook can warn about a file that another worktree saved.
-The warning applies when the target differs from the trunk in that file and no cover or holder extent protects it.
-If the comparison fails, the warning includes the error.
-The warning permits the change.
-It does not appear if your HEAD already contains the saved commit.
-Each worktree gets one warning per reservation and target in 24 hours, even if another file matches.
-An edit of a file that you already hold gives the warning at once only if the edit check must also settle a recorded conflict.
-In all other cases the next check after a Bash call gives it.
-It checks the open reservations for committed changes and dirty files that your target lacks.
-An earlier change can also give the warning.
+The target must differ from the trunk in that file, with no cover or holder extent that protects it.
+This includes an active reservation when the target has the work and the holder has no checkpoint.
+The warning changes no decision. An edit hook with only this warning sends context and a system message.
+
+Each worktree gets one warning per file, reservation and target in 24 hours.
+The warning lists only files that the worktree has not heard about in that time.
+If the comparison fails, the warning gives the error once per worktree, reservation and target in 24 hours.
+That warning does not suppress a later warning about files.
+
+The check omits a file if your HEAD contains the saved commit.
+For a checkpoint, the check uses its protected tip. For an active reservation, it uses the holder HEAD from the empty merge extent.
+A squash or a cherry-pick to the target can give the work a different commit ID.
+Your branch can then have the work and still get a warning.
+If the holder reserved a folder, the warning can name that holder for a file that another commit changed in the folder.
+
+An edit check on a file you already hold can warn at once if it must settle a recorded conflict.
+Otherwise, the next Bash check can warn about an earlier change.
+It checks open reservations for committed changes and dirty files that your target lacks.
 If the check cannot read an extent, it can miss files outside the protection that it retains.
 A commit from a worktree without a reservation gives no warning until that worktree has a reservation and another check runs.
 When an uncommitted change of the holder protected the file and that change ends, the warning can come up to five minutes later.

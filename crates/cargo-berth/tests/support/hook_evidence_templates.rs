@@ -81,6 +81,31 @@ pub(super) const SAVED_LANE: LedgerTemplate = LedgerTemplate {
     ..INCURSION_ANSWERED_LOST_EVIDENCE
 };
 
+pub(super) const SAVED_FOLDER: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "hook-saved-folder",
+        build: build_saved_folder,
+        ..SAVED_LANE.repository
+    },
+    ..SAVED_LANE
+};
+
+fn build_saved_folder(root: &Path) {
+    CONFIGURED_REPOSITORY.restore_into(root);
+    let built = prepare_saved_lane(
+        root,
+        "src/a.rs",
+        "tree:src",
+        |_| Ok(()),
+        |_, peer| {
+            fs::write(peer.join("src/b.rs"), "second file\n")?;
+            GIT.run_without_hooks(peer, ["add", "src/b.rs"]);
+            Ok(())
+        },
+    );
+    assert!(built.is_ok(), "saved folder failed: {built:?}");
+}
+
 pub(super) const SAVED_LANE_WITH_HELD_FILE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "hook-saved-lane-with-held-file",

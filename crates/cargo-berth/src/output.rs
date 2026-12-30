@@ -5702,6 +5702,17 @@ impl OutputEnvelope {
         }
     }
 
+    /// Each caller alert adds one block. Any other block keeps its usual edit decision.
+    pub(crate) fn only_saved_work_notices(&self, block_count: usize) -> bool {
+        block_count
+            == self
+                .payload
+                .alerts
+                .iter()
+                .filter(|alert| matches!(alert, Alert::UncoveredWork { .. }))
+                .count()
+    }
+
     pub(crate) fn caller_alert_text(&self) -> Option<String> {
         let texts = self
             .payload

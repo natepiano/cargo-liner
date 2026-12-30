@@ -69,7 +69,6 @@ use crate::git::CheckpointRefusal;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::CommitTargetReachabilityObservation;
-use crate::git::EnrollmentMerges;
 use crate::git::FailedGitRead;
 use crate::git::GitError;
 use crate::git::HeldCommits;
@@ -5298,9 +5297,9 @@ fn complete_reconciliation_plan(
         MergedRunEndings::Defer => Vec::new(),
     };
     let mut uncovered = UncoveredTargetChanges {
-        merges:    EnrollmentMerges::new(context.repository.repository_root()),
-        path_case: policy,
-        paths:     UncoveredPaths::default(),
+        repository: context.repository,
+        path_case:  policy,
+        paths:      UncoveredPaths::default(),
     };
     append_orphan_retirements(context, reservations, plan, &mut uncovered);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
@@ -8047,7 +8046,7 @@ fn merged_run_head<'head>(
 }
 
 /// Whether an active run made work that a merge could contain.
-fn run_did_work(reservation: &Reservation, key: &MergeExtentKey) -> bool {
+pub(crate) fn run_did_work(reservation: &Reservation, key: &MergeExtentKey) -> bool {
     // Enrollment requires a nonempty observed footprint. Its immutable source preserves
     // that evidence even if a preceding drift or gate already recorded an empty extent.
     matches!(
@@ -8322,9 +8321,9 @@ fn orphan_branch_work(
 
 /// A pass compares each uncovered tip with the trunk once, including failed reads.
 struct UncoveredTargetChanges<'root> {
-    merges:    EnrollmentMerges<'root>,
-    path_case: Result<PathCase, PathCaseError>,
-    paths:     UncoveredPaths,
+    repository: &'root git::RepositorySnapshot,
+    path_case:  Result<PathCase, PathCaseError>,
+    paths:      UncoveredPaths,
 }
 
 /// Keep successful and failed comparisons for requests after the pass.
@@ -8334,14 +8333,10 @@ pub(crate) struct UncoveredPaths(HashMap<GitObjectId, Result<Vec<ReservationScop
 impl UncoveredPaths {
     pub(crate) fn compare(
         &mut self,
-        merges: &mut EnrollmentMerges<'_>,
-        trunk: &GitObjectId,
         target: &GitObjectId,
+        read: impl FnOnce() -> Result<Vec<ReservationScopePath>, GitError>,
     ) -> Result<&[ReservationScopePath], &GitError> {
-        self.0
-            .entry(target.clone())
-            .or_insert_with(|| merges.paths(trunk, target))
-            .as_deref()
+        self.0.entry(target.clone()).or_insert_with(read).as_deref()
     }
 }
 
@@ -8394,7 +8389,10 @@ impl UncoveredTargetChanges<'_> {
             Ok(policy) => *policy,
             Err(error) => return failed(CoverCause::Comparison(error.to_string())),
         };
-        let paths = match self.paths.compare(&mut self.merges, trunk, target) {
+        let paths = match self
+            .paths
+            .compare(target, || self.repository.uncovered_paths(trunk, target))
+        {
             Ok(paths) => paths,
             Err(error) => {
                 return failed(CoverCause::Comparison(error.to_string()));
@@ -9672,12 +9670,13 @@ mod tests {
     fn a_stored_target_comparison_needs_no_repository() -> Result<(), Box<dyn Error>> {
         let directory = TempDir::new()?;
         let mut merges = EnrollmentMerges::new(directory.path());
+        let trunk = TRUNK.parse()?;
         let target: GitObjectId = TIP.parse()?;
         let mut paths = UncoveredPaths::default();
         paths.0.insert(target.clone(), Ok(Vec::new()));
         assert!(
             paths
-                .compare(&mut merges, &TRUNK.parse()?, &target)
+                .compare(&target, || merges.paths(&trunk, &target))
                 .is_ok_and(<[_]>::is_empty)
         );
         Ok(())

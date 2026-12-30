@@ -488,12 +488,17 @@ Without preparation retries, complete passes evaluate one reservation once per t
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-The orphan scan and the stale scan share the comparison of uncovered targets with the trunk.
-Only a direct `board`, a board refresh or a claim that needs space in a full ledger pays this cost.
-Ordinary hooks, `drift`, `claim` and `check` skip this comparison.
+The orphan scan, the stale scan and the saved work warning share one comparison per target tip in a pass.
+The warning checks only overlapping scopes on uncovered targets. Without such a reservation, it starts no Git process.
 Equal tips need no process. Other tips share one `git merge-tree --stdin` process per preparation.
 A fatal error can start a new batch for the next tip.
 Each distinct tip needs at most one `git diff` if the internal comparison cannot read the merge result.
+
+The next call uses `merge-answers.json` when the trunk tip, target tip and merge settings match.
+The failure record keeps the comparison error for one hour. A saved success takes priority.
+Only a matching file needs a history check. The repository told record keeps the result for the acting HEAD and saved commit for 24 hours.
+A repeated call with those answers starts no Git process for the warning.
+A missing or unreadable record or uncertain merge settings can require another comparison.
 
 Each pass still checks the claim branch of an eligible orphan against its target to protect later commits.
 This separate check can start `git merge-tree` when the tips differ and the history does not prove ancestry.

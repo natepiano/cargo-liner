@@ -63,7 +63,7 @@ pub(crate) enum UntoldDetail {
 /// The position of the first new line distinguishes the primary notice from later maintenance.
 pub(crate) struct UntoldLines {
     pub(crate) first_line: usize,
-    pub(super) text:       String,
+    pub(crate) text:       String,
 }
 
 impl UntoldLines {

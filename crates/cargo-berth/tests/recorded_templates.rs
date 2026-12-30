@@ -41,6 +41,7 @@ use edges_fixtures::FULLY_LANDED_PREDECESSOR;
 use edges_fixtures::PARTLY_LANDED_PREDECESSOR;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
+use hook_evidence_templates::SAVED_FOLDER;
 use hook_evidence_templates::SAVED_LANE;
 use hook_evidence_templates::SAVED_LANE_WITH_HELD_FILE;
 use hook_evidence_templates::TWO_SAVED_RESERVATIONS;
@@ -461,7 +462,7 @@ const fn cached_history(mut template: LedgerTemplate, build: fn(&Path)) -> Ledge
     template
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 91] {
+const fn round_two_histories() -> [LedgerTemplate; 92] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -525,6 +526,7 @@ const fn round_two_histories() -> [LedgerTemplate; 91] {
         INCURSION_ANSWERED_LOST_EVIDENCE,
         REWRITTEN_TRUNK_LOST_EVIDENCE,
         cached_history(SAVED_LANE, |root| SAVED_LANE.restore_into(root)),
+        SAVED_FOLDER,
         SAVED_LANE_WITH_HELD_FILE,
         TWO_SAVED_RESERVATIONS,
         DRAINED_SPLIT_SWITCHED_CHECKPOINT,

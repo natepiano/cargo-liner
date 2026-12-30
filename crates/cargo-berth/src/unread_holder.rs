@@ -139,12 +139,13 @@ impl CallerAlerts {
         if answer.exit_code() != BerthExit::Clear {
             return answer;
         }
-        self.alerts.retain(|alert| {
-            let line = alert.told_line(self.acting);
-            matches!(
-                hook::tell_repository_once(&self.ledger_directory, &line),
-                UntoldDetail::Untold(_)
-            )
+        self.alerts.retain_mut(|alert| {
+            alert.retain_untold(self.acting, |keys| {
+                match hook::tell_repository_once(&self.ledger_directory, keys) {
+                    UntoldDetail::Untold(lines) => Some(lines.text),
+                    UntoldDetail::NothingNew => None,
+                }
+            })
         });
         answer.with_caller_alerts(self.alerts)
     }

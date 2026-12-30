@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::constants::SAVED_STATE_PREPARATION_MESSAGE;
 use super::context_notice;
+use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use super::process_binding::HookWorkingDirectorySelection;
 use crate::coordination_identity::RecoveryCommandLine;
@@ -623,6 +624,17 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
 
 fn render_authorized(output_envelope: &OutputEnvelope) -> ExitCode {
     match output_envelope.presentation() {
+        EnvelopePresentation::RenderedBlocks { blocks }
+            if output_envelope.only_saved_work_notices(blocks.as_slice().len()) =>
+        {
+            context_notice::write_context_notice(
+                HOOK_EVENT_NAME,
+                &HarnessContinuationStatement::Omitted,
+                "cargo-berth found a possible conflict with saved work.",
+                &context_notice::render_blocks(blocks.as_slice()),
+            );
+            ExitCode::SUCCESS
+        },
         EnvelopePresentation::RenderedBlocks { blocks } => write_allow_notice_with_context(
             AUTHORIZED_SYSTEM_MESSAGE,
             &context_notice::render_blocks(blocks.as_slice()),
