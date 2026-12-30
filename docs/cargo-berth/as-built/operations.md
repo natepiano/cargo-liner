@@ -436,7 +436,7 @@ the next reconciliation; those never count or report as bypasses.
 
 With `CARGO_BERTH_BYPASS=1`, the pre-edit wrapper skips the engine.
 It tries to write a pending marker with `action` set to `editing`.
-If the write succeeds, a later reconciliation imports the marker into the journal.
+If the write succeeds, a later reconciliation tries to import the marker into the journal.
 When you run the edit hook directly, it skips the check and reports the audit result in `additionalContext`.
 The direct hook gives no permission decision or reason.
 
