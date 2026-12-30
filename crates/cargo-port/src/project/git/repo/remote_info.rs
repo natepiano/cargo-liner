@@ -1,5 +1,8 @@
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::path::Path;
 
+use serde::Deserialize;
 use serde::Serialize;
 
 use super::push_state;
@@ -118,6 +121,31 @@ pub(super) struct RemoteResolveContext<'a> {
     pub(super) cargo_port_config: &'a CargoPortConfig,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct OwnerRepo {
+    owner: String,
+    repo:  String,
+}
+
+impl OwnerRepo {
+    pub(crate) fn new(owner: impl Into<String>, repo: impl Into<String>) -> Self {
+        Self {
+            owner: owner.into(),
+            repo:  repo.into(),
+        }
+    }
+
+    pub(crate) fn owner(&self) -> &str { &self.owner }
+
+    pub(crate) fn repo(&self) -> &str { &self.repo }
+}
+
+impl Display for OwnerRepo {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.owner, self.repo)
+    }
+}
+
 pub(super) fn build_remote_info(
     context: &RemoteResolveContext<'_>,
     name: &str,
@@ -172,6 +200,18 @@ pub(super) fn list_remote_names(repo_root: &Path) -> Result<Vec<String>, GitRead
         .filter(|line| !line.is_empty())
         .map(String::from)
         .collect())
+}
+
+/// Extract `owner/repo` from a GitHub URL like `https://github.com/owner/repo`.
+pub(crate) fn parse_owner_repo(url: &str) -> Option<OwnerRepo> {
+    let stripped = url.strip_prefix("https://github.com/")?;
+    let mut parts = stripped.split('/');
+    let owner = parts.next()?.to_string();
+    let repo = parts.next()?.to_string();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(OwnerRepo::new(owner, repo))
 }
 
 /// Extract `(owner, url, repo)` from a git remote URL.

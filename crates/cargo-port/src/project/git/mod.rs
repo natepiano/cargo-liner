@@ -43,6 +43,7 @@ pub(crate) use head_state::HeadState;
 pub(crate) use refresh_scope::GitRefreshScope;
 pub(crate) use repo::FirstCommit;
 pub(crate) use repo::GitOrigin;
+pub(crate) use repo::OwnerRepo;
 pub(crate) use repo::PushDisabledReason;
 pub(crate) use repo::PushState;
 pub(crate) use repo::RemoteFetchUrl;
@@ -58,6 +59,7 @@ pub(crate) use repo::RepoInfo;
 #[cfg(test)]
 pub(crate) use repo::WorkflowPresence;
 pub(crate) use repo::get_first_commit;
+pub(crate) use repo::parse_owner_repo;
 pub(crate) use repository_root::GitRepoPresence;
 pub(crate) use repository_root::GitRepositoryRoot;
 pub(crate) use repository_root::git_repo_root;

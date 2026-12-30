@@ -3,13 +3,13 @@ use serde_json::Value;
 
 use super::gql_node::GqlPullRequestNode;
 use super::support;
-use crate::ci::OwnerRepo;
 use crate::constants::DEFAULT_MAIN_BRANCH;
 use crate::http::client::HttpClient;
 use crate::http::client::HttpOutcome;
 use crate::http::client::ServiceSignal;
 use crate::http::constants::GITHUB_PR_PAGE_CAP;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
+use crate::project::OwnerRepo;
 use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestUnavailableReason;
 

@@ -13,8 +13,8 @@ use std::thread;
 use tui_pane::CurrentProcessIdentityObservation;
 
 use crate::channel::Sender;
-use crate::ci;
 use crate::constants::CARGO_COMMAND_NAME;
+use crate::project;
 use crate::project::AbsolutePath;
 use crate::scan;
 use crate::scan::BackgroundMsg;
@@ -298,7 +298,7 @@ pub(super) fn spawn_ci_fetch(app: &App, fetch: &PendingCiFetch) -> bool {
     let Some(repo_url) = app.project_list.fetch_url_for(path) else {
         return false;
     };
-    let Some(owner_repo) = ci::parse_owner_repo(&repo_url) else {
+    let Some(owner_repo) = project::parse_owner_repo(&repo_url) else {
         return false;
     };
 

@@ -1,6 +1,6 @@
 use chrono::Utc;
 
-use crate::ci::OwnerRepo;
+use super::OwnerRepo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PullRequestUnavailableReason {

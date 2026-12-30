@@ -13,7 +13,7 @@ use tui_pane::FocusedPane;
 use super::index::FinderItem;
 use super::index::FinderTarget;
 use super::index::PullRequestTarget;
-use crate::ci;
+use crate::project;
 use crate::tui::app::App;
 use crate::tui::constants::MAX_FINDER_RESULTS;
 use crate::tui::integration::AppPaneId;
@@ -247,7 +247,7 @@ fn navigate_to_pull_request(app: &mut App, pull_request_target: &PullRequestTarg
         .project_list
         .selected_project_path()
         .and_then(|path| app.project_list.fetch_url_for(path))
-        .and_then(|url| ci::parse_owner_repo(&url));
+        .and_then(|url| project::parse_owner_repo(&url));
     if selected_owner_repo.as_ref() != Some(&pull_request_target.owner_repo) {
         return;
     }

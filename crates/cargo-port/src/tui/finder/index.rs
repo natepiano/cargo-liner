@@ -6,11 +6,11 @@ use tui_pane::title_color;
 
 use super::constants::FINDER_COLUMN_COUNT;
 use super::constants::FINDER_HEADERS;
-use crate::ci;
-use crate::ci::OwnerRepo;
+use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::Cargo;
 use crate::project::CheckoutInfo;
+use crate::project::OwnerRepo;
 use crate::project::Package;
 use crate::project::ProjectEntry;
 use crate::project::ProjectFields;
@@ -173,7 +173,7 @@ fn add_pull_request_items(
     let Some(url) = entries.fetch_url_for(entry.root_item.path()) else {
         return;
     };
-    if ci::parse_owner_repo(&url).is_none() {
+    if project::parse_owner_repo(&url).is_none() {
         return;
     }
     let Some(repo) = entry.git_repo.as_ref() else {

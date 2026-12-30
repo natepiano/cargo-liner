@@ -3,10 +3,10 @@ use std::thread;
 use std::time::Duration;
 
 use super::constants::PR_CHECK_POLL_SECS;
-use crate::ci;
-use crate::ci::OwnerRepo;
 use crate::http::HttpClient;
 use crate::http::ServiceSignal;
+use crate::project;
+use crate::project::OwnerRepo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestGoneReason;
@@ -58,7 +58,7 @@ impl App {
         self.project_list
             .selected_project_path()
             .and_then(|path| self.project_list.fetch_url_for(path))
-            .and_then(|url| ci::parse_owner_repo(&url))
+            .and_then(|url| project::parse_owner_repo(&url))
             .as_ref()
             == Some(repo)
     }

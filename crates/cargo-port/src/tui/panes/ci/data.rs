@@ -1,6 +1,6 @@
-use crate::ci;
 use crate::ci::CiRun;
 use crate::constants::GIT_UNREADABLE_LABEL;
+use crate::project;
 use crate::project::GitOrigin;
 use crate::project::RemoteFetchUrl;
 use crate::project::RepoInfo;
@@ -159,7 +159,7 @@ impl CiRemoteAccess {
                         RemoteFetchUrl::Normalized(url) => Some(url.as_str()),
                         RemoteFetchUrl::Unrecognized => None,
                     })
-                    .any(|url| ci::parse_owner_repo(url).is_some())
+                    .any(|url| project::parse_owner_repo(url).is_some())
                 {
                     Self::Github
                 } else {
