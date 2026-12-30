@@ -106,8 +106,23 @@ fn check_declaration_reading(fixture: &str, format: FollowFormat) -> TestResult<
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum RenameStage {
+    BeforeMerge,
+    AfterMerge,
+}
+
+#[test]
+fn a_filed_file_rename_stays_in_place_before_the_merge() -> TestResult<()> {
+    check_file_rename(RenameStage::BeforeMerge)
+}
+
 #[test]
 fn only_an_unfiled_file_rename_withdraws_after_a_merge_into_the_parent() -> TestResult<()> {
+    check_file_rename(RenameStage::AfterMerge)
+}
+
+fn check_file_rename(stage: RenameStage) -> TestResult<()> {
     const QUOTAS: &str = "src/rate_limit/quotas.rs";
     const PARENT: &str = "src/rate_limit.rs";
     const FUNCTION: &str = "pub fn check() {}";
@@ -137,10 +152,13 @@ fn only_an_unfiled_file_rename_withdraws_after_a_merge_into_the_parent() -> Test
             '', 0, '', '', 'filed', 'decision.md', '')",
         params![FINDING, QUOTAS, FUNCTION, judged, AFTER],
     )?;
-    assert_eq!(
-        file_rename_answer(root, FINDING)?["declaration"]["status"],
-        "declaration_in_place"
-    );
+    if matches!(stage, RenameStage::BeforeMerge) {
+        assert_eq!(
+            file_rename_answer(root, FINDING)?["declaration"]["status"],
+            "declaration_in_place"
+        );
+        return Ok(());
+    }
 
     std::fs::remove_file(repo.join(QUOTAS))?;
     std::fs::write(repo.join(PARENT), format!("{FUNCTION}\n"))?;
