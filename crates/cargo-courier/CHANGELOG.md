@@ -19,7 +19,9 @@
   Absent programs, stopped programs and invalid command lines give no failure notice.
 
 - Add `courier.alert.phone_command` to `send.conf` before installation.
-  If both mailboxes fail, start one phone alert until the next successful program delivery.
+  If both mailboxes fail, start one phone alert.
+  Check the mark after saving program mail or a failure notice.
+  Clear it only if the holder has room for both priorities.
   A command failure permits a retry. A timeout keeps the mark.
 
 - Give `--program` a name or a file path in `send` and `status`.

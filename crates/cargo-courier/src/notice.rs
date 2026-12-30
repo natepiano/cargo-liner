@@ -31,6 +31,7 @@ use crate::message::Timestamp;
 use crate::outcome;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
+use crate::phone_alert;
 use crate::routing::AmbiguousAgent;
 use crate::routing::Caller;
 use crate::routing::Staff;
@@ -82,6 +83,20 @@ fn store_settings(fault: &SettingFault, caller: Result<Caller, Problem>) -> Resu
 
 fn fallback_duty() -> String { config::notice_duty().unwrap_or_else(|_| DUTY.to_owned()) }
 
+pub(crate) fn clear_phone(staff: &Staff, settings: Result<&Settings, &SettingFault>) {
+    phone_alert::clear_if(|| {
+        let duty = settings.map_or_else(|_| fallback_duty(), |config| config.duty.clone());
+        let Ok(holder) = staff.duty(&duty) else {
+            return Ok(false);
+        };
+        let mailbox = Mailbox::for_status(holder.id.clone())?;
+        let body = settings.map_or(config::MAX_BODY_BYTES, |config| config.body_bytes);
+        mailbox.has_notice_room(body, |priority| {
+            settings.map_or(LIMITS, |config| config.limits(priority))
+        })
+    });
+}
+
 pub(crate) fn undelivered(
     staff: &Staff,
     settings: Result<&Settings, &SettingFault>,
@@ -118,6 +133,7 @@ pub(crate) fn undelivered(
     let mailbox = Mailbox::open(&holder.id)?;
     let id = match mailbox.store_text(&mut message, delivery, limits, text)? {
         StoreResult::Saved(_) => {
+            clear_phone(staff, settings);
             clear_full(&mailbox, priority);
             message.id
         },
@@ -246,7 +262,7 @@ pub(crate) fn clear_settings() -> Result<(), Problem> {
     clear(&constants::state_root().map_err(Problem::refuse)?.join(MARK))
 }
 
-pub(crate) fn clear(path: &Path) -> Result<(), Problem> {
+fn clear(path: &Path) -> Result<(), Problem> {
     match mailbox::lock(path, LockMode::Existing) {
         Ok(mark) => {
             if outcome::at("inspect", path, mark.metadata())?.len() != 0 {

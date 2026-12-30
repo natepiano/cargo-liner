@@ -1,6 +1,7 @@
 //! Notify a person once when neither mailbox receives program mail.
 
 use std::io;
+use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -18,16 +19,35 @@ use crate::limited_command;
 use crate::limited_command::Completion;
 use crate::mailbox;
 use crate::mailbox::LockMode;
-use crate::notice;
 use crate::outcome;
 use crate::outcome::Problem;
 
 const MARK: &str = "cargo-courier-phone-alert";
 
-pub(crate) fn clear() {
-    if let Err(error) = notice::clear(&constants::runtime_folder().join(MARK)) {
+pub(crate) fn clear_if(has_room: impl FnOnce() -> Result<bool, Problem>) {
+    let path = constants::runtime_folder().join(MARK);
+    if let Err(error) = clear_mark(&path, has_room) {
         output::error(format_args!("cannot clear the phone alert mark: {error}"));
     }
+}
+
+fn clear_mark(
+    path: &Path,
+    has_room: impl FnOnce() -> Result<bool, Problem>,
+) -> Result<(), Problem> {
+    let mut file = match mailbox::lock(path, LockMode::Existing) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    // Release the mark lock before the mailbox check. Only clear the ID we read.
+    let mut id = Vec::new();
+    file.read_to_end(&mut id)?;
+    drop(file);
+    if !id.is_empty() && has_room()? {
+        clear_matching(path, &id)?;
+    }
+    Ok(())
 }
 
 fn claim(path: &Path, id: &[u8]) -> io::Result<bool> {
@@ -43,7 +63,7 @@ fn claim(path: &Path, id: &[u8]) -> io::Result<bool> {
 }
 
 // A successful send and a new fault can occur while the command runs.
-fn retry(path: &Path, id: &[u8]) -> io::Result<()> {
+fn clear_matching(path: &Path, id: &[u8]) -> io::Result<()> {
     let mut file = mailbox::lock(path, LockMode::Existing)?;
     if file.metadata()?.len() == id.len() as u64 {
         let mut current = vec![0; id.len()];
@@ -113,7 +133,7 @@ fn alert(
     }
     if let Err(error) = run(socket, line, program, to, &problem.to_string(), limit) {
         if claimed.is_ok()
-            && let Err(fault) = retry(mark, id.as_bytes())
+            && let Err(fault) = clear_matching(mark, id.as_bytes())
         {
             journal::error(
                 socket,
@@ -135,7 +155,9 @@ pub(crate) fn send(socket: &Path, program: &str, to: &str, problem: &Problem) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::fs::OpenOptions;
     use std::io;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -145,11 +167,26 @@ mod tests {
     use crate::phone_alert;
 
     #[test]
+    fn the_room_check_can_lock_and_replace_the_mark() -> Result<(), Problem> {
+        let folder = TempDir::new()?;
+        let mark = folder.path().join(phone_alert::MARK);
+        fs::write(&mark, b"old")?;
+        phone_alert::clear_mark(&mark, || {
+            let mut file = OpenOptions::new().write(true).open(&mark)?;
+            assert!(file.try_lock().is_ok(), "the mark is still locked");
+            file.write_all(b"new")?;
+            Ok(true)
+        })?;
+        assert_eq!(fs::read(mark)?, b"new");
+        Ok(())
+    }
+
+    #[test]
     fn an_old_failure_preserves_a_new_alert_mark() -> io::Result<()> {
         let folder = TempDir::new()?;
         let mark = folder.path().join(phone_alert::MARK);
         fs::write(&mark, b"new")?;
-        phone_alert::retry(&mark, b"old")?;
+        phone_alert::clear_matching(&mark, b"old")?;
         assert_eq!(fs::read(mark)?, b"new");
         Ok(())
     }

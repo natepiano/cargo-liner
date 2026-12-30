@@ -365,7 +365,17 @@ The mark is `cargo-courier-phone-alert` under the absolute `XDG_RUNTIME_DIR` or 
 The sender checks the mark under an exclusive lock. A nonempty mark suppresses another alert.
 The sender writes a unique ID and releases the lock before it starts the command.
 If the sender cannot open or write the mark, it starts the command anyway.
-The next saved program message empties an existing mark. Agent mail, notices and held messages preserve it.
+After saving program mail or a failure notice, the sender checks the phone mark first.
+An absent or empty mark ends the check. Agent mail and held messages leave the mark unchanged.
+The sender releases the mark lock before it takes the mailbox lock of the alert holder.
+It counts waiting files and bytes for each priority as it does for a store.
+Each count must stay below its message limit.
+Each priority with waiting mail needs at least twice `courier.message.body_bytes` in free bytes.
+The second body size allows for the reason and header.
+A settings fault selects the fallback duty and limits. The body size then equals 16,384 bytes.
+A missing mailbox folder has room. The sender creates no folders for this check.
+A missing holder or a mailbox error keeps the mark.
+After the sender releases the mailbox lock, it clears only the same mark if both priorities have room.
 
 The alert and the Codex signal share the command runner. All three standard streams use the null device.
 A start error or an unsuccessful exit clears only the mark with the same ID.

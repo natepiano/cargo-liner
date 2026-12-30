@@ -1,5 +1,6 @@
 use std::io;
 use std::io::Error;
+use std::io::ErrorKind;
 
 use super::ArchiveDates;
 use super::KeyMark;
@@ -57,7 +58,53 @@ enum RepeatCheck<'a> {
     Bypassed,
 }
 
+#[derive(Default)]
+struct WaitingMail {
+    count: u64,
+    bytes: u64,
+}
+
+impl WaitingMail {
+    const fn add(&mut self, bytes: u64) {
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    const fn has_room(&self, limits: Limits, body: u64) -> bool {
+        self.count < limits.messages
+            && (self.count == 0 || limits.bytes.saturating_sub(self.bytes) >= 2 * body)
+    }
+}
+
 impl Mailbox {
+    pub(crate) fn has_notice_room(
+        &self,
+        body: u64,
+        limits: impl Fn(Priority) -> Limits,
+    ) -> Result<bool, Problem> {
+        if let Err(error) = self.root.symlink_metadata() {
+            if error.kind() == ErrorKind::NotFound {
+                return Ok(true);
+            }
+            return Err(error.into());
+        }
+        let _guard = lock(&self.root.join(LOCK), LockMode::Create)?;
+        let mut routine = WaitingMail::default();
+        let mut urgent = WaitingMail::default();
+        for item in files(&self.root.join(NEW))? {
+            let (name, entry) = item?;
+            let info = outcome::at("inspect", &entry.path(), entry.metadata())?;
+            if info.is_file() {
+                match name.priority {
+                    Priority::Routine => routine.add(info.len()),
+                    Priority::Urgent => urgent.add(info.len()),
+                }
+            }
+        }
+        Ok(routine.has_room(limits(Priority::Routine), body)
+            && urgent.has_room(limits(Priority::Urgent), body))
+    }
+
     pub(crate) fn store(
         &self,
         message: &StoredMessage,
@@ -103,8 +150,7 @@ impl Mailbox {
                 RepeatCheck::Bypassed
             },
         };
-        let mut total = bytes.len() as u64;
-        let mut count = 0u64;
+        let mut waiting = WaitingMail::default();
         let mut earliest = None;
         for item in files(&self.root.join(NEW))? {
             let (name, entry) = item?;
@@ -113,8 +159,7 @@ impl Mailbox {
             }
             let info = outcome::at("inspect", &entry.path(), entry.metadata())?;
             if info.is_file() {
-                total = total.saturating_add(info.len());
-                count += 1;
+                waiting.add(info.len());
                 if name.priority == Priority::Routine && name.due > now {
                     earliest = Some(earliest.map_or(name.due, |time: u64| time.min(name.due)));
                 }
@@ -128,10 +173,10 @@ impl Mailbox {
         {
             return Ok(StoreResult::Held);
         }
-        if count >= limits.messages {
+        if waiting.count >= limits.messages {
             return Ok(StoreResult::Full(format!("{} messages", limits.messages)));
         }
-        if total > limits.bytes {
+        if waiting.bytes.saturating_add(bytes.len() as u64) > limits.bytes {
             return Ok(StoreResult::Full(format!("{} bytes", limits.bytes)));
         }
         due = earliest.unwrap_or(due);
@@ -148,5 +193,27 @@ impl Mailbox {
             &bytes,
         )?;
         Ok(StoreResult::Saved(due))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WaitingMail;
+    use crate::config::Limits;
+
+    #[test]
+    fn notice_room_requires_a_free_slot_and_two_body_sizes_unless_empty() {
+        let limits = Limits {
+            messages: 2,
+            bytes:    30,
+        };
+        let mut mail = WaitingMail::default();
+        assert!(mail.has_room(limits, 16));
+        mail.add(10);
+        assert!(mail.has_room(limits, 10));
+        mail.bytes += 1;
+        assert!(!mail.has_room(limits, 10));
+        mail.add(1);
+        assert!(!mail.has_room(limits, 5));
     }
 }

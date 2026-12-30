@@ -177,11 +177,17 @@ mod tests {
     use super::Arguments;
     use super::send_mail;
     use crate::config::MAX_BODY_BYTES;
+    use crate::config::Settings;
+    use crate::hook::ContextEvent;
     use crate::journal;
     use crate::machine::Machine;
+    use crate::mailbox::Mailbox;
     use crate::message::SenderKind;
     use crate::outcome::Outcome;
     use crate::outcome::Problem;
+    use crate::read;
+    use crate::read::DeliveryTarget;
+    use crate::routing::Staff;
 
     const MARK: &str = "cargo-courier-phone-alert";
 
@@ -400,6 +406,73 @@ mod tests {
         fs::set_permissions("alert", fs::Permissions::from_mode(0o700))
     }
 
+    fn check_holder_recovery(
+        receiver: &UnixDatagram,
+        journal: &Path,
+        first: &str,
+    ) -> io::Result<()> {
+        let saved = |words: &[&str]| -> io::Result<()> {
+            let args = Arguments::new(words.iter().copied().map(OsString::from));
+            let (outcome, detail) = send_mail(&args, journal).map_err(io::Error::other)?;
+            assert!(matches!(outcome, Outcome::Saved), "{detail}");
+            Ok(())
+        };
+        let other = |text: &str| {
+            saved(&[
+                "--program=other",
+                "--to",
+                "reader",
+                "--urgent",
+                "--text",
+                text,
+            ])
+        };
+        let fill = || saved(&["--program=check", "--to", "monitor", "--text", "first"]);
+        let fail = || -> io::Result<()> {
+            let reason = "the routine mailbox for monitor (s00000000005) is full (1 messages)";
+            let args = Arguments::new(
+                ["--program=check", "--to", "monitor", "--text", "report"]
+                    .into_iter()
+                    .map(OsString::from),
+            );
+            let (outcome, detail) = send_mail(&args, journal).map_err(io::Error::other)?;
+            assert!(matches!(outcome, Outcome::Refused));
+            assert_eq!(
+                detail,
+                format!("{reason}. The text is in the system journal")
+            );
+            check_entry(receiver, "monitor", "report", reason)
+        };
+        other("before")?;
+        fill()?;
+        fail()?;
+        let alerts = fs::read_to_string("alerts")?;
+        assert_eq!(alerts.lines().count(), 16);
+        assert!(alerts.starts_with(first));
+        assert!(alerts.contains("recipient=monitor\n"));
+        other("during")?;
+        fail()?;
+        assert_eq!(fs::read_to_string("alerts")?, alerts);
+
+        let settings = Settings::load().map_err(io::Error::other)?;
+        let staff = Staff::load().map_err(io::Error::other)?;
+        let holder = staff.duty(&settings.duty).map_err(io::Error::other)?;
+        let mailbox = Mailbox::open(&holder.id).map_err(io::Error::other)?;
+        // Read all mail before the routine delay ends.
+        read::deliver(
+            &mailbox,
+            &settings,
+            DeliveryTarget::Worker(ContextEvent::UserPromptSubmit),
+        )
+        .map_err(io::Error::other)?;
+        other("after")?;
+        assert_eq!(fs::metadata(MARK)?.len(), 0);
+        fill()?;
+        fail()?;
+        assert_eq!(fs::read_to_string("alerts")?.lines().count(), 24);
+        Ok(())
+    }
+
     #[test]
     fn failed_sends_use_the_journal() -> io::Result<()> {
         let long = format!("first\n{}\r\n", "é".repeat(8192));
@@ -457,23 +530,11 @@ mod tests {
             );
             assert!(matches!(
                 (to, outcome),
-                ("reader", Outcome::Failed) | ("monitor" | "missing", Outcome::Refused)
+                ("reader", Outcome::Failed) | ("missing", Outcome::Refused)
             ));
             check_entry(&receiver, to, body, reason)
         };
-        assert!(matches!(
-            send("monitor", "first", journal)?.0,
-            Outcome::Saved
-        ));
-        check(
-            "monitor",
-            "report",
-            "the routine mailbox for monitor (s00000000005) is full (1 messages)",
-        )?;
-        let alerts = fs::read_to_string("alerts")?;
-        assert_eq!(alerts.lines().count(), 16);
-        assert!(alerts.starts_with(&first));
-        assert!(alerts.contains("recipient=monitor\n"));
+        check_holder_recovery(&receiver, journal, &first)?;
         let boxes = root.join("state/cargo-courier/mailboxes");
         fs::rename(&boxes, root.join("saved"))?;
         fs::write(boxes, "blocked")?;

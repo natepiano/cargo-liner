@@ -39,7 +39,6 @@ use crate::notice;
 use crate::outcome;
 use crate::outcome::Outcome;
 use crate::outcome::Problem;
-use crate::phone_alert;
 use crate::routing::AmbiguousAgent;
 use crate::routing::Caller;
 use crate::routing::Pause;
@@ -368,7 +367,7 @@ impl Draft<'_> {
         )? {
             StoreResult::Saved(due) => {
                 if matches!(message.from.kind(), SenderKind::Program(_)) {
-                    phone_alert::clear();
+                    notice::clear_phone(staff, Ok(settings));
                 }
                 notice::clear_full(&mailbox, priority);
                 let suffix = if recipient.is_worker() {

@@ -413,7 +413,17 @@ The command receives no message body. It uses null streams for input, output and
 The first fault sets `cargo-courier-phone-alert` in the runtime folder.
 The program uses an absolute `$XDG_RUNTIME_DIR` or falls back to `/run/user/<uid>`.
 Without a usable runtime folder, each fault gives an alert.
-The next successful program delivery clears the mark. Agent mail, notices and `HELD` results leave it unchanged.
+After it saves program mail or a failure notice, `send` checks the mark.
+The mark stays until the alert holder has room for a notice of each priority.
+For each priority, the message count must stay below its limit.
+If mail of that priority waits, the mailbox also needs at least twice `courier.message.body_bytes` in free bytes.
+Agent mail and `HELD` results leave the mark unchanged.
+
+The text can reach the journal for another reason.
+For example, a staff member can still use the program name after `send` adds `-program`.
+If the holder has room, later saved program mail can clear the mark while the name conflict continues.
+The next failure then gives a new alert.
+
 A start error or an unsuccessful exit permits another attempt. A timeout keeps the mark.
 Without a valid `size.short.seconds`, the program starts the command without waiting and keeps the mark.
 The journal or standard error records command failures and a missing time limit.
