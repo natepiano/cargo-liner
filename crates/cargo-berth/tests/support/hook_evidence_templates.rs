@@ -203,10 +203,9 @@ fn build_saved_folder(root: &Path) {
 
 pub(super) const HELD_BEFORE_CHECKPOINT: LedgerTemplate =
     saved_history("hook-held-before-checkpoint", |root| {
-        let claim = prepare_lane(root).and_then(|peer| {
-            hook_repository::claim_path(root, "incoming.rs", "reader")?;
-            claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)
-        });
+        READER_AND_PEER.restore_into(root);
+        let claim = hook_repository::claim_path(root, "incoming.rs", "reader")
+            .and_then(|_| claim_for_integration(&saved_peer(root), "incoming.rs", HOLDER_SESSION));
         save_claim_id(root, claim);
     });
 
@@ -233,14 +232,19 @@ pub(super) fn saved_peer(root: &Path) -> PathBuf {
     IntegrationRepository::recorded_checkout(root, "peer")
 }
 
-fn prepare_lane(root: &Path) -> TestResult<PathBuf> {
+const READER_AND_PEER: LedgerTemplate = saved_history("hook-reader-and-peer", |root| {
+    let built = prepare_lane(root);
+    assert!(built.is_ok(), "peer checkout failed: {built:?}");
+});
+
+fn prepare_lane(root: &Path) -> TestResult {
     CONFIGURED_REPOSITORY.restore_into(root);
     fs::create_dir_all(root.join(".git/fixture-worktrees"))?;
     let peer = saved_peer(root);
     hook_repository::add_named_worktree(root, "peer", &peer)?;
     GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
     GIT.run_without_hooks(root, ["switch", "-qc", "reader"]);
-    Ok(peer)
+    Ok(())
 }
 
 fn prepare_saved_lane(
@@ -249,7 +253,8 @@ fn prepare_saved_lane(
     scope: &str,
     before_commit: impl FnOnce(&Path) -> TestResult,
 ) -> TestResult<String> {
-    let peer = prepare_lane(root)?;
+    READER_AND_PEER.restore_into(root);
+    let peer = saved_peer(root);
     if let Some(parent) = peer.join(file).parent() {
         fs::create_dir_all(parent)?;
     }

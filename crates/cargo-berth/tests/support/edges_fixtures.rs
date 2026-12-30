@@ -35,7 +35,7 @@ pub(super) const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate
 pub(super) const CONFIGURED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
     name: "configured",
     build: |root| {
-        build_initialized_repository(root);
+        INITIALIZED_REPOSITORY.restore_into(root);
         commit_configuration(root);
     },
     ..INITIALIZED_REPOSITORY
@@ -861,48 +861,13 @@ pub(super) const HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDE
     "edges-same-target-edge-requires-incorporation-after-the-predecessor-lands",
     |destination| {
         let repo = IntegrationRepository::from_recorded_template(
-            BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
+            HISTORY_SAME_TARGET_EDGE_REFUSES_INTEGRATION_BEFORE_THE_PREDECESSOR,
         );
-        let SameTargetEdgeWaitsForPredecessorToReachIntegrationState {
+        let SameTargetEdgeRefusesIntegrationBeforeThePredecessorHistory {
             successor,
             predecessor_id,
             successor_id,
         } = recorded_history::read(repo.root());
-        let ordered = sequence(
-            repo.root(),
-            &predecessor_id,
-            &successor_id,
-            "A reaches I first",
-        );
-        fixtures::assert_success(&ordered);
-        assert_eq!(
-            json_output(&ordered)["payload"]["data"]["readiness"],
-            serde_json::json!({
-                "state": "holding",
-                "hold": {"reason": "predecessor_not_on_trunk", "evidence": "not_integrated"}
-            })
-        );
-        let waiting = repo.board();
-        let row = waiting["payload"]["data"]["waiting"]["entries"]
-            .as_array()
-            .expect("waiting entries")
-            .iter()
-            .find(|row| row["successor"] == successor_id)
-            .expect("successor waiting row");
-        assert_eq!(
-            row["action"]["instruction"],
-            "wait for the predecessor to reach integration"
-        );
-        for root in [repo.root(), successor.as_path()] {
-            let configuration = root.join(CONFIGURATION_PATH);
-            let contents = fs::read_to_string(&configuration).expect("gate configuration reads");
-            assert!(contents.contains("gate_mode = \"observe\""));
-            fs::write(
-                configuration,
-                contents.replace("gate_mode = \"observe\"", "gate_mode = \"enforce\""),
-            )
-            .expect("gate configuration writes");
-        }
         let denied = repo.run(&successor, &["integrate", &successor_id, "--json"]);
         let denied_json = fixtures::json(&denied);
         assert_eq!(
@@ -941,64 +906,13 @@ pub(super) const HISTORY_SAME_TARGET_EDGE_SETTLES_AFTER_SUCCESSOR_INCORPORATION:
         "edges-same-target-edge-settles-after-successor-incorporation",
         |destination| {
             let repo = IntegrationRepository::from_recorded_template(
-                BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
+                HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDECESSOR_LANDS,
             );
-            let SameTargetEdgeWaitsForPredecessorToReachIntegrationState {
+            let SameTargetEdgeRequiresIncorporationAfterThePredecessorLandsHistory {
                 successor,
                 predecessor_id,
                 successor_id,
             } = recorded_history::read(repo.root());
-            let ordered = sequence(
-                repo.root(),
-                &predecessor_id,
-                &successor_id,
-                "A reaches I first",
-            );
-            fixtures::assert_success(&ordered);
-            assert_eq!(
-                json_output(&ordered)["payload"]["data"]["readiness"],
-                serde_json::json!({
-                    "state": "holding",
-                    "hold": {"reason": "predecessor_not_on_trunk", "evidence": "not_integrated"}
-                })
-            );
-            let waiting = repo.board();
-            let row = waiting["payload"]["data"]["waiting"]["entries"]
-                .as_array()
-                .expect("waiting entries")
-                .iter()
-                .find(|row| row["successor"] == successor_id)
-                .expect("successor waiting row");
-            assert_eq!(
-                row["action"]["instruction"],
-                "wait for the predecessor to reach integration"
-            );
-            for root in [repo.root(), successor.as_path()] {
-                let configuration = root.join(CONFIGURATION_PATH);
-                let contents =
-                    fs::read_to_string(&configuration).expect("gate configuration reads");
-                assert!(contents.contains("gate_mode = \"observe\""));
-                fs::write(
-                    configuration,
-                    contents.replace("gate_mode = \"observe\"", "gate_mode = \"enforce\""),
-                )
-                .expect("gate configuration writes");
-            }
-            let denied = repo.run(&successor, &["integrate", &successor_id, "--json"]);
-            let denied_json = fixtures::json(&denied);
-            assert_eq!(
-                denied_json["status"], "blocked_by_ordering",
-                "{denied_json}"
-            );
-            assert!(
-                denied_json["message"]
-                    .as_str()
-                    .expect("denial message")
-                    .contains(&format!(
-                        "integrate reservation {predecessor_id} into integration"
-                    ))
-            );
-
             repo.merge_by_commit("same-target-a");
             let board = repo.board();
             assert_eq!(

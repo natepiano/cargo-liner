@@ -130,7 +130,7 @@ pub(super) const PROJECTION_HISTORY: LedgerTemplate = LedgerTemplate {
 };
 
 fn build_projection_history(root: &Path) {
-    build_git_repository(root);
+    SCRATCH_REPOSITORY.restore_into(root);
     fixtures::assert_success(&run(root, &["init", "--json"]));
     GIT.run(root, ["add", "--force", ".claude/config/berth.toml"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "configure berth"]);
@@ -192,7 +192,7 @@ enum EnrollmentPreparation {
 }
 
 fn build_enrollment(root: &Path, preparation: EnrollmentPreparation) {
-    build_git_repository(root);
+    SCRATCH_REPOSITORY.restore_into(root);
     let parent = root.join(".git/fixture-worktrees");
     fs::create_dir_all(&parent).expect("worktree parent should exist");
     match preparation {

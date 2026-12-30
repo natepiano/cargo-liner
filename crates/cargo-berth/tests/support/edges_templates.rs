@@ -263,9 +263,10 @@ pub const fn legacy_negative_template(gap: SuccessorGap) -> LedgerTemplate {
 }
 
 fn build_legacy_negative(root: &Path, successor_gap: SuccessorGap) {
-    build_edge_main(root);
+    EQUIVALENT_SUCCESSOR.restore_into(root);
     let worktrees = &root.join(".git/fixture-worktrees");
-    let mut state = build_rewritten_successor(root, worktrees, true);
+    let mut state = successor_history_state(root);
+    fs::remove_file(root.join(".git/successor-history.json")).expect("remove the old witnesses");
     git(root, &["config", "core.hooksPath", "/dev/null"]);
     let predecessor_root = worktrees.join("predecessor");
     let successor_root = worktrees.join("successor");
@@ -382,6 +383,12 @@ pub fn retain_release(root: &Path, predecessor_id: &str) {
     fs::write(root.join(JOURNAL_PATH), journal).expect("legacy proof and release should append");
 }
 
+pub(super) const EDGE_MAIN: RepositoryTemplate = RepositoryTemplate {
+    name: "edge-main",
+    build: build_edge_main,
+    ..RECORDED_PROJECTION.repository
+};
+
 fn build_edge_main(root: &Path) {
     IntegrationRepository::build_main_template(root, BERTH_EXECUTABLE);
     fixtures::write_file(root, "src/lib.rs", "pub fn value() {}\n");
@@ -456,7 +463,7 @@ pub const LEFT_RIGHT_TREES: LedgerTemplate = LedgerTemplate {
     build_timing: TemplateBuildTiming::BeforeRun,
 };
 fn build_left_right_trees(root: &Path) {
-    build_edge_main(root);
+    EDGE_MAIN.restore_into(root);
     fixtures::write_file(root, "left/shared.rs", "// left\n");
     for path in ["right/before.rs", "right/orphaned.rs", "right/recovered.rs"] {
         fixtures::write_file(root, path, "// right\n");
@@ -494,7 +501,7 @@ pub const DIFFERENT_SUCCESSOR: LedgerTemplate = LedgerTemplate {
     ..RECORDED_PROJECTION
 };
 fn build_successor_history(root: &Path, equivalent: bool) {
-    build_edge_main(root);
+    EDGE_MAIN.restore_into(root);
     let state = build_rewritten_successor(root, &root.join(".git/fixture-worktrees"), equivalent);
     fs::write(
         root.join(".git/successor-history.json"),
@@ -533,7 +540,7 @@ pub const TWO_PREDECESSORS: LedgerTemplate = LedgerTemplate {
 };
 
 fn build_predecessor_history(root: &Path, predecessor_count: usize) {
-    build_edge_main(root);
+    EDGE_MAIN.restore_into(root);
     commit_predecessor_scopes(root, predecessor_count);
     let worktrees = root.join(".git/fixture-worktrees");
     let successor_root = add_worktree(root, &worktrees, "successor");
@@ -678,7 +685,7 @@ pub const HISTORICAL_PROOF: LedgerTemplate = LedgerTemplate {
     ..RECORDED_PROJECTION
 };
 fn build_historical_proof(root: &Path) {
-    build_edge_main(root);
+    EDGE_MAIN.restore_into(root);
     // Historical proof tests deliberately observe commits without any managed hook.
     git(root, &["config", "core.hooksPath", "/dev/null"]);
     let phase_start_head = git_stdout(root, &["rev-parse", "HEAD"]);

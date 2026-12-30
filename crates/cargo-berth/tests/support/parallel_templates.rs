@@ -238,9 +238,8 @@ pub(crate) const SIBLING_PHASES: LedgerTemplate =
 /// [`SIBLING_PHASES`] after phase A's checkpoint and phase B's drift over `b-extra.rs`.
 pub(crate) const SIBLING_PHASES_AFTER_DRIFT: LedgerTemplate =
     recorded_history::template("parallel-sibling-phases-after-drift", |destination| {
-        let repository = INITIALIZED.instantiate();
-        let worktree_parent = tempfile::tempdir().expect("unit worktree directory");
-        let phases = open_sibling_phases(repository.path(), worktree_parent.path());
+        SIBLING_PHASES.restore_into(destination);
+        let phases: SiblingPhases = recorded_history::read(destination);
         fixtures::assert_reservation_open(&run_berth_with_session(
             &phases.unit,
             &["release", &phases.first, "--json"],
@@ -253,7 +252,6 @@ pub(crate) const SIBLING_PHASES_AFTER_DRIFT: LedgerTemplate =
             &["drift", "--full", "--reservation", &phases.second, "--json"],
             "dir-sid.phase-2",
         ));
-        recorded_history::save(destination, repository.path(), &phases);
     });
 /// The unit worktree and the reservations of its two phases.
 #[derive(serde::Serialize, serde::Deserialize)]

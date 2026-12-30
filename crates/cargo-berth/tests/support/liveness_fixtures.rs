@@ -122,7 +122,7 @@ pub(super) fn initialized_repository() -> TempDir {
 pub(super) fn build_recovery_sources(repository: &Path) {
     // No ledger answer or reservation is cached. The source commits run their
     // real hooks, just as they did before this setup was shared across processes.
-    build_initialized_repository(repository);
+    INITIALIZED_REPOSITORY.restore_into(repository);
     GIT.run_without_hooks(repository, ["switch", "--quiet", "-c", "abandoned"]);
     fs::write(repository.join("abandoned"), "work\n").expect("abandoned work should write");
     fs::write(repository.join("retired"), "work\n").expect("retired work should write");
@@ -555,7 +555,7 @@ pub(super) struct AssertStaleMarkerCheckAndNewClaimHistory {}
 fn build_history_assert_stale_marker_check_and_new_claim(destination: &Path) {
     let repository = initialized_repository();
 
-    git(repository.path(), &["switch", "--quiet", "-c", "phase"]);
+    GIT.run_without_hooks(repository.path(), ["switch", "--quiet", "-c", "phase"]);
     commit_file(repository.path(), "a", "phase\n", "phase work");
     let first_claim = run_berth(
         repository.path(),

@@ -5,16 +5,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
+use super::gate_fixtures;
 use super::gate_templates;
 use crate::fixtures;
-use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::PENDING_PREFIX;
 use crate::fixtures::RepositoryTemplate;
-use crate::fixtures::SECOND_RUN;
 use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
 use crate::git::CommandDeadlineExt as _;
@@ -49,33 +48,10 @@ pub const TWO_PENDING_ORDERED_REWRITES: LedgerTemplate = LedgerTemplate {
     ..PENDING_ORDERED_REWRITE
 };
 
-struct PendingPair<'root> {
-    repository:   &'root Path,
-    worktrees:    PathBuf,
-    blocked_root: PathBuf,
-    blocked_id:   String,
-    holder_id:    String,
-}
-
-fn save_pair(pair: &PendingPair<'_>) {
-    fs::write(
-        pair.repository.join(".git/pending-ordered-pair.json"),
-        serde_json::to_vec(
-            &serde_json::json!({"blocked_id":pair.blocked_id,"holder_id":pair.holder_id}),
-        )
-        .expect("pair identities should encode"),
-    )
-    .expect("pair identities should write");
-}
-
 fn build_pending_ordered_rewrite(root: &Path) {
-    let pair = build_pending_pair(root);
-    save_pair(&pair);
-}
-
-fn build_pending_pair(root: &Path) -> PendingPair<'_> {
-    let fixture = deferred_pair(root);
-    let root = fixture.repository;
+    gate_fixtures::DEFERRED_PAIR.restore_into(root);
+    let fixture = gate_fixtures::pair_ids(root);
+    let blocked_root = root.join(".git/fixture-worktrees/pair-blocked");
     let sequenced = run_berth(
         root,
         &[
@@ -89,15 +65,12 @@ fn build_pending_pair(root: &Path) -> PendingPair<'_> {
     );
     assert!(sequenced.status.success(), "{}", json_output(&sequenced));
     let old_tip = commit_work(
-        &fixture.blocked_root,
+        &blocked_root,
         "src/lib.rs",
         "pub fn rebased_successor() {}\n",
         "checkpoint successor before rebase",
     );
-    let checkpoint = run_berth(
-        &fixture.blocked_root,
-        &["release", &fixture.blocked_id, "--json"],
-    );
+    let checkpoint = run_berth(&blocked_root, &["release", &fixture.blocked_id, "--json"]);
     fixtures::assert_reservation_open(&checkpoint);
     assert_eq!(
         json_output(&checkpoint)["payload"]["data"]["status"],
@@ -105,9 +78,9 @@ fn build_pending_pair(root: &Path) -> PendingPair<'_> {
     );
     commit_work(root, "upstream.txt", "upstream advance\n", "advance trunk");
     set_gate_mode(root, "enforce");
-    git(&fixture.blocked_root, &["rebase", "main"]);
-    set_gate_mode(&fixture.blocked_root, "enforce");
-    let rebased_tip = git_stdout(&fixture.blocked_root, &["rev-parse", "HEAD"]);
+    git(&blocked_root, &["rebase", "main"]);
+    set_gate_mode(&blocked_root, "enforce");
+    let rebased_tip = git_stdout(&blocked_root, &["rev-parse", "HEAD"]);
     assert_ne!(rebased_tip, old_tip);
     assert_eq!(pending_bypass_count(root), 1);
     let marker = pending_bypass_marker(root);
@@ -116,19 +89,17 @@ fn build_pending_pair(root: &Path) -> PendingPair<'_> {
         marker["pairs"],
         serde_json::json!([{"old": old_tip, "new": rebased_tip}])
     );
-
-    fixture
 }
 
 fn build_two_pending_ordered_rewrites(root: &Path) {
-    let pair = build_pending_pair(root);
-    let root = pair.repository;
+    PENDING_ORDERED_REWRITE.restore_into(root);
+    let worktrees = root.join(".git/fixture-worktrees");
     let blocked_marker = pending_bypass_marker(root);
     let blocked_old_tip = blocked_marker["pairs"][0]["old"]
         .as_str()
         .expect("blocked rewrite should identify its old tip")
         .to_owned();
-    assert_rewritten_tip_enters_without_old_tip(&pair, &blocked_old_tip);
+    assert_rewritten_tip_enters_without_old_tip(&worktrees.join("pair-blocked"), &blocked_old_tip);
     let marker_path = fs::read_dir(root.join(".git"))
         .expect("common Git directory should read")
         .map(|entry| entry.expect("marker entry should read").path())
@@ -137,10 +108,10 @@ fn build_two_pending_ordered_rewrites(root: &Path) {
                 .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .expect("blocked marker should exist");
-    let held_marker = pair.worktrees.join("blocked-marker.json");
+    let held_marker = worktrees.join("blocked-marker.json");
     fs::rename(&marker_path, &held_marker)
         .expect("hold the second marker while preparing the first");
-    let first_root = add_worktree(root, &pair.worktrees, "budget-first");
+    let first_root = add_worktree(root, &worktrees, "budget-first");
     let claimed = claim(
         &first_root,
         "file:tests/base.rs",
@@ -204,7 +175,6 @@ fn build_two_pending_ordered_rewrites(root: &Path) {
     }
     fs::rename(held_marker, marker_path).expect("restore the untouched blocked marker");
     assert_eq!(pending_bypass_count(root), 2);
-    save_pair(&pair);
     fs::write(
         root.join(".git/pending-rewrite-budget.json"),
         serde_json::to_vec(
@@ -215,61 +185,10 @@ fn build_two_pending_ordered_rewrites(root: &Path) {
     .expect("rewrite budget should write");
 }
 
-fn deferred_pair(repository: &Path) -> PendingPair<'_> {
-    gate_templates::build_scratch_repository(repository);
-    let initialized = run_berth(repository, &["init", "--json"]);
-    assert!(
-        initialized.status.success(),
-        "{}",
-        json_output(&initialized)
-    );
-    git(repository, &["add", "--force", ".claude/config/berth.toml"]);
-    git(
-        repository,
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "--quiet",
-            "-m",
-            "configure berth",
-        ],
-    );
-    let repository_root = repository;
-    let worktrees = repository.join(".git/fixture-worktrees");
-    fs::create_dir_all(&worktrees).expect("fixture worktree parent should exist");
-    let holder_root = add_worktree(repository_root, &worktrees, "pair-holder");
-    let blocked_root = add_worktree(repository_root, &worktrees, "pair-blocked");
-    dirty_source(&holder_root, "src/lib.rs");
-    let holder = claim(
-        &holder_root,
-        "tree:src",
-        FIRST_RUN,
-        "docs/pair-holder.md",
-        "pair-holder",
-    );
-    let holder_id = reservation_id(&holder);
-    let blocked = defer_claim(
-        &blocked_root,
-        "file:src/lib.rs",
-        SECOND_RUN,
-        "docs/pair-blocked.md",
-        "pair-blocked",
-        &holder_id,
-    );
-    PendingPair {
-        repository,
-        worktrees,
-        blocked_root,
-        blocked_id: reservation_id(&blocked),
-        holder_id,
-    }
-}
-
-fn assert_rewritten_tip_enters_without_old_tip(pair: &PendingPair<'_>, old_tip: &str) {
+fn assert_rewritten_tip_enters_without_old_tip(blocked_root: &Path, old_tip: &str) {
     for target in ["main", "HEAD"] {
         let contains_old = GIT.output(
-            &pair.blocked_root,
+            blocked_root,
             ["merge-base", "--is-ancestor", old_tip, target],
         );
         assert_eq!(
@@ -280,12 +199,12 @@ fn assert_rewritten_tip_enters_without_old_tip(pair: &PendingPair<'_>, old_tip: 
         );
     }
     let already_on_trunk = GIT.output(
-        &pair.blocked_root,
+        blocked_root,
         ["merge-base", "--is-ancestor", "HEAD", "main"],
     );
     assert_eq!(already_on_trunk.status.code(), Some(1));
     git(
-        &pair.blocked_root,
+        blocked_root,
         &["merge-base", "--is-ancestor", "main", "HEAD"],
     );
 }
@@ -307,54 +226,6 @@ fn claim(repository_root: &Path, scope: &str, run: &str, plan: &str, phase: &str
             "--json",
         ],
     )
-}
-
-fn defer_claim(
-    repository_root: &Path,
-    scope: &str,
-    run: &str,
-    plan: &str,
-    phase: &str,
-    blocker: &str,
-) -> Output {
-    assert!(
-        claim(
-            repository_root,
-            &fixtures::deferring_run_scope(run),
-            run,
-            plan,
-            phase
-        )
-        .status
-        .success()
-    );
-    run_berth(
-        repository_root,
-        &[
-            "claim",
-            scope,
-            "--run",
-            run,
-            "--plan",
-            plan,
-            "--phase",
-            phase,
-            "--defer",
-            blocker,
-            "--overlap-why",
-            "the order is not known yet",
-            "--why",
-            "protect deferred work",
-            "--json",
-        ],
-    )
-}
-
-fn dirty_source(root: &Path, path: &str) {
-    let target = root.join(path);
-    fs::create_dir_all(target.parent().expect("held path has a parent"))
-        .expect("held directory should exist");
-    fs::write(target, "uncommitted holder work\n").expect("held work should write");
 }
 
 fn add_worktree(repository_root: &Path, parent: &Path, branch: &str) -> PathBuf {

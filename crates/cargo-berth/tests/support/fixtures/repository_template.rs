@@ -23,6 +23,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -33,6 +34,11 @@ use super::fixture_cache;
 use super::fixture_directory;
 use super::integration_constants::JOURNAL_PATH;
 use super::recorded_history;
+
+// Only the setup executable sets this path. The cold probe starts with an empty directory.
+// A nested restore and a scheduled build must take the same lock for the same name.
+static SETUP_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+static FAILED_TEMPLATE: OnceLock<&str> = OnceLock::new();
 
 /// Beside a template's builds, the file whose lock one builder at a time holds.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
@@ -288,9 +294,22 @@ impl LedgerTemplate {
         // entries when a later operation reads them; restoring needs no process.
     }
 
+    /// Select one directory for the setup process and all its workers.
+    pub(crate) fn use_setup_directory(directory: &Path) {
+        SETUP_DIRECTORY
+            .set(directory.to_owned())
+            .expect("setup selects one directory");
+    }
+
     /// The root of this template's build for the running test binary, built
     /// under the build lock when no complete build exists.
     pub(crate) fn built_root(self) -> PathBuf {
+        if let Some(directory) = SETUP_DIRECTORY.get() {
+            let Some(root) = self.prebuilt_root(directory) else {
+                return self.prepare_root(directory);
+            };
+            return root;
+        }
         if self.build_timing == TemplateBuildTiming::BeforeRun
             && let Some(directory) = env::var_os("CARGO_BERTH_PREBUILT_TEMPLATES")
             && let Some(root) = self.prebuilt_root(Path::new(&directory))
@@ -364,7 +383,9 @@ impl LedgerTemplate {
     ///
     /// # Panics
     /// Panics when setup cannot lock or build its repository.
-    pub fn prepare_before_run(self, directory: &Path) {
+    pub fn prepare_before_run(self, directory: &Path) { self.prepare_root(directory); }
+
+    fn prepare_root(self, directory: &Path) -> PathBuf {
         fs::create_dir_all(directory).expect("before-run directory should exist");
         // Build at the canonical path, the one Git records for a linked worktree.
         let directory =
@@ -374,11 +395,20 @@ impl LedgerTemplate {
         lock.lock().expect("setup lock should be taken");
         let root = directory.join(self.repository.name);
         if !self.complete(&root) {
+            if let Some(name) = FAILED_TEMPLATE.get() {
+                std::panic::resume_unwind(Box::new(*name));
+            }
             if root.exists() {
                 fs::remove_dir_all(&root).expect("expired fixture should remove");
             }
-            self.build_at(&root);
+            if let Err(failure) = std::panic::catch_unwind(|| self.build_at(&root)) {
+                if FAILED_TEMPLATE.set(self.repository.name).is_ok() {
+                    eprintln!("cargo-berth template failed: {}", self.repository.name);
+                }
+                std::panic::resume_unwind(failure);
+            }
         }
+        root
     }
 
     /// The canonical root of this template's complete build in a before-run directory.

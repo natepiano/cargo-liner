@@ -14,7 +14,6 @@ pub use gate_mode::set_gate_mode;
 
 use crate::fixtures;
 use crate::fixtures::CONFIGURATION_PATH;
-use crate::fixtures::CrossTargetOrdering;
 use crate::fixtures::CrossTargetPair;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::FIRST_RUN;
@@ -69,11 +68,7 @@ pub struct CrossTargetLandingWitnesses {
 }
 
 fn build_revalidated_cross_target_landing(root: &Path) {
-    IntegrationRepository::build_cross_target_pair(
-        root,
-        BERTH_EXECUTABLE,
-        CrossTargetOrdering::After,
-    );
+    crate::CROSS_TARGET_AFTER_PAIR.restore_into(root);
     let worktrees = root.join(".git/fixture-worktrees");
     let integration = worktrees.join("integration");
     let successor = worktrees.join("cross-x");
@@ -206,8 +201,8 @@ pub struct EnrolledPair {
 }
 
 fn build_enrolled_pair(root: &Path) {
-    build_unenrolled_pair(root);
-    let state = enroll_pair(root);
+    ENROLLED_BEFORE_EDITS.restore_into(root);
+    let state = edit_enrolled_pair(root, git_stdout(root, &["rev-parse", "main"]));
     fs::write(
         root.join(".git/enrolled-pair.json"),
         serde_json::to_vec(&state).expect("enrollment state should encode"),
@@ -230,8 +225,9 @@ pub fn read_enrolled_pair(root: &Path) -> EnrolledPair {
 /// # Panics
 /// Panics when any setup command or enrollment assertion fails.
 #[must_use]
-pub fn enroll_pair(root: &Path) -> EnrolledPair {
-    let base = begin_enrollment(root);
+pub fn enroll_pair(root: &Path) -> EnrolledPair { edit_enrolled_pair(root, begin_enrollment(root)) }
+
+fn edit_enrolled_pair(root: &Path, base: String) -> EnrolledPair {
     let worktrees = root.join(".git/fixture-worktrees");
     let first = worktrees.join("enrolled-first");
     let second = worktrees.join("enrolled-second");
@@ -639,11 +635,11 @@ pub(crate) const ENROLLED_AFTER_FIRST_EDIT: LedgerTemplate = LedgerTemplate {
     ..ENROLLED_PAIR
 };
 fn build_enrolled_before_edits(root: &Path) {
-    build_unenrolled_pair(root);
+    UNENROLLED_PAIR.restore_into(root);
     drop(begin_enrollment(root));
 }
 fn build_enrolled_after_first_edit(root: &Path) {
-    build_enrolled_before_edits(root);
+    ENROLLED_BEFORE_EDITS.restore_into(root);
     drop(check_and_edit_enrolled_lane(
         &root.join(".git/fixture-worktrees/enrolled-first"),
         "enrolled-first-session",

@@ -28,6 +28,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -465,30 +466,19 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-// Setup publishes its directory after all builds finish. Until then, `LedgerTemplate::restore_into`
-// copies shared histories from the builder's cache so each history builds once.
-const fn cached_history(mut template: LedgerTemplate, build: fn(&Path)) -> LedgerTemplate {
-    template.repository.build = build;
-    template
-}
-
 const SAVED_WORK_HISTORIES: [LedgerTemplate; 13] = [
-    cached_history(SAVED_LANE, |root| SAVED_LANE.restore_into(root)),
-    cached_history(ACTIVE_LANE, |root| ACTIVE_LANE.restore_into(root)),
+    SAVED_LANE,
+    ACTIVE_LANE,
     ACTIVE_READER,
     LANDED_ACTIVE,
     HELD_BASH,
     RESET_HOLDER,
     SAVED_FILE,
-    cached_history(SAVED_WITH_SPARE, |root| SAVED_WITH_SPARE.restore_into(root)),
+    SAVED_WITH_SPARE,
     BUSY_SPARE,
     SAVED_FOLDER,
-    cached_history(HELD_BEFORE_CHECKPOINT, |root| {
-        HELD_BEFORE_CHECKPOINT.restore_into(root);
-    }),
-    cached_history(SAVED_LANE_WITH_HELD_FILE, |root| {
-        SAVED_LANE_WITH_HELD_FILE.restore_into(root);
-    }),
+    HELD_BEFORE_CHECKPOINT,
+    SAVED_LANE_WITH_HELD_FILE,
     TWO_SAVED_RESERVATIONS,
 ];
 
@@ -573,12 +563,8 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
-        cached_history(PENDING_REWRITE_WITH_OTHER_ACTIVE, |root| {
-            PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root);
-        }),
-        cached_history(PENDING_REWRITE_WITH_OTHER_OUTSTANDING, |root| {
-            PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root);
-        }),
+        PENDING_REWRITE_WITH_OTHER_ACTIVE,
+        PENDING_REWRITE_WITH_OTHER_OUTSTANDING,
         REFUSED_REF_WITH_OTHER_ACTIVE,
         REFUSED_REF_WITH_OTHER_OUTSTANDING,
         UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT,
@@ -896,12 +882,7 @@ const EDGES_SLOW_HISTORIES: &[LedgerTemplate] = &[
     edges_fixtures::BEFORE_SEQUENCE_REJECTS_EACH_INVALID_IDENTITY_AND_CARRIES_ALERTS,
     edges_fixtures::HISTORY_CHECKPOINT_PAIR,
     edges_fixtures::RELEASED_PREDECESSOR,
-    {
-        // Both histories use the same partial merge in the setup cache.
-        let mut partial = PARTLY_LANDED_PREDECESSOR;
-        partial.repository.build = |root| PARTLY_LANDED_PREDECESSOR.restore_into(root);
-        partial
-    },
+    PARTLY_LANDED_PREDECESSOR,
     FULLY_LANDED_PREDECESSOR,
 ];
 
@@ -963,18 +944,17 @@ const DRIFT_HELPER_HISTORIES: &[LedgerTemplate] = &[
 ];
 
 fn prepare_template_builds(templates: &[LedgerTemplate], builds: &Path) {
+    LedgerTemplate::use_setup_directory(builds);
+    let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let (completed, progress) = mpsc::channel();
-        for worker in 0..MAX_PARALLEL_TEMPLATE_BUILDS {
+        for _ in 0..MAX_PARALLEL_TEMPLATE_BUILDS {
             let completed = completed.clone();
             let failed = &failed;
+            let next = &next;
             scope.spawn(move || {
-                for template in templates
-                    .iter()
-                    .skip(worker)
-                    .step_by(MAX_PARALLEL_TEMPLATE_BUILDS)
-                {
+                while let Some(template) = templates.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if failed.load(Ordering::Relaxed) {
                         break;
                     }

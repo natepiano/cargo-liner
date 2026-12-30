@@ -89,7 +89,7 @@ pub(super) const PARTLY_HELD_COMMIT_BELOW_CLAIM: LedgerTemplate =
 /// commit of `main`. `main` has the file of the second claim.
 pub(super) const REBASED_CLAIMS_WITH_ONE_START: LedgerTemplate =
     template("rebased-claims-with-one-start", |root| {
-        build_released_claims_with_one_start(root);
+        RELEASED_CLAIMS_WITH_ONE_START.restore_into(root);
         rebase_after_target_commit(root, THIRD_FILE);
         land_file(root, SECOND_FILE);
     });
@@ -98,7 +98,7 @@ pub(super) const REBASED_CLAIMS_WITH_ONE_START: LedgerTemplate =
 /// claim. No claim holds `FOURTH_FILE`. `main` has the file of the second claim.
 pub(super) const REBASED_CLAIMS_WITH_ADDED_FILE: LedgerTemplate =
     template("rebased-claims-with-added-file", |root| {
-        build_released_claims_with_one_start(root);
+        RELEASED_CLAIMS_WITH_ONE_START.restore_into(root);
         fs::write(root.join(FOURTH_FILE), "// Work of no claim.\n").expect("write the file");
         GIT.run(root, ["add", FOURTH_FILE]);
         GIT.run_without_hooks(root, ["commit", "--quiet", "--fixup", "HEAD"]);
@@ -121,7 +121,7 @@ pub(super) const REBASED_CLAIMS_WITH_ADDED_FILE: LedgerTemplate =
 /// Two claims with one start released their commits, then two rebases moved both commits, each onto
 /// a new commit of `main`. Each rebase left one marker.
 pub(super) const CLAIMS_REBASED_TWICE: LedgerTemplate = template("claims-rebased-twice", |root| {
-    build_released_claims_with_one_start(root);
+    RELEASED_CLAIMS_WITH_ONE_START.restore_into(root);
     for file in [THIRD_FILE, FOURTH_FILE] {
         rebase_after_target_commit(root, file);
     }
@@ -170,6 +170,11 @@ pub(super) fn build_phase_repository(root: &Path) {
     IntegrationRepository::build_main_template(root, BERTH);
     GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
 }
+
+const RELEASED_CLAIMS_WITH_ONE_START: LedgerTemplate = template(
+    "released-claims-with-one-start",
+    build_released_claims_with_one_start,
+);
 
 /// Release one commit for each of two claims that have the same start.
 fn build_released_claims_with_one_start(root: &Path) {
