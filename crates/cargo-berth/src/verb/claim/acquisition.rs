@@ -135,28 +135,14 @@ pub(crate) struct ClaimCapacityRecovery {
 }
 
 impl ClaimCapacityRecovery {
-    pub(crate) fn latest_or<'a>(
+    pub(crate) const fn latest_or<'a>(
         &'a mut self,
         initial: &'a mut ReconciliationReport,
     ) -> &'a mut ReconciliationReport {
-        let Some((latest, earlier)) = self.reports.split_last_mut() else {
-            return initial;
-        };
-        // Capacity recovery defers merged run endings. Keep the waits that it did not check.
-        let reservations = latest.journal_snapshot.reservations();
-        for report in std::iter::once(&*initial).chain(earlier.iter()) {
-            latest
-                .covers
-                .waiting
-                .extend(report.covers.waiting.iter().copied().filter(|id| {
-                    report.repository_snapshot.recorded_target(*id)
-                        == latest.repository_snapshot.recorded_target(*id)
-                        && reservations
-                            .reservation(*id)
-                            .is_ok_and(Reservation::is_unreleased)
-                }));
+        match self.reports.as_mut_slice() {
+            [.., latest] => latest,
+            [] => initial,
         }
-        latest
     }
 
     fn recover(

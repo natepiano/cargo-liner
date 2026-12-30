@@ -439,6 +439,8 @@ It tries to write a pending marker with `action` set to `editing`.
 If the write succeeds, a later reconciliation tries to import the marker into the journal.
 When you run the edit hook directly, it skips the check and reports the audit result in `additionalContext`.
 The direct hook gives no permission decision or reason.
+The user line reports the bypass even if the audit write fails. Only `additionalContext` reports that failure.
+If the edit check fails open, only `additionalContext` gives the cause when the engine knows it.
 
 Without a bypass, `hook pre-tool-use` allows writes to Git metadata such as
 `.git/info/exclude` without a reservation or a journal entry. Inside the
@@ -659,39 +661,60 @@ Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-be
 
 ### Saved work without a cover
 
-A claim, a widening, an edit check or a Bash hook can warn about a file that another worktree saved.
-The check considers saved checkpoints and active reservations that remain open because the target has no cover.
-This includes a merged holder whose checkout no longer exists.
-Drift and Bash can identify a live active holder from an empty extent when its HEAD equals the target tip.
-If the tips differ, the next claim or complete check must verify that the target contains the holder commit.
-The warning changes no decision. The edit hook puts the full notice in `additionalContext`.
-For a clear result, `systemMessage` lists each distinct summary once, in order, with one summary per line.
-Each saved work warning uses the same summary, “cargo-berth found a possible conflict with saved work.”
-The notice gives no permission decision.
+A claim, a widening, an edit check or a Bash hook can warn about work on a target without a confirmed cover.
+The warning changes no decision. The edit hook sends the full notice in `additionalContext` without a permission decision.
+For a clear edit, `systemMessage` lists each distinct summary once, in order, with one summary per line.
+A file warning says “cargo-berth found a possible conflict with saved work.”
+A failed comparison says “cargo-berth could not compare the target with the trunk.”
 
-The check finds unprotected files that a merge of the target into the trunk would change.
-It then keeps only files that a merge of the target into your HEAD would change or put in conflict.
-A squash or cherry-pick gives no warning for a file if the merge leaves that file unchanged.
-A later change on the target can still give a warning even if your branch contains the original checkpoint.
+The check considers other worktrees with open reservations on a target other than the trunk.
+It includes holders whose worktrees no longer exist. A holder need not wait for a cover to qualify.
 
-When the trunk comparison succeeds, each warning names up to three files.
-Each worktree gets one warning per named file, reservation and target in 24 hours.
-If this warning says “and N more”, the next matching check names the next files.
-If the trunk comparison fails, each worktree gets the error once per reservation and target
-in 24 hours. This limit applies even when the error lists only some scopes.
-That warning does not suppress a later warning about files.
-If the HEAD comparison fails, the warning lists the files from the trunk comparison.
+- The file must match the request and the reservation's landing scopes.
+- The holder's merge extent must leave the file unprotected.
+- A merge of the target into the trunk must change the file or cause a conflict.
+- A merge into your HEAD must also change the file or cause a conflict. If that comparison fails, the trunk result suffices.
+- For an active reservation, the check excludes the file only if both commits contain the same entry at that path.
+  It compares the phase start with the target tip. Both the object ID and the mode must match.
+  A missing entry or a read failure keeps the warning. A checkpoint needs no phase start comparison.
 
-If the holder reserved a folder, the warning can name that holder for a file that another commit changed in the folder.
-After an empty commit and checkout removal, the warning can name that holder for a file that only another branch changed.
+Another reservation or unrelated changes in the holder worktree do not hide the file.
+The target can move after a merge, squash or cherry-pick. A later difference can cause a warning even if the trunk received the original work.
 
-An edit check on a file you already hold can warn at once if it must settle a recorded conflict.
-Otherwise, the next Bash check can warn about an earlier change.
-It checks open reservations for committed changes and dirty files that your target lacks.
-If the check cannot read an extent, it can miss files outside the protection that it retains.
-A commit from a worktree without a reservation gives no warning until that worktree has a reservation and another check runs.
-When an uncommitted change of the holder protected the file and that change ends, the warning can come up to five minutes later.
-For a commit outside the agent's Bash tool, only the next check can give the warning.
+You get one warning for each active reservation that meets these conditions for the file.
+Two reservations in one worktree can therefore give two warnings for the same change.
+A file warning says that cargo-berth could not confirm a cover.
+The cover can be absent, pending or unreadable.
+The Bash hook keeps the heading of an earlier notice in the same answer, such as a widening notice.
+It adds the warnings to the detail.
+Without an earlier notice, any file warning gives the saved work heading, even when a failed comparison comes first.
+If the hook reports only failed comparisons, the heading reports the failure.
+
+Each warning names up to three files.
+The repository records each named file for your worktree, the reservation and the target for 24 hours.
+“And N more” leaves those other files eligible. The next matching check names the next files only if it checks them again.
+If the trunk comparison fails, the warning gives the error once per worktree, reservation and target in 24 hours.
+A saved failure can hide file names for up to one hour for the same commits and settings.
+The error notice does not suppress a later file warning.
+
+The comparison has these limits.
+
+- Another branch can change a reserved file after the phase start. The holder can also receive that change through a fast-forward merge.
+  The warning can name the wrong source. The file and the risk still apply.
+- If the target already had a change before a claim or a retarget, the warning can name an idle holder.
+- A file that the holder committed before the claim gives no warning if its entry still matches the phase start.
+- A rename on the trunk can redirect a warning to the new name.
+  A rename on your branch can hide a warning when the trunk and HEAD comparisons return different names.
+
+The time of the check also matters.
+
+- A first Bash write can acquire a reservation after the file check. A later Bash check can give the first warning.
+- An edit of a file you already hold can skip the check unless the edit must settle a recorded conflict.
+- Bash checks open reservations for committed changes and dirty files that your target lacks.
+  An unreadable extent can omit files outside the protection that the holder retains.
+- A commit without a reservation needs a later reservation and another check before a warning can appear.
+- When an uncommitted change stops protecting the file, a quiet answer can delay the warning for up to five minutes.
+- A commit outside the agent's Bash tool needs another check.
 
 ### Stale work on an uncovered target
 

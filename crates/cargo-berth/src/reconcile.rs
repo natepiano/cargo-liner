@@ -5391,7 +5391,6 @@ fn end_planned_releases(
     }
 }
 
-/// Record waits that drift can prove from an observed HEAD and an empty extent.
 /// Keep a ref for an unobserved holder HEAD unless the target already has that commit.
 fn record_holder_heads(
     context: &ReconciliationEvidenceContext<'_>,
@@ -5411,26 +5410,6 @@ fn record_holder_heads(
             snapshot.recorded_target(reservation.id()).clone(),
         );
         if observed_by_holder.contains_key(&holder) {
-            // Drift defers run endings. Equal tips prove the landing without a history read.
-            if matches!(context.holder_status_read, HolderStatusRead::JudgedFiles(_))
-                && matches!(context.merged_run_endings, MergedRunEndings::Defer)
-                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
-                && !reservation.is_plan_shrink()
-                && plan.action.covers.decision(&holder.1).check().is_err()
-                && let Some((key, head)) = merged_run_head(
-                    reservation,
-                    reservations,
-                    planned_merge_extent(reservation.id(), &plan.operations)
-                        .unwrap_or_else(|| reservation.merge_extent()),
-                    context,
-                    snapshot,
-                )
-                && head == key.trunk
-                && matches!(snapshot.targets().get(&holder.1), Some(TargetObservation::Resolved(tip)) if *tip == head)
-                && run_did_work(reservation, key)
-            {
-                plan.action.covers.waiting.insert(reservation.id());
-            }
             continue;
         }
         let Ok(head) = observed_holder_head(reservation, snapshot) else {
@@ -5785,9 +5764,7 @@ impl CoverState {
 
 #[derive(Default)]
 pub(crate) struct TargetCovers {
-    /// Include landed orphans even when this pass defers the stale scan and its alerts.
-    pub(crate) waiting: HashSet<ReservationId>,
-    branches:           BTreeMap<IntegrationTarget, BranchCover>,
+    branches: BTreeMap<IntegrationTarget, BranchCover>,
 }
 
 impl TargetCovers {
@@ -5838,7 +5815,6 @@ impl TargetCovers {
                 .retain_mut(|alert| alert.retain_reservations(open));
             alerts.append(&mut cover.comparisons);
             if !cover.waiting.is_empty() {
-                self.waiting.extend(&cover.waiting);
                 alerts.push(Alert::TargetUncovered {
                     target:               target.clone(),
                     waiting_reservations: take(&mut cover.waiting),
@@ -8247,12 +8223,8 @@ fn append_orphan_retirements(
                 let keep_open = match context.stale_scope_releases {
                     StaleScopeReleases::Defer => {
                         let branch = snapshot.recorded_target(reservation.id());
-                        let waits = tip != snapshot.repository_trunk()
-                            && action.covers.decision(branch).check().is_err();
-                        if waits && matches!(work, OrphanBranchWork::Landed) {
-                            action.covers.waiting.insert(reservation.id());
-                        }
-                        waits
+                        tip != snapshot.repository_trunk()
+                            && action.covers.decision(branch).check().is_err()
                     },
                     StaleScopeReleases::Observe => uncovered.keeps_open(
                         &mut action.covers,
@@ -8333,7 +8305,7 @@ fn orphan_branch_work(
         Ok(None) => proved_empty.head.clone(),
         Err(_) => return OrphanBranchWork::Unknown,
     };
-    let Ok((paths, path_queries)) = repository.unmerged_branch_paths(root, target, &tip) else {
+    let Ok((paths, path_queries)) = repository.unmerged_orphan_paths(target, &tip) else {
         return OrphanBranchWork::Unknown;
     };
     git_cost.path_queries += path_queries;
@@ -9690,11 +9662,14 @@ mod tests {
     use crate::reservation::ReleaseDisposition;
     use crate::reservation::Reservation;
     use crate::reservation::ReservationEvidenceState;
+    use crate::reservation::ReservationLifecycle;
+    use crate::reservation::ReservationProtection;
     use crate::reservation::RetainedReservationSet;
     use crate::reservation::RewrittenIntegrationTrunkCommit;
     use crate::reservation::ScopedPatchComparisonObservation;
     use crate::reservation::ScopedPatchIntegrationEvaluation;
     use crate::reservation::ScopedPatchIntegrationEvaluation as Evaluation;
+    use crate::test_work::WorkCounter;
     use crate::worktree::WorktreeHead;
     use crate::worktree::WorktreeLiveness;
 
@@ -10507,18 +10482,16 @@ mod tests {
 
         /// Reconcile the change one time, then store a checkpoint of the complete journal.
         pub(crate) fn new() -> Result<Self, Box<dyn std::error::Error>> {
-            let directory =
-                fixtures::copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
+            let directory = drift_repository()?;
             let root = directory.path();
-            Ledger::initialize(root)?;
-            BerthConfig::exclude_from_git(&root.join(".git"))?;
             let worktree_context = WorktreeContext::discover(root)?;
             let worktree = ledger::worktree_identity(
                 worktree_context.administrative_directory(),
                 worktree_context.worktree_kind(),
             )?;
             let run = CoordinationRunId::new();
-            let reservation_id = append_file_claim(root, worktree.id, run, Self::CLAIMED_FILE)?;
+            let reservation_id =
+                append_file_claim(root, worktree.id, run, Self::CLAIMED_FILE, "main", None)?;
             worktree_context.publish_coordination_run_marker(run)?;
             std::fs::write(root.join(Self::CHANGED_FILE), "changed content\n")?;
             assert!(matches!(
@@ -10544,8 +10517,19 @@ mod tests {
                 WorktreeId::new(),
                 CoordinationRunId::new(),
                 path,
+                "main",
+                None,
             )
         }
+    }
+
+    fn drift_repository() -> Result<TempDir, Box<dyn Error>> {
+        let directory =
+            fixtures::copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
+        let root = directory.path();
+        Ledger::initialize(root)?;
+        BerthConfig::exclude_from_git(&root.join(".git"))?;
+        Ok(directory)
     }
 
     fn build_changed_file_seed(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -10565,10 +10549,15 @@ mod tests {
         worktree: WorktreeId,
         run: CoordinationRunId,
         path: &str,
+        branch: &str,
+        target: Option<IntegrationTarget>,
     ) -> Result<ReservationId, Box<dyn std::error::Error>> {
         let reservation_id = ReservationId::new();
         let head = git::head_object_id(root)?;
         let worktree_root = root.canonicalize()?;
+        let context = WorktreeContext::discover(root)?;
+        let full_ref = format!("refs/heads/{branch}");
+        let target = target.map(|target| json!({"target": target, "source": "claim_argument"}));
         let claim: JournalOperation = serde_json::from_value(json!({
             "op": "claim",
             "reservation_id": reservation_id,
@@ -10576,10 +10565,11 @@ mod tests {
             "source": {"kind": "explicit"},
             "purpose": {"kind": "not_provided_by_caller"},
             "trunk_at_claim": head,
-            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/main", "head": head},
+            "target": target,
+            "head_snapshot": {"kind": "branch", "full_ref": full_ref, "head": head},
             "phase_start_head": head,
             "worktree_root": worktree_root,
-            "worktree_administrative_locator": ".",
+            "worktree_administrative_locator": context.administrative_locator(),
             "authorization": {"kind": "no_conflict"},
             "coordination_identity_provenance": "presented"
         }))?;
@@ -10588,6 +10578,94 @@ mod tests {
         })?;
         assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));
         Ok(reservation_id)
+    }
+
+    #[test]
+    fn bash_drift_reuses_orphan_history_until_either_tip_moves() -> Result<(), Box<dyn Error>> {
+        let directory = drift_repository()?;
+        let root = directory.path();
+        let parent = TempDir::new()?;
+        let orphan = parent.path().join("orphan");
+        fixture_git(root, &["branch", "integration"])?;
+        fixture_git(
+            root,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new("orphan"),
+                orphan.as_os_str(),
+            ],
+        )?;
+        let context = WorktreeContext::discover(&orphan)?;
+        let worktree =
+            ledger::worktree_identity(context.administrative_directory(), context.worktree_kind())?;
+        let id = append_file_claim(
+            &orphan,
+            worktree.id,
+            CoordinationRunId::new(),
+            ChangedFileFixture::CLAIMED_FILE,
+            "orphan",
+            Some(IntegrationTarget::from_branch_argument("integration")?),
+        )?;
+        let pass = || -> Result<_, Box<dyn Error>> {
+            let work = WorkCounter::start();
+            let Enrollment::Enrolled(preflight) =
+                super::reconcile_for_drift(root, |_, _, _| ((), ForeignHolderRead::Complete))?
+            else {
+                return Err("expected an enrolled repository".into());
+            };
+            let report = preflight.report;
+            let reservation = report.journal_snapshot.reservations().reservation(id)?;
+            assert!(matches!(
+                reservation.lifecycle(),
+                ReservationLifecycle::Active
+            ));
+            Ok((report, work.finish().history_reads))
+        };
+
+        // Record a clean holder at the target before its branch advances.
+        pass()?;
+        std::fs::write(orphan.join(ChangedFileFixture::CLAIMED_FILE), "landed\n")?;
+        fixture_git(&orphan, &["commit", "-am", "landed"])?;
+        fixture_git(&orphan, &["checkout", "-B", "integration"])?;
+        fixture_git(
+            &orphan,
+            &["commit", "--allow-empty", "-m", "advance target"],
+        )?;
+        std::fs::remove_dir_all(&orphan)?;
+        fixture_git(root, &["worktree", "prune", "--expire", "now"])?;
+
+        let check = |reads: usize| -> Result<(), Box<dyn Error>> {
+            let (report, history_reads) = pass()?;
+            let target = report.repository_snapshot.recorded_target(id);
+            assert!(matches!(
+                report.covers.decision(target),
+                CoverState::Missing(CoverCause::NoCheckout)
+            ));
+            assert_eq!(history_reads, reads);
+            Ok(())
+        };
+        check(1)?;
+        check(0)?;
+        fixture_git(root, &["checkout", "integration"])?;
+        fixture_git(root, &["commit", "--allow-empty", "-m", "move target"])?;
+        fixture_git(root, &["checkout", "main"])?;
+        check(1)?;
+
+        fixture_git(root, &["checkout", "orphan"])?;
+        std::fs::write(root.join(ChangedFileFixture::CHANGED_FILE), "unmerged\n")?;
+        fixture_git(root, &["commit", "-am", "new orphan work"])?;
+        fixture_git(root, &["checkout", "main"])?;
+        let (report, _) = pass()?;
+        let reservation = report.journal_snapshot.reservations().reservation(id)?;
+        let ReservationProtection::Protected(scopes) = reservation.merge_extent().protection()
+        else {
+            return Err("expected protection for the new orphan work".into());
+        };
+        let changed = ChangedFileFixture::CHANGED_FILE.parse()?;
+        assert!(scopes.as_slice().iter().any(|scope| scope.path == changed));
+        Ok(())
     }
 
     /// Another process claims a file after this call reads the reservations. The reconciliation

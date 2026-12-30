@@ -9,14 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a cover (List 7315).
+- Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).
 - The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
 - `check --accept-held` can skip conflict checks for files that the selected active reservation declares. A local plan hold on a requested file requires the ordinary check.
 - Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
   The common Git directory holds `cargo-berth/slow-calls.jsonl`.
   It gives step times, Git process times and status reads.
   `slowest_git` names the slowest finished Git operation and gives its time in milliseconds.
-  If a line would exceed 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
+  If the new line would increase the file above 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
   It then adds the new line.
   The interactive board, argument errors and calls that end before ledger discovery produce no line.
   A missing directory, a failed write or an interrupted call can prevent a record.
@@ -223,6 +223,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- Bash hooks reuse saved orphan comparisons when both tips and the merge settings match (List 7315).
+- Saved work checks compare active files with the phase start before they compare them with HEAD.
+  With certain settings, they save the empty answer when HEAD contains the target tip.
+  All holders share one reader. The check writes the repository record once for all new caller alerts.
+- Live holders check history before reading merge settings and save only merge results.
+- Active holders warn for each uncovered file even after another reservation, unrelated changes or a later target commit.
+- A phase start match suppresses a warning only for equal present entries. A rename on main can still give a warning.
+- Drift leaves hidden unread holder alerts for the next edit or claim.
+- In `check`, each saved work warning from a successful comparison uses the short presentation summary. This includes `check --json`.
+  The detail names the target branch. An edit keeps the short summary when the check transfers a hold.
+- File warnings report that cargo-berth could not confirm a cover. Each matching active reservation can give a warning.
+  The Bash hook keeps the heading of an earlier notice.
+  Otherwise, a file warning gives the saved work heading even when a failed comparison comes first.
+- Cleanup removes stale temporary files from interrupted slow call replacements.
+- `slowest_git` counts only request times for each object reader, merge batch and prepared `git update-ref --stdin` transaction.
+  `git_ms` still includes idle time.
 
 - Edit notices give no permission decision, even with `CARGO_BERTH_BYPASS=1` (List 7368).
   The user sees each distinct summary once. Saved work warnings record only named files.
