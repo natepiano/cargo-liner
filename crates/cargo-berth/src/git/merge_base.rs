@@ -335,7 +335,7 @@ mod tests {
         fixture.write("next", "next")?;
         fixture.commit("next")?;
         fixture.write("last", "last")?;
-        let last = fixture.commit("last")?;
+        let newest = fixture.commit("last")?;
         let (folder, name) = lost.split_at(2);
         std::fs::remove_file(fixture.root().join(".git/objects").join(folder).join(name))?;
 
@@ -358,7 +358,7 @@ mod tests {
         );
         let shared = Mutex::new(SharedHistory::default());
         assert_eq!(
-            read::unique_merge_base(&repository, id(&last)?, id(&merge)?, &shared),
+            read::unique_merge_base(&repository, id(&newest)?, id(&merge)?, &shared),
             Ok(id(&merge)?)
         );
         assert_eq!(
