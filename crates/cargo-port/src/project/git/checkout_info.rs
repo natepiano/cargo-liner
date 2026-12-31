@@ -1,38 +1,18 @@
-use std::path::Component;
 use std::path::Path;
 
-use serde::Deserialize;
 use serde::Serialize;
-use tui_pane::PERF_LOG_TARGET;
 
 use super::CheckoutBisect;
 use super::bisect_progress;
 use super::branches::ResolvedBranch;
-use super::constants::GIT_CHECK_IGNORE_COMMAND;
-use super::constants::GIT_DIFF_COMMAND;
-use super::constants::GIT_DIFF_INDEX_COMMAND;
-use super::constants::GIT_DOUBLE_DASH_ARG;
-use super::constants::GIT_EXCLUDE_STANDARD_ARG;
+use super::commit_date::CommitDate;
 use super::constants::GIT_FORMAT_ISO8601_ARG;
 use super::constants::GIT_HEAD;
 use super::constants::GIT_HEAD_REVSPEC_PREFIX;
-use super::constants::GIT_IGNORED_STATUS_CODE;
-use super::constants::GIT_LITERAL_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
 use super::constants::GIT_LOG_LAST_COMMIT_ARG;
-use super::constants::GIT_LS_FILES_COMMAND;
-use super::constants::GIT_NAME_ONLY_ARG;
-use super::constants::GIT_NO_EXT_DIFF_ARG;
-use super::constants::GIT_NULL_ARG;
-use super::constants::GIT_OTHERS_ARG;
-use super::constants::GIT_QUIET_ARG;
 use super::constants::GIT_QUIET_SHORT_ARG;
 use super::constants::GIT_REV_PARSE_COMMAND;
-use super::constants::GIT_STATUS_COMMAND;
-use super::constants::GIT_STATUS_IGNORED_MATCHING_ARG;
-use super::constants::GIT_STATUS_PORCELAIN_V1_ARG;
-use super::constants::GIT_STATUS_UNTRACKED_ALL_ARG;
-use super::constants::GIT_UNTRACKED_STATUS_CODE;
 use super::constants::GIT_VERIFY_ARG;
 use super::directories;
 use super::directories::CheckoutGitDirectory;
@@ -44,89 +24,15 @@ use super::repo::RemoteInfo;
 use super::repo::RepoInfo;
 use super::repository_root;
 use super::repository_root::GitRepositoryRoot;
+use super::status;
+use super::status::GitStatus;
 use super::support;
-use super::support::AheadBehind;
+use super::support::Comparison;
 use super::support::GitAnswer;
-#[cfg(test)]
-use super::support::HeadBranch;
 use super::support::TrackedRef;
 use crate::constants::GIT_DIR;
-use crate::constants::GIT_STATUS_CLEAN;
-use crate::constants::GIT_STATUS_MODIFIED;
-use crate::constants::GIT_STATUS_UNREADABLE;
-use crate::constants::GIT_STATUS_UNTRACKED;
-use crate::constants::GIT_UNREADABLE_LABEL;
 use crate::project::AbsolutePath;
 use crate::project::RemoteList;
-
-/// A commit date keeps an empty history distinct from a failed read.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub(crate) enum CommitDate {
-    At(String),
-    #[default]
-    NoCommits,
-    Unreadable,
-}
-
-/// A comparison is absent only when git did not need to compare.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub(crate) enum Comparison {
-    Counted(AheadBehind),
-    #[default]
-    NotCompared,
-    Unreadable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum GitStatus {
-    Unreadable,
-    Clean,
-    Modified,
-    Untracked,
-    Ignored,
-}
-
-impl GitStatus {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Unreadable => GIT_UNREADABLE_LABEL,
-            Self::Clean => "clean",
-            Self::Modified => "modified",
-            Self::Untracked => "untracked",
-            Self::Ignored => "ignored",
-        }
-    }
-
-    pub(crate) const fn icon(self) -> &'static str {
-        match self {
-            Self::Unreadable => GIT_STATUS_UNREADABLE,
-            Self::Clean => GIT_STATUS_CLEAN,
-            Self::Modified => GIT_STATUS_MODIFIED,
-            Self::Untracked => GIT_STATUS_UNTRACKED,
-            Self::Ignored => "",
-        }
-    }
-
-    pub(crate) fn label_with_icon(self) -> String {
-        let icon = self.icon();
-        if icon.is_empty() {
-            self.label().to_string()
-        } else {
-            format!("{icon} {}", self.label())
-        }
-    }
-}
-
-/// What the change probe in `tracked_change` proves about tracked paths.
-enum TrackedChange {
-    /// A tracked path differs from `HEAD`.
-    Found,
-    /// No index entry differs from `HEAD`, and no file stat differs from the index.
-    Absent,
-    /// The probe failed, or its first listed path differs only in its file stat.
-    Unproved,
-}
 
 enum PrimaryRemoteResolution<'a> {
     NoUpstream,
@@ -162,6 +68,11 @@ pub(crate) struct CheckoutInfo {
     pub primary_tracked_ref:  TrackedRef,
     /// The availability and progress of Git bisect in this checkout.
     pub bisect:               CheckoutBisect,
+}
+
+pub(crate) enum CheckoutProbe {
+    NoRepositoryDetected,
+    Detected(CheckoutInfo),
 }
 
 impl CheckoutInfo {
@@ -219,18 +130,18 @@ impl CheckoutInfo {
     /// usually pulled from the entry's `RepoInfo.local_main_branch`,
     /// which is identical across siblings so probing it once at the
     /// `RepoInfo::get` call avoids redundant work.
-    pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> Option<Self> {
+    pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> CheckoutProbe {
         let GitRepositoryRoot::Detected(repo_root) = repository_root::git_repo_root(probe_path)
         else {
-            return None;
+            return CheckoutProbe::NoRepositoryDetected;
         };
         let head = head_state::resolve_head_state(&repo_root);
         let (status, refs) = std::thread::scope(|scope| {
-            let status = scope.spawn(|| get_git_status(probe_path, &repo_root, &head));
+            let status = scope.spawn(|| status::get_git_status(probe_path, &repo_root, &head));
             let refs = CheckoutRefs::probe(&repo_root, head.clone(), local_main_branch);
             (probes::finish_probe(status), refs)
         });
-        Some(Self::from_refs(status, refs))
+        CheckoutProbe::Detected(Self::from_refs(status, refs))
     }
 
     /// Replace each field that `refs` holds, and keep the Git status.
@@ -270,15 +181,29 @@ pub(crate) enum LocalGitState {
     Detected(Box<CheckoutInfo>),
 }
 
+pub(crate) enum CheckoutDetection<'a> {
+    Pending,
+    Detected(&'a CheckoutInfo),
+}
+
+impl<'a> From<CheckoutDetection<'a>> for Option<&'a CheckoutInfo> {
+    fn from(detection: CheckoutDetection<'a>) -> Self {
+        match detection {
+            CheckoutDetection::Pending => None,
+            CheckoutDetection::Detected(info) => Some(info),
+        }
+    }
+}
+
 impl LocalGitState {
     pub(crate) fn detected(checkout_info: CheckoutInfo) -> Self {
         Self::Detected(Box::new(checkout_info))
     }
 
-    pub(crate) fn info(&self) -> Option<&CheckoutInfo> {
+    pub(crate) fn info(&self) -> CheckoutDetection<'_> {
         match self {
-            Self::Detected(info) => Some(info),
-            Self::Pending => None,
+            Self::Detected(info) => CheckoutDetection::Detected(info),
+            Self::Pending => CheckoutDetection::Pending,
         }
     }
 }
@@ -434,397 +359,27 @@ fn worktree_ahead_behind_primary(worktree_dir: &Path, primary_dir: &Path) -> Com
     }
 }
 
-/// Get git path state when the repo root is already known, avoiding a
-/// redundant `git_repo_root()` call.
-fn get_git_status(project_dir: &Path, repo_root: &Path, head: &HeadState) -> GitStatus {
-    let started = std::time::Instant::now();
-    let state = read_git_status(project_dir, repo_root, head);
-    tracing::trace!(
-        target: PERF_LOG_TARGET,
-        elapsed_ms = tui_pane::perf_log_ms(started.elapsed().as_millis()),
-        repo_root = %repo_root.display(),
-        project_dir = %project_dir.display(),
-        state = %state.label(),
-        "git_status_single"
-    );
-    state
-}
-
-/// The state needs only one real change. `HEAD` with a commit lets
-/// `tracked_change` stop at the first changed path, so Git does not read or
-/// filter every modified file. Each other answer gets the full `git status`.
-fn read_git_status(project_dir: &Path, repo_root: &Path, head: &HeadState) -> GitStatus {
-    let relative_path = relative_git_path(repo_root, project_dir);
-    if relative_path != "." {
-        match support::git_answer_logged(
-            repo_root,
-            "check_ignore",
-            &[
-                GIT_CHECK_IGNORE_COMMAND,
-                GIT_QUIET_SHORT_ARG,
-                GIT_DOUBLE_DASH_ARG,
-                &relative_path,
-            ],
-        ) {
-            Ok(GitAnswer::Yes(_)) => return GitStatus::Ignored,
-            Ok(GitAnswer::No) => {},
-            Err(_) => return GitStatus::Unreadable,
-        }
-    }
-    match head {
-        HeadState::Branch(_) | HeadState::Detached { .. } => {
-            match tracked_change(repo_root, &relative_path) {
-                TrackedChange::Found => GitStatus::Modified,
-                TrackedChange::Absent => untracked_status(repo_root, &relative_path),
-                TrackedChange::Unproved => full_git_status(repo_root, &relative_path),
-            }
-        },
-        HeadState::Unborn | HeadState::Unreadable => full_git_status(repo_root, &relative_path),
-    }
-}
-
-/// `git diff-index HEAD` lists each path whose index entry differs from `HEAD`
-/// or whose file stat differs from the index. It reads file content only for an
-/// index entry that is as new as the index itself.
-/// `git diff --quiet HEAD` then reads only the first listed path.
-fn tracked_change(repo_root: &Path, relative_path: &str) -> TrackedChange {
-    let Ok(listed) = support::git_output_logged(
-        repo_root,
-        "diff_index_changes",
-        &[
-            GIT_DIFF_INDEX_COMMAND,
-            GIT_NAME_ONLY_ARG,
-            GIT_NULL_ARG,
-            GIT_HEAD,
-            GIT_DOUBLE_DASH_ARG,
-            relative_path,
-        ],
-    ) else {
-        return TrackedChange::Unproved;
-    };
-    let Some(first_path) = listed.nul_paths().next() else {
-        return TrackedChange::Absent;
-    };
-    let pathspec = format!("{GIT_LITERAL_PATHSPEC_PREFIX}{}", first_path.display());
-    match support::git_answer_logged(
-        repo_root,
-        "diff_first_change",
-        &[
-            GIT_DIFF_COMMAND,
-            GIT_QUIET_ARG,
-            GIT_NO_EXT_DIFF_ARG,
-            GIT_HEAD,
-            GIT_DOUBLE_DASH_ARG,
-            &pathspec,
-        ],
-    ) {
-        Ok(GitAnswer::No) => TrackedChange::Found,
-        Ok(GitAnswer::Yes(_)) | Err(_) => TrackedChange::Unproved,
-    }
-}
-
-fn untracked_status(repo_root: &Path, relative_path: &str) -> GitStatus {
-    support::git_output_logged(
-        repo_root,
-        "untracked_paths",
-        &[
-            GIT_LS_FILES_COMMAND,
-            GIT_OTHERS_ARG,
-            GIT_EXCLUDE_STANDARD_ARG,
-            GIT_NULL_ARG,
-            GIT_DOUBLE_DASH_ARG,
-            relative_path,
-        ],
-    )
-    .map_or(GitStatus::Unreadable, |stdout| {
-        if stdout.nul_paths().next().is_some() {
-            GitStatus::Untracked
-        } else {
-            GitStatus::Clean
-        }
-    })
-}
-
-fn full_git_status(repo_root: &Path, relative_path: &str) -> GitStatus {
-    let Ok(stdout) = support::git_output_logged(
-        repo_root,
-        "status",
-        &[
-            GIT_STATUS_COMMAND,
-            GIT_STATUS_PORCELAIN_V1_ARG,
-            GIT_STATUS_IGNORED_MATCHING_ARG,
-            GIT_STATUS_UNTRACKED_ALL_ARG,
-            GIT_DOUBLE_DASH_ARG,
-            relative_path,
-        ],
-    ) else {
-        return GitStatus::Unreadable;
-    };
-    let mut status = GitStatus::Clean;
-    for line in stdout.lines().filter(|line| line.len() >= 3) {
-        let status_code = &line[..2];
-        match status_code {
-            GIT_IGNORED_STATUS_CODE => {},
-            GIT_UNTRACKED_STATUS_CODE => {
-                if status != GitStatus::Modified {
-                    status = GitStatus::Untracked;
-                }
-            },
-            _ => status = GitStatus::Modified,
-        }
-    }
-    status
-}
-
-fn relative_git_path(repo_root: &Path, project_dir: &Path) -> String {
-    project_dir.strip_prefix(repo_root).ok().map_or_else(
-        || ".".to_string(),
-        |path| {
-            let normalized = path
-                .components()
-                .filter_map(|component| match component {
-                    Component::Normal(segment) => Some(segment.to_string_lossy().to_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            if normalized.is_empty() {
-                ".".to_string()
-            } else {
-                normalized
-            }
-        },
-    )
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::Mutex;
-
-    use tempfile::TempDir;
-    use tracing::Event;
-    use tracing::Metadata;
-    use tracing::Subscriber;
-    use tracing::field::Field;
-    use tracing::field::Visit;
-    use tracing::span::Attributes;
-    use tracing::span::Id;
-    use tracing::span::Record;
-
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct GitStatusTrace {
-        events: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Subscriber for GitStatusTrace {
-        fn enabled(&self, _: &Metadata<'_>) -> bool { true }
-        fn new_span(&self, _: &Attributes<'_>) -> Id { tracing::span::Id::from_u64(1) }
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            if event.metadata().target() == PERF_LOG_TARGET {
-                let mut fields = TraceFields::default();
-                event.record(&mut fields);
-                self.events.lock().expect("trace lock").push(fields.message);
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct TraceFields {
-        message: String,
-    }
-
-    impl Visit for TraceFields {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.message = format!("{value:?}");
-            }
-        }
-    }
+    use crate::project::git::support::AheadBehind;
+    use crate::project::git::support::HeadBranch;
+    use crate::project::git::support::committed_repo;
+    use crate::project::git::support::run_git;
 
     #[test]
-    fn ignored_git_path_emits_one_status_performance_trace() {
-        let repo = tempfile::tempdir().expect("fixture");
-        crate::test_support::init_git_repo(repo.path());
-        let ignored = repo.path().join("ignored");
-        std::fs::create_dir(&ignored).expect("ignored directory");
-        std::fs::write(repo.path().join(".gitignore"), "ignored/\n").expect("ignore rule");
-        let trace = GitStatusTrace::default();
-        tracing::subscriber::with_default(trace.clone(), || {
-            assert_eq!(
-                get_git_status(
-                    &ignored,
-                    repo.path(),
-                    &head_state::resolve_head_state(repo.path())
-                ),
-                GitStatus::Ignored
-            );
-        });
-        let events = trace.events.lock().expect("trace lock");
-        assert_eq!(
-            events
-                .iter()
-                .filter(|message| message.as_str() == "git_status_single")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn git_status_of_an_unreadable_checkout_is_unreadable_not_clean() {
-        let repo = tempfile::tempdir().expect("fixture");
-        crate::test_support::init_git_repo(repo.path());
-        std::fs::create_dir(repo.path().join("member")).expect("member");
-        std::fs::write(repo.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
-        assert_eq!(
-            get_git_status(
-                repo.path(),
-                repo.path(),
-                &head_state::resolve_head_state(repo.path())
-            ),
-            GitStatus::Unreadable
-        );
-        assert_eq!(
-            get_git_status(
-                &repo.path().join("member"),
-                repo.path(),
-                &head_state::resolve_head_state(repo.path())
-            ),
-            GitStatus::Unreadable
-        );
-    }
-
-    fn run_git(dir: &Path, args: &[&str]) {
-        assert!(
-            std::process::Command::new(crate::test_support::git_binary())
-                .args(args)
-                .current_dir(dir)
-                .output()
-                .expect("git")
-                .status
-                .success()
-        );
-    }
-
-    /// A repository on `main` with one commit that holds `files`. Each file is
-    /// 10 s older than the index. Git then trusts the file stats of the index
-    /// entries, as it does in a checkout that is not new.
-    fn committed_repo(files: &[(&str, &str)]) -> TempDir {
-        let repo = tempfile::tempdir().expect("fixture");
-        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
-        for (name, text) in files {
-            let path = repo.path().join(name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).expect("fixture directory");
-            }
-            std::fs::write(&path, text).expect("fixture file");
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .expect("fixture file")
-                .set_modified(older)
-                .expect("fixture time");
-        }
-        crate::test_support::init_git_repo(repo.path());
-        repo
-    }
-
-    fn status_of(project_dir: &Path, repo_root: &Path) -> GitStatus {
-        get_git_status(
-            project_dir,
-            repo_root,
-            &head_state::resolve_head_state(repo_root),
-        )
-    }
-
-    #[test]
-    fn modified_status_filters_only_one_changed_file() {
-        let repo = committed_repo(&[
-            (".gitattributes", "*.md filter=count\n"),
-            ("a.md", "a\n"),
-            ("b.md", "b\n"),
-            ("c.md", "c\n"),
-            ("d.md", "d\n"),
-        ]);
-        let counter = tempfile::tempdir().expect("counter");
-        let count_file = counter.path().join("count");
-        let script = counter.path().join("count.sh");
-        std::fs::write(
-            &script,
-            format!("echo x >> '{}'\nexec cat\n", count_file.display()),
-        )
-        .expect("filter script");
-        let filter = format!("sh '{}'", script.display());
-        run_git(repo.path(), &["config", "filter.count.clean", &filter]);
-        // A change of the same size makes `git status` read and filter each file.
-        for (name, text) in [
-            ("a.md", "A\n"),
-            ("b.md", "B\n"),
-            ("c.md", "C\n"),
-            ("d.md", "D\n"),
-        ] {
-            std::fs::write(repo.path().join(name), text).expect("modify");
-        }
-
-        assert_eq!(status_of(repo.path(), repo.path()), GitStatus::Modified);
-        let filter_runs = std::fs::read_to_string(&count_file)
-            .unwrap_or_default()
-            .lines()
-            .count();
-        assert!(filter_runs <= 1, "the clean filter ran {filter_runs} times");
-    }
-
-    #[test]
-    fn staged_change_reverted_in_the_worktree_is_modified() {
+    fn applied_refs_change_the_branch_and_keep_the_status() -> Result<(), &'static str> {
         let repo = committed_repo(&[("lib.rs", "one\n")]);
         std::fs::write(repo.path().join("lib.rs"), "two\n").expect("modify");
-        run_git(repo.path(), &["add", "lib.rs"]);
-        std::fs::write(repo.path().join("lib.rs"), "one\n").expect("revert");
-        assert_eq!(status_of(repo.path(), repo.path()), GitStatus::Modified);
-    }
-
-    #[test]
-    fn untracked_file_alone_is_untracked() {
-        let repo = committed_repo(&[("lib.rs", "one\n")]);
-        std::fs::write(repo.path().join("new.rs"), "new\n").expect("untracked");
-        assert_eq!(status_of(repo.path(), repo.path()), GitStatus::Untracked);
-    }
-
-    #[test]
-    fn rewritten_file_with_the_same_content_is_clean() {
-        let repo = committed_repo(&[("lib.rs", "one\n")]);
-        assert_eq!(status_of(repo.path(), repo.path()), GitStatus::Clean);
-        std::fs::write(repo.path().join("lib.rs"), "one\n").expect("rewrite");
-        assert_eq!(status_of(repo.path(), repo.path()), GitStatus::Clean);
-    }
-
-    #[test]
-    fn change_outside_a_member_leaves_the_member_clean() {
-        let repo = committed_repo(&[("member/lib.rs", "one\n"), ("other.rs", "one\n")]);
-        std::fs::write(repo.path().join("other.rs"), "two\n").expect("modify");
-        std::fs::write(repo.path().join("new.rs"), "new\n").expect("untracked");
-        assert_eq!(
-            status_of(&repo.path().join("member"), repo.path()),
-            GitStatus::Clean
-        );
-        assert_eq!(status_of(repo.path(), repo.path()), GitStatus::Modified);
-    }
-
-    #[test]
-    fn applied_refs_change_the_branch_and_keep_the_status() {
-        let repo = committed_repo(&[("lib.rs", "one\n")]);
-        std::fs::write(repo.path().join("lib.rs"), "two\n").expect("modify");
-        let mut info = CheckoutInfo::get(repo.path(), &ResolvedBranch::NotFound).expect("checkout");
+        let CheckoutProbe::Detected(mut info) =
+            CheckoutInfo::get(repo.path(), &ResolvedBranch::NotFound)
+        else {
+            return Err("checkout");
+        };
         assert_eq!(info.status, GitStatus::Modified);
 
         run_git(repo.path(), &["switch", "--quiet", "-c", "feature"]);
@@ -833,10 +388,12 @@ mod tests {
 
         assert_eq!(info.head.branch_name(), HeadBranch::Named("feature"));
         assert_eq!(info.status, GitStatus::Modified);
+        Ok(())
     }
 
     #[test]
-    fn unborn_checkout_has_no_local_comparison_even_with_a_named_main() {
+    fn unborn_checkout_has_no_local_comparison_even_with_a_named_main() -> Result<(), &'static str>
+    {
         let repo = tempfile::tempdir().expect("fixture");
         assert!(
             std::process::Command::new(crate::test_support::git_binary())
@@ -851,19 +408,25 @@ mod tests {
             ResolvedBranch::Named("main".into()),
             ResolvedBranch::NotFound,
         ] {
-            let info = CheckoutInfo::get(repo.path(), &branch).expect("checkout");
+            let CheckoutProbe::Detected(info) = CheckoutInfo::get(repo.path(), &branch) else {
+                return Err("checkout");
+            };
             assert_eq!(info.head, HeadState::Unborn);
             assert_eq!(info.ahead_behind_local, Comparison::NotCompared);
         }
+        Ok(())
     }
 
     #[test]
-    fn value_reads_of_an_unreadable_checkout_are_unreadable() {
+    fn value_reads_of_an_unreadable_checkout_are_unreadable() -> Result<(), &'static str> {
         let corrupt = tempfile::tempdir().expect("fixture");
         crate::test_support::init_git_repo(corrupt.path());
         std::fs::write(corrupt.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
-        let info = CheckoutInfo::get(corrupt.path(), &ResolvedBranch::Named("main".into()))
-            .expect("checkout");
+        let CheckoutProbe::Detected(info) =
+            CheckoutInfo::get(corrupt.path(), &ResolvedBranch::Named("main".into()))
+        else {
+            return Err("checkout");
+        };
         assert_eq!(info.head, HeadState::Unreadable);
         assert_eq!(info.head.branch_name(), HeadBranch::Unreadable);
         assert_eq!(info.status, GitStatus::Unreadable);
@@ -881,9 +444,14 @@ mod tests {
                 .status
                 .success()
         );
-        let info = CheckoutInfo::get(unborn.path(), &ResolvedBranch::NotFound).expect("checkout");
+        let CheckoutProbe::Detected(info) =
+            CheckoutInfo::get(unborn.path(), &ResolvedBranch::NotFound)
+        else {
+            return Err("checkout");
+        };
         assert_eq!(info.last_commit, CommitDate::NoCommits);
         assert_eq!(info.primary_tracked_ref, TrackedRef::Untracked);
+        Ok(())
     }
 
     #[test]
@@ -912,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_worktree_probe_compares_head_to_the_primary() {
+    fn linked_worktree_probe_compares_head_to_the_primary() -> Result<(), &'static str> {
         let tmp = tempfile::tempdir().expect("fixture");
         let primary = tmp.path().join("primary");
         let linked = tmp.path().join("linked");
@@ -936,8 +504,11 @@ mod tests {
             ],
         );
 
-        let linked_info =
-            CheckoutInfo::get(&linked, &ResolvedBranch::NotFound).expect("linked checkout");
+        let CheckoutProbe::Detected(linked_info) =
+            CheckoutInfo::get(&linked, &ResolvedBranch::NotFound)
+        else {
+            return Err("linked checkout");
+        };
         assert_eq!(
             linked_info.ahead_behind_primary,
             Comparison::Counted(AheadBehind {
@@ -945,8 +516,12 @@ mod tests {
                 behind: 0,
             })
         );
-        let primary_info =
-            CheckoutInfo::get(&primary, &ResolvedBranch::NotFound).expect("primary checkout");
+        let CheckoutProbe::Detected(primary_info) =
+            CheckoutInfo::get(&primary, &ResolvedBranch::NotFound)
+        else {
+            return Err("primary checkout");
+        };
         assert_eq!(primary_info.ahead_behind_primary, Comparison::NotCompared);
+        Ok(())
     }
 }

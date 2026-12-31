@@ -15,7 +15,7 @@ use super::workflow_presence::WorkflowPresence;
 use crate::config;
 use crate::project::git::branches;
 use crate::project::git::branches::ResolvedBranch;
-use crate::project::git::checkout_info::CommitDate;
+use crate::project::git::commit_date::CommitDate;
 use crate::project::git::constants::GIT_CONFIG_COMMAND;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PREFIX;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_PATTERN;

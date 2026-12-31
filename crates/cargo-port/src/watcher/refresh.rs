@@ -28,6 +28,7 @@ use crate::lint;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
 use crate::project::CheckoutMetadataCoverage;
+use crate::project::CheckoutProbe;
 use crate::project::CheckoutRefs;
 use crate::project::GitRefreshScope;
 use crate::project::RepoInfo;
@@ -556,14 +557,13 @@ pub(super) fn spawn_git_refresh(
         for (checkout_path, scope) in affected {
             let probe_path = checkout_path.clone();
             let lmb = local_main_branch.clone();
-            let message = tokio::task::spawn_blocking(move || match scope {
-                GitRefreshScope::Full => {
-                    CheckoutInfo::get(probe_path.as_path(), &lmb).map(|info| {
-                        BackgroundMsg::CheckoutInfo {
-                            path: probe_path,
-                            info,
-                        }
-                    })
+            let Ok(message) = tokio::task::spawn_blocking(move || match scope {
+                GitRefreshScope::Full => match CheckoutInfo::get(probe_path.as_path(), &lmb) {
+                    CheckoutProbe::Detected(info) => Some(BackgroundMsg::CheckoutInfo {
+                        path: probe_path,
+                        info,
+                    }),
+                    CheckoutProbe::NoRepositoryDetected => None,
                 },
                 GitRefreshScope::RefsOnly => {
                     CheckoutRefs::get(probe_path.as_path(), &lmb).map(|refs| {
@@ -575,8 +575,9 @@ pub(super) fn spawn_git_refresh(
                 },
             })
             .await
-            .ok()
-            .flatten();
+            else {
+                continue;
+            };
             if let Some(message) = message {
                 let _ = background_tx.send(message);
             }

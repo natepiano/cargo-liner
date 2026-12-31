@@ -268,6 +268,7 @@ use crate::lint::PersistedLintPause;
 use crate::lint::ProjectPause;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::CheckoutDetection;
 #[cfg(test)]
 use crate::project::GitStatus;
 use crate::project::LanguageStats;
@@ -2613,7 +2614,9 @@ impl App {
             StartupEffect::Real => self
                 .project_list
                 .iter()
-                .filter(|entry| entry.root_item.git_info().is_some())
+                .filter(|entry| {
+                    matches!(entry.root_item.git_info(), CheckoutDetection::Detected(_))
+                })
                 .filter_map(|entry| entry.root_item.git_directory())
                 .collect::<HashSet<_>>(),
             StartupEffect::Suppressed => HashSet::new(),
@@ -6513,6 +6516,7 @@ mod tests {
         use crate::project::CargoParseResult;
         use crate::project::CheckoutBisect;
         use crate::project::CheckoutInfo;
+        use crate::project::CheckoutProbe;
         use crate::project::CommitDate;
         use crate::project::Comparison;
         use crate::project::ExampleGroup;
@@ -8327,8 +8331,10 @@ mod tests {
                 &mut app,
                 BackgroundMsg::CheckoutInfo {
                     path: path.to_path_buf().into(),
-                    info: CheckoutInfo::get(path, &ResolvedBranch::NotFound)
-                        .expect("probe unreadable checkout"),
+                    info: match CheckoutInfo::get(path, &ResolvedBranch::NotFound) {
+                        CheckoutProbe::Detected(info) => info,
+                        CheckoutProbe::NoRepositoryDetected => panic!("probe unreadable checkout"),
+                    },
                 },
             );
             for appearance in [Appearance::Dark, Appearance::Light] {
@@ -8460,7 +8466,10 @@ mod tests {
             app.project_list.set_cursor(0);
             let repo = RepoInfo::get(path).expect("repo");
             assert!(matches!(repo.remotes, RemoteList::Unreadable));
-            let checkout = CheckoutInfo::get(path, &repo.local_main_branch).expect("checkout");
+            let checkout = match CheckoutInfo::get(path, &repo.local_main_branch) {
+                CheckoutProbe::Detected(info) => info,
+                CheckoutProbe::NoRepositoryDetected => panic!("checkout"),
+            };
             super::apply_git_info(&mut app, path, (checkout, repo));
             app.sync_selected_project();
             let buffer = render_selected_ci(&mut app);
@@ -8511,7 +8520,10 @@ mod tests {
                 app.project_list.set_cursor(0);
                 let mut repo = RepoInfo::get(path).expect("repo");
                 repo.workflows = WorkflowPresence::Present;
-                let checkout = CheckoutInfo::get(path, &repo.local_main_branch).expect("checkout");
+                let checkout = match CheckoutInfo::get(path, &repo.local_main_branch) {
+                    CheckoutProbe::Detected(info) => info,
+                    CheckoutProbe::NoRepositoryDetected => panic!("checkout"),
+                };
                 super::apply_git_info(&mut app, path, (checkout, repo));
                 super::set_loaded_ci(
                     &mut app,
@@ -8705,8 +8717,10 @@ mod tests {
                 std::fs::write(path.join(".git/refs/remotes/origin/HEAD"), "garbage\n")
                     .expect("corrupt remote HEAD");
                 let repo = RepoInfo::get(&path).expect("repository probe");
-                let checkout =
-                    CheckoutInfo::get(&path, &repo.local_main_branch).expect("checkout probe");
+                let checkout = match CheckoutInfo::get(&path, &repo.local_main_branch) {
+                    CheckoutProbe::Detected(info) => info,
+                    CheckoutProbe::NoRepositoryDetected => panic!("checkout probe"),
+                };
                 (name, path, checkout, repo)
             };
             // The URL cases have separate repositories; their real Git probes
@@ -8781,7 +8795,10 @@ mod tests {
             app.project_list.select_project_in_tree(path, false);
             app.sync_selected_project();
             let repo = RepoInfo::get(path).expect("repository");
-            let checkout = CheckoutInfo::get(path, &repo.local_main_branch).expect("checkout");
+            let checkout = match CheckoutInfo::get(path, &repo.local_main_branch) {
+                CheckoutProbe::Detected(info) => info,
+                CheckoutProbe::NoRepositoryDetected => panic!("checkout"),
+            };
             super::apply_git_info(&mut app, path, (checkout, repo));
             for appearance in [Appearance::Dark, Appearance::Light] {
                 let _theme = crate::tui::test_support::ThemeOverride::install(
@@ -8886,8 +8903,12 @@ mod tests {
                 app.project_list.selected_project_path(),
                 Some(linked_path.as_path())
             );
-            let info = CheckoutInfo::get(&linked_path, &ResolvedBranch::NotFound)
-                .expect("the live checkout probe accepts the broken gitfile");
+            let info = match CheckoutInfo::get(&linked_path, &ResolvedBranch::NotFound) {
+                CheckoutProbe::Detected(info) => info,
+                CheckoutProbe::NoRepositoryDetected => {
+                    panic!("the live checkout probe accepts the broken gitfile")
+                },
+            };
             apply_bg_msg(
                 &mut app,
                 BackgroundMsg::CheckoutInfo {

@@ -17,8 +17,8 @@ use super::cargo::RustInfo;
 use super::cargo::RustProject;
 use super::cargo::VendoredPackage;
 use super::git;
+use super::git::CheckoutDetection;
 use super::git::CheckoutGitDirectory;
-use super::git::CheckoutInfo;
 use super::git::WorktreeHealth;
 use super::nodes::ProjectFields;
 use super::nodes::ProjectInfo;
@@ -171,12 +171,13 @@ impl RootItem {
         }
     }
 
-    pub(crate) fn git_info(&self) -> Option<&CheckoutInfo> {
-        match self {
-            Self::Rust(p) => p.git_info(),
-            Self::NonRust(p) => p.git_info(),
-            Self::Worktrees(g) => g.primary.git_info(),
-        }
+    pub(crate) fn git_info(&self) -> CheckoutDetection<'_> {
+        let project = match self {
+            Self::Rust(project) => project.info(),
+            Self::NonRust(project) => project.info(),
+            Self::Worktrees(group) => group.primary.info(),
+        };
+        project.local_git_state.info()
     }
 
     pub(crate) fn at_path(&self, path: &Path) -> Option<&ProjectInfo> {

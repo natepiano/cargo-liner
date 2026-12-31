@@ -160,11 +160,9 @@ fn observe_item_fit_widths(
         item.worktree_health(),
     );
     observe_disk_width(widths, &cell);
-    widths.observe(COL_SYNC, dw(&git_sync_label(item.git_info(), repo_info)));
-    widths.observe(
-        COL_MAIN,
-        dw(&git_main_sync_label(item.git_info(), repo_info)),
-    );
+    let checkout: Option<&CheckoutInfo> = item.git_info().into();
+    widths.observe(COL_SYNC, dw(&git_sync_label(checkout, repo_info)));
+    widths.observe(COL_MAIN, dw(&git_main_sync_label(checkout, repo_info)));
 
     match item {
         RootItem::Rust(RustProject::Workspace(workspace)) => observe_rust_children_fit_widths(

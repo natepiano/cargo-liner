@@ -121,7 +121,7 @@ impl ProjectFields for Submodule {
 
     fn disk_usage_bytes(&self) -> Option<u64> { self.project_info.disk.total() }
 
-    fn git_info(&self) -> Option<&CheckoutInfo> { self.project_info.local_git_state.info() }
+    fn git_info(&self) -> Option<&CheckoutInfo> { self.project_info.local_git_state.info().into() }
 
     fn info(&self) -> &ProjectInfo { &self.project_info }
 
