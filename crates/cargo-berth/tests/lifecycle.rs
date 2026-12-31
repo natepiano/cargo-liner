@@ -186,6 +186,34 @@ if [ "$2" = "status" ] && [ "$PWD" = "$CARGO_BERTH_TEST_COMMITTING_WORKTREE" ] &
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
+/// Record the scope comparisons and fetches. Fail the selected comparison on each pass.
+/// The retry fixture also fails the first comparison of the other checkout.
+const FAIL_SCOPE_DIFF: &str = r#"#!/bin/sh
+set -e
+if [ "$2" = diff ] && [ "$3" = --no-ext-diff ] && [ "$5" = --no-renames ] && [ "$6" = -z ]; then
+    echo "$7" >> "$CARGO_BERTH_TEST_TRACE"
+    case "$7" in "$CARGO_BERTH_TEST_START"...*) exit 1 ;; esac
+    if [ "$7" = "$CARGO_BERTH_TEST_RETRY" ] && [ ! -f "$CARGO_BERTH_TEST_TRACE.fetched" ]; then
+        exit 1
+    fi
+fi
+if [ "$2" = fetch ]; then
+    echo fetch >> "$CARGO_BERTH_TEST_TRACE"
+    if [ -f "$CARGO_BERTH_TEST_TRACE.before" ]; then
+        cmp "$CARGO_BERTH_TEST_TRACE.before" "$CARGO_BERTH_TEST_JOURNAL"
+    fi
+    if [ -n "$CARGO_BERTH_TEST_DIRTY_FILE" ]; then
+        echo dirty > "$CARGO_BERTH_TEST_DIRTY_FILE"
+    fi
+    if [ -n "$CARGO_BERTH_TEST_RETRY" ]; then
+        : > "$CARGO_BERTH_TEST_TRACE.fetched"
+        "$CARGO_BERTH_TEST_REAL_GIT" -C "$CARGO_BERTH_TEST_HOLDER" commit --allow-empty -qm next
+        PATH="$CARGO_BERTH_TEST_PATH" "$CARGO_BERTH_TEST_BERTH" claim file:later.rs \
+            --run "$CARGO_BERTH_RUN" --json > "$CARGO_BERTH_TEST_TRACE.claim"
+    fi
+fi
+exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
+"#;
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 const REAL_GIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_REAL_GIT";
 const REFERENCE_FAILURE_DIAGNOSTIC: &str = "injected reference backend failure";
@@ -3025,9 +3053,12 @@ mod merge_extent {
 
     use super::CHECKPOINT_WITH_LATER_WORK;
     use super::DISABLE_HOOKS;
+    use super::FAIL_SCOPE_DIFF;
     use super::INITIAL_INTEGRATION_PAIR;
     use super::INTEGRATION_STATE;
+    use super::JOURNAL_PATH;
     use super::MERGE_EXTENT_LANES_READY;
+    use super::REAL_GIT_ENVIRONMENT;
     use super::RELEASE_LANE_READY;
     use super::RETENTION_REF_PREFIX;
     use super::SESSION_MAPPING_PATH;
@@ -13306,7 +13337,7 @@ mod merge_extent {
                 "CARGO_BERTH_TEST_COMMITTED",
                 wrapper.path().join("committed"),
             )
-            .env(super::REAL_GIT_ENVIRONMENT, super::git_binary())
+            .env(REAL_GIT_ENVIRONMENT, super::git_binary())
             .output()
             .expect("cargo-berth should run");
         succeed(&output);
@@ -13770,32 +13801,73 @@ mod merge_extent {
         );
     }
 
+    const SCOPE_DIFF: &str = "scope diff";
+
     fn board_command_counts(fixture: &Repository, name: &str) -> (Value, BTreeMap<String, usize>) {
-        let (output, events) = fixtures::capture_git_events(
-            berth_command(BERTH)
-                .args(["board", "--json"])
-                .env("CARGO_BERTH_RUN", THIRD_RUN)
-                .current_dir(fixture.trunk()),
-            &fixture.worktrees.path().join(name),
-        )
-        .expect("trace board");
+        let mut command = berth_command(BERTH);
+        command
+            .args(["board", "--json"])
+            .env("CARGO_BERTH_RUN", THIRD_RUN)
+            .current_dir(fixture.trunk());
+        #[cfg(debug_assertions)]
+        command.env("CARGO_BERTH_SLOW_CALL_MS", "0");
+        let (output, events) =
+            fixtures::capture_git_events(&mut command, &fixture.worktrees.path().join(name))
+                .expect("trace board");
         succeed(&output);
         let mut counts = BTreeMap::new();
         for line in events.lines() {
             let event = serde_json::from_str::<Value>(line).expect("Git event");
             if event["event"] == "start" {
-                let command = event["argv"]
+                let arguments = event["argv"]
                     .as_array()
                     .expect("Git arguments")
                     .iter()
                     .skip(1)
                     .filter_map(Value::as_str)
-                    .find(|argument| !argument.starts_with('-'))
-                    .expect("Git command");
+                    .skip_while(|argument| argument.starts_with('-'))
+                    .collect::<Vec<_>>();
+                let command = match arguments.as_slice() {
+                    [
+                        "diff",
+                        "--no-ext-diff",
+                        "--name-only",
+                        "--no-renames",
+                        "-z",
+                        range,
+                        "--",
+                    ] if range
+                        .split_once("...")
+                        .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty()) =>
+                    {
+                        SCOPE_DIFF
+                    },
+                    [command, ..] => *command,
+                    [] => panic!("missing Git command in {event}"),
+                };
                 *counts.entry(command.to_owned()).or_default() += 1;
             }
         }
         (json(&output), counts)
+    }
+
+    #[cfg(debug_assertions)]
+    fn scope_counts(fixture: &Repository) -> (u64, u64) {
+        let records = fs::read_to_string(fixture.trunk().join(".git/cargo-berth/slow-calls.jsonl"))
+            .expect("read board measurements");
+        let record: Value =
+            serde_json::from_str(records.lines().last().expect("board measurement"))
+                .expect("decode board measurement");
+        let comparisons = record["scope_comparisons"]
+            .as_u64()
+            .expect("scope comparisons");
+        let fallbacks = record["scope_git_fallbacks"]
+            .as_u64()
+            .expect("scope Git fallbacks");
+        if comparisons == 0 {
+            assert_eq!(record["scope_comparison_ms"], 0);
+        }
+        (comparisons, fallbacks)
     }
 
     #[test]
@@ -13808,22 +13880,303 @@ mod merge_extent {
         let (fresh, baseline) = board_command_counts(&fixture, "baseline");
         assert_eq!(snapshot(&fresh, &cover)["lifecycle"]["stage"], "active");
         assert_ne!(baseline.len(), 0);
-        let mut limits = baseline;
-        // Only the stale scan compares HEAD with the target and with the phase start.
-        assert_eq!(limits.insert("diff".to_owned(), 2), None);
+        #[cfg(debug_assertions)]
+        assert_eq!(scope_counts(&fixture), (0, 0));
+        assert_eq!(baseline.get("diff"), None);
+        assert_eq!(baseline.get(SCOPE_DIFF), None);
         age_claims(fixture.trunk());
         for name in ["first", "second"] {
             let (board, counts) = board_command_counts(&fixture, name);
             assert_eq!(snapshot(&board, &cover)["lifecycle"]["stage"], "active");
             assert!(!counts.contains_key("merge-tree"), "{name}: {counts:?}");
-            assert_eq!(counts.get("diff"), Some(&2), "{name}: {counts:?}");
+            assert_eq!(counts.get(SCOPE_DIFF), None, "{name}: {counts:?}");
+            #[cfg(debug_assertions)]
+            assert_eq!(scope_counts(&fixture), (2, 0));
             for (command, count) in &counts {
                 assert!(
-                    limits.get(command).is_some_and(|limit| count <= limit),
-                    "{name}: {counts:?} against {limits:?}"
+                    baseline.get(command).is_some_and(|limit| count <= limit),
+                    "{name}: {counts:?} against {baseline:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn stale_siblings_share_one_target_comparison_on_both_routes() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let holder = &fixture.holder;
+        commit(holder, "protected.rs", "work before the claims\n");
+        let tip = head_of(holder);
+        let protected = claim(holder, "file:protected.rs", FIRST_RUN);
+        let tracked = claim(holder, "file:tracked.rs", FIRST_RUN);
+        let other = claim(holder, "file:other.rs", FIRST_RUN);
+        let clean = claim(holder, "file:clean.rs", FIRST_RUN);
+        write(holder, "tracked.rs", "staged\n");
+        GIT.run(holder, ["add", "tracked.rs"]);
+        write(holder, "tracked.rs", "base\n");
+        write(holder, "other.rs", "untracked\n");
+        age_claims(trunk);
+        for (name, diffs, released) in [("shared", None, &clean), ("fallback", Some(1), &other)] {
+            if diffs.is_some() {
+                fs::remove_file(holder.join("other.rs")).expect("remove untracked work");
+                GIT.run(trunk, ["config", "diff.orderFile", "/dev/null"]);
+            }
+            let (observed, counts) = board_command_counts(&fixture, name);
+            assert_eq!(counts.get(SCOPE_DIFF).copied(), diffs);
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                scope_counts(&fixture),
+                if diffs.is_some() { (0, 1) } else { (1, 0) }
+            );
+            for id in [&tracked, &protected] {
+                assert_eq!(snapshot(&observed, id)["lifecycle"]["stage"], "active");
+            }
+            assert_eq!(
+                snapshot(&observed, &protected)["merge_extent"]["status"],
+                "protected"
+            );
+            if diffs.is_none() {
+                assert_eq!(snapshot(&observed, &other)["lifecycle"]["stage"], "active");
+            }
+            assert_scope_release(&fixture, &observed, released);
+            assert_eq!(head_of(holder), tip);
+        }
+        GIT.run_without_hooks(holder, ["commit", "-qm", "save staged work"]);
+        let changed = assert_board_stage(&fixture, &tracked, "active");
+        assert_eq!(
+            snapshot(&changed, &tracked)["merge_extent"]["key"]["head"],
+            head_of(holder)
+        );
+        assert_eq!(snapshot(&changed, &other)["lifecycle"]["stage"], "released");
+    }
+
+    #[track_caller]
+    fn assert_scope_release(fixture: &Repository, observed: &Value, id: &str) {
+        let lifecycle = &snapshot(observed, id)["lifecycle"];
+        assert_eq!(lifecycle["stage"], "released", "{observed}");
+        assert_eq!(lifecycle["disposition"]["kind"], "unchanged_scopes");
+        assert_message_names(observed, &[id]);
+        let journal = fixtures::read_journal(fixture.trunk());
+        let releases = journal
+            .iter()
+            .filter(|event| event["op"] == "release" && event["reservation_id"] == id)
+            .collect::<Vec<_>>();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0]["disposition"], lifecycle["disposition"]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScopeRetry<'a> {
+        NoChange,
+        FileOnly,
+        ChangeDuringFetch { target: &'a str },
+    }
+
+    fn board_with_failed_comparison(
+        fixture: &Repository,
+        start: &str,
+        retry: ScopeRetry<'_>,
+    ) -> (Value, Vec<String>) {
+        let (wrapper, path) = super::git_wrapper(FAIL_SCOPE_DIFF);
+        let trace = wrapper.path().join("trace");
+        let mut command = berth_command(BERTH);
+        command
+            .args(["board", "--json"])
+            .current_dir(fixture.trunk())
+            .env("CARGO_BERTH_RUN", THIRD_RUN)
+            .env("PATH", path)
+            .env(REAL_GIT_ENVIRONMENT, super::git_binary())
+            .env("CARGO_BERTH_TEST_START", start)
+            .env("CARGO_BERTH_TEST_TRACE", &trace)
+            .env_remove("CARGO_BERTH_TEST_RETRY")
+            .env_remove("CARGO_BERTH_TEST_DIRTY_FILE");
+        #[cfg(debug_assertions)]
+        command.env("CARGO_BERTH_SLOW_CALL_MS", "0");
+        if matches!(retry, ScopeRetry::FileOnly) {
+            let journal = fixture.trunk().join(JOURNAL_PATH);
+            fs::copy(&journal, trace.with_extension("before"))
+                .expect("save the journal before the first pass");
+            command.env("CARGO_BERTH_TEST_JOURNAL", journal).env(
+                "CARGO_BERTH_TEST_DIRTY_FILE",
+                fixture.holder.join("empty.rs"),
+            );
+        }
+        if let ScopeRetry::ChangeDuringFetch { target } = retry {
+            command
+                .env("CARGO_BERTH_TEST_RETRY", format!("{target}...{start}"))
+                .env(
+                    "CARGO_BERTH_TEST_DIRTY_FILE",
+                    fixture.outsider.join("dirty.rs"),
+                )
+                .env("CARGO_BERTH_TEST_HOLDER", &fixture.holder)
+                .env(
+                    "CARGO_BERTH_TEST_PATH",
+                    std::env::var_os("PATH").expect("test PATH"),
+                )
+                .env("CARGO_BERTH_TEST_BERTH", BERTH);
+        }
+        let output = command.output().expect("run board");
+        succeed(&output);
+        let observed = json(&output);
+        if matches!(retry, ScopeRetry::ChangeDuringFetch { .. }) {
+            let claim: Value = serde_json::from_slice(
+                &fs::read(trace.with_extension("claim")).expect("claim during fetch"),
+            )
+            .expect("claim response");
+            let id = claim["payload"]["data"]["reservation_id"]
+                .as_str()
+                .expect("new claim");
+            assert_eq!(snapshot(&observed, id)["lifecycle"]["stage"], "active");
+        }
+        let events = fs::read_to_string(trace).expect("scope trace");
+        (observed, events.lines().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn a_failed_target_comparison_keeps_the_claim_until_a_new_pass() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let id = claim(&fixture.holder, "file:tracked.rs", FIRST_RUN);
+        age_claims(trunk);
+        GIT.run(trunk, ["config", "diff.orderFile", "/dev/null"]);
+        let target = head_of(trunk);
+        let (failed, events) =
+            board_with_failed_comparison(&fixture, &target, ScopeRetry::NoChange);
+        assert_eq!(events, [format!("{target}...{}", head_of(&fixture.holder))]);
+        #[cfg(debug_assertions)]
+        assert_eq!(scope_counts(&fixture), (0, 1));
+        assert_eq!(snapshot(&failed, &id)["lifecycle"]["stage"], "active");
+        GIT.run(trunk, ["config", "--unset", "diff.orderFile"]);
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    struct PhaseRetry {
+        origin: TempDir,
+        id:     String,
+        start:  String,
+        before: String,
+        target: String,
+    }
+
+    /// Give the phase and target different starting commits without changing either tree.
+    fn phase_retry_fixture(fixture: &Repository) -> PhaseRetry {
+        let trunk = fixture.trunk();
+        let start = head_of(&fixture.holder);
+        let id = claim(&fixture.holder, "file:empty.rs", FIRST_RUN);
+        GIT.run(
+            &fixture.holder,
+            ["commit", "--allow-empty", "-qm", "holder"],
+        );
+        let before = head_of(&fixture.holder);
+        GIT.run(trunk, ["commit", "--allow-empty", "-qm", "target"]);
+        let target = head_of(trunk);
+        let origin = push_to_new_origin(trunk);
+        GIT.run(trunk, ["config", "diff.orderFile", "/dev/null"]);
+        PhaseRetry {
+            origin,
+            id,
+            start,
+            before,
+            target,
+        }
+    }
+
+    #[test]
+    fn a_file_change_alone_prevents_release_after_fetch() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let PhaseRetry {
+            origin,
+            id,
+            start,
+            before,
+            target,
+        } = phase_retry_fixture(&fixture);
+        age_claims(trunk);
+        let missing = fixture.worktrees.path().join("missing");
+        fs::rename(origin.path(), &missing).expect("hide origin");
+        let (failed, events) = board_with_failed_comparison(&fixture, &start, ScopeRetry::NoChange);
+        assert_eq!(
+            events,
+            [
+                format!("{target}...{before}"),
+                format!("{start}...{before}"),
+                "fetch".to_owned()
+            ]
+        );
+        assert_eq!(
+            snapshot(&failed, &id)["lifecycle"]["stage"],
+            "active",
+            "{failed}"
+        );
+        fs::rename(missing, origin.path()).expect("restore origin");
+        let (observed, events) =
+            board_with_failed_comparison(&fixture, &start, ScopeRetry::FileOnly);
+        let range = format!("{target}...{before}");
+        assert_eq!(
+            events,
+            [
+                range.clone(),
+                format!("{start}...{before}"),
+                "fetch".to_owned(),
+                range
+            ]
+        );
+        assert_eq!(head_of(&fixture.holder), before);
+        let reservation = snapshot(&observed, &id);
+        assert_eq!(reservation["lifecycle"]["stage"], "active");
+        assert_eq!(
+            reservation["merge_extent"]["key"]["working_tree"]["untracked_paths"],
+            json!(["empty.rs"])
+        );
+    }
+
+    #[test]
+    fn a_failed_phase_comparison_requires_remote_confirmation() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let PhaseRetry {
+            origin: _origin,
+            id,
+            start,
+            before,
+            target,
+        } = phase_retry_fixture(&fixture);
+        let clean = claim(&fixture.outsider, "file:clean.rs", SECOND_RUN);
+        let dirty = claim(&fixture.outsider, "file:dirty.rs", SECOND_RUN);
+        age_claims(trunk);
+        let (confirmed, events) = board_with_failed_comparison(
+            &fixture,
+            &start,
+            ScopeRetry::ChangeDuringFetch { target: &target },
+        );
+        let after = head_of(&fixture.holder);
+        assert_ne!(before, after);
+        let passes = events.split(|event| event == "fetch").collect::<Vec<_>>();
+        assert_eq!(passes.len(), 2, "{events:?}");
+        for (pass, tip) in passes.iter().zip([&before, &after]) {
+            let mut expected = [
+                format!("{target}...{tip}"),
+                format!("{start}...{tip}"),
+                format!("{target}...{start}"),
+            ];
+            expected.sort();
+            let mut actual = pass.to_vec();
+            actual.sort();
+            assert_eq!(actual, expected, "{events:?}");
+        }
+        #[cfg(debug_assertions)]
+        assert_eq!(scope_counts(&fixture), (0, 6));
+        assert_scope_release(&fixture, &confirmed, &id);
+        assert_eq!(
+            merge_extent_at_release(snapshot(&confirmed, &id))["key"]["head"],
+            after
+        );
+        assert_scope_release(&fixture, &confirmed, &clean);
+        assert_eq!(snapshot(&confirmed, &dirty)["lifecycle"]["stage"], "active");
+        assert_eq!(head_of(&fixture.outsider), start);
+        assert_eq!(kept_commits(&fixture, &clean), BTreeSet::new());
     }
 
     #[test]
@@ -15438,9 +15791,7 @@ mod merge_extent {
     /// The uncommitted file prevents the usual end, so the end after 24 hours applies.
     #[test]
     fn a_stale_end_in_a_shared_worktree_keeps_the_later_commit() {
-        let fixture = Repository::with_trunk_requester();
-        let id = save_checkpoint(&fixture);
-        let saved = head_of(&fixture.holder);
+        let (fixture, id, saved) = Repository::with_saved_checkpoint(SAVED_ON_CLAIM_BRANCH);
         claim(&fixture.holder, "file:second.rs", FIRST_RUN);
         commit(&fixture.holder, "branch.rs", "later work\n");
         let later = head_of(&fixture.holder);
@@ -15450,7 +15801,11 @@ mod merge_extent {
         commit(fixture.trunk(), "branch.rs", "later work of the target\n");
         delete_claim_branch(&fixture.holder);
         age_claims(fixture.trunk());
-        assert_board_stage(&fixture, &id, "released");
+        let (observed, counts) = board_command_counts(&fixture, "retained");
+        assert_eq!(counts.get(SCOPE_DIFF), None, "{counts:?}");
+        #[cfg(debug_assertions)]
+        assert!(matches!(scope_counts(&fixture), (1.., 0)));
+        assert_eq!(snapshot(&observed, &id)["lifecycle"]["stage"], "released");
         assert_eq!(kept_commits(&fixture, &id), BTreeSet::from([later]));
     }
 

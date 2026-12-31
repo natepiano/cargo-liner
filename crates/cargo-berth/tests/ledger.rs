@@ -2941,7 +2941,7 @@ mod slow_calls {
             let lines = records(root);
             assert_eq!(lines.len(), count);
             let line = lines.last().expect("a measurement");
-            assert_eq!(line.as_object().expect("object").len(), 13);
+            assert_eq!(line.as_object().expect("object").len(), 16);
             assert_eq!(line["call"], "board");
             let slowest = &line["slowest_git"];
             let operation = slowest["operation"].as_str().expect("Git operation");
@@ -2969,6 +2969,9 @@ mod slow_calls {
                 "processor_ms",
                 "git_processes",
                 "git_ms",
+                "scope_comparisons",
+                "scope_comparison_ms",
+                "scope_git_fallbacks",
                 "status_reads",
                 "status_ms",
                 "status_processor_ms",

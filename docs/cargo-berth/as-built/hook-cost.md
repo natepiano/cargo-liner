@@ -532,11 +532,21 @@ Without preparation retries, complete passes evaluate one reservation once per t
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
 Each direct `board` call and each screen refresh repeats the scope checks for a stale reservation that still protects committed work. Hook calls skip this scan.
-Each pass can start three Git processes for these checks.
+The program needs exactly one merge base to compare committed files without Git.
+It compares the tree of that base with the holder's HEAD tree in the process.
+A squash can give both tips the same tree while the holder still has changes since the base.
 
-1. The scan runs `git diff <target>...<HEAD>` once per checkout, target commit and holder commit.
-2. It runs `git diff <phase-start>...<HEAD>` for each reservation that reaches the phase check, unless the phase start equals `HEAD`.
+1. The scan compares the target with HEAD once per checkout, target commit and holder commit.
+2. It compares the phase start with HEAD for each reservation that reaches the phase check, unless the phase start equals HEAD.
 3. It runs `git merge-base --is-ancestor` if the reserved paths have no commit and the phase start differs from the target commit of the claim.
+
+The scan uses `git diff --no-ext-diff --name-only --no-renames -z A...HEAD --` when it finds no merge base or several bases.
+Git handles shallow history, grafts, replacement objects, an active namespace and a custom shallow file.
+Git also handles environment variables that select the object store, replacement refs, grafts, shallow file or namespace.
+Git also handles unsupported repository formats, changed gitlinks, `diff.orderFile` and failures to read objects or validate paths.
+The scan reads both tips and the merge base again. It can reuse parent links if an intermediate commit disappears during the call.
+The comparison assumes valid commit records.
+A failed target comparison keeps the reservation open. A failed phase comparison requires merge confirmation.
 
 The scan checks the cover before the phase check.
 A commit in the reserved paths or work from before the claim can require remote confirmation.
@@ -988,6 +998,9 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   It excludes options, paths and revisions. It is `null` if no Git process finished.
   The line does not show whether a Git process still ran when the recorder took the measurement.
   After a gate timeout, the line can omit the slowest process.
+- `scope_comparisons` counts completed comparisons of committed paths inside the process.
+  `scope_comparison_ms` sums their elapsed milliseconds.
+  `scope_git_fallbacks` counts comparisons that required Git, including failed attempts.
 - `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
   `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
   The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
