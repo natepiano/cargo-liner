@@ -170,6 +170,10 @@ impl StaffRow {
 
     pub(crate) fn is_worker(&self) -> bool { self.base_kind() == "worker" }
 
+    pub(crate) fn pause_holds_mail(&self) -> bool {
+        self.paused == Pause::Active && !self.is_worker()
+    }
+
     pub(crate) fn delay_ms(&self, settings: &Settings) -> u64 {
         if self.base_kind() == "producer" {
             settings.producer_delay_ms

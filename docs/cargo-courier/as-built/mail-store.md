@@ -72,7 +72,10 @@ The waiter and the worker hook share the locked record `unread-notices`.
 Each update keeps only IDs that still wait in `new/`.
 The waiter saves the notice before the ID. A prompt, a new waiter or a new signal preserves that ID.
 The notice identifies `cargo-courier` and the recipient that started it.
-It uses immediate delivery, the original priority and the sender's mailbox limits.
+The waiter uses immediate delivery and the sender's mailbox limits for the notice priority.
+The notice keeps the original priority unless the sender is a paused agent.
+A paused agent receives the notice as routine mail. The waiter holds it until the pause ends.
+A worker receives the notice with the original priority even during a pause.
 A routine notice joins any routine mail that already waits for the sender. The sender receives them together.
 If a turn, pause or read starts while the timer runs, the waiter wakes once more and sends no notice.
 A worker sender receives mail without a new turn.
@@ -122,7 +125,8 @@ With `--during-pause`, `send` makes mail for a paused agent urgent and due immed
 It omits the pause from the answer. Urgent mailbox limits and key checks still apply.
 For a paused agent, the option also skips the urgent repeat guard.
 The option has no effect for workers or agents without a pause.
-Mail to workers, service notices and earlier messages keep their priority.
+Mail to workers and earlier messages keep their priority.
+Service notices keep their priority except for unread notices to paused senders.
 
 Urgent mail uses the send time.
 For other recipients, routine mail adds the quiet period from `send.conf` to the send time in milliseconds.

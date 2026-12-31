@@ -407,13 +407,18 @@ pub(crate) fn stalled(
     original: &StoredMessage,
     caller: Sender,
 ) -> Result<(), Problem> {
+    let priority = if sender.pause_holds_mail() {
+        Priority::Routine
+    } else {
+        original.priority
+    };
     let minutes = settings.stall_minutes;
     let unit = if minutes == 1 { "minute" } else { "minutes" };
     let message = service_mail(
         Sender::started_by(PROGRAM, caller),
         format!("{}{}", constants::STAFF_PREFIX, sender.id),
         sender.id.clone(),
-        original.priority,
+        priority,
         format!(
             "{name} did not read your message {id} within {minutes} {unit} after the last signal. {name} is still running. The message still waits. You get this line only once.",
             name = recipient.name,
@@ -421,14 +426,14 @@ pub(crate) fn stalled(
         ),
     );
     let mailbox = Mailbox::open(&sender.id)?;
-    let limits = settings.limits(original.priority);
+    let limits = settings.limits(priority);
     if !matches!(
         mailbox.store(&message, Delivery::Immediate, limits)?,
         StoreResult::Saved(_)
     ) {
         return Err(Problem::refuse("cannot save the unread notice"));
     }
-    let _ = clear(&mailbox.full_mark(original.priority));
+    let _ = clear(&mailbox.full_mark(priority));
     Ok(())
 }
 

@@ -254,6 +254,27 @@ fn interrupt_and_stop_failure_silently_end_worker_and_agent_turns() -> io::Resul
 }
 
 #[test]
+fn a_paused_sender_gets_a_routine_notice_for_urgent_mail_without_a_signal() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    staff(&machine, |rows| rows[0]["paused"] = json!({}))?;
+    send(&machine)?;
+    signal(&machine.mailbox(INBOX), old())?;
+    Waiter::start(&machine, "claude", INBOX)?.idle(false);
+
+    let writer = machine.mailbox(WRITER);
+    let notices = support::entries(&writer.join("new"))?;
+    assert_eq!(notices.len(), 1);
+    let notice: Value = serde_json::from_slice(&fs::read(&notices[0])?)?;
+    assert_eq!(notice["priority"], "routine");
+
+    let mut waiter = Waiter::start(&machine, "codex", WRITER)?;
+    waiter.idle(false);
+    assert!(!machine.state().join("codex-signal.lock").exists());
+    assert!(!writer.join("signaled").exists());
+    Ok(())
+}
+
+#[test]
 fn the_end_of_a_pause_starts_a_new_period() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     send(&machine)?;

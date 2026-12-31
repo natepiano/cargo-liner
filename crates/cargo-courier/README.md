@@ -94,7 +94,8 @@ This rule also applies to an urgent prefix, `--urgent` and `--human`.
 Any value of `paused` in the staff row except `null` means a pause. A missing field means no pause.
 The waiter signals this mail only after the pause and the usual delay end.
 A key still limits repeats. The urgent repeat guard does not apply.
-Mail to workers, service notices and earlier messages keep their priority.
+Mail to workers and earlier messages keep their priority.
+Service notices keep their priority except for unread notices to paused senders.
 
 Use `--during-pause` for a message about the pause itself or an announcement from the user.
 For a paused agent, this option makes mail urgent and due immediately, with or without `--program`.
@@ -342,7 +343,10 @@ For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
 
 After a signal, the waiter checks for unread mail when the live recipient has no active turn record.
 The period starts at the last signal, turn end or observed end of a pause, whichever comes last.
-After `stall_alert.minutes`, the sender gets one message from `cargo-courier` with the original priority.
+After `stall_alert.minutes`, `cargo-courier` sends one notice to the sender.
+The notice keeps the original priority unless the sender is a paused agent.
+A paused agent receives the notice as routine mail. The waiter holds it until the pause ends.
+A worker receives the notice with the original priority even during a pause.
 
 > <recipient name> did not read your message <message ID> within <N> minutes after the last signal. <recipient name> is still running. The message still waits. You get this line only once.
 
@@ -350,7 +354,7 @@ The line uses `1 minute` for one minute.
 The waiter skips program mail, mail to self and senders without an active staff row.
 A routine notice joins any routine mail that already waits for the sender. The sender receives them together.
 If a turn, pause or read starts while the timer runs, the waiter wakes once more and sends no notice.
-A worker receives the line in its mailbox. The line starts no worker.
+The notice starts no worker.
 A full mailbox causes a retry after another full period.
 
 Limits

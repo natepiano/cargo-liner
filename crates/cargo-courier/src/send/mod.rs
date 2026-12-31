@@ -42,7 +42,6 @@ use crate::outcome::Outcome;
 use crate::outcome::Problem;
 use crate::routing::AmbiguousAgent;
 use crate::routing::Caller;
-use crate::routing::Pause;
 use crate::routing::Staff;
 use crate::routing::StaffRow;
 
@@ -318,7 +317,7 @@ impl Draft<'_> {
     }
 
     fn delivery_priority(&self, recipient: &StaffRow, during_pause: Flag) -> DeliveryPriority {
-        if recipient.paused != Pause::Active || recipient.is_worker() {
+        if !recipient.pause_holds_mail() {
             return DeliveryPriority::Usual(self.priority);
         }
         match during_pause {

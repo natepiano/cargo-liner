@@ -12,7 +12,6 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::message::notice;
 use crate::outcome::Problem;
-use crate::routing::Pause;
 use crate::routing::Staff;
 use crate::zone::Zone;
 
@@ -32,7 +31,7 @@ pub(crate) fn run(args: &Arguments, settings: &Settings) -> Result<(), Problem> 
     let staff = Staff::load()?;
     let reader = staff.reader()?;
     let mailbox = Mailbox::open(&reader.id)?;
-    let target = if reader.paused == Pause::Active && !reader.is_worker() {
+    let target = if reader.pause_holds_mail() {
         DeliveryTarget::Paused
     } else {
         DeliveryTarget::Command
