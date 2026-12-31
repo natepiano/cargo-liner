@@ -28,6 +28,16 @@ list-wrapper = 'cargo-tile-reader-path'
 platform     = 'cfg(target_os = "macos")'
 setup        = 'cargo-tile-reader-load'
 
+# This trial checks whether the first disk reads delay the tests. The cause remains uncertain.
+# The times show how long each program takes to read before the tests start.
+[scripts.setup.cargo-tile-program-load]
+command = { command-line = "crates/cargo-tile/src/shim_registration/setup_reader.py load-programs", relative-to = "workspace-root" }
+
+[[profile.default.scripts]]
+filter   = 'binary_id(cargo-tile::cli_lifecycle) | binary_id(cargo-tile::shim_modes)'
+platform = 'cfg(target_os = "linux")'
+setup    = 'cargo-tile-program-load'
+
 # Stop a test if it hangs.
 [[profile.default.overrides]]
 filter       = 'package(cargo-courier)'

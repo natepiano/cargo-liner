@@ -70,6 +70,36 @@ def native_source_identity(source: Path) -> bytes:
     return os.fsencode(source.resolve()) + b'\0' + repr(identity).encode()
 
 
+def native_fixture_name(identity: bytes) -> str:
+    return hashlib.sha256(identity).hexdigest()
+
+
+def load_program(path: Path, description: str, buffer: bytearray) -> None:
+    """Read the program into the page cache without starting it."""
+    started = time.monotonic()
+    size = 0
+    try:
+        with path.open('rb') as program:
+            while count := program.readinto(buffer):
+                size += count
+    except OSError as error:
+        print(f'Cannot load the {description}: {path}: {error.strerror}', file=sys.stderr)
+        return
+    elapsed = time.monotonic() - started
+    print(f'Loaded the {description}: {size} bytes in {elapsed:.3f} s: {path}', file=sys.stderr)
+
+
+def load_programs(source: Path, fixtures: Path) -> None:
+    buffer = bytearray(1024 * 1024)
+    load_program(source, 'full program', buffer)
+    try:
+        name = native_fixture_name(native_source_identity(source))
+    except OSError as error:
+        print(f'Cannot identify the prepared copy of {source}: {error.strerror}', file=sys.stderr)
+        return
+    load_program(fixtures / name, 'prepared copy', buffer)
+
+
 def remove_retired_native_fixtures(cache: Path, retained: Path) -> None:
     """Remove stale native fixtures only while their publication locks are free."""
     names = {entry.name.split('.', 1)[0] for entry in cache.iterdir()
@@ -110,7 +140,7 @@ def native_fixture(source: Path, cache: Path) -> Path:
     cache.mkdir(parents=True, exist_ok=True)
     while True:
         identity = native_source_identity(source)
-        name = hashlib.sha256(identity).hexdigest()
+        name = native_fixture_name(identity)
         destination = cache / name
         lock = cache / (name + '.lock')
         with lock.open('a+b') as guard:
@@ -186,9 +216,12 @@ def main() -> None:
     if not target.is_absolute():
         target = Path(os.environ['NEXTEST_WORKSPACE_ROOT']) / target
     temporary = target / 'tmp'
+    cache = temporary / 'cargo-tile-test-cache'
+    if mode == 'load-programs':
+        load_programs(target / 'debug' / 'cargo-tile', cache / 'native-fixtures')
+        return
     if not temporary.is_dir():
         raise FileNotFoundError(f'The test runs away from its build folder. Expected folder {temporary}')
-    cache = temporary / 'cargo-tile-test-cache'
     publication = cache / 'setup' / os.environ['NEXTEST_RUN_ID']
     if mode == 'list':
         publication.parent.mkdir(parents=True, exist_ok=True)
