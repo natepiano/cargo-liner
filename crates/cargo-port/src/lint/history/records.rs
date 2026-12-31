@@ -10,7 +10,7 @@ use super::pruning;
 use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
 use crate::constants::LINTS_HISTORY_JSONL;
-use crate::lint::cache_size_index;
+use crate::lint::indexed_cache_size;
 use crate::lint::latest_lint_record;
 use crate::lint::latest_lint_record::LatestLintRecord;
 use crate::lint::paths;
@@ -59,7 +59,7 @@ pub(in crate::lint) fn append_history_under(
     // `tui_pane::total_bytes_under`. On Windows, the directory entry for a file open for append
     // updates its length on close. An open file could hide the appended line from pruning.
     let line_bytes = u64::try_from(json.len().saturating_add(1)).unwrap_or(u64::MAX);
-    cache_size_index::adjust(cache_root, i64::try_from(line_bytes).unwrap_or(i64::MAX));
+    indexed_cache_size::adjust(cache_root, i64::try_from(line_bytes).unwrap_or(i64::MAX));
     match cache_retention {
         CacheRetentionLimit::Unlimited => Ok(PruneStats::default()),
         CacheRetentionLimit::Bytes(bytes) => pruning::prune_runs_under(

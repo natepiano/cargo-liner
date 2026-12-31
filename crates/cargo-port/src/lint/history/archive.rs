@@ -3,7 +3,7 @@ use std::path::Path;
 
 #[cfg(test)]
 pub(super) use self::tests::write_fake_logs;
-use crate::lint::cache_size_index;
+use crate::lint::indexed_cache_size;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
 #[cfg(test)]
@@ -60,7 +60,7 @@ pub(in crate::lint) fn archive_run_output(
     }
 
     if archived_bytes > 0 {
-        cache_size_index::adjust(
+        indexed_cache_size::adjust(
             cache_root,
             i64::try_from(archived_bytes).unwrap_or(i64::MAX),
         );

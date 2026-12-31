@@ -3,7 +3,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use super::cache_size_index;
+use super::indexed_cache_size;
 use super::paths;
 use super::run::LintRun;
 #[cfg(test)]
@@ -44,7 +44,7 @@ pub(super) fn write_latest_bytes_under(
     std::fs::write(&tmp_path, bytes)?;
     std::fs::rename(tmp_path, &path)?;
     let new_size = tui_pane::file_size_or_zero(&path);
-    cache_size_index::apply_write_delta(cache_root, old_size, new_size);
+    indexed_cache_size::apply_write_delta(cache_root, old_size, new_size);
     Ok(())
 }
 
@@ -56,7 +56,7 @@ pub fn clear_latest_under(cache_root: &Path, project_root: &Path) -> io::Result<
     let old_size = tui_pane::file_size_or_zero(&path);
     match std::fs::remove_file(&path) {
         Ok(()) => {
-            cache_size_index::apply_write_delta(cache_root, old_size, 0);
+            indexed_cache_size::apply_write_delta(cache_root, old_size, 0);
             Ok(())
         },
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),

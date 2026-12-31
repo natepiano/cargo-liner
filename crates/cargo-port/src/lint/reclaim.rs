@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::cache_size_index;
+use super::indexed_cache_size;
 use super::paths;
 
 /// Reclaim a project's lint cache directory. Best-effort: silent
@@ -18,7 +18,7 @@ pub(super) fn reclaim_project_cache_under(cache_root: &Path, project_root: &Path
     let project_dir = paths::project_dir_under(cache_root, project_root);
     let bytes = project_dir_bytes(&project_dir);
     if std::fs::remove_dir_all(&project_dir).is_ok() && bytes > 0 {
-        cache_size_index::adjust(cache_root, -i64::try_from(bytes).unwrap_or(i64::MAX));
+        indexed_cache_size::adjust(cache_root, -i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 }
 

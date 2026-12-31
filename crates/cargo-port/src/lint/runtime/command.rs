@@ -41,8 +41,8 @@ use super::ProjectPause;
 use super::Read;
 use super::Sender;
 use super::Stdio;
-use super::cache_size_index;
 use super::history;
+use super::indexed_cache_size;
 use super::io;
 use super::io::ErrorKind;
 use super::latest_lint_record;
@@ -830,7 +830,7 @@ fn run_command(
     std::fs::write(&tmp_path, bytes)?;
     std::fs::rename(tmp_path, &log_path)?;
     let new_size = tui_pane::file_size_or_zero(&log_path);
-    cache_size_index::apply_write_delta(context.cache_root, old_size, new_size);
+    indexed_cache_size::apply_write_delta(context.cache_root, old_size, new_size);
     Ok(CommandExecution {
         outcome,
         termination,

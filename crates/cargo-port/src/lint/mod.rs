@@ -3,10 +3,10 @@
 mod constants;
 
 mod archive_sizes;
-mod cache_size_index;
 mod cached_status;
 mod command;
 mod history;
+mod indexed_cache_size;
 mod latest_lint_record;
 mod latest_status;
 mod paths;

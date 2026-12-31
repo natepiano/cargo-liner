@@ -11,7 +11,7 @@ use tui_pane::file_size_or_zero;
 use tui_pane::total_bytes_under;
 
 use super::prunable_run;
-use crate::lint::cache_size_index;
+use crate::lint::indexed_cache_size;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunTimestamp;
 use crate::project::AbsolutePath;
@@ -156,7 +156,7 @@ pub(super) fn prune_runs_under(
         total_bytes = total_bytes.saturating_sub(file_before.saturating_sub(file_after));
     }
 
-    let _ = cache_size_index::write(cache_root, total_bytes);
+    let _ = indexed_cache_size::write(cache_root, total_bytes);
     Ok(PruneStats {
         runs_evicted,
         bytes_reclaimed: bytes_before.saturating_sub(total_bytes),
