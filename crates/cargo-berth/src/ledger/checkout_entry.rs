@@ -187,7 +187,11 @@ impl CheckoutEntry {
         self.files_matching(Self::is_baseline)
     }
 
-    fn is_baseline(name: &str) -> bool { name.starts_with("bash-") && name.ends_with(".json") }
+    fn is_baseline(name: &str) -> bool {
+        name.strip_prefix("bash-")
+            .and_then(|id| id.strip_suffix(".json"))
+            .is_some()
+    }
 
     fn files_matching(&self, matches: impl Fn(&str) -> bool) -> impl Iterator<Item = PathBuf> {
         fs::read_dir(&self.0)
