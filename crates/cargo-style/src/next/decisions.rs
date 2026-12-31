@@ -236,13 +236,19 @@ impl<'a> DecisionStore<'a> {
         let staff = DecisionStaff::read()?;
         let owner = decision_owner(&staff, state).to_owned();
         let mut folders = registered_folders(observations);
+        let mut histories = DocumentHistories::new();
         for production in staff.productions() {
             let Some(doc) = &production.doc else { continue };
             if machine() == doc.machine {
                 folders
                     .entry(production.id.clone())
                     .or_default()
-                    .extend(document_folders(&doc.path, source, observations));
+                    .extend(document_folders(
+                        &doc.path,
+                        source,
+                        observations,
+                        &mut histories,
+                    ));
             }
         }
         Ok(Self {
@@ -683,6 +689,7 @@ fn document_folders(
     doc: &Path,
     source: &mut FindingSource<'_>,
     observations: &mut ObservedInputs,
+    histories: &mut DocumentHistories,
 ) -> BTreeSet<PathBuf> {
     let mut paths = BTreeSet::new();
     if let Ok(Some(path)) = observations.file("production", doc, |bytes| {
@@ -695,7 +702,7 @@ fn document_folders(
         let _ = paths.insert(path);
     }
     if let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) {
-        paths.extend(document_history_paths(doc, parent, name, source));
+        paths.extend(document_history_paths(doc, parent, name, source, histories));
     }
     let root = OnceCell::new();
     paths
@@ -722,27 +729,31 @@ fn document_history_paths(
     parent: &Path,
     name: &OsStr,
     source: &mut FindingSource<'_>,
+    histories: &mut DocumentHistories,
 ) -> BTreeSet<String> {
     let document = doc.to_string_lossy();
     let stable = finding_source::history_is_stable(parent);
-    let history = HistorySnapshot::read(parent, stable);
-    let reason = match &history {
-        HistorySnapshot::Pinned(pinned) => {
-            match source.cached_document_history(&document, &pinned.key) {
-                CachedFact::Found(stored) => {
-                    if let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored) {
-                        Reuse::DocumentHistory.hit();
-                        return paths;
-                    }
-                    Miss::InvalidData
-                },
-                CachedFact::Missing => Miss::NoEntry,
-                CachedFact::Unavailable => Miss::Unavailable,
-            }
+    let inputs = HistoryInputs::read(parent, stable);
+    // When PinnedHistory::commits match, a hit uses the first settings read in this request.
+    if let Some(inputs) = &inputs
+        && let Some(pinned) = histories.get(&inputs.repository)
+        && pinned.commits == inputs.commits
+        && let Ok(paths) = pinned.lookup(source, &document)
+    {
+        Reuse::DocumentHistory.hit();
+        return paths;
+    }
+    let history = HistorySnapshot::read(parent, inputs, histories);
+    match &history {
+        HistorySnapshot::Pinned(pinned) => match pinned.lookup(source, &document) {
+            Ok(paths) => {
+                Reuse::DocumentHistory.hit();
+                return paths;
+            },
+            Err(reason) => Reuse::DocumentHistory.miss(reason),
         },
-        HistorySnapshot::Unkeyed => Miss::Unkeyed,
-    };
-    Reuse::DocumentHistory.miss(reason);
+        HistorySnapshot::Unkeyed => Reuse::DocumentHistory.miss(Miss::Unkeyed),
+    }
     let Ok((output, history)) = history.read_log(parent, name) else {
         tip_reads::outside();
         return BTreeSet::new();
@@ -762,9 +773,14 @@ fn document_history_paths(
         .filter_map(|line| line.strip_prefix(['+', '-']).and_then(document_path))
         .map(str::to_owned)
         .collect();
-    // This comparison cannot detect an attributes edit that reverts during the log read.
+    // HistorySnapshot::read checks the patch inputs again. It cannot detect an attributes
+    // edit that reverts during the log read.
     if let HistorySnapshot::Pinned(pinned) = &history
-        && HistorySnapshot::read(parent, finding_source::history_is_stable(parent)) == history
+        && HistorySnapshot::read(
+            parent,
+            HistoryInputs::read(parent, finding_source::history_is_stable(parent)),
+            histories,
+        ) == history
     {
         if let Ok(encoded) = serde_json::to_string(&paths) {
             source.store_document_history(&document, &pinned.key, &encoded);
@@ -775,10 +791,17 @@ fn document_history_paths(
     paths
 }
 
+type DocumentHistories = HashMap<(PathBuf, PathBuf), Rc<PinnedHistory>>;
+
+struct HistoryInputs {
+    repository: (PathBuf, PathBuf),
+    commits:    Vec<u8>,
+}
+
 /// The commit IDs and patch inputs of one proposal history read.
 #[derive(PartialEq, Eq)]
 enum HistorySnapshot {
-    Pinned(PinnedHistory),
+    Pinned(Rc<PinnedHistory>),
     Unkeyed,
 }
 
@@ -789,6 +812,20 @@ struct PinnedHistory {
 }
 
 impl PinnedHistory {
+    fn lookup(
+        &self,
+        source: &mut FindingSource<'_>,
+        document: &str,
+    ) -> Result<BTreeSet<String>, Miss> {
+        match source.cached_document_history(document, &self.key) {
+            CachedFact::Found(stored) => {
+                serde_json::from_str(&stored).map_err(|_| Miss::InvalidData)
+            },
+            CachedFact::Missing => Err(Miss::NoEntry),
+            CachedFact::Unavailable => Err(Miss::Unavailable),
+        }
+    }
+
     fn start_log(&self, command: &mut Command, name: &OsStr) -> io::Result<Child> {
         let mut input = tempfile::tempfile()?;
         input.write_all(&self.commits)?;
@@ -805,12 +842,27 @@ impl PinnedHistory {
 }
 
 impl HistorySnapshot {
-    fn read(parent: &Path, stable: bool) -> Self {
-        if stable {
-            pinned_history(parent).map_or(Self::Unkeyed, Self::Pinned)
-        } else {
-            Self::Unkeyed
+    fn read(
+        parent: &Path,
+        inputs: Option<HistoryInputs>,
+        histories: &mut DocumentHistories,
+    ) -> Self {
+        let Some(inputs) = inputs else {
+            return Self::Unkeyed;
+        };
+        let (root, info) = &inputs.repository;
+        let mut digest = Sha256::new();
+        sites::update_part(&mut digest, &inputs.commits);
+        if history_patch_inputs(parent, root, info, &mut digest).is_none() {
+            let _ = histories.remove(&inputs.repository);
+            return Self::Unkeyed;
         }
+        let pinned = Rc::new(PinnedHistory {
+            commits: inputs.commits,
+            key:     digest_encoding::hexadecimal(&digest.finalize()),
+        });
+        let _ = histories.insert(inputs.repository, Rc::clone(&pinned));
+        Self::Pinned(pinned)
     }
 
     fn read_log(self, parent: &Path, name: &OsStr) -> io::Result<(Output, Self)> {
@@ -848,32 +900,52 @@ impl HistorySnapshot {
     }
 }
 
-fn pinned_history(parent: &Path) -> Option<PinnedHistory> {
-    // Use the log's ref expansion, including detached heads and peeled tags.
-    let ids = history_git(parent, &["rev-list", "--all", "--no-walk=unsorted"])?;
-    if ids.is_empty()
-        || std::str::from_utf8(&ids)
-            .ok()?
-            .lines()
-            .any(|id| gix::ObjectId::from_hex(id.as_bytes()).is_err())
-    {
-        return None;
+impl HistoryInputs {
+    fn read(parent: &Path, stable: bool) -> Option<Self> {
+        if !stable
+            || outside_reads::var_os("GIT_ATTR_SOURCE").is_some()
+            || outside_reads::var_os("GIT_CONFIG").is_some()
+        {
+            return None;
+        }
+        // Use the log's ref expansion, including detached heads and peeled tags.
+        let ids = history_git(parent, &["rev-list", "--all", "--no-walk=unsorted"])?;
+        if ids.is_empty()
+            || std::str::from_utf8(&ids)
+                .ok()?
+                .lines()
+                .any(|id| gix::ObjectId::from_hex(id.as_bytes()).is_err())
+        {
+            return None;
+        }
+        let paths = history_git(
+            parent,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--path-format=absolute",
+                "--git-path",
+                "info/attributes",
+            ],
+        )?;
+        let (root, info) = git_output_path(&paths)?.split_once('\n')?;
+        if info.contains('\n') {
+            return None;
+        }
+        let root = outside_reads::canonicalize(Path::new(root)).ok()?;
+        Some(Self {
+            repository: (root, PathBuf::from(info)),
+            commits:    ids,
+        })
     }
-    let mut digest = Sha256::new();
-    sites::update_part(&mut digest, &ids);
-    history_patch_inputs(parent, &mut digest)?;
-    Some(PinnedHistory {
-        commits: ids,
-        key:     digest_encoding::hexadecimal(&digest.finalize()),
-    })
 }
 
-fn history_patch_inputs(parent: &Path, digest: &mut Sha256) -> Option<()> {
-    if outside_reads::var_os("GIT_ATTR_SOURCE").is_some()
-        || outside_reads::var_os("GIT_CONFIG").is_some()
-    {
-        return None;
-    }
+fn history_patch_inputs(
+    parent: &Path,
+    root: &Path,
+    info: &Path,
+    digest: &mut Sha256,
+) -> Option<()> {
     // Retain the settings that the history log uses and read the files they name.
     let config = history_git(parent, &["config", "--null", "--list", "--includes"])?;
     if config
@@ -886,19 +958,7 @@ fn history_patch_inputs(parent: &Path, digest: &mut Sha256) -> Option<()> {
     if let Some(value) = outside_reads::var_os("GIT_DIFF_OPTS") {
         sites::update_part(digest, value.as_encoded_bytes());
     }
-    let root = history_git(parent, &["rev-parse", "--show-toplevel"])?;
-    let root = git_output_path(&root)?;
-    let root = Path::new(root);
-    let info = history_git(
-        parent,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "info/attributes",
-        ],
-    )?;
-    history_file(digest, Path::new(git_output_path(&info)?))?;
+    history_file(digest, info)?;
     for name in ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"] {
         let path = history_git(parent, &["var", name])?;
         if !path.is_empty() {
@@ -918,17 +978,22 @@ fn history_patch_inputs(parent: &Path, digest: &mut Sha256) -> Option<()> {
 
 fn history_worktree_attributes(root: &Path, digest: &mut Sha256) -> Option<()> {
     let attributes = ":(glob)**/.gitattributes";
-    let staged = history_git(root, &["ls-files", "--stage", "-z", "--", attributes])?;
-    sites::update_part(digest, &staged);
     let paths = history_git(
         root,
-        &["ls-files", "--cached", "--others", "-z", "--", attributes],
+        &[
+            "ls-files", "--cached", "--stage", "--others", "-t", "-z", "--", attributes,
+        ],
     )?;
+    sites::update_part(digest, &paths);
     for path in paths
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
     {
-        let path = std::str::from_utf8(path).ok()?;
+        // Git marks untracked paths with "? ". Index entries include the stage before a tab.
+        let row = std::str::from_utf8(path).ok()?;
+        let path = row
+            .strip_prefix("? ")
+            .or_else(|| row.split_once('\t').map(|(_, path)| path))?;
         history_file(digest, &root.join(path))?;
     }
     Some(())

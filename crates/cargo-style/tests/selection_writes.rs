@@ -1,4 +1,4 @@
-//! Measure writes when the selector reuses cells and follow results.
+//! Check how the selector reuses cells, follow results and document histories.
 
 #[path = "../src/cache_constants.rs"]
 mod cache_constants;
@@ -8,7 +8,10 @@ mod next_command;
 mod stage_times_constants;
 mod support;
 
+use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -18,6 +21,7 @@ use rusqlite::Connection;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::json;
 use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
 use support::TestResult;
@@ -80,20 +84,18 @@ impl Selection {
         })
     }
 
-    fn command(&self, command: &mut Command, store: &str) -> TestResult<Vec<u8>> {
+    fn prepare(&self, command: &mut Command, store: &str) -> TestResult<()> {
         let root = self.root.path();
         next_command::prepare(command, root, &self.directory, &self.unit)?;
-        let output = test_process::output(
-            command
-                .env_remove(PARSE_COUNT_ENV)
-                .env(STATE_DIRECTORY, root.join(store)),
-        )?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(output.stdout)
+        command
+            .env_remove(PARSE_COUNT_ENV)
+            .env(STATE_DIRECTORY, root.join(store));
+        Ok(())
+    }
+
+    fn command(&self, command: &mut Command, store: &str) -> TestResult<Vec<u8>> {
+        self.prepare(command, store)?;
+        checked(command)
     }
 
     fn change(&self, sql: &str, pin: &str) -> TestResult<()> {
@@ -430,5 +432,218 @@ fn a_follow_hit_writes_no_memo_to_a_temporary_file() -> TestResult<()> {
         selection.follow("repeated", trace, ExpectedMemo::Hit)?,
         advanced
     );
+    Ok(())
+}
+
+fn checked(command: &mut Command) -> TestResult<Vec<u8>> {
+    let output = test_process::output(command)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output.stdout)
+}
+
+const HISTORY_LOG: &str = "--literal-pathspecs log";
+const WRAPPER: &str = r#"#!/bin/sh
+export PATH="$ORIGINAL_PATH"
+printf '%s %s %s\n' "$2" "$3" "$4" >> "$ROOT/starts"
+if [ "$2" = "$ROOT" ] && [ "$3" = rev-list ] && [ -n "$EDIT" ]; then
+    read -r n < "$ROOT/count"
+    echo "$((n+1))" > "$ROOT/count"
+    case "$EDIT$n" in
+        attrs2) echo 'production.md -diff' > "$ROOT/.gitattributes" ;;
+        commit1) git -C "$ROOT" -c user.name=Test -c user.email=test@example.invalid commit -qm change || exit ;;
+    esac
+fi
+exec git "$@"
+"#;
+
+fn history_git(root: &Path, args: &[&str]) -> TestResult<()> {
+    let mut git = test_process::git_command();
+    git.env_remove("GIT_DIR").arg("-C").arg(root);
+    git.args(["-c", "user.name=Test"]);
+    git.args(["-c", "user.email=test@example.invalid"]);
+    checked(git.args(args))?;
+    Ok(())
+}
+
+fn history_fixture() -> TestResult<(Selection, Command)> {
+    let selection = Selection::restore("linked-decision-archive")?;
+    let root = selection.root.path();
+    let wrapper = root.join("git");
+    fs::write(&wrapper, WRAPPER)?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
+    selection.prepare(&mut command, "store")?;
+    let path = command
+        .get_envs()
+        .find_map(|(name, value)| (name == "PATH").then_some(value).flatten())
+        .ok_or("missing PATH")?
+        .to_owned();
+    let paths = std::iter::once(root.to_owned()).chain(env::split_paths(&path));
+    command
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_ATTR_SOURCE")
+        .env_remove("EDIT")
+        .env("ROOT", root)
+        .env("ORIGINAL_PATH", &path)
+        .env("PATH", env::join_paths(paths)?);
+    fs::write(root.join("second.md"), "")?;
+    history_git(root, &["add", "production.md", "second.md"])?;
+    history_git(root, &["commit", "-qm", "Record both documents"])?;
+    Ok((selection, command))
+}
+
+impl Selection {
+    fn add_document(&self, doc: &Path) -> TestResult<()> {
+        let file = self.root.path().join("staff.json");
+        let mut staff: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        let rows = staff["rows"].as_array_mut().ok_or("missing rows")?;
+        let machine = rows
+            .iter()
+            .find_map(|row| row["doc"].get("machine"))
+            .ok_or("missing machine")?;
+        rows.push(json!({
+            "id": "0", "kind": "showrunner", "name": "second", "parent": null,
+            "doc": {"machine": machine, "path": doc}
+        }));
+        fs::write(file, serde_json::to_vec(&staff)?)?;
+        Ok(())
+    }
+
+    fn history_reply(&self, command: &mut Command) -> TestResult<(Value, String)> {
+        let root = self.root.path();
+        let starts = root.join("starts");
+        fs::write(&starts, "")?;
+        fs::write(root.join("count"), "0\n")?;
+        let reply = serde_json::from_slice(&checked(command)?)?;
+        Ok((reply, fs::read_to_string(starts)?))
+    }
+
+    fn check_keys(&self, expected: i64) -> TestResult<()> {
+        let counts: (i64, i64) = self.store()?.query_row(
+            "SELECT COUNT(DISTINCT document), COUNT(DISTINCT refs) FROM document_histories",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(counts, (2, expected));
+        Ok(())
+    }
+
+    fn count_starts(&self, command: &mut Command) -> TestResult<()> {
+        let root = self.root.path();
+        let warm_starts = |command: &mut Command, expected: &[&str]| -> TestResult<usize> {
+            let (cold, _) = self.history_reply(command)?;
+            let (warm, starts) = self.history_reply(command)?;
+            assert_eq!(cold, warm);
+            let prefix = format!("{} ", root.display());
+            let history: Vec<_> = starts
+                .lines()
+                .filter_map(|line| line.strip_prefix(&prefix)?.split_whitespace().next())
+                .collect();
+            assert_eq!(history, expected, "{starts}");
+            Ok(starts.lines().count())
+        };
+        let mut history = vec!["rev-list", "rev-parse", "config", "var", "var", "ls-files"];
+        let one = warm_starts(command, &history)?;
+        self.add_document(&root.join("second.md"))?;
+        history.extend(["rev-list", "rev-parse"]);
+        let two = warm_starts(command, &history)?;
+        eprintln!("Git started {one} times for one document and {two} times for two documents.");
+        assert_eq!(two, one + 2);
+        Ok(())
+    }
+}
+
+#[test]
+fn unchanged_document_history_git_starts() -> TestResult<()> {
+    let (selection, mut command) = history_fixture()?;
+    selection.count_starts(&mut command)
+}
+
+#[test]
+fn unchanged_document_history_git_starts_with_git_dir() -> TestResult<()> {
+    let (selection, mut command) = history_fixture()?;
+    command.env("GIT_DIR", selection.directory.join("repo/.git"));
+    selection.count_starts(&mut command)
+}
+
+#[test]
+fn document_history_separates_worktrees() -> TestResult<()> {
+    let (selection, mut command) = history_fixture()?;
+    let root = selection.root.path();
+    history_git(root, &["worktree", "add", "--detach", "linked", "HEAD"])?;
+    let linked = root.join("linked");
+    fs::write(linked.join(".gitattributes"), "*.md -diff\n")?;
+    selection.add_document(&linked.join("second.md"))?;
+    selection.history_reply(&mut command)?;
+    selection.check_keys(2)
+}
+
+#[test]
+fn document_history_sees_an_attributes_edit_between_documents() -> TestResult<()> {
+    let (selection, mut command) = history_fixture()?;
+    let root = selection.root.path();
+    let staff = root.join("staff.json");
+    let original = fs::read(&staff)?;
+    selection.add_document(&root.join("second.md"))?;
+    fs::write(root.join(".gitattributes"), "")?;
+    selection.history_reply(command.env("EDIT", "attrs"))?;
+    selection.check_keys(2)?;
+    fs::write(staff, original)?;
+    let (_, starts) = selection.history_reply(command.env_remove("EDIT"))?;
+    assert!(!starts.contains(HISTORY_LOG), "{starts}");
+    Ok(())
+}
+
+#[test]
+fn document_history_sees_a_commit_between_documents() -> TestResult<()> {
+    let (selection, mut command) = history_fixture()?;
+    let root = selection.root.path();
+    let staff = root.join("staff.json");
+    let original = fs::read(&staff)?;
+    selection.add_document(&root.join("second.md"))?;
+    let doc = root.join("production.md");
+    let text = fs::read(&doc)?;
+    fs::write(
+        &doc,
+        "- **Proposals:** new-store/proposals\n- **Proposals:** second-store\n",
+    )?;
+    history_git(root, &["add", "production.md"])?;
+    fs::write(&doc, text)?;
+    let folder = root.join("new-store/proposals");
+    fs::create_dir_all(&folder)?;
+    let decision = folder.join("new.md");
+    fs::write(&decision, "")?;
+    let (before, _) = selection.history_reply(&mut command)?;
+    selection.check_keys(1)?;
+    let (during, commands) = selection.history_reply(command.env("EDIT", "commit"))?;
+    let (first, _) = commands.split_once(HISTORY_LOG).ok_or("missing log")?;
+    let rev_list = format!("{} rev-list ", root.display());
+    assert_eq!(first.matches(&rev_list).count(), 2);
+    assert_eq!(commands.matches(HISTORY_LOG).count(), 1);
+    let database = selection.store()?;
+    let folders: String = database.query_row(
+        "SELECT folders FROM document_histories WHERE document = ?1",
+        [doc.to_string_lossy()],
+        |row| row.get(0),
+    )?;
+    let saved: Vec<String> = serde_json::from_str(&folders)?;
+    assert_eq!(saved, ["new-store/proposals", "second-store"]);
+    drop(database);
+    fs::write(staff, original)?;
+    let (after, starts) = selection.history_reply(command.env_remove("EDIT"))?;
+    assert!(!starts.contains(HISTORY_LOG), "{starts}");
+    let saw_decision = |reply: &Value| {
+        reply["decisions_read"]
+            .as_array()
+            .is_some_and(|reads| reads.iter().any(|read| read["path"] == json!(decision)))
+    };
+    assert!(!saw_decision(&before));
+    assert!(saw_decision(&during));
+    assert_eq!(during, after);
     Ok(())
 }
