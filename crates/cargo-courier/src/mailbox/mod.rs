@@ -173,6 +173,15 @@ impl Mailbox {
         Ok(destination)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect(&self, name: &MailName) -> io::Result<StoredMessage> {
+        self.load(name, &self.path(name))
+            .map_err(|error| match error {
+                MailError::System(error) => error,
+                MailError::Damaged(reason) => io::Error::other(reason),
+            })
+    }
+
     pub(crate) fn read(&self, name: &MailName) -> io::Result<StoredMessage> {
         let path = self.path(name);
         match self.load(name, &path) {

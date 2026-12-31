@@ -1,5 +1,6 @@
-//! Service notices for faults and unread worker mail.
+//! Service notices for faults and unread mail.
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Seek;
@@ -20,6 +21,7 @@ use crate::mailbox;
 use crate::mailbox::ArchiveDates;
 use crate::mailbox::Delivery;
 use crate::mailbox::LockMode;
+use crate::mailbox::MailName;
 use crate::mailbox::MailText;
 use crate::mailbox::Mailbox;
 use crate::mailbox::StoreResult;
@@ -49,18 +51,22 @@ pub(crate) const LIMITS: Limits = Limits {
 };
 
 pub(crate) fn settings(fault: &SettingFault, caller: Result<impl Into<Caller>, Problem>) {
-    if let Err(error) = store_settings(fault, caller.map(Into::into)) {
+    if let Err(error) = store_settings(fault, caller.map(Into::into), true) {
         output::error(outcome::one_line(&format!(
             "cannot store the settings notice: {error}"
         )));
     }
 }
 
-fn store_settings(fault: &SettingFault, caller: Result<Caller, Problem>) -> Result<(), Problem> {
+pub(crate) fn store_settings(
+    fault: &SettingFault,
+    caller: Result<Caller, Problem>,
+    report: bool,
+) -> Result<(), Problem> {
     let root = constants::state_root().map_err(Problem::refuse)?;
     mailbox::folder(&root)?;
     let duty = fallback_duty();
-    store(&root.join(MARK), || {
+    store(&root.join(MARK), report, || {
         let staff = Staff::load()?;
         let holder = staff.duty(&duty)?;
         let sender = caller.and_then(|caller| caller.sender(&staff, AmbiguousAgent::UseAddress));
@@ -155,7 +161,7 @@ pub(crate) fn full(
     if holder.id == original.recipient {
         return Ok(());
     }
-    store(&mailbox.full_mark(original.priority), || {
+    store(&mailbox.full_mark(original.priority), true, || {
         Ok((
             service_mail(
                 Sender::started_by(PROGRAM, original.from.clone()),
@@ -185,7 +191,7 @@ pub(crate) fn signal(folder: &Path, id: &str, name: &str, detail: &str) -> Resul
     if holder.id.to_string() == id {
         return Ok(());
     }
-    store(&path, || {
+    store(&path, true, || {
         Ok((
             service_mail(
                 Sender::delivery_service(),
@@ -227,6 +233,7 @@ fn service_mail(
 
 fn store(
     path: &Path,
+    report: bool,
     make: impl FnOnce() -> Result<(StoredMessage, Limits), Problem>,
 ) -> Result<(), Problem> {
     let mut mark = mailbox::lock(path, LockMode::Create)?;
@@ -243,6 +250,10 @@ fn store(
     }
     let marked = outcome::at("write", path, writeln!(mark, "{}", message.id));
     drop(mark);
+    if !report {
+        let _ = clear(&mailbox.full_mark(message.priority));
+        return marked.map_err(Into::into);
+    }
     clear_full(&mailbox, message.priority);
     if let Err(error) = marked {
         output::error(format_args!("{}. {error}", Outcome::Saved.line(message.id)));
@@ -316,40 +327,66 @@ pub(crate) fn unread(
         #[cfg(target_os = "linux")]
         UnreadMail::AtStop(agent) => agent,
     };
-    let path = mailbox.unread_notices();
-    let mut record = mailbox::lock(&path, LockMode::Create)?;
+    update_unread(mailbox, &names, |reported| {
+        let mut result = Ok(());
+        for name in &names {
+            if reported.contains(&name.id) {
+                continue;
+            }
+            let sent = match mail {
+                UnreadMail::Saved(message) => {
+                    if name.id != message.id {
+                        continue;
+                    }
+                    report_unread(worker, director, settings, message, sender)
+                },
+                #[cfg(target_os = "linux")]
+                UnreadMail::AtStop(_) => match mailbox.read(name) {
+                    Ok(original) if program_started_by_worker(&original.from, worker) => continue,
+                    Ok(original) => report_unread(worker, director, settings, &original, sender),
+                    Err(error) => Err(error.into()),
+                },
+            };
+            if sent.is_ok() {
+                reported.insert(name.id);
+            } else {
+                result = result.and(sent);
+            }
+        }
+        result
+    })
+}
+
+fn read_reported(record: &mut File, path: &Path) -> Result<(String, BTreeSet<MessageId>), Problem> {
     let mut text = String::new();
-    outcome::at("read", &path, record.read_to_string(&mut text))?;
-    let mut reported = text
+    outcome::at("read", path, record.read_to_string(&mut text))?;
+    let ids = text
         .lines()
         .filter_map(|id| MessageId::try_from(id).ok())
-        .collect::<BTreeSet<_>>();
-    reported.retain(|id| names.iter().any(|name| name.id == *id));
-    let mut result = Ok(());
-    for name in &names {
-        if reported.contains(&name.id) {
-            continue;
-        }
-        let sent = match mail {
-            UnreadMail::Saved(message) => {
-                if name.id != message.id {
-                    continue;
-                }
-                report_unread(worker, director, settings, message, sender)
-            },
-            #[cfg(target_os = "linux")]
-            UnreadMail::AtStop(_) => match mailbox.read(name) {
-                Ok(original) if program_started_by_worker(&original.from, worker) => continue,
-                Ok(original) => report_unread(worker, director, settings, &original, sender),
-                Err(error) => Err(error.into()),
-            },
-        };
-        if sent.is_ok() {
-            reported.insert(name.id);
-        } else {
-            result = result.and(sent);
-        }
+        .collect();
+    Ok((text, ids))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reported(mailbox: &Mailbox) -> Result<BTreeSet<MessageId>, Problem> {
+    let path = mailbox.unread_notices();
+    match mailbox::lock(&path, LockMode::Existing) {
+        Ok(mut record) => read_reported(&mut record, &path).map(|(_, ids)| ids),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn update_unread(
+    mailbox: &Mailbox,
+    names: &[MailName],
+    send: impl FnOnce(&mut BTreeSet<MessageId>) -> Result<(), Problem>,
+) -> Result<(), Problem> {
+    let path = mailbox.unread_notices();
+    let mut record = mailbox::lock(&path, LockMode::Create)?;
+    let (text, mut reported) = read_reported(&mut record, &path)?;
+    reported.retain(|id| names.iter().any(|name| name.id == *id));
+    let result = send(&mut reported);
     let mut bytes = Vec::new();
     for id in reported {
         writeln!(bytes, "{id}")?;
@@ -360,6 +397,39 @@ pub(crate) fn unread(
         outcome::at("truncate", &path, record.set_len(bytes.len() as u64))?;
     }
     result
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stalled(
+    recipient: &StaffRow,
+    sender: &StaffRow,
+    settings: &Settings,
+    original: &StoredMessage,
+    caller: Sender,
+) -> Result<(), Problem> {
+    let minutes = settings.stall_minutes;
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    let message = service_mail(
+        Sender::started_by(PROGRAM, caller),
+        format!("{}{}", constants::STAFF_PREFIX, sender.id),
+        sender.id.clone(),
+        original.priority,
+        format!(
+            "{name} did not read your message {id} within {minutes} {unit} after the last signal. {name} is still running. The message still waits. You get this line only once.",
+            name = recipient.name,
+            id = original.id
+        ),
+    );
+    let mailbox = Mailbox::open(&sender.id)?;
+    let limits = settings.limits(original.priority);
+    if !matches!(
+        mailbox.store(&message, Delivery::Immediate, limits)?,
+        StoreResult::Saved(_)
+    ) {
+        return Err(Problem::refuse("cannot save the unread notice"));
+    }
+    let _ = clear(&mailbox.full_mark(original.priority));
+    Ok(())
 }
 
 fn report_unread(

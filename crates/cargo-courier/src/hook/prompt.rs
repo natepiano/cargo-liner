@@ -46,16 +46,22 @@ fn mailbox_path(id: &str) -> Result<PathBuf, Problem> {
         .join(id))
 }
 
-pub(super) fn stop(id: &str) -> Result<(), Problem> {
+// The caller holds the mailbox lock from end_turn.
+pub(super) fn stop(id: &str, permit_second: bool) -> Result<(), Problem> {
     let folder = mailbox_path(id)?;
     let new = folder.join(NEW);
-    let path = folder.join(SIGNALED);
-    // Most turns end without unread mail. Check only the names with one signal.
-    for (name, state) in signals::records(&signals::read_state(&path)?) {
-        if state == SignalState::Once && waiting(&new.join(name))? {
-            let _guard = mailbox::lock(&folder.join(LOCK), LockMode::Create)?;
-            return permit_second_signal(&folder, &new, &path);
+    let mut text = String::new();
+    for (name, state) in signals::records(&signals::read_state(&folder.join(SIGNALED))?) {
+        if waiting(&new.join(name))? {
+            if permit_second && state == SignalState::Once {
+                SignalState::Again.append(name, &mut text);
+            } else {
+                state.append(name, &mut text);
+            }
         }
+    }
+    if !text.is_empty() {
+        publish(&folder, TEMPORARY_RESET, SIGNALED, &text)?;
     }
     Ok(())
 }
@@ -65,26 +71,6 @@ fn waiting(path: &Path) -> Result<bool, Problem> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         result => Ok(outcome::at("inspect mailbox entry", path, result)?.is_file()),
     }
-}
-
-fn permit_second_signal(folder: &Path, new: &Path, path: &Path) -> Result<(), Problem> {
-    let mut text = String::new();
-    let mut changed = false;
-    for (name, state) in signals::records(&signals::read_state(path)?) {
-        if !waiting(&new.join(name))? {
-            continue;
-        }
-        if state == SignalState::Once {
-            changed = true;
-            SignalState::Again.append(name, &mut text);
-        } else {
-            state.append(name, &mut text);
-        }
-    }
-    if changed {
-        publish(folder, TEMPORARY_RESET, SIGNALED, &text)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn reset_after_batch(id: &str, partial: bool) -> Result<(), Problem> {

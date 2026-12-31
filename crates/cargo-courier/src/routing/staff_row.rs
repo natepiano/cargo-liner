@@ -97,12 +97,20 @@ pub(crate) enum CodexAccount<'a> {
 }
 
 impl StaffRow {
-    pub(super) fn holds(&self, duty: &str) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.worktree
             .as_ref()
             .is_none_or(|tree| tree.state != "removed")
             && self.doc.as_ref().is_none_or(|doc| doc.state != "wrapped")
-            && self.duties.iter().any(|name| name == duty)
+    }
+
+    pub(super) fn holds(&self, duty: &str) -> bool {
+        self.active() && self.duties.iter().any(|name| name == duty)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn session(&self, family: Family) -> Result<NativeId, &'static str> {
+        NativeId::new(family, &self.current_session).map_err(|_| "invalid current session")
     }
 
     pub(super) fn named(&self, name: &str) -> bool {

@@ -25,6 +25,8 @@ pub(crate) struct Settings {
     pub(crate) zone:              Zone,
     pub(crate) producer_delay_ms: u64,
     pub(crate) session_delay_ms:  u64,
+    #[cfg(target_os = "linux")]
+    pub(crate) stall_minutes:     u64,
     pub(crate) signal_seconds:    u64,
     pub(crate) window_seconds:    u64,
     pub(crate) repeat_count:      u64,
@@ -105,7 +107,11 @@ impl Settings {
             }
             Ok(n)
         })?;
-        let signal_seconds = command_seconds()?;
+        let waits = SettingReader::open(&folder, "waits.conf", &host)?;
+        let signal_seconds = waits.count("size.short.seconds", u64::MAX)?;
+        let stall_minutes = waits.count("stall_alert.minutes", u64::MAX)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = stall_minutes;
         let zone = SettingReader::open(&folder, "user_zone.conf", &host)?
             .parse("zone", |name| Zone::read(name, &constants::zone_folders()))?;
         let machines = SettingReader::open(&folder, "machines.conf", &host)?;
@@ -120,17 +126,19 @@ impl Settings {
             }
         }
         Ok(Self {
+            body_bytes,
+            batch,
+            zone,
             producer_delay_ms,
             session_delay_ms,
+            #[cfg(target_os = "linux")]
+            stall_minutes,
             signal_seconds,
             window_seconds,
             repeat_count,
             duty,
-            body_bytes,
-            batch,
             routine,
             urgent,
-            zone,
             aliases,
             hosts: local_hosts,
         })

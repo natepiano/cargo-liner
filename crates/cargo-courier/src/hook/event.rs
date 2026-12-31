@@ -28,6 +28,7 @@ use crate::constants::PROGRAM;
 use crate::constants::WAIT;
 use crate::identity::Family;
 use crate::identity::NativeId;
+use crate::mailbox::Mailbox;
 use crate::notice;
 use crate::outcome;
 use crate::outcome::Problem;
@@ -55,6 +56,8 @@ enum EventName {
     PostToolUse,
     PostToolUseFailure,
     Stop,
+    Interrupt,
+    StopFailure,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +76,7 @@ enum Event {
     PostToolUse,
     PostToolUseFailure,
     Stop,
+    Aborted,
 }
 
 impl TryFrom<HookInput> for HookEvent {
@@ -90,6 +94,7 @@ impl TryFrom<HookInput> for HookEvent {
             EventName::PostToolUse => Event::PostToolUse,
             EventName::PostToolUseFailure => Event::PostToolUseFailure,
             EventName::Stop => Event::Stop,
+            EventName::Interrupt | EventName::StopFailure => Event::Aborted,
         };
         Ok(Self::Main {
             session_id: input.session_id,
@@ -188,6 +193,34 @@ fn start(args: &Arguments, load: LoadSettings) -> Result<(), Problem> {
         Event::PostToolUseFailure => {
             return worker::tool(&conversation, ContextEvent::PostToolUseFailure, load);
         },
+        Event::Aborted | Event::Stop => {
+            let normal = matches!(event, Event::Stop);
+            let staff = Staff::load()?;
+            let StaffMatch::Unique(row) = staff.conversation(&conversation)? else {
+                if normal {
+                    let _ = load_settings(load, &conversation);
+                }
+                return Ok(());
+            };
+            if normal && row.is_worker() {
+                let settings = load_settings(load, &conversation);
+                return worker::stop(&staff, row, conversation, settings);
+            }
+            let guard = Mailbox::open(&row.id)?.end_turn()?;
+            if row.is_worker() {
+                return Ok(());
+            }
+            let update = prompt::stop(&row.id.to_string(), normal && family == Family::Claude);
+            drop(guard);
+            if !normal {
+                return update;
+            }
+            if let Err(error) = update {
+                report(&error);
+            }
+            let settings = load_settings(load, &conversation);
+            return start_waiter(row, family, pid, &event, settings);
+        },
         _ => {},
     }
     let settings = load_settings(load, &conversation);
@@ -207,7 +240,6 @@ fn start(args: &Arguments, load: LoadSettings) -> Result<(), Problem> {
     if row.is_worker() {
         return match event {
             Event::UserPromptSubmit(_) => worker::prompt(row, pid, settings),
-            Event::Stop => worker::stop(&staff, row, conversation, settings),
             _ => Ok(()),
         };
     }
@@ -222,13 +254,16 @@ fn start_waiter(
     settings: Result<Settings, Problem>,
 ) -> Result<(), Problem> {
     let id = row.id.to_string();
+    if matches!(event, Event::UserPromptSubmit(_)) {
+        Mailbox::open(&row.id)?.begin_turn(pid)?;
+    }
     let program =
         env::current_exe().map_err(|error| outcome::failed("find the program path", error))?;
     let mut waiter = Command::new(&program);
     waiter.args([WAIT, &family.to_string(), &id]);
     let update = match event {
         Event::SessionStart(_) => prompt::reset(&id, QuietTime::Keep),
-        Event::PostToolUse | Event::PostToolUseFailure => return Ok(()),
+        Event::PostToolUse | Event::PostToolUseFailure | Event::Aborted => return Ok(()),
         Event::UserPromptSubmit(text) => match PromptOrigin::from(text.as_str()) {
             PromptOrigin::Waiter => Ok(()),
             PromptOrigin::Program => prompt::reset(&id, QuietTime::Keep),
@@ -239,11 +274,7 @@ fn start_waiter(
                 prompt::reset(&id, quiet)
             },
         },
-        Event::Stop => match family {
-            Family::Claude => prompt::stop(&id),
-            // Codex can still have the first signal in its queue.
-            Family::Codex => Ok(()),
-        },
+        Event::Stop => Ok(()),
     };
     if let Err(error) = update {
         report(&error);

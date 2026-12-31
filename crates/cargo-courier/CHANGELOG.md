@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Notify the sender once when a live agent leaves mail unread after the last signal.
+  Set `stall_alert.minutes` in `waits.conf` to a positive whole number.
+  Install `Stop` and `Interrupt` for all members, including Codex.
+  Install `StopFailure` for Claude Code.
+
 - Save mail from agents and programs for a paused agent as routine mail.
   This rule includes urgent prefixes, `--urgent` and `--human`.
   The answer reports the pause. The waiter waits for the pause and the usual delay to end.

@@ -64,6 +64,20 @@ Both paths lock `unread-notices` during the check and update.
 The record keeps only IDs of messages that still wait.
 A missing director or a full director mailbox gives one error line. The original mail stays saved.
 
+## Unread mail for members with a waiter
+
+The prompt hook records the process ID for all members. An interrupt or Claude error ends a turn without a director notice.
+The waiter checks `turn` before it sends a notice about mail that remains unread after `stall_alert.minutes`.
+The waiter and the worker hook share the locked record `unread-notices`.
+Each update keeps only IDs that still wait in `new/`.
+The waiter saves the notice before the ID. A prompt, a new waiter or a new signal preserves that ID.
+The notice identifies `cargo-courier` and the recipient that started it.
+It uses immediate delivery, the original priority and the sender's mailbox limits.
+A routine notice joins any routine mail that already waits for the sender. The sender receives them together.
+If a turn, pause or read starts while the timer runs, the waiter wakes once more and sends no notice.
+A worker sender receives mail without a new turn.
+Program mail cannot cause another notice.
+
 ## Long program text
 
 An agent can send up to `courier.message.body_bytes` bytes.
@@ -220,7 +234,7 @@ The notice uses the delivery service identity and the configured urgent limits.
 The waiter writes the notice ID under the mark lock. A successful queue command empties only that mailbox's signal mark.
 Neither write renames a file, so the mark cannot wake the waiter.
 
-Codex `Stop` only starts a missing waiter. For Claude, `Stop` changes each plain name for unread mail in `signaled` to `NAME again`.
+Codex needs `Stop` for all members. For members with a waiter, each turn end renews `signaled` if a recorded message still waits. For Claude, `Stop` changes each plain name for unread mail in `signaled` to `NAME again`.
 A later scan can signal that mail once more and record `NAME twice`. Routine mail still respects quiet time and a pause.
 A user prompt, a generated prompt or `SessionStart` clears all signal states, except for Codex `SessionStart` with source `startup`, `resume` or `clear`.
 After archiving mail, `read` also resets signals if a batch limit leaves names on the due list.
@@ -407,7 +421,7 @@ The journal records command errors, timeouts and missing limits. If the journal 
 The first settings error stops delivery of the original mail, reading and status queries.
 `send` and `status` report the fault once on standard output. `read` reports it once on standard error.
 `send`, `read` and hooks for a main prompt, start or stop send fault notices.
-Tool events with mail for a worker also send fault notices.
+Worker tool events with mail and waiter checks for eligible unread mail also send fault notices.
 The hook uses the agent family and the session ID in the event.
 The program locks `settings-notice` under the state root.
 A nonempty file means that a previous command stored a notice.
@@ -429,7 +443,8 @@ The program writes the message ID to the mark after publication.
 A failure before publication leaves the mark empty for the next attempt.
 A stop between publication and the mark write can cause a duplicate notice.
 With valid settings, the next `send`, `read`, `status ID` or hook event that reads settings empties an existing mark under its lock.
-This includes tool events with mail for a worker. `wait` leaves the mark unchanged.
+This includes tool events with mail for a worker.
+When `wait` checks unread mail, it writes the mark after a settings notice and clears it after a successful settings load.
 Helper events and tool events without worker mail send no notice and leave the mark unchanged.
 
 ## Checks
@@ -455,6 +470,7 @@ Paths in this table start at `crates/cargo-courier/`.
 | Settings faults and program names | `tests/settings.rs` · `settings_notices_name_only_valid_programs` |
 | Canonical names and numeric order | `src/mailbox/name.rs` tests |
 | Program mail to a worker and bare name refusal | `tests/send.rs` · `conversation_and_staff_addresses_use_the_staff_mailbox` |
+| Unread notices for senders | `tests/unread.rs` |
 | Worker mail, turns and notices | `tests/worker.rs` and `tests/hook.rs` |
 | Address forms and former names | `src/address.rs` and `src/routing/staff.rs` tests |
 | Result code after a failed output write | `src/cli/output.rs` and `tests/send.rs` |

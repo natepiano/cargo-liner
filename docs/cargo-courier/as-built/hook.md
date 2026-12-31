@@ -6,9 +6,19 @@ Use `cargo-courier hook` for these Linux hook entries.
 
 | Agent | Events |
 | --- | --- |
-| Claude Code and Codex workers | UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop |
-| Other Claude Code members | SessionStart, UserPromptSubmit, Stop |
-| Other Codex members | SessionStart, UserPromptSubmit |
+| All Claude Code and Codex members | UserPromptSubmit, Stop, Interrupt |
+| Claude Code and Codex workers | PostToolUse, PostToolUseFailure |
+| All Claude Code members | StopFailure |
+| Members with a waiter | SessionStart |
+
+Codex needs the `Stop` entry for all members.
+
+## Turn records
+
+Each prompt writes the agent process ID to `turn` before any signal reset or waiter start.
+`Stop`, `Interrupt` and `StopFailure` empty the record.
+`Interrupt` and `StopFailure` start no waiter and send no notice to the director.
+The two abnormal end events skip settings and print nothing on success.
 
 ## Workers
 
@@ -59,7 +69,7 @@ A failure to notify the director gives one error line and preserves status 0. Ot
 
 For Codex `SessionStart` with source `startup`, `resume` or `clear`, the hook handles settings notices and skips steps 3 through 8 until the next prompt.
 A prompt that contains the waiter signal text skips steps 4 through 7.
-For Claude Stop, the hook uses the procedure below in place of steps 4 through 8. Codex Stop skips steps 4 through 7.
+At a turn end, the hook uses the procedure below in place of steps 4 through 8.
 For other prompts, the hook ignores leading white space.
 It treats a prompt as generated if a line starts with `Sender native id:` or the prompt starts with a known prefix.
 `GENERATED_PREFIXES` in `src/hook/constants.rs` lists these prefixes.
@@ -76,25 +86,21 @@ The Codex waiter reads the account folder and conversation from the staff row be
 Without a usable row, it records nothing and waits for a staff or mailbox rename.
 It uses `/dev/null` for standard input, output and error.
 
-## Stop for other members
+## Turn end for members with a waiter
 
-At Claude Stop, the hook permits one more signal for each unread message that received one signal.
+1. Take the mailbox lock.
+2. Empty `turn` if it exists.
+3. Read `signaled`. A missing file or a symbolic link counts as an empty file.
+4. Keep only names that still identify regular files in `new/`.
+5. At Claude `Stop` only, change each plain name to `NAME again`.
+6. If names remain, rename `.hook-signaled` to `signaled` with the remaining records.
+7. Release the lock.
+8. At `Stop` only, start the waiter.
 
-1. Read `signaled` without the mailbox lock. A missing file or a symbolic link counts as an empty file.
-2. Check only plain names in the file against `new/`.
-3. If none still waits, skip to step 10 without a write.
-4. Take the mailbox lock.
-5. Read `signaled` again.
-6. Omit missing messages.
-7. Change each remaining plain `NAME` to `NAME again`. Existing `again` and `twice` states stay the same.
-8. If a plain name changed, publish the new record by renaming `.hook-signaled` to `signaled`.
-9. Release the lock.
-10. Start the waiter.
-
-Stop leaves quiet time and the pause unchanged. The waiter records `NAME twice` when it sends the second signal.
-A later Stop cannot renew that signal. Only Codex workers have a Stop entry.
-A Codex Stop event only starts a missing waiter because the queue can still hold the first signal.
-After archiving mail, `read` resets signals if a batch limit leaves names on the due list.
+The rename wakes the waiter and starts a new period for unread mail.
+The hook preserves quiet time, the pause and all other signal states.
+The waiter records `NAME twice` after the second signal.
+Codex preserves the first signal because its queue can still hold it.
 
 ## Invariants
 
@@ -110,17 +116,15 @@ Claude Code runs `Interrupt` instead of `Stop` when you press Esc.
 On an API error, Claude Code runs `StopFailure` instead of `Stop`.
 Codex 0.180.0 runs `Interrupt` instead of `Stop` on an interrupt.
 Codex also skips `Stop` when a turn ends with an error.
-`cargo-courier` handles neither `Interrupt` nor `StopFailure`.
-
-After these events, `turn` still identifies a live worker process until the next `Stop` or process exit.
-During this time, `send` omits `, not in a turn`.
-The director gets no notice about unread mail.
-The mailbox keeps the mail. The next prompt delivers it to the worker.
+A Codex error can leave the record full until another turn ends or the process exits.
+During this time, the waiter sends no unread notice.
+For workers, `send` omits `, not in a turn` and sends no notice to the director.
+The next prompt delivers the saved mail.
 
 A signal after `/clear` can reach the old conversation before the staff row changes.
 The next user prompt permits another signal for unread mail.
 The waiter writes `signaled` without the mailbox lock.
-If it writes between the second read and the rename at Stop, a message can receive a third signal.
+If it writes between the read and the rename at Stop, a message can receive a third signal.
 A scan that spans Stop can erase `again` until the next Stop, but its signal wakes the agent to read another batch.
 If the reader moves mail between the check and the rename, the waiter drops the stale line on its next write.
 If the waiter saves `signaled` during a reset, unread mail can miss a second signal until the next reset.

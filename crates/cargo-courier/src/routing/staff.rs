@@ -88,6 +88,11 @@ impl Staff {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn member(&self, id: &StaffId) -> Result<StaffMatch<'_>, Problem> {
+        self.unique(&id.to_string(), |row| row.id == *id)
+    }
+
     pub(crate) fn conversation(&self, id: &NativeId) -> Result<StaffMatch<'_>, Problem> {
         self.unique(&id.to_string(), |row| row.owns(id))
     }

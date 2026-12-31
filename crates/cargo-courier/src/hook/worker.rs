@@ -58,7 +58,7 @@ pub(super) fn stop(
     settings: Result<Settings, Problem>,
 ) -> Result<(), Problem> {
     let mailbox = Mailbox::open(&row.id)?;
-    mailbox.end_turn()?;
+    drop(mailbox.end_turn()?);
     let sender = staff.sender(conversation)?;
     let mail = UnreadMail::AtStop(&sender);
     if let Err(error) = notice::unread(&mailbox, staff, row, &settings?, mail) {

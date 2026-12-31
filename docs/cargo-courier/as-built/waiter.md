@@ -80,7 +80,7 @@ The count includes first and second signals in this batch. For example, two mess
 
 Claude receives the line on standard error. The Claude waiter records names before it writes the line.
 
-Codex Stop starts a missing waiter and preserves the signal record.
+Codex Stop preserves signal states and renews the record for unread mail. It starts a missing waiter.
 
 1. The waiter takes the exclusive lock on `codex-signal.lock` in the state folder.
 2. It checks the owner and reads the current staff row through a buffered reader.
@@ -114,9 +114,35 @@ It releases the signal lock before it waits for a staff or mailbox rename.
 | 2 | Claude has due mail. |
 | The failure status of the program | An argument or waiter error. Standard error gives one line if the pipe remains open. |
 
+## Unread notices
+
+When no signal is due, the waiter checks names in any signal state that still wait in `new/`.
+It excludes IDs in `unread-notices`. Without a candidate, it sets no notice timer.
+The recipient needs a staff ID and a live process. A turn record with a live process ID prevents a notice and its timer.
+
+Only then does the waiter load settings for this check. It reads the staff file after the settings.
+The recipient needs one active staff row without a pause.
+Without such a row, the waiter sets no notice timer and watches the staff folder for a rename.
+A settings fault uses the existing one-time settings notice.
+The waiter sets no notice timer and continues to signal mail. A rename permits another check.
+The period uses `stall_alert.minutes` from `waits.conf`.
+It starts at the modification time of `signaled`. The waiter uses the current time for a future timestamp.
+An observed end of a pause starts a new period.
+The earliest mail or notice deadline controls the poll.
+
+After the period, the waiter takes the reader lock and the lock on `unread-notices`.
+It checks the staff row, the turn and the signal time again before the first notice.
+It checks the agent process before each message.
+The waiter marks program mail, mail to self and mail from missing or removed senders without a notice.
+For each other message, it saves a notice in the sender's mailbox before it marks the ID.
+A stop between these writes can cause a duplicate.
+A failed delivery leaves the ID unmarked. The waiter retries after a full period.
+The waiter prints no error for this check. Claude uses standard error as the text of its next signal.
+The check starts no process. The waiter keeps no staff data, settings or message text while it sleeps.
+
 ## Invariants
 
-- The waiter never reads, moves or removes message bodies. It keeps earlier signaled names still in `new/`.
+- The waiter never moves or removes messages. It keeps earlier signaled names still in `new/`.
 - A pause check error leaves routine mail pending. It cannot block due urgent mail.
 - Another program can query `waiter.lock` with `F_GETLK` without taking the lock. Do not use `flock` on this file.
 - The waiter avoids symbolic links at `quiet-until`, `signaled` and `.signaled` because closing another descriptor for `waiter.lock` releases the lock.

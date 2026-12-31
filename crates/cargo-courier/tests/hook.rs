@@ -262,6 +262,10 @@ fn real_prompts_reset_signals_and_delay_routine_mail_by_role() -> io::Result<()>
         let before = deadline();
         let agent = Agent::start(&machine, "claude", &prompt(READER))?;
         agent.verify_claude()?;
+        assert_eq!(
+            fs::read_to_string(folder.join("turn"))?.trim(),
+            agent.child.id().to_string()
+        );
         let quiet = folder.join("quiet-until");
         let until = fs::read_to_string(&quiet)?
             .parse::<i64>()
@@ -483,11 +487,13 @@ fn codex_stop_starts_a_missing_waiter_and_preserves_signals() -> io::Result<()> 
     let names = format!("{URGENT}\n");
     fs::write(&path, &names)?;
     let original = path.metadata()?.ino();
+    fs::write(folder.join("turn"), "123")?;
     let input = json!({"hook_event_name":"Stop","session_id":SENDER});
     let agent = Agent::start(&machine, "codex", &input)?;
     assert_eq!(agent.result(0)?, "");
     agent.waiter(CODEX_INBOX);
-    assert_eq!(path.metadata()?.ino(), original);
+    assert_eq!(folder.join("turn").metadata()?.len(), 0);
+    assert_ne!(path.metadata()?.ino(), original);
     assert_eq!(fs::read_to_string(path)?, names);
     Ok(())
 }
@@ -643,6 +649,10 @@ fn codex_waiter_follows_the_agent_after_the_hook_exits() -> io::Result<()> {
     let mut agent = Agent::start(&machine, "codex", &prompt(SENDER))?;
     assert_eq!(agent.result(0)?, "");
     let waiter = agent.waiter(CODEX_INBOX);
+    assert_eq!(
+        fs::read_to_string(mailbox(&machine, CODEX_INBOX).join("turn"))?.trim(),
+        agent.child.id().to_string()
+    );
     let end = process::pidfd_open(waiter, PidfdFlags::empty())?;
     let args = fs::read_to_string(format!("/proc/{}/cmdline", waiter.as_raw_nonzero()))?;
     assert!(args.ends_with(&format!(
@@ -673,7 +683,7 @@ fn codex_waiter_follows_the_agent_after_the_hook_exits() -> io::Result<()> {
 }
 
 #[test]
-fn only_worker_prompts_mark_a_live_turn() -> io::Result<()> {
+fn worker_prompts_mark_a_live_turn_and_unknown_sessions_create_no_mailbox() -> io::Result<()> {
     let _children = own_children();
     for session in ["00000000-0000-4000-8000-000000000003", "unknown"] {
         let machine = Machine::new(&[])?;

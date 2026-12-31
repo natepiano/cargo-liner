@@ -282,33 +282,34 @@ Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from s
 
 | Agent | Events |
 | --- | --- |
-| Claude Code worker or Codex worker | UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop |
-| Other Claude Code members | SessionStart, UserPromptSubmit, Stop |
-| Other Codex members | SessionStart, UserPromptSubmit |
+| All Claude Code and Codex members | UserPromptSubmit, Stop, Interrupt |
+| Claude Code and Codex workers | PostToolUse, PostToolUseFailure |
+| All Claude Code members | StopFailure |
+| Members with a waiter | SessionStart |
+
+Codex needs the `Stop` entry for all members.
 
 The hook ignores events with a non-null `agent_id`.
-For a worker, a prompt records the agent process ID in `turn`.
+Each prompt writes the agent process ID to `turn` before any signal reset or waiter start.
+`Stop`, `Interrupt` and `StopFailure` empty the record.
+`Interrupt` and `StopFailure` start no waiter and send no notice to the director.
+
 A tool event checks settings only when the worker has mail.
 A settings fault triggers a notice. Valid settings clear the notice mark.
-Prompts and tool events return mail in `hookSpecificOutput.additionalContext` or print nothing if no mail waits.
+For workers, prompts and tool events return mail in `hookSpecificOutput.additionalContext` or print nothing if no mail waits.
 The JSON output fits in 10,000 bytes. A single large message gives its header and archive path.
-`Stop` empties `turn` if it exists.
-It skips unread mail from programs that this worker started in its current conversation.
+`Stop` skips unread mail from programs that this worker started in its current conversation.
 For each other unread message, it notifies the director unless the director already got a notice.
 The worker hook starts no waiter and never holds the turn.
-
-After an interrupt or error, `turn` can identify a live agent until the next `Stop` or process exit.
-During this time, `send` omits `, not in a turn` and sends no notice to the director.
-The next prompt delivers the saved mail to the worker.
 
 For other members, only a user prompt starts quiet time. The hook then resets mail signals.
 Generated prompts and `SessionStart` reset signals and preserve quiet time.
 A waiter signal preserves both.
 For Codex `SessionStart` with source `startup`, `resume` or `clear`, the next prompt handles signals and starts the waiter.
 A Claude agent that did not read its mail during its turn gets one more signal after the turn.
-For Codex, `Stop` only starts a missing waiter. It preserves the signal record.
+For Codex, `Stop` preserves signal states and starts a missing waiter.
 The hook uses the agent family and the event session ID for settings notices.
-The hook starts the waiter for these members.
+The hook starts a waiter at a prompt, an eligible start or a normal stop.
 
 ### Wait
 
@@ -336,6 +337,31 @@ It skips the notice if that holder owns the affected mailbox.
 The `signal-notice` mark in that mailbox prevents duplicate notices. A successful queue command clears the mark.
 
 For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
+
+### Unread mail
+
+After a signal, the waiter checks for unread mail when the live recipient has no active turn record.
+The period starts at the last signal, turn end or observed end of a pause, whichever comes last.
+After `stall_alert.minutes`, the sender gets one message from `cargo-courier` with the original priority.
+
+> <recipient name> did not read your message <message ID> within <N> minutes after the last signal. <recipient name> is still running. The message still waits. You get this line only once.
+
+The line uses `1 minute` for one minute.
+The waiter skips program mail, mail to self and senders without an active staff row.
+A routine notice joins any routine mail that already waits for the sender. The sender receives them together.
+If a turn, pause or read starts while the timer runs, the waiter wakes once more and sends no notice.
+A worker receives the line in its mailbox. The line starts no worker.
+A full mailbox causes a retry after another full period.
+
+Limits
+
+- A Codex error ends a turn without a hook. No line comes until a later turn ends.
+- If a Claude signal starts no prompt, no process counts the minutes.
+- With one or two minutes, Codex compaction before the prompt hook can cause a false notice.
+- A second signal starts the period again for all unread mail.
+- Without `Interrupt` and `StopFailure`, an interrupt or Claude error prevents a notice until the next normal turn end.
+- Another tool's `Stop` hook can send the agent back to work. A notice can arrive during that turn.
+- Codex can start a turn without the prompt hook, for example after a result from its own helper. That turn has no record. A notice can arrive during that turn.
 
 ### Exit codes for send, read and status
 
@@ -454,7 +480,7 @@ Each command that requires settings refuses to work without this line.
 
 The commands `send`, `read` and `status` require the settings below.
 `hook` reports a settings fault. Only a Claude member with waiter support can start a waiter without settings.
-The `wait` command starts before the program loads settings and uses none of them.
+The waiter loads settings for eligible unread mail and for Codex queue fault notices.
 
 Put the five UTF-8 files in `$CONF_DIR` or `~/.claude/config`.
 Each file has a limit of 65,536 bytes. Each setting needs a line of the form `key=value`.
@@ -482,6 +508,7 @@ Use whole numbers for counts and sizes. A positive integer can be at most 18,446
 | `send_repeat_guard.conf` | `window_seconds` | Whole seconds, at least 1 |
 | | `repeat_count` | Whole number, at least 3 |
 | `waits.conf` | `size.short.seconds` | Whole seconds for one Codex signal or phone alert, at least 1 |
+| | `stall_alert.minutes` | Whole minutes before an unread notice, at least 1 |
 | `user_zone.conf` | `zone` | Name of an available zone file, such as `UTC` |
 | `machines.conf` | `aliases` | One or more machine aliases separated by spaces |
 | | `<alias>.hosts` | One or more host names for each alias, separated by spaces |
@@ -496,7 +523,7 @@ The two priorities have independent limits. Each file in `new/` counts at its fu
 `read` writes the fault once on standard error.
 For a missing or invalid setting, the error names the key.
 On a settings fault, `send`, `read` and main prompt, start or stop hooks send one urgent notice to the holder of `courier.alert.duty`.
-The same rule applies to tool events with mail for a worker.
+The same rule applies to worker tool events with mail and to the waiter check for eligible unread mail.
 Duty selection skips rows with `worktree.state` equal to `removed` or `doc.state` equal to `wrapped`.
 Other state values and missing states do not exclude a row.
 If it cannot read that duty, it uses `message-owner-notices`.
@@ -507,7 +534,7 @@ A nonempty mark prevents another settings notice. A failed store leaves the mark
 The next `send`, `read` or hook that reads settings tries again.
 `status` never sends a settings notice.
 With valid settings, `send`, `read`, `status ID` and hook events that read settings empty the mark under its lock.
-`wait` leaves the mark unchanged.
+When `wait` checks unread mail, it writes the mark after a settings notice and clears it after a successful settings load.
 Helper events and tool events without worker mail skip the settings check.
 They send no notice and leave the mark unchanged.
 

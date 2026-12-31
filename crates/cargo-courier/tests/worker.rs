@@ -360,6 +360,8 @@ fn tools_and_stop_respect_helpers_and_unread_mail() -> IoResult<()> {
             ("PostToolUseFailure", json!("nested")),
             ("UserPromptSubmit", json!("nested")),
             ("Stop", json!("nested")),
+            ("Interrupt", json!("nested")),
+            ("StopFailure", json!("nested")),
             ("Stop", Value::Null),
         ] {
             let mut request = input(event);

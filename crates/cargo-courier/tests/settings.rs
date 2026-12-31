@@ -76,13 +76,14 @@ fn both_commands_name_each_missing_or_invalid_setting() -> io::Result<()> {
         ("send_repeat_guard.conf", "repeat_count", "3", "2"),
         ("send.conf", "courier.batch.bytes", "32768", "4095"),
         ("waits.conf", "size.short.seconds", "3600", "0"),
+        ("waits.conf", "stall_alert.minutes", "5", "0"),
         ("user_zone.conf", "zone", "UTC", "Invalid/Zone"),
         ("machines.conf", "remote.hosts", "elsewhere.invalid", ""),
     ] {
         let line = format!("{key}={value}\n");
         for replacement in [String::new(), format!("{key}={invalid}\n")] {
             let machine = Machine::new(&[(&line, &replacement)])?;
-            let expected = if file == "waits.conf" && replacement.is_empty() {
+            let expected = if key == "size.short.seconds" && replacement.is_empty() {
                 fs::remove_file(machine.0.path().join("conf").join(file))?;
                 ExpectedFault::MissingFile
             } else {

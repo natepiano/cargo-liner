@@ -76,7 +76,7 @@ impl StaffWatch {
         Ok(paused(&path, id))
     }
 
-    fn stop(&mut self, events: &OwnedFd) -> Result<(), Problem> {
+    pub(super) fn stop(&mut self, events: &OwnedFd) -> Result<(), Problem> {
         if let Self::Watching(descriptor) = *self {
             inotify::remove_watch(events, descriptor)
                 .map_err(|error| outcome::failed("stop watching staff folder", error))?;
@@ -94,7 +94,8 @@ pub(super) enum Deadline {
 }
 
 pub(super) struct Batch {
-    names:               String,
+    pub(super) names:    String,
+    pub(super) held:     bool,
     pub(super) count:    usize,
     pub(super) deadline: Deadline,
 }
@@ -176,6 +177,7 @@ pub(super) fn scan(
     let quiet = QuietPeriod::read(folder);
     let mut batch = Batch {
         names:    String::new(),
+        held:     false,
         count:    0,
         deadline: Deadline::OnChange,
     };
@@ -216,9 +218,6 @@ pub(super) fn scan(
             batch.signal(&name, state);
         }
     }
-    // A due signal can still need the watch for a missing Codex account.
-    if !held && batch.count == 0 {
-        staff.stop(events)?;
-    }
+    batch.held = held;
     Ok(batch)
 }

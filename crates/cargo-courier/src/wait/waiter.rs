@@ -47,20 +47,33 @@ use super::mail::Deadline;
 use super::mail::StaffWatch;
 use super::pages;
 use super::pages::CleanRanges;
+use super::unread::UnreadClock;
 use crate::constants;
 use crate::constants::FAILURE_STATUS;
 use crate::constants::NEW;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::constants::PROGRAM;
+use crate::identity::Family;
 use crate::mailbox::MAILBOXES_FOLDER;
 use crate::notice;
 use crate::outcome;
 use crate::outcome::Problem;
 
-struct Agent {
+pub(super) struct Agent {
     pid:      Pid,
     pidfd:    OwnedFd,
     delivery: Delivery,
+}
+
+impl Agent {
+    pub(super) fn alive(&self) -> bool { matches!(ended(&self.pidfd), Ok(false)) }
+
+    pub(super) const fn family(&self) -> Family {
+        match self.delivery {
+            Delivery::Claude => Family::Claude,
+            Delivery::Codex { .. } => Family::Codex,
+        }
+    }
 }
 
 enum Delivery {
@@ -216,6 +229,7 @@ fn listen(agent: &Agent, id: &str) -> Result<ExitCode, Problem> {
     watch(&events, &new)?;
     watch(&events, &folder)?;
     let mut staff = StaffWatch::Inactive;
+    let mut clock = UnreadClock::default();
     loop {
         if ended(&agent.pidfd)? {
             return Ok(ExitCode::SUCCESS);
@@ -231,7 +245,7 @@ fn listen(agent: &Agent, id: &str) -> Result<ExitCode, Problem> {
         };
         let batch = scan(&mut staff)?;
         if batch.count == 0 {
-            let deadline = batch.deadline;
+            let deadline = clock.deadline(agent, &folder, id, &batch, &events, &mut staff);
             drop(batch);
             wait_for_mail(&events, &agent.pidfd, deadline)?;
             continue;
@@ -337,7 +351,11 @@ fn poll_with_release(
     loop {
         let timeout = match deadline {
             Deadline::At(due) => Some(
-                Timespec::try_from(due.saturating_sub(mail::now())).map_err(|error| {
+                Timespec::try_from(
+                    due.saturating_sub(mail::now())
+                        .min(Duration::from_secs(i64::MAX.unsigned_abs())),
+                )
+                .map_err(|error| {
                     outcome::failed("convert poll timeout", io::Error::other(error))
                 })?,
             ),

@@ -1,5 +1,7 @@
 //! The mailbox lock orders turn changes and checks after publication.
 
+#[cfg(target_os = "linux")]
+use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
@@ -42,15 +44,17 @@ impl Mailbox {
         outcome::at("write", &path, writeln!(file, "{pid}"))
     }
 
+    // Keep the mailbox lock until the hook publishes the new signal time.
     #[cfg(target_os = "linux")]
-    pub(crate) fn end_turn(&self) -> IoResult<()> {
-        let _guard = lock::lock(&self.root.join(LOCK), LockMode::Create)?;
+    pub(crate) fn end_turn(&self) -> IoResult<File> {
+        let guard = lock::lock(&self.root.join(LOCK), LockMode::Create)?;
         let path = self.root.join(TURN);
         match lock::lock(&path, LockMode::Existing) {
             Ok(file) => outcome::at("empty", &path, file.set_len(0)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
-        }
+        }?;
+        Ok(guard)
     }
 
     pub(crate) fn in_turn(&self) -> IoResult<bool> {

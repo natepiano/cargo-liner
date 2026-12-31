@@ -36,7 +36,10 @@ impl Machine {
                     "aliases=local remote\nlocal.hosts={host}\nremote.hosts=elsewhere.invalid\n"
                 ),
             ),
-            ("waits.conf", "size.short.seconds=3600\n".to_owned()),
+            (
+                "waits.conf",
+                "size.short.seconds=3600\nstall_alert.minutes=5\n".to_owned(),
+            ),
             ("user_zone.conf", "zone=UTC\n".to_owned()),
             (
                 "send_repeat_guard.conf",
