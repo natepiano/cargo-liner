@@ -28,7 +28,7 @@ use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
 use crate::fixtures::json as json_output;
 use crate::git::CommandDeadlineExt as _;
-use crate::git_configuration;
+use crate::lifecycle_templates;
 use crate::linked_checkout;
 use crate::loose_refs;
 
@@ -49,11 +49,29 @@ pub(super) const REWRITE_MAIN: RepositoryTemplate = RepositoryTemplate {
     build:      build_rewrite_main,
 };
 
+// Share the claim before the first commit writes a fingerprint for the holder.
+const CLAIMED_PHASE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "rewrite-claimed-phase",
+        build: |root| {
+            REWRITE_MAIN.restore_into(root);
+            write_state(root, &RewriteRepository::at_root(root).start_phase());
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+fn restore_claimed_phase(root: &Path) -> (RewriteRepository, String) {
+    CLAIMED_PHASE.restore_into(root);
+    (RewriteRepository::at_root(root), read_state(root))
+}
+
 /// An active phase containing both protected hunks, before either split workflow.
 pub(super) const SPLIT_ACTIVE_PHASE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "split-active-phase",
-        build: |root| build_split_phase(root, SplitReservationStage::Active),
+        build: build_split_phase,
         ..REWRITE_MAIN
     },
     ..TWO_REBASE_HISTORY
@@ -63,7 +81,11 @@ pub(super) const SPLIT_ACTIVE_PHASE: LedgerTemplate = LedgerTemplate {
 pub(super) const SPLIT_OUTSTANDING_PHASE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "split-outstanding-phase",
-        build: |root| build_split_phase(root, SplitReservationStage::Outstanding),
+        build: |root| {
+            restore_split_holder(root, SPLIT_ACTIVE_PHASE);
+            let state: SplitPhaseState = read_state(root);
+            RewriteRepository::at_root(root).checkpoint(&state.id);
+        },
         ..REWRITE_MAIN
     },
     ..TWO_REBASE_HISTORY
@@ -76,15 +98,10 @@ pub(super) struct SplitPhaseState {
     pub(super) old_tip: String,
 }
 
-fn build_split_phase(root: &Path, stage: SplitReservationStage) {
-    REWRITE_MAIN.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
-    let id = fixture.start_phase();
+fn build_split_phase(root: &Path) {
+    let (fixture, id) = restore_claimed_phase(root);
     fixture.commit("one", "two");
     let old_tip = fixture.head();
-    if matches!(stage, SplitReservationStage::Outstanding) {
-        fixture.checkpoint(&id);
-    }
     write_state(root, &SplitPhaseState { id, old_tip });
 }
 
@@ -93,9 +110,9 @@ pub(super) const ONE_HUNK_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "one-hunk-checkpoint",
         build: |root| {
-            REWRITE_MAIN.restore_into(root);
-            let fixture = RewriteRepository::at_root(root);
-            let id = fixture.start_checkpoint("one", "base");
+            let (fixture, id) = restore_claimed_phase(root);
+            fixture.commit("one", "base");
+            fixture.checkpoint(&id);
             write_state(
                 root,
                 &SplitPhaseState {
@@ -154,7 +171,7 @@ pub(super) const UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT: LedgerTemplate = Le
     repository: RepositoryTemplate {
         name: "unholdable-rewrite-beside-other-checkpoint",
         build: |root| {
-            restore_two_checkpoints(root);
+            TWO_CHECKPOINTS.restore_into(root);
             let holder = RewriteRepository::at_root(root).holder;
             amend_with_unreserved_file(&holder, r"bad\name.txt");
         },
@@ -169,7 +186,7 @@ pub(super) const TWO_CHECKPOINTS_WITH_PENDING_AMENDS: LedgerTemplate = LedgerTem
     repository: RepositoryTemplate {
         name: "two-checkpoints-with-pending-amends",
         build: |root| {
-            restore_two_checkpoints(root);
+            TWO_CHECKPOINTS.restore_into(root);
             let journal = root.join(JOURNAL_PATH);
             // The hooks cannot write to the journal, so each marker stays.
             let permissions = make_read_only(&journal);
@@ -184,8 +201,16 @@ pub(super) const TWO_CHECKPOINTS_WITH_PENDING_AMENDS: LedgerTemplate = LedgerTem
     ..TWO_REBASE_HISTORY
 };
 
-/// Restore [`CHECKPOINT_BEFORE_OTHER_REBASE`], and release the other reservation too.
-fn restore_two_checkpoints(root: &Path) {
+const TWO_CHECKPOINTS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "two-checkpoints-before-rewrite",
+        build: build_two_checkpoints,
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+fn build_two_checkpoints(root: &Path) {
     CHECKPOINT_BEFORE_OTHER_REBASE.restore_into(root);
     let OtherReservationState { other_id, .. } = read_state(root);
     let release = run_berth(
@@ -344,7 +369,7 @@ pub(super) const ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT: LedgerTemplate = Ledger
         build: |root| {
             build_accepted_file_checkpoint(
                 root,
-                ApplyPreparation::Conflicted,
+                APPLY_CONFLICTED_CHECKPOINT,
                 &["holder addition\nsecond addition\n"],
             );
         },
@@ -373,7 +398,7 @@ pub(super) struct OtherReservationState {
 pub(super) const ACTIVE_BEFORE_OTHER_REBASE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "active-before-other-rebase",
-        build: |root| build_before_other_rebase(root, SplitReservationStage::Active),
+        build: build_before_other_rebase,
         ..REWRITE_MAIN
     },
     ..TWO_REBASE_HISTORY
@@ -383,7 +408,11 @@ pub(super) const ACTIVE_BEFORE_OTHER_REBASE: LedgerTemplate = LedgerTemplate {
 pub(super) const CHECKPOINT_BEFORE_OTHER_REBASE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "checkpoint-before-other-rebase",
-        build: |root| build_before_other_rebase(root, SplitReservationStage::Outstanding),
+        build: |root| {
+            ACTIVE_BEFORE_OTHER_REBASE.restore_into(root);
+            let state: OtherReservationState = read_state(root);
+            RewriteRepository::at_root(root).checkpoint(&state.id);
+        },
         ..REWRITE_MAIN
     },
     ..TWO_REBASE_HISTORY
@@ -434,7 +463,7 @@ pub(super) struct PendingRewriteState {
 fn build_pending_rewrite(root: &Path, other_stage: SplitReservationStage) {
     match other_stage {
         SplitReservationStage::Active => CHECKPOINT_BEFORE_OTHER_REBASE.restore_into(root),
-        SplitReservationStage::Outstanding => restore_two_checkpoints(root),
+        SplitReservationStage::Outstanding => TWO_CHECKPOINTS.restore_into(root),
     }
     let reservations: OtherReservationState = read_state(root);
     if matches!(other_stage, SplitReservationStage::Outstanding) {
@@ -508,7 +537,7 @@ pub(super) fn remove_commit_ref(root: &Path, id: &str, commit: &str) {
     GIT.run_without_hooks(root, ["update-ref", "-d", &commit_reference(id, commit)]);
 }
 
-fn build_before_other_rebase(root: &Path, stage: SplitReservationStage) {
+fn build_before_other_rebase(root: &Path) {
     REWRITE_MAIN.restore_into(root);
     let fixture = RewriteRepository::at_root(root);
     let trunk = GIT.stdout(root, ["rev-parse", "main"]);
@@ -533,9 +562,6 @@ fn build_before_other_rebase(root: &Path, stage: SplitReservationStage) {
     let id = fixture.start_phase();
     fixture.commit("one", "base");
     let old_tip = fixture.head();
-    if matches!(stage, SplitReservationStage::Outstanding) {
-        fixture.checkpoint(&id);
-    }
     write_state(
         root,
         &OtherReservationState {
@@ -549,10 +575,8 @@ fn build_before_other_rebase(root: &Path, stage: SplitReservationStage) {
 }
 
 fn build_apply_checkpoint(root: &Path, preparation: ApplyPreparation) {
-    REWRITE_MAIN.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
+    let (fixture, id) = restore_claimed_phase(root);
     let old_start = fixture.head();
-    let id = fixture.start_phase();
     if !matches!(preparation, ApplyPreparation::Conflicted) {
         fixture.commit("one", "base");
     }
@@ -604,8 +628,8 @@ fn build_apply_checkpoint(root: &Path, preparation: ApplyPreparation) {
 
 /// Commit each of `changes` to the accepted file, then more phase work. Assert that a second
 /// release protects the last commit, and record that commit as `old_tip`.
-fn build_accepted_file_checkpoint(root: &Path, preparation: ApplyPreparation, changes: &[&str]) {
-    build_apply_checkpoint(root, preparation);
+fn build_accepted_file_checkpoint(root: &Path, checkpoint: LedgerTemplate, changes: &[&str]) {
+    checkpoint.restore_into(root);
     let fixture = RewriteRepository::at_root(root);
     let checkpoint: ApplyCheckpointState = read_state(root);
     for change in changes {
@@ -635,7 +659,7 @@ fn build_accepted_file_checkpoint(root: &Path, preparation: ApplyPreparation, ch
 /// Build the checkpoint, then rebase the holder onto `main`. The rebase stops, because `main` added
 /// the accepted file too.
 fn rebase_accepted_file(root: &Path, changes: &[&str]) -> RewriteRepository {
-    build_accepted_file_checkpoint(root, ApplyPreparation::Uninterrupted, changes);
+    build_accepted_file_checkpoint(root, APPLY_UNINTERRUPTED_CHECKPOINT, changes);
     let fixture = RewriteRepository::at_root(root);
     let stopped = GIT.output(&fixture.holder, ["rebase", "main"]);
     assert!(
@@ -714,21 +738,8 @@ pub(super) const SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT: LedgerTemplate = Ledg
 };
 
 fn build_switched_checkout(root: &Path) {
-    build_split_phase(root, SplitReservationStage::Outstanding);
-    let state: SplitPhaseState = serde_json::from_slice(
-        &fs::read(root.join(STATE_PATH)).expect("split phase state should read"),
-    )
-    .expect("split phase state should decode");
-    write_state(
-        root,
-        &SplitLowerCheckpointState {
-            trunk:         GIT.stdout(root, ["rev-parse", "main"]),
-            lower:         state.id,
-            old_upper:     state.old_tip.clone(),
-            old_lower:     state.old_tip,
-            active_phases: Vec::new(),
-        },
-    );
+    let (_, state) = build_lower_checkpoint(root);
+    write_state(root, &state);
 }
 
 /// Reservation identities and final interval tips left by the two-rebase prefix.
@@ -768,13 +779,7 @@ fn write_state(root: &Path, state: &impl Serialize) {
 }
 
 fn build_rewrite_main(root: &Path) {
-    GIT.run(root, ["init", "--quiet", "--initial-branch=main"]);
-    git_configuration::append_git_configuration(root, "\n[user]\n name = Berth Test\n email = berth@example.invalid\n[maintenance]\n auto = false\n[gc]\n auto = 0\n").expect("git configuration should write");
-    fs::write(root.join("README.md"), "scratch repository\n").expect("scratch file should write");
-    GIT.run(root, ["add", "README.md"]);
-    GIT.run(root, ["commit", "--quiet", "-m", "initial"]);
-    GIT.run(root, ["tag", "initial-state"]);
-    assert!(run_berth(root, &["init"]).status.success());
+    lifecycle_templates::INITIALIZED_REPOSITORY.restore_into(root);
     fs::write(root.join("phase.txt"), contents("base", "base")).expect("phase base should write");
     GIT.run(
         root,
@@ -900,13 +905,6 @@ impl RewriteRepository {
         reservation_id(&claimed)
     }
 
-    pub(super) fn start_checkpoint(&self, first: &str, later: &str) -> String {
-        let id = self.start_phase();
-        self.commit(first, later);
-        self.checkpoint(&id);
-        id
-    }
-
     pub(super) fn commit(&self, first: &str, later: &str) {
         fs::write(self.holder.join("phase.txt"), contents(first, later))
             .expect("tracked phase should write");
@@ -983,9 +981,7 @@ impl RewriteRepository {
 }
 
 fn build_two_rebase_history(root: &Path) {
-    REWRITE_MAIN.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
-    let first = fixture.start_phase();
+    let (fixture, first) = restore_claimed_phase(root);
     fixture.commit("one", "base");
     let first_old_tip = fixture.head();
     fixture.checkpoint(&first);
@@ -1270,14 +1266,22 @@ fn commit_file(root: &Path, path: &str, content: &str, message: &str) {
     GIT.run(root, ["commit", "--quiet", "-m", message]);
 }
 
+// The next commit must update the same fingerprint. Restore renews IDs only inside files.
+fn restore_split_holder(root: &Path, template: LedgerTemplate) {
+    template.restore_with_worktree_file(root, "fixture-holder", |id| {
+        root.join(format!(".git/cargo-berth/drift-fingerprint-{id}.json"))
+    });
+}
+
 fn build_stacked_upper_checkpoint(root: &Path) {
-    REWRITE_MAIN.restore_into(root);
+    restore_split_holder(root, SPLIT_ACTIVE_PHASE);
     let fixture = RewriteRepository::at_root(root);
-    let trunk = fixture.head();
-    let upper = fixture.start_phase();
-    fixture.commit("one", "two");
-    let old_lower = fixture.head();
-    GIT.run(&fixture.holder, ["branch", "lower"]);
+    let SplitPhaseState {
+        id: upper,
+        old_tip: old_lower,
+    } = read_state(root);
+    let trunk = loose_refs::read_loose_ref(root, "refs/heads/main");
+    GIT.run_without_hooks(&fixture.holder, ["branch", "lower"]);
     fixture.commit("one", "three");
     let old_upper = fixture.head();
     fixture.checkpoint(&upper);
@@ -1302,7 +1306,7 @@ fn build_active_retention(root: &Path) {
 
 fn build_updated_sibling(root: &Path) {
     let (fixture, mut state) = build_lower_checkpoint(root);
-    GIT.run(&fixture.holder, ["branch", "lower"]);
+    GIT.run_without_hooks(&fixture.holder, ["branch", "lower"]);
     state.active_phases.push(fixture.start_phase());
     fixture.commit("one", "three");
     state.old_upper = fixture.head();
@@ -1310,13 +1314,13 @@ fn build_updated_sibling(root: &Path) {
 }
 
 fn build_lower_checkpoint(root: &Path) -> (RewriteRepository, SplitLowerCheckpointState) {
-    REWRITE_MAIN.restore_into(root);
+    restore_split_holder(root, SPLIT_OUTSTANDING_PHASE);
     let fixture = RewriteRepository::at_root(root);
-    let trunk = fixture.head();
-    let lower = fixture.start_phase();
-    fixture.commit("one", "two");
-    let old_lower = fixture.head();
-    fixture.checkpoint(&lower);
+    let SplitPhaseState {
+        id: lower,
+        old_tip: old_lower,
+    } = read_state(root);
+    let trunk = loose_refs::read_loose_ref(root, "refs/heads/main");
     let state = SplitLowerCheckpointState {
         trunk,
         lower,
@@ -1356,7 +1360,7 @@ pub(super) fn stop_stacked_split_rebase(
     if matches!(change, SplitRefChange::UpdatedSibling) {
         revisions.push("--update-refs");
     }
-    split_rebase::stop_with_editor(&fixture.holder, editor, &revisions);
+    split_rebase::stop_with_editor(&fixture.holder, editor, trunk, &revisions);
 }
 
 /// Move HEAD before the pending event is consumed, including through checkout hooks.
@@ -1705,27 +1709,27 @@ pub(super) const DRAINED_SPLIT_SIBLING_CHECKPOINT: LedgerTemplate = LedgerTempla
 };
 
 fn build_drained_retention_checkpoint(root: &Path) {
-    build_continued_retention(root);
+    CONTINUED_SPLIT_RETENTION.restore_into(root);
     build_drained_checkpoint(root, SplitRefChange::ActiveRetention);
 }
 
 fn build_drained_sibling_checkpoint(root: &Path) {
-    build_continued_sibling(root);
+    CONTINUED_SPLIT_SIBLING.restore_into(root);
     build_drained_checkpoint(root, SplitRefChange::UpdatedSibling);
 }
 
 fn build_continued_retention(root: &Path) {
-    build_active_retention(root);
+    restore_split_holder(root, SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION);
     build_continued_split(root, SplitRefChange::ActiveRetention);
 }
 
 fn build_continued_sibling(root: &Path) {
-    build_updated_sibling(root);
+    restore_split_holder(root, SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING);
     build_continued_split(root, SplitRefChange::UpdatedSibling);
 }
 
 fn build_continued_switched(root: &Path) {
-    build_switched_checkout(root);
+    SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT.restore_into(root);
     build_continued_split(root, SplitRefChange::SwitchedCheckout);
 }
 
@@ -1764,7 +1768,7 @@ pub(super) const DRAINED_SPLIT_SWITCHED_CHECKPOINT: LedgerTemplate = LedgerTempl
     repository: RepositoryTemplate {
         name: "drained-split-switched-checkpoint",
         build: |root| {
-            build_continued_switched(root);
+            CONTINUED_SPLIT_SWITCHED.restore_into(root);
             build_drained_checkpoint(root, SplitRefChange::SwitchedCheckout);
         },
         ..REWRITE_MAIN
@@ -2007,6 +2011,7 @@ impl SplitWorkflow {
                 split_rebase::stop_with_editor(
                     &fixture.holder,
                     editor,
+                    "HEAD^",
                     &["--onto", "main", "HEAD^"],
                 );
             },

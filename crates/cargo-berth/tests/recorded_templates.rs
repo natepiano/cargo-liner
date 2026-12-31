@@ -20,6 +20,7 @@ mod checkpoint_group_templates;
 #[path = "support/proof_subject_templates.rs"]
 mod proof_subject_templates;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::fs::OpenOptions;
@@ -27,7 +28,8 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::Barrier;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -138,7 +140,6 @@ use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
-use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::fixture_cache_root;
 use crate::fixtures::fixture_tempdir;
 use crate::git::fixture_output_with_deadline;
@@ -288,18 +289,20 @@ fn main() {
         .is_some_and(|argument| argument == "--probe-failed-template")
     {
         let directory = PathBuf::from(arguments.next().expect("failure probe needs a directory"));
-        let template = LedgerTemplate {
-            repository: RepositoryTemplate {
-                name: "failed-fixture",
-                build: |_| {
-                    eprintln!("deliberate fixture build failure");
-                    std::panic::resume_unwind(Box::new("deliberate fixture build failure"));
-                },
-                ..edges_templates::RECORDED_PROJECTION.repository
-            },
-            ..edges_templates::RECORDED_PROJECTION
-        };
-        prepare_template_builds(&[template], &directory);
+        if arguments
+            .next()
+            .is_some_and(|argument| argument == "--shared-base")
+        {
+            prepare_template_builds(
+                &[
+                    recorded_history::template("first-parent", build_from_failed_base),
+                    recorded_history::template("second-parent", build_from_failed_base),
+                ],
+                &directory,
+            );
+        } else {
+            prepare_template_builds(&[FAILED_FIXTURE], &directory);
+        }
         return;
     }
     if env::args().any(|argument| argument == "--list") {
@@ -375,34 +378,28 @@ const fn single_target_probe_templates() -> [LedgerTemplate; 2] {
 }
 
 fn templates_for_setup() -> Vec<LedgerTemplate> {
-    recorded_populations()
-        .into_iter()
+    let templates: Vec<_> = EARLY_TEMPLATES
+        .iter()
+        .copied()
         .chain([
             integration_parent_reservations::PARENT_RESERVATION,
             integration_parent_reservations::UNRELATED_RESERVATION,
-            proof_subject_templates::EQUIVALENT_TARGET,
             proof_subject_templates::DIFFERENT_TARGET,
-            board_templates::ORDERED_HOLDERS,
-            board_templates::CHECKPOINTED_PREDECESSOR,
-            board_templates::LANDED_PREDECESSOR,
             board_templates::INCORPORATED_PREDECESSOR,
             engine_instruction_templates::OVERLAPPING_HOLDER,
             engine_instruction_templates::AMBIGUOUS_FIRST_TOUCH,
             engine_instruction_templates::REPLAY_SEED,
             engine_instruction_templates::POST_TOOL_USE,
             engine_instruction_templates::STALE_HOLDER,
-            ledger_templates::PACKED_CHECKPOINT,
             ledger_templates::PACKED_PREDECESSOR,
             integration_templates::ACTIVE_WITH_FOREIGN_KEPT_RELEASE,
             integration_templates::ACTIVE_WITH_FOREIGN_KEPT_SUFFIX,
             gate_fixtures::THREE_COMMIT_REBASE,
             compaction_fixture::PREPARED_COMPACTION,
             answers_fixtures::HOLDER_LIFECYCLE_START,
-            answers_fixtures::RECORDED_ORDERS,
             answers_fixtures::DEFAULT_ANSWERED_HOLDERS,
             answers_fixtures::HOLDERS_ORDERED_BY_ANOTHER_RUN,
             edges_fixtures::ORPHANED_MIDDLE_START,
-            SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT,
             INTERACTIVE_ACTIVE_FIRST_SPLIT,
             SOFT_ACTIVE_FIRST_SPLIT,
             INTERACTIVE_CHECKPOINT_FIRST_SPLIT,
@@ -413,18 +410,13 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
             gate_templates::DEFAULT_ANSWERED_GATE,
             gate_templates::SQUASHED_PREDECESSOR,
             gate_templates::REWRITTEN_PREDECESSOR,
-            gate_templates::ENROLLED_BEFORE_EDITS,
             gate_templates::ENROLLED_AFTER_FIRST_EDIT,
             drift_templates::TWO_PHASE_REBASE,
-            parallel_templates::NAMED_SEED,
             parallel_templates::NAMED_OVERLAP,
             parallel_templates::NAMED_METADATA,
-            MERGED_TRUNK_ONLY,
             MERGED_TRUNK_WITH_OWN_WORK,
-            PENDING_INTEGRATION_MERGE,
             PENDING_SIDE_MERGE,
             NEWER_TRUNK,
-            MERGED_ACTIVE_HOLDER,
             LATER_UNMERGED_HOLDER,
             SWITCHED_BRANCH_HOLDER,
             CLEAN_MERGED_HOLDER,
@@ -438,7 +430,13 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
         .chain(OVERLAP_SLOW_HISTORIES.iter().copied())
         .chain(LIVENESS_SLOW_HISTORIES.iter().copied())
         .chain(DRIFT_HELPER_HISTORIES.iter().copied())
-        .collect()
+        .collect();
+    let mut names = HashSet::new();
+    for template in &templates {
+        let name = template.repository.name;
+        assert!(names.insert(name), "duplicate setup template {name}");
+    }
+    templates
 }
 
 enum SetupTestSelection {
@@ -465,38 +463,22 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-// Setup publishes its directory after all builds finish. Until then, `LedgerTemplate::restore_into`
-// copies shared histories from the builder's cache so each history builds once.
-const fn cached_history(mut template: LedgerTemplate, build: fn(&Path)) -> LedgerTemplate {
-    template.repository.build = build;
-    template
-}
-
-const SAVED_WORK_HISTORIES: [LedgerTemplate; 13] = [
-    cached_history(SAVED_LANE, |root| SAVED_LANE.restore_into(root)),
-    cached_history(ACTIVE_LANE, |root| ACTIVE_LANE.restore_into(root)),
+const SAVED_WORK_HISTORIES: [LedgerTemplate; 9] = [
+    SAVED_LANE_WITH_HELD_FILE,
     ACTIVE_READER,
     LANDED_ACTIVE,
     HELD_BASH,
     RESET_HOLDER,
     SAVED_FILE,
-    cached_history(SAVED_WITH_SPARE, |root| SAVED_WITH_SPARE.restore_into(root)),
     BUSY_SPARE,
     SAVED_FOLDER,
-    cached_history(HELD_BEFORE_CHECKPOINT, |root| {
-        HELD_BEFORE_CHECKPOINT.restore_into(root);
-    }),
-    cached_history(SAVED_LANE_WITH_HELD_FILE, |root| {
-        SAVED_LANE_WITH_HELD_FILE.restore_into(root);
-    }),
     TWO_SAVED_RESERVATIONS,
 ];
 
-const fn round_two_histories() -> [LedgerTemplate; 88] {
+const fn round_two_histories() -> [LedgerTemplate; 74] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
-        integration_templates::ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT,
         integration_templates::ACTIVE_BEFORE_LATER_KEPT_SUFFIX,
         integration_templates::ACTIVE_WITH_PRUNED_KEPT_BRANCH,
         integration_templates::ACTIVE_WITH_SHARED_KEPT_ANCESTOR,
@@ -504,13 +486,9 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
         ACTIVE_WITH_SHARED_PHASE_START,
         integration_templates::LONE_PHASE_AFTER_TARGET_MERGES,
         integration_templates::DIRECTOR_AND_PHASE_ON_TARGET,
-        integration_templates::DIRECTOR_PLAN_AND_PHASE_CHECKPOINT,
-        integration_templates::LONE_UNIT_WITH_PHASE_WORK,
-        integration_templates::LONE_UNIT_AFTER_FIRST_RELEASE,
         integration_templates::LONE_UNIT_AFTER_SECOND_RELEASE,
         integration_templates::LONE_UNIT_WITH_ONE_FILE_LANDED,
         integration_templates::LONE_UNIT_WITH_FOREIGN_FILE,
-        integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH,
         integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT,
         integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING,
         integration_templates::SECOND_UNIT_ABANDONED,
@@ -527,7 +505,6 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
         integration_templates::GROUP_WITH_CRISS_CROSS_TRUNK_RENAME,
         integration_templates::GROUP_WITH_CRISS_CROSS_PHASE_EDIT_RENAME,
         integration_templates::INSPECTORS_P17_WITH_UNLANDED_FOREIGN_WORK,
-        integration_templates::GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS,
         integration_templates::GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK,
         integration_templates::SAME_SESSION_MIXED_WORK,
         integration_templates::FOREIGN_CHECKPOINT_ON_TRUNK_ONLY,
@@ -540,7 +517,6 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
         integration_templates::ACTIVE_AFTER_OUTSTANDING_PHASE,
         integration_templates::ACTIVE_WITH_DISJOINT_FOREIGN_MERGE,
         integration_templates::ACTIVE_WITH_BACKDATED_FOREIGN_START,
-        CHECKPOINT_BEFORE_BACKDATED_CLAIM,
         CHECKPOINT_BEFORE_DISJOINT_PHASE,
         integration_templates::CHECKPOINT_WITH_EDIT_BEFORE_OVERLAP,
         CHECKPOINT_WITH_FOREIGN_MERGE,
@@ -558,27 +534,16 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
         DRAINED_SPLIT_SWITCHED_CHECKPOINT,
         MISSING_TARGET_CHECKPOINT,
         ADVANCED_TARGET_CHECKPOINT,
-        ONE_HUNK_CHECKPOINT,
         CHECKPOINT_AMENDED_WITH_UNRESERVED_FILE,
         CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE,
         CHECKPOINT_ABOVE_LATER_COMMIT,
         ABORTABLE_CHECKPOINT,
         CONFLICTING_TWO_HUNK_CHECKPOINT,
-        APPLY_UNINTERRUPTED_CHECKPOINT,
-        APPLY_CONFLICTED_CHECKPOINT,
         APPLY_SIDE_BRANCH_CHECKPOINT,
         ACCEPTED_FILE_COMMIT_SKIPPED,
         ACCEPTED_FILE_RESOLVED_AFTER_SKIP,
         ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT,
         UNRESERVED_REBASE_PREFIX,
-        ACTIVE_BEFORE_OTHER_REBASE,
-        CHECKPOINT_BEFORE_OTHER_REBASE,
-        cached_history(PENDING_REWRITE_WITH_OTHER_ACTIVE, |root| {
-            PENDING_REWRITE_WITH_OTHER_ACTIVE.restore_into(root);
-        }),
-        cached_history(PENDING_REWRITE_WITH_OTHER_OUTSTANDING, |root| {
-            PENDING_REWRITE_WITH_OTHER_OUTSTANDING.restore_into(root);
-        }),
         REFUSED_REF_WITH_OTHER_ACTIVE,
         REFUSED_REF_WITH_OTHER_OUTSTANDING,
         UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT,
@@ -589,62 +554,121 @@ const fn round_two_histories() -> [LedgerTemplate; 88] {
     ]
 }
 
-const fn recorded_populations() -> [LedgerTemplate; 37] {
-    [
-        edges_templates::RECORDED_PROJECTION,
-        edges_templates::MERGE_EXTENT_MAIN,
-        edges_templates::MERGE_EXTENT_PAIR,
-        edges_templates::INITIAL_INTEGRATION_PAIR,
-        edges_templates::EQUIVALENT_SUCCESSOR,
-        edges_templates::DIFFERENT_SUCCESSOR,
-        edges_templates::ONE_PREDECESSOR,
-        edges_templates::TWO_PREDECESSORS,
-        successor_templates::ONE_SUCCESSOR,
-        successor_templates::TWO_SUCCESSORS,
-        successor_templates::FOUR_SUCCESSORS,
-        edges_templates::HISTORICAL_PROOF,
-        edges_templates::COVER_LANDING,
-        edges_templates::CROSS_TARGET_PAIR,
-        edges_templates::CROSS_TARGET_AFTER_PAIR,
-        edges_templates::LEGACY_NEGATIVE_UNRELATED_GAP,
-        edges_templates::LEGACY_NEGATIVE_PROTECTED_GAP,
-        edges_templates::LEFT_RIGHT_TREES,
-        covered_branch_template::COVERED_BRANCH_HOOK,
-        ordered_target_pair_template::SEPARATE_TARGET_PAIR,
-        ordered_target_pair_template::MERGED_TARGET_PAIR,
-        PENDING_ORDERED_REWRITE,
-        TWO_PENDING_ORDERED_REWRITES,
-        gate_templates::ENROLLED_PAIR,
-        gate_templates::UNENROLLED_PAIR,
-        gate_templates::REVALIDATED_CROSS_TARGET_LANDING,
-        TWO_REBASE_HISTORY,
-        SPLIT_ACTIVE_PHASE,
-        SPLIT_OUTSTANDING_PHASE,
-        CONTINUED_SPLIT_RETENTION,
-        CONTINUED_SPLIT_SIBLING,
-        CONTINUED_SPLIT_SWITCHED,
-        DRAINED_SPLIT_RETENTION_CHECKPOINT,
-        DRAINED_SPLIT_SIBLING_CHECKPOINT,
-        STACKED_UPPER_CHECKPOINT,
-        SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION,
-        SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING,
-    ]
-}
+// Register each test template once in templates_for_setup. Move early entries here from their
+// lists. Start long chains early. Independent builds separate each base from its users.
+const EARLY_TEMPLATES: &[LedgerTemplate] = &[
+    gate_fixtures::INITIALIZED_REPOSITORY.before_run(),
+    edges_templates::INITIAL_INTEGRATION_PAIR,
+    proof_subject_templates::INITIALIZED_REPOSITORY.before_run(),
+    lifecycle_templates::INITIALIZED_REPOSITORY,
+    edges_fixtures::INITIALIZED_REPOSITORY.before_run(),
+    TWO_REBASE_HISTORY,
+    hook_repository::GIT_REPOSITORY,
+    gate_fixtures::BEFORE_PREPARED_GATE_SCOPED_COMPARISON,
+    edges_fixtures::CONFIGURED_REPOSITORY.before_run(),
+    board_templates::ORDERED_HOLDERS,
+    PENDING_ORDERED_REWRITE,
+    edges_templates::EQUIVALENT_SUCCESSOR,
+    hook_repository::INITIALIZED_REPOSITORY,
+    checkpoint_group_templates::SIBLING_COMMIT_BELOW_CLAIM,
+    gate_fixtures::BEFORE_OBSERVE_ENFORCE_AND_ONE_USE_FORCE_APPLY_TO_BOTH_DEFERRED_ENDPOINTS,
+    edges_fixtures::HISTORY_CHECKPOINT_PAIR,
+    ordered_target_pair_template::SEPARATE_TARGET_PAIR,
+    edges_fixtures::BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
+    hook_repository::CONFIGURED_REPOSITORY,
+    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_1,
+    checkpoint_group_templates::CLAIMS_REBASED_TWICE,
+    MERGED_ACTIVE_HOLDER,
+    board_templates::CHECKPOINTED_PREDECESSOR,
+    gate_fixtures::HISTORY_POST_COMMIT_CELL,
+    edges_templates::MERGE_EXTENT_MAIN,
+    gate_fixtures::HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_3,
+    gate_fixtures::HISTORY_DEFERRED_ENDPOINT_REQUESTER,
+    ACTIVE_BEFORE_OTHER_REBASE,
+    gate_templates::UNENROLLED_PAIR,
+    SAVED_LANE,
+    proof_subject_templates::EQUIVALENT_TARGET,
+    edges_fixtures::RELEASED_PREDECESSOR,
+    ledger_templates::PACKED_CHECKPOINT,
+    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_2,
+    TWO_PENDING_ORDERED_REWRITES,
+    edges_fixtures::HISTORY_SAME_TARGET_EDGE_REFUSES_INTEGRATION_BEFORE_THE_PREDECESSOR,
+    board_templates::LANDED_PREDECESSOR,
+    SPLIT_ACTIVE_PHASE,
+    gate_fixtures::HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_1,
+    gate_fixtures::HISTORY_DEFERRED_ENDPOINT_FORCE,
+    SPLIT_OUTSTANDING_PHASE,
+    gate_templates::ENROLLED_BEFORE_EDITS,
+    CHECKPOINT_BEFORE_OTHER_REBASE,
+    ACTIVE_LANE,
+    PARTLY_LANDED_PREDECESSOR,
+    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_3,
+    SPLIT_LOWER_CHECKPOINT_ACTIVE_RETENTION,
+    STACKED_UPPER_CHECKPOINT,
+    SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING,
+    edges_fixtures::HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDECESSOR_LANDS,
+    ONE_HUNK_CHECKPOINT,
+    PENDING_REWRITE_WITH_OTHER_OUTSTANDING,
+    APPLY_UNINTERRUPTED_CHECKPOINT,
+    gate_fixtures::HISTORY_DEFERRED_ENDPOINT_REPLAY,
+    SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT,
+    CONTINUED_SPLIT_RETENTION,
+    liveness_fixtures::BEFORE_ORPHAN_ALERT_AND_MANUAL_RECOVERY_USE_THE_RESERVATION_TARGET,
+    APPLY_CONFLICTED_CHECKPOINT,
+    PENDING_REWRITE_WITH_OTHER_ACTIVE,
+    integration_templates::ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT,
+    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_5,
+    CONTINUED_SPLIT_SIBLING,
+    answers_fixtures::INITIALIZED_REPOSITORY.before_run(),
+    parallel_templates::INITIALIZED_BEFORE_RUN,
+    gate_fixtures::BEFORE_ACTIVE_LOWER_RESERVATION_KEEPS_BOTH_SPLIT_COMMITS_AFTER_UPDATE_REFS,
+    integration_templates::DIRECTOR_PLAN_AND_PHASE_CHECKPOINT,
+    CONTINUED_SPLIT_SWITCHED,
+    liveness_fixtures::BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE,
+    answers_fixtures::RECORDED_ORDERS,
+    parallel_templates::NAMED_SEED,
+    MERGED_TRUNK_ONLY,
+    PENDING_INTEGRATION_MERGE,
+    integration_templates::GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS,
+    integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH,
+    integration_templates::LONE_UNIT_WITH_PHASE_WORK,
+    hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES,
+    HELD_BEFORE_CHECKPOINT,
+    SAVED_WITH_SPARE,
+    integration_templates::LONE_UNIT_AFTER_FIRST_RELEASE,
+    edges_templates::RECORDED_PROJECTION,
+    edges_templates::MERGE_EXTENT_PAIR,
+    edges_templates::DIFFERENT_SUCCESSOR,
+    CHECKPOINT_BEFORE_BACKDATED_CLAIM,
+    edges_templates::ONE_PREDECESSOR,
+    edges_templates::TWO_PREDECESSORS,
+    successor_templates::ONE_SUCCESSOR,
+    successor_templates::TWO_SUCCESSORS,
+    successor_templates::FOUR_SUCCESSORS,
+    edges_templates::HISTORICAL_PROOF,
+    edges_templates::COVER_LANDING,
+    edges_templates::CROSS_TARGET_PAIR,
+    edges_templates::CROSS_TARGET_AFTER_PAIR,
+    edges_templates::LEGACY_NEGATIVE_UNRELATED_GAP,
+    edges_templates::LEGACY_NEGATIVE_PROTECTED_GAP,
+    edges_templates::LEFT_RIGHT_TREES,
+    covered_branch_template::COVERED_BRANCH_HOOK,
+    ordered_target_pair_template::MERGED_TARGET_PAIR,
+    gate_templates::ENROLLED_PAIR,
+    gate_templates::REVALIDATED_CROSS_TARGET_LANDING,
+    DRAINED_SPLIT_RETENTION_CHECKPOINT,
+    DRAINED_SPLIT_SIBLING_CHECKPOINT,
+];
 
-/// Bound stalled setup rather than leave nextest waiting on a stuck fixture child.
-fn require_template_progress(
-    progress: &mpsc::Receiver<Result<&str, &str>>,
-    names: &[&str],
-    deadline: Duration,
-) {
+/// Stop setup if no builder makes progress before the deadline.
+fn require_template_progress(progress: &mpsc::Receiver<&str>, names: &[&str], deadline: Duration) {
     let mut unfinished = names.to_vec();
     while !unfinished.is_empty() {
         match progress.recv_timeout(deadline) {
-            Ok(Ok(name)) => {
+            Ok(name) => {
                 unfinished.retain(|pending| *pending != name);
                 eprintln!("cargo-berth template complete: {name}");
             },
-            Ok(Err(name)) => eprintln!("cargo-berth template failed: {name}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 eprintln!(
                     "cargo-berth template SETUP failed: no template completed within {deadline:?}; unfinished templates: {}",
@@ -663,19 +687,48 @@ fn require_template_progress(
     }
 }
 
+const FAILED_FIXTURE: LedgerTemplate = recorded_history::template("failed-fixture", |_| {
+    eprintln!("deliberate fixture build failure");
+    std::panic::resume_unwind(Box::new("deliberate fixture build failure"));
+});
+
+fn build_from_failed_base(root: &Path) {
+    // Both parents must start before either can fail. The base lock admits only one builder.
+    static PARENTS: Barrier = Barrier::new(2);
+    PARENTS.wait();
+    FAILED_FIXTURE.restore_into(root);
+}
+
 fn assert_failed_template_name() {
-    let directory = fixture_tempdir("failed-template-probe-");
-    let output = Command::new(env::current_exe().expect("builder should resolve"))
-        .arg("--probe-failed-template")
-        .arg(directory.path())
-        .output()
-        .expect("failed setup probe should run");
-    assert_eq!(output.status.code(), Some(1));
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("deliberate fixture build failure"));
-    assert!(diagnostic.contains("template failed: failed-fixture"));
-    assert!(diagnostic.contains("workers stopped; unfinished templates: failed-fixture"));
-    assert!(!diagnostic.contains("no template completed within"));
+    for (arguments, unfinished) in [
+        (&[][..], "failed-fixture"),
+        (&["--shared-base"][..], "first-parent, second-parent"),
+    ] {
+        let directory = fixture_tempdir("failed-template-probe-");
+        let output = Command::new(env::current_exe().expect("builder should resolve"))
+            .arg("--probe-failed-template")
+            .arg(directory.path())
+            .args(arguments)
+            .output()
+            .expect("failed setup probe should run");
+        assert_eq!(output.status.code(), Some(1));
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            diagnostic
+                .matches("deliberate fixture build failure")
+                .count(),
+            1
+        );
+        let failures: Vec<_> = diagnostic
+            .lines()
+            .filter_map(|line| line.strip_prefix("cargo-berth template failed: "))
+            .collect();
+        assert_eq!(failures, ["failed-fixture"], "{diagnostic}");
+        assert!(diagnostic.contains(&format!(
+            "workers stopped; unfinished templates: {unfinished}"
+        )));
+        assert!(!diagnostic.contains("no template completed within"));
+    }
 }
 
 fn assert_stalled_template_deadline() {
@@ -802,22 +855,12 @@ fn assert_template_artifacts(builds: &Path, templates: &[LedgerTemplate]) {
 
 const GATE_SLOW_HISTORIES: &[LedgerTemplate] = &[
     gate_fixtures::HISTORY_LOWER_BEFORE_UPDATE_REFS,
-    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_1,
-    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_2,
-    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_3,
-    gate_fixtures::HISTORY_PREPARED_SUBJECT_PASS_5,
     gate_fixtures::ORDERED_SUCCESSOR_RETRY,
     gate_fixtures::DEFAULT_ANSWERED_SUCCESSOR_RETRY,
     gate_fixtures::HISTORY_LOCK_DEADLINE,
-    gate_fixtures::HISTORY_POST_COMMIT_CELL,
-    gate_fixtures::HISTORY_DEFERRED_ENDPOINT_REQUESTER,
-    gate_fixtures::HISTORY_DEFERRED_ENDPOINT_FORCE,
-    gate_fixtures::HISTORY_DEFERRED_ENDPOINT_REPLAY,
 
     gate_fixtures::HISTORY_SETTLED_PREDECESSOR_GATE,
     gate_fixtures::HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P33C0,
-    gate_fixtures::BEFORE_OBSERVE_ENFORCE_AND_ONE_USE_FORCE_APPLY_TO_BOTH_DEFERRED_ENDPOINTS,
-    gate_fixtures::BEFORE_ACTIVE_LOWER_RESERVATION_KEEPS_BOTH_SPLIT_COMMITS_AFTER_UPDATE_REFS,
     gate_fixtures::BEFORE_PREPARED_GATE_SETTLES_ACTUAL_TRUNK_EVIDENCE_BUT_NEVER_A_PROPOSED_WITNESS,
     gate_fixtures::BEFORE_LISTED_TARGET_IN_REPOSITORY_PATH_WITH_BACKSLASH_IS_GATED,
     gate_fixtures::BEFORE_TARGET_GATE_HOLDS_NEITHER_LANE_AFTER_A_DEFAULT_ANSWERED_OVERLAP,
@@ -827,7 +870,6 @@ const GATE_SLOW_HISTORIES: &[LedgerTemplate] = &[
     gate_fixtures::BEFORE_PERMIT_CONSUMPTION_WAITS_FOR_COMMITTED_AND_ABORTED_DOES_NOT_SPEND_IT,
     gate_fixtures::RECEIVED_CHECKPOINT,
     gate_fixtures::EMPTY_CHECKPOINT,
-    gate_fixtures::BEFORE_PREPARED_GATE_SCOPED_COMPARISON,
     gate_fixtures::HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_1,
     gate_fixtures::HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_3,
     gate_fixtures::HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C1,
@@ -842,8 +884,6 @@ const GATE_SLOW_HISTORIES: &[LedgerTemplate] = &[
     gate_fixtures::HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C0,
     gate_fixtures::HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P2C0,
     gate_fixtures::HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P4C0,
-    gate_fixtures::HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_1,
-    gate_fixtures::HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_3,
     gate_fixtures::HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_1,
     gate_fixtures::HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_3,
     gate_fixtures::HISTORY_PREPARED_TRUNK_UPDATE_HOOK_PHASES_READY,
@@ -872,8 +912,6 @@ const LIVENESS_SLOW_HISTORIES: &[LedgerTemplate] = &[
     liveness_fixtures::HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_MERGED_ANCESTRY,
     liveness_fixtures::BEFORE_ABANDON_AND_RETIRE_DISPOSITIONS_REMAIN_DISTINCT_AFTER_REPLAY,
     liveness_fixtures::BEFORE_RELEASED_INTEGRATION_TARGET_WITNESS_CAN_BE_REPLACED,
-    liveness_fixtures::BEFORE_ORPHAN_ALERT_AND_MANUAL_RECOVERY_USE_THE_RESERVATION_TARGET,
-    liveness_fixtures::BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE,
     liveness_fixtures::BEFORE_RELEASE_RECOGNIZES_A_CHECKPOINT_ON_THE_RESERVATION_TARGET,
     liveness_fixtures::BEFORE_UNRESOLVED_TRUNK_ALERT_SURVIVES_AND_DEFERS_INTEGRATED_AS_RECOVERY,
     liveness_fixtures::HISTORY_DIRECT_RELEASE_WAITS_FOR_A_COVER_AT_A_PRESENT_INTEGRATION_TARGET_CHECKPOINT,
@@ -884,24 +922,13 @@ const LIVENESS_SLOW_HISTORIES: &[LedgerTemplate] = &[
 
 const EDGES_SLOW_HISTORIES: &[LedgerTemplate] = &[
     edges_fixtures::MANY_ORDERED_HOLDERS,
-    edges_fixtures::HISTORY_SAME_TARGET_EDGE_REFUSES_INTEGRATION_BEFORE_THE_PREDECESSOR,
-    edges_fixtures::HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDECESSOR_LANDS,
     edges_fixtures::HISTORY_SAME_TARGET_EDGE_SETTLES_AFTER_SUCCESSOR_INCORPORATION,
     edges_fixtures::HISTORY_READINESS_NOT_INTEGRATED,
     edges_fixtures::HISTORY_READINESS_INCORPORATED,
     edges_fixtures::HISTORY_READINESS_MISSING_OBJECT,
     edges_fixtures::BEFORE_RELEASED_PREDECESSOR_REF_RETIRES_ONLY_AFTER_EVERY_SUCCESSOR_IS_TERMINAL,
     edges_fixtures::BEFORE_SUCCESSOR_HEAD_AND_CURRENT_TRUNK_BOTH_CONTROL_READINESS,
-    edges_fixtures::BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
     edges_fixtures::BEFORE_SEQUENCE_REJECTS_EACH_INVALID_IDENTITY_AND_CARRIES_ALERTS,
-    edges_fixtures::HISTORY_CHECKPOINT_PAIR,
-    edges_fixtures::RELEASED_PREDECESSOR,
-    {
-        // Both histories use the same partial merge in the setup cache.
-        let mut partial = PARTLY_LANDED_PREDECESSOR;
-        partial.repository.build = |root| PARTLY_LANDED_PREDECESSOR.restore_into(root);
-        partial
-    },
     FULLY_LANDED_PREDECESSOR,
 ];
 
@@ -915,79 +942,56 @@ const OVERLAP_SLOW_HISTORIES: &[LedgerTemplate] = &[
 ///
 /// The setup script builds them before tests start, so no test waits for them.
 const STARTING_REPOSITORIES: &[LedgerTemplate] = &[
-    answers_fixtures::INITIALIZED_REPOSITORY.before_run(),
-    proof_subject_templates::INITIALIZED_REPOSITORY.before_run(),
-    edges_fixtures::INITIALIZED_REPOSITORY.before_run(),
-    edges_fixtures::CONFIGURED_REPOSITORY.before_run(),
-    gate_fixtures::INITIALIZED_REPOSITORY.before_run(),
     liveness_fixtures::INITIALIZED_REPOSITORY.before_run(),
     overlap_fixtures::INITIALIZED_REPOSITORY.before_run(),
-    hook_repository::GIT_REPOSITORY,
-    hook_repository::INITIALIZED_REPOSITORY,
-    hook_repository::CONFIGURED_REPOSITORY,
     hook_repository::UNBORN_REPOSITORY,
     hook_repository::HELD_EDIT_REPOSITORY,
     hook_repository::BUSY_EDIT_REPOSITORY,
     hook_evidence_templates::PENDING_SIBLING,
-    hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES,
     hook_evidence_templates::TRANSFERRED_PLAN_HOLD,
     ledger_templates::SCRATCH_REPOSITORY,
     drift_fixtures::INITIALIZED_REPOSITORY,
-    parallel_templates::INITIALIZED_BEFORE_RUN,
     presentation_templates::INITIALIZED,
     parallel_templates::SIBLING_PHASES,
     parallel_templates::SIBLING_PHASES_AFTER_DRIFT,
     presentation_templates::INTEGRATION_PHASE,
-    lifecycle_templates::INITIALIZED_REPOSITORY,
     lifecycle_templates::COMMITTED_POLICY_REPOSITORY,
     lifecycle_templates::INITIALIZED_REFTABLE_REPOSITORY,
-    checkpoint_group_templates::SIBLING_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::ACTIVE_SIBLING_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::UNHELD_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::PARTLY_HELD_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::REBASED_CLAIMS_WITH_ONE_START,
     checkpoint_group_templates::REBASED_CLAIMS_WITH_ADDED_FILE,
-    checkpoint_group_templates::CLAIMS_REBASED_TWICE,
     checkpoint_group_templates::REBASED_CLAIM_ABOVE_EARLIER_COMMIT,
 ];
 
 const DRIFT_HELPER_HISTORIES: &[LedgerTemplate] = &[
+    drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_CHECKPOINT,
     drift_fixtures::COMMITTED_INCURSION,
     drift_fixtures::HISTORY_RELEASED_SIBLING,
     drift_fixtures::PHASE_BEFORE_REBASE,
     drift_fixtures::INTEGRATED_MERGE,
     drift_fixtures::DRIFT_ADDED_FILE_BESIDE_ANOTHER_WORKTREE,
-    drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_CHECKPOINT,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_ENGINE,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_FOREIGN,
 ];
 
 fn prepare_template_builds(templates: &[LedgerTemplate], builds: &Path) {
-    let failed = AtomicBool::new(false);
+    LedgerTemplate::use_setup_directory(builds);
+    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let (completed, progress) = mpsc::channel();
-        for worker in 0..MAX_PARALLEL_TEMPLATE_BUILDS {
+        for _ in 0..MAX_PARALLEL_TEMPLATE_BUILDS {
             let completed = completed.clone();
-            let failed = &failed;
+            let next = &next;
             scope.spawn(move || {
-                for template in templates
-                    .iter()
-                    .skip(worker)
-                    .step_by(MAX_PARALLEL_TEMPLATE_BUILDS)
-                {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let name = template.repository.name;
+                while let Some(template) = templates.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // The first failing template reports its own name. Other workers stop quietly.
                     if std::panic::catch_unwind(|| template.prepare_before_run(builds)).is_err() {
-                        failed.store(true, Ordering::Relaxed);
-                        completed
-                            .send(Err(name))
-                            .expect("setup failure should publish");
                         break;
                     }
                     completed
-                        .send(Ok(name))
+                        .send(template.repository.name)
                         .expect("setup progress should publish");
                 }
             });

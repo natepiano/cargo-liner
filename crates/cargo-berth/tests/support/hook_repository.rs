@@ -220,7 +220,7 @@ pub(super) fn dirty_source(root: &Path, path: &str) -> TestResult {
 }
 
 pub(super) fn build_initialized_repository(root: &Path) -> TestResult {
-    build_git_repository(root)?;
+    GIT_REPOSITORY.restore_into(root);
     let initialized = run_berth(root, &["init", "--json"])?;
     require_success(&initialized, "cargo-berth init")
 }

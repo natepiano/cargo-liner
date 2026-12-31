@@ -46,7 +46,7 @@ pub(crate) struct IntegrationParentReservations {
 
 fn build(root: &Path, target: ReservationTarget) {
     let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["branch", "other-target", "main"]);
+    repo.git_without_hooks(repo.root(), &["branch", "other-target", "main"]);
     let (initial_target, selected_target) = match target {
         ReservationTarget::IntegrationParent => ("other-target", "main"),
         ReservationTarget::UnrelatedBranch => ("main", "other-target"),

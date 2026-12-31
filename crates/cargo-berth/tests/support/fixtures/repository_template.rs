@@ -21,8 +21,10 @@ use std::fs::File;
 use std::hash::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::panic::UnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -33,6 +35,12 @@ use super::fixture_cache;
 use super::fixture_directory;
 use super::integration_constants::JOURNAL_PATH;
 use super::recorded_history;
+
+// Only the setup executable sets this path. The cold probe starts with an empty directory.
+// A nested restore and a scheduled build must take the same lock for the same name.
+static SETUP_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+// Only the first builder that fails reports a name. Its callers and other builders cancel.
+static FAILED_TEMPLATE: OnceLock<&str> = OnceLock::new();
 
 /// Beside a template's builds, the file whose lock one builder at a time holds.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
@@ -62,6 +70,7 @@ pub enum TemplateBuildTiming {
     /// The first test builds the template under its clock.
     InTest,
     /// A nextest setup script builds the template before tests start.
+    /// Register each test template once in `recorded_templates.rs`.
     BeforeRun,
 }
 
@@ -246,6 +255,27 @@ impl LedgerTemplate {
     /// Panics when the template cannot be built, copied, or relocated.
     pub fn restore_into(self, root: &Path) { self.restore_from(&self.built_root(), root); }
 
+    /// Restore a history whose next hook needs a file with the linked worktree ID in its name.
+    pub(crate) fn restore_with_worktree_file(
+        self,
+        root: &Path,
+        checkout: &str,
+        file: impl Fn(&str) -> PathBuf,
+    ) {
+        let source = self.built_root();
+        let path = |repository: &Path| {
+            let identity = repository
+                .join(".git/worktrees")
+                .join(checkout)
+                .join("cargo-berth-worktree-id");
+            let id = fs::read_to_string(identity).expect("linked worktree ID should read");
+            file(id.trim())
+        };
+        let previous = path(&source);
+        self.restore_from(&source, root);
+        fs::rename(previous, path(root)).expect("the file name should use the new worktree ID");
+    }
+
     /// Restore this template's complete build in `directory` into `root` with fresh owners.
     ///
     /// # Panics
@@ -288,14 +318,35 @@ impl LedgerTemplate {
         // entries when a later operation reads them; restoring needs no process.
     }
 
+    /// Select one directory for the setup process and all its workers.
+    pub(crate) fn use_setup_directory(directory: &Path) {
+        SETUP_DIRECTORY
+            .set(directory.to_owned())
+            .expect("setup selects one directory");
+    }
+
     /// The root of this template's build for the running test binary, built
     /// under the build lock when no complete build exists.
     pub(crate) fn built_root(self) -> PathBuf {
+        if let Some(directory) = SETUP_DIRECTORY.get() {
+            let Some(root) = self.prebuilt_root(directory) else {
+                return self.prepare_root(directory);
+            };
+            return root;
+        }
         if self.build_timing == TemplateBuildTiming::BeforeRun
             && let Some(directory) = env::var_os("CARGO_BERTH_PREBUILT_TEMPLATES")
-            && let Some(root) = self.prebuilt_root(Path::new(&directory))
         {
-            return root;
+            let directory = Path::new(&directory);
+            if let Some(root) = self.prebuilt_root(directory) {
+                return root;
+            }
+            let name = self.repository.name;
+            if !directory.join(name).exists() {
+                eprintln!(
+                    "Setup missed {name}. Check templates_for_setup in recorded_templates.rs."
+                );
+            }
         }
         // macOS can name the setup script's `builder` symlink here. Resolve it
         // before using its file name in the cache.
@@ -364,20 +415,42 @@ impl LedgerTemplate {
     ///
     /// # Panics
     /// Panics when setup cannot lock or build its repository.
-    pub fn prepare_before_run(self, directory: &Path) {
-        fs::create_dir_all(directory).expect("before-run directory should exist");
-        // Build at the canonical path, the one Git records for a linked worktree.
-        let directory =
-            fs::canonicalize(directory).expect("before-run directory should canonicalize");
-        let lock = File::create(directory.join(format!("{}.lock", self.repository.name)))
-            .expect("setup lock should open");
-        lock.lock().expect("setup lock should be taken");
-        let root = directory.join(self.repository.name);
-        if !self.complete(&root) {
-            if root.exists() {
-                fs::remove_dir_all(&root).expect("expired fixture should remove");
+    pub fn prepare_before_run(self, directory: &Path) { self.prepare_root(directory); }
+
+    fn prepare_root(self, directory: &Path) -> PathBuf {
+        let (_lock, root) = self.setup_step(|| {
+            fs::create_dir_all(directory).expect("before-run directory should exist");
+            let directory =
+                fs::canonicalize(directory).expect("before-run directory should canonicalize");
+            let lock = File::create(directory.join(format!("{}.lock", self.repository.name)))
+                .expect("setup lock should open");
+            lock.lock().expect("setup lock should be taken");
+            (lock, directory.join(self.repository.name))
+        });
+        // Check for cancellation after acquiring the lock. Report a failure before releasing it.
+        self.setup_step(|| {
+            if !self.complete(&root) {
+                if root.exists() {
+                    fs::remove_dir_all(&root).expect("expired fixture should remove");
+                }
+                self.build_at(&root);
             }
-            self.build_at(&root);
+        });
+        root
+    }
+
+    fn setup_step<T>(self, step: impl FnOnce() -> T + UnwindSafe) -> T {
+        if FAILED_TEMPLATE.get().is_some() {
+            std::panic::resume_unwind(Box::new(()));
+        }
+        match std::panic::catch_unwind(step) {
+            Ok(result) => result,
+            Err(failure) => {
+                if FAILED_TEMPLATE.set(self.repository.name).is_ok() {
+                    eprintln!("cargo-berth template failed: {}", self.repository.name);
+                }
+                std::panic::resume_unwind(failure);
+            },
         }
     }
 

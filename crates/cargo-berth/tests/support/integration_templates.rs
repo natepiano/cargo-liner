@@ -247,7 +247,16 @@ fn build_pending_trunk_merge(root: &Path) {
     fs::write(root.join(STATE), id).expect("lane reservation id should write");
 }
 
-fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
+const MERGED_TRUNK_CLAIM: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "merged-trunk-claim",
+        build: build_merged_trunk_claim,
+        ..MERGED_TRUNK_ONLY.repository
+    },
+    ..MERGED_TRUNK_ONLY
+};
+
+fn build_merged_trunk_claim(root: &Path) {
     let repo = merge_repository();
     repo.commit_file(
         &repo.integration,
@@ -263,6 +272,13 @@ fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
         .as_str()
         .expect("lane reservation id")
         .to_owned();
+    repo.write_recorded_template(root);
+    fs::write(root.join(STATE), id).expect("write the lane reservation ID");
+}
+
+fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
+    let repo = IntegrationRepository::from_recorded_template(MERGED_TRUNK_CLAIM);
+    let lane = repo.recorded_lane("merged-trunk-lane");
     match branch_work {
         BranchWork::TrunkOnly => {
             repo.git(
@@ -303,7 +319,6 @@ fn build_merged_trunk(root: &Path, branch_work: BranchWork) {
         drop(repo.board());
     }
     repo.write_recorded_template(root);
-    fs::write(root.join(STATE), id).expect("lane reservation id should write");
 }
 
 fn build_ended_first_cover(root: &Path) {
@@ -436,13 +451,44 @@ enum KeptWork {
     SharedAncestor,
 }
 
-fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
-    let first = repo.claim(&holder, "file:phase.rs", FIRST_RUN, None);
-    fixtures::assert_success(&first);
-    repo.commit_file(&holder, "phase.rs", "first phase\n", "first phase");
+const UNHOOKED_PAIR: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "integration-without-hooks",
+        build: |root| {
+            INITIAL_INTEGRATION_PAIR.restore_into(root);
+            GIT.run(root, ["config", "core.hooksPath", "/dev/null"]);
+        },
+        ..INITIAL_INTEGRATION_PAIR.repository
+    },
+    ..INITIAL_INTEGRATION_PAIR
+};
+
+const MAIN_CHECKPOINT_LANE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "main-checkpoint-lane",
+        build: |root| {
+            let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
+            let _ = repo.main_lane(CHECKPOINT_LANE);
+            repo.write_recorded_template(root);
+        },
+        ..UNHOOKED_PAIR.repository
+    },
+    ..UNHOOKED_PAIR
+};
+
+const LATER_PHASE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "later-phase-checkpoint",
+        build: build_later_phase_checkpoint,
+        ..MAIN_CHECKPOINT_LANE.repository
+    },
+    ..MAIN_CHECKPOINT_LANE
+};
+
+fn build_later_phase_checkpoint(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(FIRST_PHASE_WORK);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let first = checkpoint_state(repo.root()).reservation_id;
     let later = repo.claim(&holder, "file:later.rs", FIRST_RUN, None);
     fixtures::assert_success(&later);
     let later_id = fixtures::claim_id(&later);
@@ -451,6 +497,20 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
     let checkpoint = repo.run(&holder, &["release", &later_id, "--json"]);
     fixtures::assert_reservation_open(&checkpoint);
     assert_eq!(fixtures::json(&checkpoint)["status"], "outstanding");
+    record_checkpoint_fixture(root, &repo, first, later_tip);
+    fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), later_id).expect("later ID should write");
+}
+
+fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
+    let repo = IntegrationRepository::from_recorded_template(LATER_PHASE_CHECKPOINT);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let CheckpointWithLaterWork {
+        reservation_id,
+        checkpoint_tip: later_tip,
+    } = checkpoint_state(repo.root());
+    let sibling = repo.root().join(SIBLING_PHASE_RESERVATION_ID);
+    let later_id = fs::read_to_string(&sibling).expect("later ID should read");
+    fs::remove_file(sibling).expect("the later ID is only needed during setup");
     if !matches!(kept_work, KeptWork::Checkpoint) {
         repo.commit_file(&holder, "later.rs", "kept suffix\n", "kept suffix");
     }
@@ -511,7 +571,7 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
         repo.git(repo.root(), &["reflog", "expire", "--expire=now", "--all"]);
         repo.git(repo.root(), &["gc", "--prune=now"]);
     }
-    record_checkpoint_fixture(root, &repo, fixtures::claim_id(&first), kept_tip);
+    record_checkpoint_fixture(root, &repo, reservation_id, kept_tip);
     if matches!(kept_work, KeptWork::SharedAncestor) {
         fs::write(root.join(FOREIGN_KEPT_ANCESTOR), kept_parent)
             .expect("foreign ancestor should record");
@@ -540,7 +600,7 @@ pub(super) const DIRECTOR_PLAN_AND_PHASE_CHECKPOINT: LedgerTemplate = LedgerTemp
 pub(super) const LONE_UNIT_WITH_PHASE_WORK: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "lone-unit-with-phase-work",
-        build: |root| build_lone_unit(root, LoneUnitStage::PhaseWork),
+        build: build_lone_phase_work,
         ..CHECKPOINT_WITH_LATER_WORK.repository
     },
     ..CHECKPOINT_WITH_LATER_WORK
@@ -589,7 +649,6 @@ pub(super) const LONE_UNIT_WITH_FOREIGN_FILE: LedgerTemplate = LedgerTemplate {
 
 #[derive(Clone, Copy)]
 enum LoneUnitStage {
-    PhaseWork,
     FirstRelease,
     SecondRelease,
     OneFileLanded,
@@ -794,7 +853,7 @@ pub(super) const INSPECTORS_P17_WITH_UNLANDED_FOREIGN_WORK: LedgerTemplate = Led
 pub(super) const GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "group-with-multiple-unowned-checkpoint-paths",
-        build: |root| build_checkpoint_ownership_refusal(root, ForeignCheckoutWork::Absent),
+        build: build_checkpoint_ownership_refusal,
         ..CHECKPOINT_WITH_LATER_WORK.repository
     },
     ..CHECKPOINT_WITH_LATER_WORK
@@ -803,7 +862,7 @@ pub(super) const GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS: LedgerTemplate = 
 pub(super) const GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "group-with-unowned-and-foreign-checkpoint-work",
-        build: |root| build_checkpoint_ownership_refusal(root, ForeignCheckoutWork::Imported),
+        build: build_foreign_checkpoint_ownership_refusal,
         ..CHECKPOINT_WITH_LATER_WORK.repository
     },
     ..CHECKPOINT_WITH_LATER_WORK
@@ -889,11 +948,23 @@ pub(super) const SAVED_HOLDER: &str = "holder";
 const PHASE_PATH: &str = "phase.rs";
 const PLAN_PATH: &str = "plan.md";
 
+const RECYCLED_FOREIGN_LANE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "recycled-foreign-lane",
+        build: |root| {
+            let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
+            recycle_foreign_worktree(&repo);
+            let _ = repo.main_lane(CHECKPOINT_LANE);
+            repo.write_recorded_template(root);
+        },
+        ..UNHOOKED_PAIR.repository
+    },
+    ..UNHOOKED_PAIR
+};
+
 fn build_lone_phase_after_target_merges(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    recycle_foreign_worktree(&repo);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(RECYCLED_FOREIGN_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let phase = claim_for_session(
         &holder,
         PHASE_PATH,
@@ -935,10 +1006,8 @@ fn recycle_foreign_worktree(repo: &IntegrationRepository) {
 }
 
 fn build_director_and_phase_on_target(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    recycle_foreign_worktree(&repo);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(RECYCLED_FOREIGN_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let director = claim_for_session(&holder, PLAN_PATH, "70f44494-9d6b-48ea-8231-2870af189ac1");
     let phase = claim_for_session(
         &holder,
@@ -957,9 +1026,8 @@ fn build_director_and_phase_on_target(root: &Path) {
 }
 
 fn build_director_plan_and_phase_checkpoint(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let director = claim_for_session(&holder, PLAN_PATH, "7fd6889c-889f-45d3-8a50-88ba068e7e5f");
     repo.commit_file(&holder, PLAN_PATH, "phase plan\n", "write phase plan");
     let phase = claim_for_session(
@@ -973,22 +1041,39 @@ fn build_director_plan_and_phase_checkpoint(root: &Path) {
     fs::write(root.join(DIRECTOR_RESERVATION_ID), director).expect("director ID should write");
 }
 
-fn build_lone_unit(root: &Path, stage: LoneUnitStage) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+fn build_lone_phase_work(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     repo.commit_file(repo.root(), "old.rs", "old work\n", "old work");
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let phase = claim_for_session(&holder, PHASE_PATH, "unit.phase-1");
     repo.commit_file(&holder, PHASE_PATH, "phase work\n", "phase work");
     let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn checkpoint_state(root: &Path) -> CheckpointWithLaterWork {
+    serde_json::from_slice(&fs::read(root.join(STATE)).expect("checkpoint state should read"))
+        .expect("checkpoint state should decode")
+}
+
+fn build_lone_unit(root: &Path, stage: LoneUnitStage) {
+    let base = if matches!(stage, LoneUnitStage::SecondRelease) {
+        LONE_UNIT_AFTER_FIRST_RELEASE
+    } else {
+        LONE_UNIT_WITH_PHASE_WORK
+    };
+    let repo = IntegrationRepository::from_recorded_template(base);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let CheckpointWithLaterWork {
+        reservation_id: phase,
+        checkpoint_tip: tip,
+    } = checkpoint_state(repo.root());
     match stage {
-        LoneUnitStage::PhaseWork => record_checkpoint_fixture(root, &repo, phase, tip),
         LoneUnitStage::FirstRelease => {
             release_unlanded(&holder, &phase);
             record_checkpoint_fixture(root, &repo, phase, tip);
         },
         LoneUnitStage::SecondRelease => {
-            release_unlanded(&holder, &phase);
             repo.commit_file(&holder, PHASE_PATH, "later phase work\n", "later work");
             release_unlanded(&holder, &phase);
             let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
@@ -1029,10 +1114,28 @@ fn release_unlanded(holder: &Path, reservation: &str) {
     fixtures::assert_reservation_open(&release);
 }
 
-fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
+const SECOND_UNIT_CLAIM: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "second-unit-claim",
+        build: build_second_unit_claim,
+        ..DIRECTOR_PLAN_AND_PHASE_CHECKPOINT.repository
+    },
+    ..DIRECTOR_PLAN_AND_PHASE_CHECKPOINT
+};
+
+fn build_second_unit_claim(root: &Path) {
     let repo = IntegrationRepository::from_recorded_template(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
     let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let unit = claim_for_session(&holder, "other.rs", SECOND_UNIT_SESSION);
+    repo.write_recorded_template(root);
+    fs::write(root.join(SECOND_UNIT_RESERVATION_ID), unit).expect("write the second unit ID");
+}
+
+fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
+    let repo = IntegrationRepository::from_recorded_template(SECOND_UNIT_CLAIM);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let unit = fs::read_to_string(repo.root().join(SECOND_UNIT_RESERVATION_ID))
+        .expect("read the second unit ID");
     if matches!(stage, SecondUnitStage::CheckpointForLanding) {
         let _ = repo.main_lane(LANDING_LANE);
         let retarget = ["retarget", &unit, "--target", LANDING_LANE, "--json"];
@@ -1060,7 +1163,6 @@ fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
         let _ = repo.board();
     }
     repo.write_recorded_template(root);
-    fs::write(root.join(SECOND_UNIT_RESERVATION_ID), unit).expect("second unit ID should write");
 }
 
 fn build_saved_holder(root: &Path, head: HolderHead) {
@@ -1085,7 +1187,7 @@ fn build_undone_line_before_claim(root: &Path) {
 
 /// Create `main` and the worktree `SAVED_HOLDER` on its own branch.
 fn add_saved_holder(root: &Path) -> PathBuf {
-    IntegrationRepository::build_merge_extent_main(root, env!("CARGO_BIN_EXE_cargo-berth"));
+    crate::MERGE_EXTENT_MAIN.restore_into(root);
     let holder = root.join(".git/fixture-worktrees").join(SAVED_HOLDER);
     GIT.add_worktree_without_hooks(root, &holder, SAVED_HOLDER, "main");
     holder
@@ -1132,8 +1234,7 @@ pub(super) fn berth(checkout: &Path, arguments: &[&str], run: &str) -> Output {
 }
 
 fn build_phases_of_one_base_mixed_work(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     repo.git(
         repo.root(),
         &["merge", "--quiet", "--ff-only", "integration"],
@@ -1183,8 +1284,7 @@ fn build_phases_of_one_base_mixed_work(root: &Path) {
 }
 
 fn build_group_with_preclaim_side_merge(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     let side = repo.main_lane("preclaim-side");
     repo.git(&side, &["commit", "--allow-empty", "-m", "start side work"]);
     let side_tip = repo.git_stdout(&side, &["rev-parse", "HEAD"]);
@@ -1214,9 +1314,8 @@ fn build_group_with_preclaim_side_merge(root: &Path) {
 }
 
 fn build_lane_with_inherited_merge_conflict(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     repo.commit_file(
         &holder,
         "README.md",
@@ -1259,18 +1358,59 @@ enum PhaseEdit {
     SeparateFile,
 }
 
-fn build_group_with_trunk_rename(root: &Path, edit: PhaseEdit) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let original_path = "src/a.rs";
-    repo.commit_file(repo.root(), original_path, "base\n", "add file to rename");
-    let holder = repo.main_lane(CHECKPOINT_LANE);
-    let phase_path = match edit {
-        PhaseEdit::RenamedFile => original_path,
-        PhaseEdit::SeparateFile => PHASE_PATH,
+const RENAME_LANE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lane-before-rename",
+        build: |root| {
+            let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
+            repo.commit_file(repo.root(), "src/a.rs", "base\n", "add file to rename");
+            let _ = repo.main_lane(CHECKPOINT_LANE);
+            repo.write_recorded_template(root);
+        },
+        ..UNHOOKED_PAIR.repository
+    },
+    ..UNHOOKED_PAIR
+};
+
+const RENAME_FILE_CLAIMS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "rename-file-claims",
+        build: |root| build_rename_claims(root, "src/a.rs"),
+        ..RENAME_LANE.repository
+    },
+    ..RENAME_LANE
+};
+
+const SEPARATE_FILE_CLAIMS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "separate-file-claims",
+        build: |root| build_rename_claims(root, PHASE_PATH),
+        ..RENAME_LANE.repository
+    },
+    ..RENAME_LANE
+};
+
+fn build_rename_claims(root: &Path, path: &str) {
+    RENAME_LANE.restore_into(root);
+    let holder = IntegrationRepository::recorded_checkout(root, CHECKPOINT_LANE);
+    let phase = claim_rename_group(&holder, path);
+    fs::write(root.join(STATE), phase).expect("phase ID should write");
+}
+
+fn rename_group(edit: PhaseEdit) -> (IntegrationRepository, &'static str, String) {
+    let (template, path) = match edit {
+        PhaseEdit::RenamedFile => (RENAME_FILE_CLAIMS, "src/a.rs"),
+        PhaseEdit::SeparateFile => (SEPARATE_FILE_CLAIMS, PHASE_PATH),
     };
-    let phase = claim_for_session(&holder, phase_path, "rename-group.phase-1");
-    claim_for_session(&holder, PLAN_PATH, "rename-group.phase-2");
+    let repo = IntegrationRepository::from_recorded_template(template);
+    let phase = fs::read_to_string(repo.root().join(STATE)).expect("phase ID should read");
+    (repo, path, phase)
+}
+
+fn build_group_with_trunk_rename(root: &Path, edit: PhaseEdit) {
+    let (repo, phase_path, phase) = rename_group(edit);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let original_path = "src/a.rs";
     repo.commit_file(&holder, phase_path, "phase work\n", "record phase work");
     fs::create_dir_all(repo.root().join("other")).expect("the rename destination should exist");
     repo.git(repo.root(), &["mv", original_path, "other/a.rs"]);
@@ -1284,10 +1424,8 @@ fn build_group_with_trunk_rename(root: &Path, edit: PhaseEdit) {
 }
 
 fn build_group_with_landed_trunk_rename(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    repo.commit_file(repo.root(), "src/a.rs", "base\n", "add file to rename");
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(RENAME_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let upstream = repo.main_lane("upstream-trunk");
     let phase = claim_rename_group(&holder, PHASE_PATH);
     repo.commit_file(&holder, PHASE_PATH, "phase work\n", "record phase work");
@@ -1322,8 +1460,7 @@ fn build_group_with_landed_trunk_rename(root: &Path) {
 }
 
 fn build_group_with_prestart_rename(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     repo.commit_file(repo.root(), "old/a.rs", "base\n", "add file to rename");
     let holder = repo.main_lane(CHECKPOINT_LANE);
     record_rename(&repo, &holder, "old/a.rs", "new/a.rs");
@@ -1341,15 +1478,8 @@ fn build_group_with_prestart_rename(root: &Path) {
 }
 
 fn build_group_with_criss_cross_rename(root: &Path, edit: PhaseEdit) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    repo.commit_file(repo.root(), "src/a.rs", "base\n", "add file to rename");
-    let holder = repo.main_lane(CHECKPOINT_LANE);
-    let phase_path = match edit {
-        PhaseEdit::RenamedFile => "src/a.rs",
-        PhaseEdit::SeparateFile => PHASE_PATH,
-    };
-    let phase = claim_rename_group(&holder, phase_path);
+    let (repo, phase_path, phase) = rename_group(edit);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     repo.commit_file(&holder, PLAN_PATH, "plan edit\n", "record plan work");
     let lane_base = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     repo.commit_file(repo.root(), "src/a.rs", "trunk edit\n", "advance trunk");
@@ -1388,9 +1518,8 @@ fn merge_for_rename_fixture(repo: &IntegrationRepository, checkout: &Path, paren
 }
 
 fn build_inspectors_p17_with_unlanded_foreign_work(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let earlier = claim_for_session(&holder, "jack_controls.rs", "inspectors.phase-17");
     repo.commit_file(
         &holder,
@@ -1430,15 +1559,8 @@ fn build_inspectors_p17_with_unlanded_foreign_work(root: &Path) {
     .expect("foreign reservation ID should write");
 }
 
-#[derive(Clone, Copy)]
-enum ForeignCheckoutWork {
-    Absent,
-    Imported,
-}
-
-fn build_checkpoint_ownership_refusal(root: &Path, foreign: ForeignCheckoutWork) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+fn build_checkpoint_ownership_refusal(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     repo.commit_file(repo.root(), "conflict.rs", "base\n", "add conflict file");
     let holder = repo.main_lane(CHECKPOINT_LANE);
     repo.commit_file(
@@ -1471,30 +1593,36 @@ fn build_checkpoint_ownership_refusal(root: &Path, foreign: ForeignCheckoutWork)
             "main",
         ],
     );
-    if matches!(foreign, ForeignCheckoutWork::Imported) {
-        let foreign = repo.main_lane("checkpoint-foreign-work");
-        let claim = repo.claim(&foreign, "file:foreign.rs", SECOND_RUN, None);
-        fixtures::assert_success(&claim);
-        repo.commit_file(
-            &foreign,
-            "foreign.rs",
-            "foreign work\n",
-            "record foreign work",
-        );
-        let merge = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-        repo.git(&holder, &["branch", "checkpoint-unowned-conflict", &merge]);
-        merge_for_rename_fixture(&repo, &holder, "checkpoint-foreign-work");
-        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-        record_checkpoint_fixture(root, &repo, phase, tip);
-        fs::write(
-            root.join(SIBLING_PHASE_RESERVATION_ID),
-            fixtures::claim_id(&claim),
-        )
-        .expect("foreign claim ID should write");
-    } else {
-        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-        record_checkpoint_fixture(root, &repo, phase, tip);
-    }
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn build_foreign_checkpoint_ownership_refusal(root: &Path) {
+    let repo =
+        IntegrationRepository::from_recorded_template(GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let CheckpointWithLaterWork {
+        reservation_id: phase,
+        checkpoint_tip: merge,
+    } = checkpoint_state(repo.root());
+    let foreign = repo.main_lane("checkpoint-foreign-work");
+    let claim = repo.claim(&foreign, "file:foreign.rs", SECOND_RUN, None);
+    fixtures::assert_success(&claim);
+    repo.commit_file(
+        &foreign,
+        "foreign.rs",
+        "foreign work\n",
+        "record foreign work",
+    );
+    repo.git(&holder, &["branch", "checkpoint-unowned-conflict", &merge]);
+    merge_for_rename_fixture(&repo, &holder, "checkpoint-foreign-work");
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+    fs::write(
+        root.join(SIBLING_PHASE_RESERVATION_ID),
+        fixtures::claim_id(&claim),
+    )
+    .expect("foreign claim ID should write");
 }
 
 fn build_same_session_mixed_work(root: &Path) {
@@ -1503,9 +1631,8 @@ fn build_same_session_mixed_work(root: &Path) {
 }
 
 fn build_mixed_session_work(root: &Path, first_session: &str, second_session: &str) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let first = claim_for_session(&holder, PHASE_PATH, first_session);
     let sibling = claim_for_session(&holder, PLAN_PATH, second_session);
     commit_plan_and_phase_work(&repo, &holder);
@@ -1515,8 +1642,7 @@ fn build_mixed_session_work(root: &Path, first_session: &str, second_session: &s
 }
 
 fn build_foreign_checkpoint_on_trunk_only(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     repo.git(
         repo.root(),
         &["merge", "--quiet", "--ff-only", "integration"],
@@ -1570,8 +1696,7 @@ enum LandedCheckpointHistory {
 }
 
 fn build_landed_checkpoint_history(root: &Path, history: LandedCheckpointHistory) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     let holder = match history {
         LandedCheckpointHistory::SeparateTargets => repo.lane(CHECKPOINT_LANE, "integration"),
         LandedCheckpointHistory::SharedBase | LandedCheckpointHistory::SeparateBases => {
@@ -1658,8 +1783,7 @@ fn build_landed_checkpoint_history(root: &Path, history: LandedCheckpointHistory
 }
 
 fn build_both_sync_parents_on_trunk(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     repo.git(
         repo.root(),
         &["merge", "--quiet", "--ff-only", "integration"],
@@ -1835,9 +1959,20 @@ enum EarlierPhase {
     EditedBeforeOverlap,
 }
 
-fn build_shared_phase_history(root: &Path, earlier: EarlierPhase) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+fn start_shared_phase(earlier: EarlierPhase) -> (IntegrationRepository, CheckpointWithLaterWork) {
+    let base = match earlier {
+        EarlierPhase::Active => Some(FIRST_PHASE_WORK),
+        EarlierPhase::Checkpointed | EarlierPhase::EditedBeforeOverlap => {
+            Some(RELEASED_FIRST_PHASE)
+        },
+        EarlierPhase::SharedStart | EarlierPhase::MissingTarget => None,
+    };
+    if let Some(template) = base {
+        let repo = IntegrationRepository::from_recorded_template(template);
+        let state = checkpoint_state(repo.root());
+        return (repo, state);
+    }
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     let holder = if matches!(earlier, EarlierPhase::MissingTarget) {
         repo.lane(CHECKPOINT_LANE, "integration")
     } else {
@@ -1851,6 +1986,24 @@ fn build_shared_phase_history(root: &Path, earlier: EarlierPhase) {
     }
     repo.commit_file(&holder, "phase.rs", "first phase\n", "first phase");
     let checkpoint_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    (
+        repo,
+        CheckpointWithLaterWork {
+            reservation_id,
+            checkpoint_tip,
+        },
+    )
+}
+
+fn build_shared_phase_history(root: &Path, earlier: EarlierPhase) {
+    let (
+        repo,
+        CheckpointWithLaterWork {
+            reservation_id,
+            checkpoint_tip,
+        },
+    ) = start_shared_phase(earlier);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let later_path = match earlier {
         EarlierPhase::Active | EarlierPhase::MissingTarget => {
             fixtures::assert_success(&repo.claim(&holder, "file:later.rs", FIRST_RUN, None));
@@ -1858,17 +2011,11 @@ fn build_shared_phase_history(root: &Path, earlier: EarlierPhase) {
         },
         EarlierPhase::SharedStart => "later.rs",
         EarlierPhase::Checkpointed => {
-            fixtures::assert_reservation_open(
-                &repo.run(&holder, &["release", &reservation_id, "--json"]),
-            );
             repo.git(repo.root(), &["config", "core.ignorecase", "true"]);
             fixtures::assert_success(&repo.claim(&holder, "file:LATER.rs", SECOND_RUN, None));
             "later.rs"
         },
         EarlierPhase::EditedBeforeOverlap => {
-            fixtures::assert_reservation_open(
-                &repo.run(&holder, &["release", &reservation_id, "--json"]),
-            );
             fs::write(holder.join("phase.rs"), "first phase pending edit\n")
                 .expect("pending edit should write");
             fixtures::assert_success(&repo.claim(&holder, "file:phase.rs", SECOND_RUN, None));
@@ -1894,9 +2041,8 @@ fn build_shared_phase_history(root: &Path, earlier: EarlierPhase) {
 }
 
 fn build_interleaved_older_phase(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     fixtures::assert_success(&repo.claim(&holder, "file:b.rs", FIRST_RUN, None));
     repo.commit_file(&holder, "b.rs", "older work\n", "older work");
     let boundary = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
@@ -1908,9 +2054,8 @@ fn build_interleaved_older_phase(root: &Path) {
 }
 
 fn build_active_after_outstanding_phase(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let earlier = repo.claim(&holder, "file:b.rs", FIRST_RUN, None);
     fixtures::assert_success(&earlier);
     let earlier = fixtures::claim_id(&earlier);
@@ -1942,9 +2087,8 @@ fn build_active_after_outstanding_phase(root: &Path) {
 }
 
 fn build_disjoint_foreign_merge(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let foreign = repo.main_lane("foreign-phase");
     fixtures::assert_success(&repo.claim(&foreign, "file:b.rs", SECOND_RUN, None));
     repo.commit_file(&foreign, "b.rs", "foreign work\n", "foreign work");
@@ -1984,8 +2128,7 @@ enum ForeignCheckpoint {
 }
 
 fn build_foreign_kept_release(root: &Path, checkpoint: ForeignCheckpoint) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     let foreign = repo.main_lane("foreign-phase");
     let claimed = repo.claim(&foreign, "file:b.rs", SECOND_RUN, None);
     fixtures::assert_success(&claimed);
@@ -2027,9 +2170,8 @@ fn build_foreign_kept_release(root: &Path, checkpoint: ForeignCheckpoint) {
 }
 
 fn build_backdated_foreign_start(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let foreign = repo.main_lane("foreign-phase");
     let foreign_claim = repo.claim(&foreign, "file:phase.rs", SECOND_RUN, None);
     fixtures::assert_success(&foreign_claim);
@@ -2061,16 +2203,48 @@ fn build_backdated_foreign_start(root: &Path) {
     record_checkpoint_fixture(root, &repo, fixtures::claim_id(&claimed), foreign_tip);
 }
 
-fn build_checkpoint_before_backdated_claim(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
-    let holder = repo.main_lane(CHECKPOINT_LANE);
+const FIRST_PHASE_WORK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "first-phase-work",
+        build: build_first_phase_work,
+        ..MAIN_CHECKPOINT_LANE.repository
+    },
+    ..MAIN_CHECKPOINT_LANE
+};
+
+fn build_first_phase_work(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(MAIN_CHECKPOINT_LANE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
     let claim = repo.claim(&holder, "file:phase.rs", FIRST_RUN, None);
     fixtures::assert_success(&claim);
     let reservation_id = fixtures::claim_id(&claim);
     repo.commit_file(&holder, "phase.rs", "first phase\n", "first phase");
     let checkpoint_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-    fixtures::assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+    record_checkpoint_fixture(root, &repo, reservation_id, checkpoint_tip);
+}
+
+const RELEASED_FIRST_PHASE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "released-first-phase",
+        build: |root| {
+            let repo = IntegrationRepository::from_recorded_template(FIRST_PHASE_WORK);
+            let holder = repo.recorded_lane(CHECKPOINT_LANE);
+            let id = checkpoint_state(repo.root()).reservation_id;
+            fixtures::assert_reservation_open(&repo.run(&holder, &["release", &id, "--json"]));
+            repo.write_recorded_template(root);
+        },
+        ..FIRST_PHASE_WORK.repository
+    },
+    ..FIRST_PHASE_WORK
+};
+
+fn build_checkpoint_before_backdated_claim(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(RELEASED_FIRST_PHASE);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let CheckpointWithLaterWork {
+        reservation_id,
+        checkpoint_tip,
+    } = checkpoint_state(repo.root());
     repo.commit_file(
         &holder,
         "phase.rs",
@@ -2097,8 +2271,7 @@ fn build_checkpoint_before_backdated_claim(root: &Path) {
 }
 
 fn build_checkpoint_with_foreign_merge(root: &Path) {
-    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let repo = IntegrationRepository::from_recorded_template(UNHOOKED_PAIR);
     repo.commit_file(
         repo.root(),
         "phase.rs",

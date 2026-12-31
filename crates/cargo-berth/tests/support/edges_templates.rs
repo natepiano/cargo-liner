@@ -148,6 +148,22 @@ pub fn build_rewritten_successor(
     worktrees: &Path,
     successor_is_equivalent: bool,
 ) -> RewrittenSuccessorState {
+    let pair = release_predecessor(root, worktrees);
+    finish_successor(root, worktrees, pair, successor_is_equivalent)
+}
+
+const REWRITTEN_CONTENT: &str = "pub fn rewritten_predecessor() {}\n";
+const SUCCESSOR_STATE: &str = ".git/successor-history.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReleasedPredecessor {
+    predecessor_id:   String,
+    successor_id:     String,
+    phase_start_head: String,
+    protected_tip:    String,
+}
+
+fn release_predecessor(root: &Path, worktrees: &Path) -> ReleasedPredecessor {
     let phase_start_head = git_stdout(root, &["rev-parse", "HEAD"]);
     let predecessor_root = add_worktree(root, worktrees, "predecessor");
     let successor_root = add_worktree(root, worktrees, "successor");
@@ -162,8 +178,7 @@ pub fn build_rewritten_successor(
     );
     let successor_id = reservation_id(&successor);
 
-    let rewritten_content = "pub fn rewritten_predecessor() {}\n";
-    fs::write(predecessor_root.join("src/lib.rs"), rewritten_content)
+    fs::write(predecessor_root.join("src/lib.rs"), REWRITTEN_CONTENT)
         .expect("predecessor source should write");
     git(&predecessor_root, &["add", "src/lib.rs"]);
     git(
@@ -176,8 +191,29 @@ pub fn build_rewritten_successor(
         &["release", &predecessor_id, "--json"],
     ));
 
+    ReleasedPredecessor {
+        predecessor_id,
+        successor_id,
+        phase_start_head,
+        protected_tip,
+    }
+}
+
+fn finish_successor(
+    root: &Path,
+    worktrees: &Path,
+    pair: ReleasedPredecessor,
+    successor_is_equivalent: bool,
+) -> RewrittenSuccessorState {
+    let ReleasedPredecessor {
+        predecessor_id,
+        successor_id,
+        phase_start_head,
+        protected_tip,
+    } = pair;
+    let successor_root = worktrees.join("successor");
     if successor_is_equivalent {
-        fs::write(successor_root.join("src/lib.rs"), rewritten_content)
+        fs::write(successor_root.join("src/lib.rs"), REWRITTEN_CONTENT)
             .expect("equivalent successor source should write");
         git(&successor_root, &["add", "src/lib.rs"]);
     } else {
@@ -202,7 +238,7 @@ pub fn build_rewritten_successor(
     let successor_head = git_stdout(&successor_root, &["rev-parse", "HEAD"]);
 
     // Integrate last without hooks so the command under test owns the first settlement.
-    fs::write(root.join("src/lib.rs"), rewritten_content)
+    fs::write(root.join("src/lib.rs"), REWRITTEN_CONTENT)
         .expect("rewritten trunk source should write");
     git(root, &["add", "src/lib.rs"]);
     git(
@@ -263,9 +299,10 @@ pub const fn legacy_negative_template(gap: SuccessorGap) -> LedgerTemplate {
 }
 
 fn build_legacy_negative(root: &Path, successor_gap: SuccessorGap) {
-    build_edge_main(root);
+    EQUIVALENT_SUCCESSOR.restore_into(root);
     let worktrees = &root.join(".git/fixture-worktrees");
-    let mut state = build_rewritten_successor(root, worktrees, true);
+    let mut state = successor_history_state(root);
+    fs::remove_file(root.join(SUCCESSOR_STATE)).expect("remove the old witnesses");
     git(root, &["config", "core.hooksPath", "/dev/null"]);
     let predecessor_root = worktrees.join("predecessor");
     let successor_root = worktrees.join("successor");
@@ -382,6 +419,12 @@ pub fn retain_release(root: &Path, predecessor_id: &str) {
     fs::write(root.join(JOURNAL_PATH), journal).expect("legacy proof and release should append");
 }
 
+pub(super) const EDGE_MAIN: RepositoryTemplate = RepositoryTemplate {
+    name: "edge-main",
+    build: build_edge_main,
+    ..RECORDED_PROJECTION.repository
+};
+
 fn build_edge_main(root: &Path) {
     IntegrationRepository::build_main_template(root, BERTH_EXECUTABLE);
     fixtures::write_file(root, "src/lib.rs", "pub fn value() {}\n");
@@ -456,7 +499,7 @@ pub const LEFT_RIGHT_TREES: LedgerTemplate = LedgerTemplate {
     build_timing: TemplateBuildTiming::BeforeRun,
 };
 fn build_left_right_trees(root: &Path) {
-    build_edge_main(root);
+    EDGE_MAIN.restore_into(root);
     fixtures::write_file(root, "left/shared.rs", "// left\n");
     for path in ["right/before.rs", "right/orphaned.rs", "right/recovered.rs"] {
         fixtures::write_file(root, path, "// right\n");
@@ -474,6 +517,19 @@ fn build_left_right_trees(root: &Path) {
         add_worktree(root, &root.join(".git/fixture-worktrees"), branch);
     }
 }
+
+const BEFORE_SUCCESSOR_COMMIT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "before-successor-commit",
+        build: |root| {
+            EDGE_MAIN.restore_into(root);
+            let pair = release_predecessor(root, &root.join(".git/fixture-worktrees"));
+            save_successor_state(root, &pair);
+        },
+        ..RECORDED_PROJECTION.repository
+    },
+    ..RECORDED_PROJECTION
+};
 
 /// A released predecessor and an equivalent successor before the first board evaluation.
 pub const EQUIVALENT_SUCCESSOR: LedgerTemplate = LedgerTemplate {
@@ -494,11 +550,16 @@ pub const DIFFERENT_SUCCESSOR: LedgerTemplate = LedgerTemplate {
     ..RECORDED_PROJECTION
 };
 fn build_successor_history(root: &Path, equivalent: bool) {
-    build_edge_main(root);
-    let state = build_rewritten_successor(root, &root.join(".git/fixture-worktrees"), equivalent);
+    BEFORE_SUCCESSOR_COMMIT.restore_into(root);
+    let pair = read_successor_state(root);
+    let state = finish_successor(root, &root.join(".git/fixture-worktrees"), pair, equivalent);
+    save_successor_state(root, &state);
+}
+
+fn save_successor_state(root: &Path, state: &impl serde::Serialize) {
     fs::write(
-        root.join(".git/successor-history.json"),
-        serde_json::to_vec(&state).expect("history should encode"),
+        root.join(SUCCESSOR_STATE),
+        serde_json::to_vec(state).expect("history should encode"),
     )
     .expect("history should write");
 }
@@ -508,10 +569,12 @@ fn build_successor_history(root: &Path, equivalent: bool) {
 /// Panics when history metadata cannot be read or decoded.
 #[must_use]
 pub fn successor_history_state(root: &Path) -> RewrittenSuccessorState {
-    serde_json::from_slice(
-        &fs::read(root.join(".git/successor-history.json")).expect("history should read"),
-    )
-    .expect("history should decode")
+    read_successor_state(root)
+}
+
+fn read_successor_state<State: serde::de::DeserializeOwned>(root: &Path) -> State {
+    serde_json::from_slice(&fs::read(root.join(SUCCESSOR_STATE)).expect("history should read"))
+        .expect("history should decode")
 }
 /// One cold predecessor, already merged without reconciliation.
 pub const ONE_PREDECESSOR: LedgerTemplate = LedgerTemplate {
@@ -533,7 +596,7 @@ pub const TWO_PREDECESSORS: LedgerTemplate = LedgerTemplate {
 };
 
 fn build_predecessor_history(root: &Path, predecessor_count: usize) {
-    build_edge_main(root);
+    EDGE_MAIN.restore_into(root);
     commit_predecessor_scopes(root, predecessor_count);
     let worktrees = root.join(".git/fixture-worktrees");
     let successor_root = add_worktree(root, &worktrees, "successor");
@@ -678,7 +741,7 @@ pub const HISTORICAL_PROOF: LedgerTemplate = LedgerTemplate {
     ..RECORDED_PROJECTION
 };
 fn build_historical_proof(root: &Path) {
-    build_edge_main(root);
+    EDGE_MAIN.restore_into(root);
     // Historical proof tests deliberately observe commits without any managed hook.
     git(root, &["config", "core.hooksPath", "/dev/null"]);
     let phase_start_head = git_stdout(root, &["rev-parse", "HEAD"]);

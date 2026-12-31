@@ -3,10 +3,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
+use crate::edges_templates::INITIAL_INTEGRATION_PAIR;
 use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
-use crate::fixtures::IntegrationRepository;
 use crate::fixtures::LedgerFixture;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
@@ -34,7 +34,7 @@ pub(crate) const SEPARATE_TARGET_PAIR: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
         executable: BERTH_EXECUTABLE,
         name:       "separate-ordered-target-pair",
-        build:      |root| build_pair(root, SuccessorAncestry::Separate),
+        build:      build_pair,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,
@@ -44,17 +44,11 @@ pub(crate) const SEPARATE_TARGET_PAIR: LedgerTemplate = LedgerTemplate {
 pub(crate) const MERGED_TARGET_PAIR: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "merged-ordered-target-pair",
-        build: |root| build_pair(root, SuccessorAncestry::ContainsPredecessor),
+        build: build_merged_pair,
         ..SEPARATE_TARGET_PAIR.repository
     },
     ..SEPARATE_TARGET_PAIR
 };
-
-#[derive(Clone, Copy)]
-enum SuccessorAncestry {
-    Separate,
-    ContainsPredecessor,
-}
 
 /// Recorded identities and commit witnesses used by the unchanged gate subjects.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -66,8 +60,8 @@ pub(crate) struct TargetPairWitnesses {
     pub(crate) successor_tip:      String,
 }
 
-fn build_pair(root: &Path, ancestry: SuccessorAncestry) {
-    IntegrationRepository::build_initial_integration_pair(root, BERTH_EXECUTABLE);
+fn build_pair(root: &Path) {
+    INITIAL_INTEGRATION_PAIR.restore_into(root);
     let worktrees = root.join(".git/fixture-worktrees");
     let predecessor = worktrees.join("target-a");
     let successor = worktrees.join("target-b");
@@ -93,9 +87,6 @@ fn build_pair(root: &Path, ancestry: SuccessorAncestry) {
         GIT.run(checkout, ["add", "shared.txt"]);
         GIT.run(checkout, ["commit", "--quiet", "-m", message]);
     }
-    if matches!(ancestry, SuccessorAncestry::ContainsPredecessor) {
-        GIT.run(&successor, ["merge", "-s", "ours", "--no-edit", "target-a"]);
-    }
     let witnesses = TargetPairWitnesses {
         predecessor_id,
         successor_id,
@@ -103,9 +94,25 @@ fn build_pair(root: &Path, ancestry: SuccessorAncestry) {
         predecessor_tip: GIT.stdout(&predecessor, ["rev-parse", "HEAD"]),
         successor_tip: GIT.stdout(&successor, ["rev-parse", "HEAD"]),
     };
+    write_witnesses(root, &witnesses);
+}
+
+fn build_merged_pair(root: &Path) {
+    SEPARATE_TARGET_PAIR.restore_into(root);
+    let successor = root.join(".git/fixture-worktrees/target-b");
+    GIT.run(&successor, ["merge", "-s", "ours", "--no-edit", "target-a"]);
+    let mut witnesses: TargetPairWitnesses = serde_json::from_slice(
+        &fs::read(root.join(WITNESSES)).expect("target pair witnesses should read"),
+    )
+    .expect("target pair witnesses should decode");
+    witnesses.successor_tip = GIT.stdout(&successor, ["rev-parse", "HEAD"]);
+    write_witnesses(root, &witnesses);
+}
+
+fn write_witnesses(root: &Path, witnesses: &TargetPairWitnesses) {
     fs::write(
         root.join(WITNESSES),
-        serde_json::to_vec(&witnesses).expect("target pair witnesses should encode"),
+        serde_json::to_vec(witnesses).expect("target pair witnesses should encode"),
     )
     .expect("target pair witnesses should write");
 }

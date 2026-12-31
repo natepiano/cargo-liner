@@ -11,7 +11,6 @@ use super::linked_checkout;
 use crate::fixtures;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
-use crate::fixtures::IntegrationRepository;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
@@ -78,11 +77,7 @@ fn write_successor_scopes(root: &Path, successor_count: usize) {
 }
 
 fn build_successor_population(root: &Path, successor_count: usize) {
-    IntegrationRepository::build_main_template(root, BERTH_EXECUTABLE);
-    fixtures::write_file(root, "src/lib.rs", "pub fn value() {}\n");
-    fixtures::write_file(root, "tests/base.rs", "// test\n");
-    GIT.run_without_hooks(root, ["add", "src", "tests"]);
-    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "source and test paths"]);
+    edges_templates::EDGE_MAIN.restore_into(root);
     write_successor_scopes(root, successor_count);
     let worktrees = root.join(".git/fixture-worktrees");
     let predecessor_root = add_worktree(root, &worktrees, "predecessor");

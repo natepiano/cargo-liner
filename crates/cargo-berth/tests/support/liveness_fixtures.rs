@@ -122,7 +122,7 @@ pub(super) fn initialized_repository() -> TempDir {
 pub(super) fn build_recovery_sources(repository: &Path) {
     // No ledger answer or reservation is cached. The source commits run their
     // real hooks, just as they did before this setup was shared across processes.
-    build_initialized_repository(repository);
+    INITIALIZED_REPOSITORY.restore_into(repository);
     GIT.run_without_hooks(repository, ["switch", "--quiet", "-c", "abandoned"]);
     fs::write(repository.join("abandoned"), "work\n").expect("abandoned work should write");
     fs::write(repository.join("retired"), "work\n").expect("retired work should write");
@@ -555,7 +555,7 @@ pub(super) struct AssertStaleMarkerCheckAndNewClaimHistory {}
 fn build_history_assert_stale_marker_check_and_new_claim(destination: &Path) {
     let repository = initialized_repository();
 
-    git(repository.path(), &["switch", "--quiet", "-c", "phase"]);
+    GIT.run_without_hooks(repository.path(), ["switch", "--quiet", "-c", "phase"]);
     commit_file(repository.path(), "a", "phase\n", "phase work");
     let first_claim = run_berth(
         repository.path(),
@@ -630,7 +630,7 @@ pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET: 
             } = recorded_history::read(repo.root());
             std::fs::remove_dir_all(&lane).expect("remove lane worktree");
             repo.git(repo.root(), &["worktree", "prune", "--expire", "now"]);
-            repo.git(repo.root(), &["branch", "-D", "target-orphan-lane"]);
+            repo.git_without_hooks(repo.root(), &["branch", "-D", "target-orphan-lane"]);
 
             let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
             let observed = repo.run(repo.root(), &["board", "--json"]);
@@ -742,49 +742,14 @@ pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_MERGED_ANCEST
     recorded_history::template(
         "liveness-rewritten-integration-replacement-accepts-merged-ancestry",
         |destination| {
-            let sources = BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE.instantiate();
-            let RewrittenIntegrationReplacementValidatesEvidenceState {
+            let sources =
+                HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_EQUIVALENT_CONTENT.instantiate();
+            let repository = sources.path();
+            let RewrittenIntegrationReplacementAcceptsEquivalentContentHistory {
                 rewritten_id,
                 unreachable_tip,
-            } = recorded_history::read(sources.path());
-            let repository = sources.path();
-            let rejected = run_berth(
-                repository,
-                &[
-                    "resolve",
-                    &rewritten_id,
-                    "--integrated-as",
-                    &unreachable_tip,
-                    "--json",
-                ],
-            );
-            assert_eq!(rejected.status.code(), Some(5));
-
-            let unrelated_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
-            assert_integrated_as_lacks_the_work(
-                repository,
-                &rewritten_id,
-                &unrelated_commit,
-                &unreachable_tip,
-                ExpectedRetirementAdvice::Withheld,
-            );
-
-            commit_rewritten_trunk_without_hooks(repository, "squashed integration");
-            let squashed_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
-            let settlement = json_output(&run_berth(
-                repository,
-                &["release", &rewritten_id, "--json"],
-            ));
-            assert_eq!(settlement["status"], "integrated", "{settlement:#}");
-            let settled = json_output(&run_berth(
-                repository,
-                &["release", &rewritten_id, "--json"],
-            ));
-            assert_eq!(settled["status"], "integrated", "{settled:#}");
-            assert_eq!(
-                settled["payload"]["data"]["evidence"]["witness"]["commit"],
-                squashed_commit.as_str()
-            );
+                unrelated_commit,
+            } = recorded_history::read(repository);
 
             lose_the_integration_witness(repository, &rewritten_id, &unrelated_commit);
             assert_integrated_as_lacks_the_work(
@@ -943,7 +908,7 @@ pub(super) const HISTORY_MISSING_TARGET_RECOVERY: LedgerTemplate =
                 lane.to_str().expect("UTF-8 path"),
             ],
         );
-        repo.git(
+        repo.git_without_hooks(
             repo.root(),
             &["branch", "-D", "missing-target-recovery-lane"],
         );

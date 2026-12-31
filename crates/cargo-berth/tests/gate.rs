@@ -36,6 +36,7 @@ use gate_fixtures::CommittedFeatureRebaseHookPhasesHistory;
 use gate_fixtures::DEFAULT_ANSWERED_SUCCESSOR_RETRY;
 use gate_fixtures::DeferredEndpointsHistory;
 use gate_fixtures::DeferredPair;
+use gate_fixtures::DeferredPairIds;
 use gate_fixtures::EMPTY_CHECKPOINT;
 use gate_fixtures::ForcedCheckpointConsumesItsPermitBeforeOrdinaryReconciliationSettlesItState;
 use gate_fixtures::ForcedIntegrationPhasesHistory;
@@ -2134,23 +2135,16 @@ fn recorded_pending_pair(template: LedgerTemplate) -> DeferredPair {
     }
     main.restore(&root);
     linked.restore(&external);
-    let state: serde_json::Value = serde_json::from_slice(
-        &fs::read(root.join(".git/pending-ordered-pair.json"))
-            .expect("pair identities should read"),
-    )
-    .expect("pair identities should decode");
+    let DeferredPairIds {
+        blocked_id,
+        holder_id,
+    } = gate_fixtures::pair_ids(&root);
     DeferredPair {
         repository,
         blocked_root: external.join("pair-blocked"),
         worktrees,
-        blocked_id: state["blocked_id"]
-            .as_str()
-            .expect("blocked reservation should exist")
-            .to_owned(),
-        holder_id: state["holder_id"]
-            .as_str()
-            .expect("holder reservation should exist")
-            .to_owned(),
+        blocked_id,
+        holder_id,
     }
 }
 

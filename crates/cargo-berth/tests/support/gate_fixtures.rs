@@ -141,6 +141,52 @@ fn commit_scoped_files(repository_root: &Path, message: &str) {
     );
 }
 
+const PAIR_IDS: &str = ".git/pending-ordered-pair.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct DeferredPairIds {
+    pub(super) blocked_id: String,
+    pub(super) holder_id:  String,
+}
+
+pub(super) const DEFERRED_PAIR: LedgerTemplate =
+    recorded_history::template("gate-deferred-pair", |root| {
+        let pair = deferred_pair(initialized_repository());
+        fixtures::save_recorded_history(
+            BERTH_EXECUTABLE,
+            root,
+            pair.repository.path(),
+            PAIR_IDS,
+            serde_json::to_value(DeferredPairIds {
+                blocked_id: pair.blocked_id,
+                holder_id:  pair.holder_id,
+            })
+            .expect("pair IDs should encode"),
+        );
+    });
+
+pub(super) fn pair_ids(root: &Path) -> DeferredPairIds {
+    serde_json::from_slice(&fs::read(root.join(PAIR_IDS)).expect("pair IDs should read"))
+        .expect("pair IDs should decode")
+}
+
+fn restore_deferred_pair() -> DeferredPair {
+    let worktrees = tempdir().expect("worktree parent should exist");
+    let repository = DEFERRED_PAIR.instantiate_with_external_worktrees(worktrees.path());
+    let DeferredPairIds {
+        blocked_id,
+        holder_id,
+    } = pair_ids(repository.path());
+    fs::remove_file(repository.path().join(PAIR_IDS)).expect("remove the setup IDs");
+    DeferredPair {
+        blocked_root: worktrees.path().join("pair-blocked"),
+        repository,
+        worktrees,
+        blocked_id,
+        holder_id,
+    }
+}
+
 pub(super) fn deferred_pair(repository: TempDir) -> DeferredPair {
     let repository_root = repository.path();
     let worktrees = tempdir().expect("worktree parent should exist");
@@ -488,9 +534,9 @@ pub(super) fn checkpointed_reservations(repository_root: &Path, count: usize) ->
     // Keep every checkpoint outstanding until the repair/deletion case chooses its lifecycle.
     // The reserved work is committed off trunk: reconciliation ends an integrated checkpoint
     // while a later active reservation of the same checkout still protects its work.
-    git(
+    GIT.run_without_hooks(
         repository_root,
-        &["checkout", "--quiet", "-b", RETENTION_TRACE_BRANCH],
+        ["checkout", "--quiet", "-b", RETENTION_TRACE_BRANCH],
     );
     for index in 0..count {
         let path = format!("retention-trace-{index}");
@@ -798,7 +844,7 @@ fn build_before_active_lower_reservation_keeps_both_split_commits_after_update_r
     assert!(claimed.status.success(), "{}", json_output(&claimed));
     let id = reservation_id(&claimed);
     let old_lower = commit_work(&holder, "phase.txt", &full_contents, "both lower hunks");
-    git(&holder, &["switch", "--quiet", "-c", "upper"]);
+    GIT.run_without_hooks(&holder, ["switch", "--quiet", "-c", "upper"]);
     let old_upper = commit_work(&holder, "upper.txt", "upper\n", "stacked upper work");
 
     recorded_history::save(
@@ -1026,7 +1072,7 @@ pub(super) struct RenamedTrunkRefusalNamesItsBranchState {
 
 fn build_before_renamed_trunk_refusal_names_its_branch(destination: &Path) {
     let repository = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
-    repository.git(repository.root(), &["branch", "develop", "main"]);
+    repository.git_without_hooks(repository.root(), &["branch", "develop", "main"]);
     repository.set_trunk("develop");
     fixtures::assert_success(&repository.run(repository.root(), &["init", "--json"]));
     let predecessor = repository.lane("develop-a", "develop");
@@ -1136,7 +1182,7 @@ pub(super) struct ForcedCheckpointConsumesItsPermitBeforeOrdinaryReconciliationS
 fn build_before_forced_checkpoint_consumes_its_permit_before_ordinary_reconciliation_settles_it(
     destination: &Path,
 ) {
-    let fixture = deferred_pair(initialized_repository());
+    let fixture = restore_deferred_pair();
     let root = fixture.repository.path();
     let base = git_stdout(root, &["rev-parse", "main"]);
     let sequenced = run_berth(
@@ -1212,7 +1258,7 @@ fn build_before_permit_consumption_waits_for_committed_and_aborted_does_not_spen
 ) {
     const ABORT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_ABORT_REFERENCE_TRANSACTION";
 
-    let deferred_pair = deferred_pair(initialized_repository());
+    let deferred_pair = restore_deferred_pair();
     let repository = &deferred_pair.repository;
     let base = git_stdout(repository.path(), &["rev-parse", "main"]);
     let blocked_head = commit_work(
@@ -1427,10 +1473,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
         let scopes = (0..4)
             .map(|index| format!("src/proposed-{index}.rs"))
             .collect::<Vec<_>>();
-        git(
-            repository.path(),
-            &["switch", "-c", "protected-round-robin"],
-        );
+        GIT.run_without_hooks(repository.path(), ["switch", "-c", "protected-round-robin"]);
         let mut reservation_ids = Vec::with_capacity(scopes.len());
         for (index, scope) in scopes.iter().enumerate() {
             let claimed = run_berth(
@@ -1465,7 +1508,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
             );
             reservation_ids.push(id);
         }
-        git(repository.path(), &["switch", "main"]);
+        GIT.run_without_hooks(repository.path(), ["switch", "main"]);
         let actual = commit_scoped_target(repository.path(), &scopes, "actual equivalent target");
         // Keep every proof subject outstanding while both target schedules are exercised.
         for scope in &scopes {
@@ -1478,9 +1521,9 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
 
         let worktrees = tempdir().expect("worktree parent should exist");
         let proposed_root = worktrees.path().join("uncommitted-proposal");
-        git(
+        GIT.run_without_hooks(
             repository.path(),
-            &[
+            [
                 "worktree",
                 "add",
                 "--detach",
@@ -1527,56 +1570,77 @@ pub(super) struct PostCommitReservationCardinalityTraceHistory {
     pub(super) subject_root: PathBuf,
 }
 
-fn build_history_post_commit_reservation_cardinality_trace(
-    destination: &Path,
-    reservation_count: usize,
-) {
-    let fixture = PostCommitCellFixture::new();
+const FIRST_SUBJECT_COMMIT: LedgerTemplate =
+    recorded_history::template("gate-first-subject-commit", |destination| {
+        let fixture = PostCommitCellFixture::new();
 
-    let repository_root = fixture.repository.path();
-    let subject_root = fixture.subject_root.as_path();
-    dirty_source(repository_root, "hook-incursion/entered.txt");
-    assert!(
-        claim(
-            repository_root,
-            "tree:hook-incursion",
-            FIRST_RUN,
-            "docs/hook-incursion-holder.md",
-            "hook incursion holder",
-        )
-        .status
-        .success()
-    );
-    for index in 0..reservation_count {
-        let subject_path = format!("subject-{index}.txt");
+        let repository_root = fixture.repository.path();
+        let subject_root = fixture.subject_root.as_path();
+        dirty_source(repository_root, "hook-incursion/entered.txt");
         assert!(
             claim(
-                subject_root,
-                &format!("file:{subject_path}"),
-                SECOND_RUN,
-                "docs/hook-incursion-subject.md",
-                &format!("hook incursion subject {index}"),
+                repository_root,
+                "tree:hook-incursion",
+                FIRST_RUN,
+                "docs/hook-incursion-holder.md",
+                "hook incursion holder",
             )
             .status
             .success()
         );
-        fs::write(
-            subject_root.join(&subject_path),
-            format!("subject {index}\n"),
-        )
-        .expect("hook subject path should write");
-        git(subject_root, &["add", &subject_path]);
-        git(
-            subject_root,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "commit",
-                "--quiet",
-                "-m",
-                &format!("hook subject {index}"),
-            ],
+        commit_claimed_subject(subject_root, 0);
+        recorded_history::save(
+            destination,
+            repository_root,
+            &PostCommitReservationCardinalityTraceHistory {
+                subject_root: subject_root.to_path_buf(),
+            },
         );
+        drop(fixture.worktrees);
+    });
+
+fn commit_claimed_subject(subject_root: &Path, index: usize) {
+    let subject_path = format!("subject-{index}.txt");
+    assert!(
+        claim(
+            subject_root,
+            &format!("file:{subject_path}"),
+            SECOND_RUN,
+            "docs/hook-incursion-subject.md",
+            &format!("hook incursion subject {index}"),
+        )
+        .status
+        .success()
+    );
+    fs::write(
+        subject_root.join(&subject_path),
+        format!("subject {index}\n"),
+    )
+    .expect("hook subject path should write");
+    git(subject_root, &["add", &subject_path]);
+    git(
+        subject_root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            &format!("hook subject {index}"),
+        ],
+    );
+}
+
+fn build_history_post_commit_reservation_cardinality_trace(
+    destination: &Path,
+    reservation_count: usize,
+) {
+    FIRST_SUBJECT_COMMIT.restore_into(destination);
+    let PostCommitReservationCardinalityTraceHistory { subject_root } =
+        recorded_history::read(destination);
+    let subject_root = subject_root.as_path();
+    for index in 1..reservation_count {
+        commit_claimed_subject(subject_root, index);
     }
     fs::create_dir_all(subject_root.join("hook-incursion"))
         .expect("hook incursion directory should exist");
@@ -1594,15 +1658,6 @@ fn build_history_post_commit_reservation_cardinality_trace(
             "hook incursion work",
         ],
     );
-
-    recorded_history::save(
-        destination,
-        repository_root,
-        &PostCommitReservationCardinalityTraceHistory {
-            subject_root: subject_root.to_path_buf(),
-        },
-    );
-    drop(fixture.worktrees);
 }
 
 pub(super) const HISTORY_POST_COMMIT_PATH_COMMIT_CARDINALITY_TRACE_P1C1: LedgerTemplate =
@@ -1682,11 +1737,7 @@ pub(super) struct PostCommitPathCommitCardinalityTraceHistory {
     pub(super) subject_root: PathBuf,
 }
 
-fn build_history_post_commit_path_commit_cardinality_trace(
-    destination: &Path,
-    path_count: usize,
-    commit_count: usize,
-) {
+fn build_cardinality_claims(destination: &Path, path_count: usize) {
     let fixture = PostCommitCellFixture::new();
 
     let repository_root = fixture.repository.path();
@@ -1719,6 +1770,32 @@ fn build_history_post_commit_path_commit_cardinality_trace(
         .status
         .success()
     );
+    recorded_history::save(
+        destination,
+        repository_root,
+        &PostCommitPathCommitCardinalityTraceHistory {
+            subject_root: subject_root.to_path_buf(),
+        },
+    );
+    drop(fixture.worktrees);
+}
+
+fn build_history_post_commit_path_commit_cardinality_trace(
+    destination: &Path,
+    path_count: usize,
+    commit_count: usize,
+) {
+    match path_count {
+        0 => recorded_history::template("gate-no-paths", |root| build_cardinality_claims(root, 0))
+            .restore_into(destination),
+        1 => recorded_history::template("gate-one-path", |root| build_cardinality_claims(root, 1))
+            .restore_into(destination),
+        2 => recorded_history::template("gate-two-paths", |root| build_cardinality_claims(root, 2))
+            .restore_into(destination),
+        _ => build_cardinality_claims(destination, path_count),
+    }
+    let PostCommitPathCommitCardinalityTraceHistory { subject_root } =
+        recorded_history::read(destination);
     fs::create_dir_all(subject_root.join("hook-cardinality"))
         .expect("hook cardinality directory should exist");
     let commits = (0..commit_count)
@@ -1750,7 +1827,7 @@ fn build_history_post_commit_path_commit_cardinality_trace(
             }
         })
         .collect::<Vec<_>>();
-    commit_files_without_hooks(subject_root, POST_COMMIT_SUBJECT_BRANCH, &commits);
+    commit_files_without_hooks(&subject_root, POST_COMMIT_SUBJECT_BRANCH, &commits);
     if commit_count == 0 {
         for path_index in 0..path_count {
             fs::write(
@@ -1760,15 +1837,6 @@ fn build_history_post_commit_path_commit_cardinality_trace(
             .expect("uncommitted cardinality path should write");
         }
     }
-
-    recorded_history::save(
-        destination,
-        repository_root,
-        &PostCommitPathCommitCardinalityTraceHistory {
-            subject_root: subject_root.to_path_buf(),
-        },
-    );
-    drop(fixture.worktrees);
 }
 
 pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_1: LedgerTemplate =
@@ -1777,7 +1845,7 @@ pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_1: LedgerTemp
         |destination| {
             build_history_trace_retention_ref_reconciliation(
                 destination,
-                1,
+                ONE_RETENTION_CHECKPOINT,
                 RetentionRefPass::RepairOnly,
             );
         },
@@ -1789,7 +1857,7 @@ pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_REPAIR_3: LedgerTemp
         |destination| {
             build_history_trace_retention_ref_reconciliation(
                 destination,
-                3,
+                THREE_RETENTION_CHECKPOINTS,
                 RetentionRefPass::RepairOnly,
             );
         },
@@ -1801,7 +1869,7 @@ pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_1: LedgerTemp
         |destination| {
             build_history_trace_retention_ref_reconciliation(
                 destination,
-                1,
+                ONE_RETENTION_CHECKPOINT,
                 RetentionRefPass::DeletionOnly,
             );
         },
@@ -1813,7 +1881,7 @@ pub(super) const HISTORY_TRACE_RETENTION_REF_RECONCILIATION_DELETE_3: LedgerTemp
         |destination| {
             build_history_trace_retention_ref_reconciliation(
                 destination,
-                3,
+                THREE_RETENTION_CHECKPOINTS,
                 RetentionRefPass::DeletionOnly,
             );
         },
@@ -1825,13 +1893,28 @@ pub(super) struct TraceRetentionRefReconciliationHistory {
     pub(super) sentinel_log:    PathBuf,
 }
 
+const ONE_RETENTION_CHECKPOINT: LedgerTemplate =
+    recorded_history::template("gate-one-checkpoint", |root| {
+        build_retention_checkpoints(root, 1);
+    });
+const THREE_RETENTION_CHECKPOINTS: LedgerTemplate =
+    recorded_history::template("gate-three-checkpoints", |root| {
+        build_retention_checkpoints(root, 3);
+    });
+
+fn build_retention_checkpoints(root: &Path, count: usize) {
+    let repository = initialized_repository();
+    let ids = checkpointed_reservations(repository.path(), count);
+    recorded_history::save(root, repository.path(), &ids);
+}
+
 fn build_history_trace_retention_ref_reconciliation(
     destination: &Path,
-    reservation_count: usize,
+    base: LedgerTemplate,
     pass: RetentionRefPass,
 ) {
-    let repository = initialized_repository();
-    let reservation_ids = checkpointed_reservations(repository.path(), reservation_count);
+    let repository = base.instantiate();
+    let reservation_ids: Vec<String> = recorded_history::read(repository.path());
     let protected_tip = git_stdout(repository.path(), &["rev-parse", "HEAD"]);
     match pass {
         RetentionRefPass::RepairOnly => {
@@ -2222,7 +2305,7 @@ pub(super) struct ForcedIntegrationPhasesHistory {
 }
 
 fn build_history_forced_integration_phases(destination: &Path) {
-    let deferred_pair = deferred_pair(initialized_repository());
+    let deferred_pair = restore_deferred_pair();
     let repository = &deferred_pair.repository;
     commit_work(
         &deferred_pair.blocked_root,
@@ -2280,7 +2363,7 @@ fn build_recovery_branch_history(
     let repository = initialized_repository();
     let root = repository.path();
     let hooked_git = HookedGit::new();
-    hooked_git.run(root, &["switch", "--quiet", "-c", branch]);
+    GIT.run_without_hooks(root, ["switch", "--quiet", "-c", branch]);
     hooked_git.commit_file(root, branch, "work\n", &format!("{branch} work"));
     match disposition {
         RecoveryBranchDisposition::Abandon => resolve_branch_work(root, branch, "--abandon"),
@@ -2331,7 +2414,7 @@ pub(super) struct SettledPredecessorGateHistory {
     pub(super) input:      String,
 }
 fn build_history_settled_predecessor_gate(destination: &Path) {
-    let fixture = deferred_pair(initialized_repository());
+    let fixture = restore_deferred_pair();
     let root = fixture.repository.path();
     let holder = fixture.worktrees.path().join("pair-holder");
     let sequenced = run_berth(
@@ -2939,10 +3022,9 @@ pub(super) fn assert_prepared_subject_pass(fixture: &PreparedGateScopedCompariso
     );
 }
 
-fn build_prepared_subject_pass(destination: &Path, prior_passes: usize) {
+fn build_prepared_subject_pass(destination: &Path, base: LedgerTemplate, passes: usize) {
     let worktrees = tempdir().expect("worktree parent should exist");
-    let repository = BEFORE_PREPARED_GATE_SCOPED_COMPARISON
-        .instantiate_with_external_worktrees(worktrees.path());
+    let repository = base.instantiate_with_external_worktrees(worktrees.path());
     let PreparedGateComparisonState {
         reservation_ids,
         actual,
@@ -2955,7 +3037,7 @@ fn build_prepared_subject_pass(destination: &Path, prior_passes: usize) {
         actual,
         proposed,
     };
-    for _ in 0..prior_passes {
+    for _ in 0..passes {
         assert_prepared_subject_pass(&fixture);
     }
     recorded_history::save(
@@ -2971,22 +3053,22 @@ fn build_prepared_subject_pass(destination: &Path, prior_passes: usize) {
 
 pub(super) const HISTORY_PREPARED_SUBJECT_PASS_1: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-1", |destination| {
-        build_prepared_subject_pass(destination, 1);
+        build_prepared_subject_pass(destination, BEFORE_PREPARED_GATE_SCOPED_COMPARISON, 1);
     });
 
 pub(super) const HISTORY_PREPARED_SUBJECT_PASS_2: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-2", |destination| {
-        build_prepared_subject_pass(destination, 2);
+        build_prepared_subject_pass(destination, HISTORY_PREPARED_SUBJECT_PASS_1, 1);
     });
 
 pub(super) const HISTORY_PREPARED_SUBJECT_PASS_3: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-3", |destination| {
-        build_prepared_subject_pass(destination, 3);
+        build_prepared_subject_pass(destination, HISTORY_PREPARED_SUBJECT_PASS_2, 1);
     });
 
 pub(super) const HISTORY_PREPARED_SUBJECT_PASS_5: LedgerTemplate =
     recorded_history::template("gate-prepared-subject-pass-5", |destination| {
-        build_prepared_subject_pass(destination, 5);
+        build_prepared_subject_pass(destination, HISTORY_PREPARED_SUBJECT_PASS_3, 2);
     });
 
 /// The source and upstream commits before either live three-commit rebase.

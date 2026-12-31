@@ -72,7 +72,16 @@ fn build_initialized(root: &Path) {
     GIT.run(root, ["add", "--force", CONFIGURATION_PATH]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "configure berth"]);
 }
-fn build_named(root: &Path, coverage: Phase16InitialCoverage) {
+const PHASE_WITH_HOLDER: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "parallel-phase-with-holder",
+        build: build_phase_with_holder,
+        ..INITIALIZED
+    },
+    ..NAMED_SEED
+};
+
+fn build_phase_with_holder(root: &Path) {
     INITIALIZED.restore_into(root);
     let r15 = open_phase(root, "file:a.rs", "dir-sid.phase-15");
     let worktrees = root.join(".git/fixture-worktrees");
@@ -101,7 +110,19 @@ fn build_named(root: &Path, coverage: Phase16InitialCoverage) {
         .to_owned();
     fs::write(holder_root.join("shared.rs"), "// foreign holder work\n")
         .expect("holder's real overlap");
-    let _ = phase_board(root);
+    drop(phase_board(root));
+    fs::write(
+        root.join(STATE),
+        serde_json::to_vec(&(r15, holder)).expect("encode the phase IDs"),
+    )
+    .expect("write the phase IDs");
+}
+
+fn build_named(root: &Path, coverage: Phase16InitialCoverage) {
+    PHASE_WITH_HOLDER.restore_into(root);
+    let (r15, holder): (String, String) =
+        serde_json::from_slice(&fs::read(root.join(STATE)).expect("read the phase IDs"))
+            .expect("decode the phase IDs");
     let r16 = match coverage {
         Phase16InitialCoverage::SeedOnly => open_phase(root, "file:b.rs", "dir-sid.phase-16"),
         Phase16InitialCoverage::SeedAndOverlap => {
@@ -172,7 +193,7 @@ pub(super) const NAMED_METADATA: LedgerTemplate =
         let root = repository.path();
         let r15 = open_phase(root, "file:a.rs", "dir-sid.phase-15");
         let baseline = GIT.stdout(root, ["rev-parse", "HEAD"]);
-        GIT.run(root, ["branch", "phase-target"]);
+        GIT.run_without_hooks(root, ["branch", "phase-target"]);
         let claimed = run_berth_with_session(
             root,
             &[
@@ -238,9 +259,8 @@ pub(crate) const SIBLING_PHASES: LedgerTemplate =
 /// [`SIBLING_PHASES`] after phase A's checkpoint and phase B's drift over `b-extra.rs`.
 pub(crate) const SIBLING_PHASES_AFTER_DRIFT: LedgerTemplate =
     recorded_history::template("parallel-sibling-phases-after-drift", |destination| {
-        let repository = INITIALIZED.instantiate();
-        let worktree_parent = tempfile::tempdir().expect("unit worktree directory");
-        let phases = open_sibling_phases(repository.path(), worktree_parent.path());
+        SIBLING_PHASES.restore_into(destination);
+        let phases: SiblingPhases = recorded_history::read(destination);
         fixtures::assert_reservation_open(&run_berth_with_session(
             &phases.unit,
             &["release", &phases.first, "--json"],
@@ -253,7 +273,6 @@ pub(crate) const SIBLING_PHASES_AFTER_DRIFT: LedgerTemplate =
             &["drift", "--full", "--reservation", &phases.second, "--json"],
             "dir-sid.phase-2",
         ));
-        recorded_history::save(destination, repository.path(), &phases);
     });
 /// The unit worktree and the reservations of its two phases.
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -49,17 +49,15 @@ pub(super) const GIT: GitDriver = GitDriver {
 /// `main` has the file of the first claim.
 pub(super) const SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("sibling-commit-below-claim", |root| {
-        build_released_stacked_claims(root);
-        reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        RELEASED_STACKED_CLAIMS.restore_into(root);
+        reverse_and_land_first_file(root);
     });
 
 /// The same history, but the second claim did not release its commit.
 pub(super) const ACTIVE_SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("active-sibling-commit-below-claim", |root| {
         STACKED_CLAIMS.restore_into(root);
-        reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        reverse_and_land_first_file(root);
     });
 
 /// The rebase put two commits below the commit of the first claim: the released commit of the
@@ -67,10 +65,9 @@ pub(super) const ACTIVE_SIBLING_COMMIT_BELOW_CLAIM: LedgerTemplate =
 /// first claim.
 pub(super) const UNHELD_COMMIT_BELOW_CLAIM: LedgerTemplate =
     template("unheld-commit-below-claim", |root| {
-        build_released_stacked_claims(root);
+        RELEASED_STACKED_CLAIMS.restore_into(root);
         commit_file(root, THIRD_FILE);
-        reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        reverse_and_land_first_file(root);
     });
 
 /// The rebase put one commit below the commit of the first claim. It has the file of the active
@@ -81,15 +78,14 @@ pub(super) const PARTLY_HELD_COMMIT_BELOW_CLAIM: LedgerTemplate =
         fs::write(root.join(THIRD_FILE), "// Work of no claim.\n").expect("write the file");
         GIT.run(root, ["add", THIRD_FILE]);
         GIT.run_without_hooks(root, ["commit", "--quiet", "--amend", "--no-edit"]);
-        reverse_the_phase_commits(root);
-        land_file(root, FIRST_FILE);
+        reverse_and_land_first_file(root);
     });
 
 /// Two claims with one start released their commits, then a rebase moved both commits onto a new
 /// commit of `main`. `main` has the file of the second claim.
 pub(super) const REBASED_CLAIMS_WITH_ONE_START: LedgerTemplate =
     template("rebased-claims-with-one-start", |root| {
-        build_released_claims_with_one_start(root);
+        RELEASED_CLAIMS_WITH_ONE_START.restore_into(root);
         rebase_after_target_commit(root, THIRD_FILE);
         land_file(root, SECOND_FILE);
     });
@@ -98,7 +94,7 @@ pub(super) const REBASED_CLAIMS_WITH_ONE_START: LedgerTemplate =
 /// claim. No claim holds `FOURTH_FILE`. `main` has the file of the second claim.
 pub(super) const REBASED_CLAIMS_WITH_ADDED_FILE: LedgerTemplate =
     template("rebased-claims-with-added-file", |root| {
-        build_released_claims_with_one_start(root);
+        RELEASED_CLAIMS_WITH_ONE_START.restore_into(root);
         fs::write(root.join(FOURTH_FILE), "// Work of no claim.\n").expect("write the file");
         GIT.run(root, ["add", FOURTH_FILE]);
         GIT.run_without_hooks(root, ["commit", "--quiet", "--fixup", "HEAD"]);
@@ -121,7 +117,7 @@ pub(super) const REBASED_CLAIMS_WITH_ADDED_FILE: LedgerTemplate =
 /// Two claims with one start released their commits, then two rebases moved both commits, each onto
 /// a new commit of `main`. Each rebase left one marker.
 pub(super) const CLAIMS_REBASED_TWICE: LedgerTemplate = template("claims-rebased-twice", |root| {
-    build_released_claims_with_one_start(root);
+    RELEASED_CLAIMS_WITH_ONE_START.restore_into(root);
     for file in [THIRD_FILE, FOURTH_FILE] {
         rebase_after_target_commit(root, file);
     }
@@ -171,6 +167,11 @@ pub(super) fn build_phase_repository(root: &Path) {
     GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
 }
 
+const RELEASED_CLAIMS_WITH_ONE_START: LedgerTemplate = template(
+    "released-claims-with-one-start",
+    build_released_claims_with_one_start,
+);
+
 /// Release one commit for each of two claims that have the same start.
 fn build_released_claims_with_one_start(root: &Path) {
     build_phase_repository(root);
@@ -181,6 +182,9 @@ fn build_released_claims_with_one_start(root: &Path) {
     assert_protected_tip(root, &second, BUILDER_SESSION, &commits[1]);
 }
 
+const RELEASED_STACKED_CLAIMS: LedgerTemplate =
+    template("released-stacked-claims", build_released_stacked_claims);
+
 /// Restore `STACKED_CLAIMS`, then release the commit of the second claim.
 fn build_released_stacked_claims(root: &Path) {
     STACKED_CLAIMS.restore_into(root);
@@ -188,14 +192,28 @@ fn build_released_stacked_claims(root: &Path) {
     assert_protected_tip(root, &second, BUILDER_SESSION, &head_commit(root));
 }
 
-/// Rebase the `phase` branch with its commits in the opposite order, then check out `main`. The
-/// hooks record the rewrite.
-fn reverse_the_phase_commits(root: &Path) {
+/// Reverse the phase commits and land the first file on `main`.
+fn reverse_and_land_first_file(root: &Path) {
     GIT.rebase_in_reverse_order(root, "main");
     let changed = GIT.stdout(root, ["diff", "--name-only", "HEAD~1", "HEAD"]);
     assert_eq!(changed, FIRST_FILE);
     assert_rewrite_is_pending(root);
+    // The rebase keeps the author date. Give the landing a different date from the original.
+    let original = GIT.stdout(root, ["show", "-s", "--format=%at", "HEAD"]);
+    let landing = original.parse::<u64>().expect("read the author time") + 1;
     GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
+    GIT.run_without_hooks(root, ["checkout", "--quiet", "phase", "--", FIRST_FILE]);
+    GIT.run_without_hooks(
+        root,
+        [
+            "commit",
+            "--quiet",
+            "--date",
+            &format!("@{landing}"),
+            "-m",
+            FIRST_FILE,
+        ],
+    );
 }
 
 /// Commit `file` on `main`, rebase the `phase` branch onto it, then check out `main`. The hooks
