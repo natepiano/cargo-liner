@@ -62,7 +62,12 @@ The report lists individual worktree failures in `report.failures`.
        - `phase_start_head` = merge base with the target
        - `coordination_identity_provenance: NotPresented`
    - `LedgerTransactionError::CorrectableInput` (the 16 KiB record limit) → `record_too_large`; other transaction errors → `git_failure`.
-   - After the append, `WorktreeContext::publish_coordination_run_marker(run)`. A session in that worktree then joins the run through the marker: its edits through the edit hook reuse the reservation, appending nothing for covered paths, while a bare `check` under a fresh harness session id opens a separate reservation in the same run for paths the enrolled reservation does not hold.
+   - After the append, enrollment calls
+     `WorktreeContext::publish_coordination_run_marker(candidate.worktree_id, run)`.
+     A session in that checkout joins the run through the marker.
+     The edit hook reuses the reservation and appends nothing for covered paths.
+     With a fresh session ID, a bare `check` opens a separate reservation in the same run
+     for paths outside the enrolled reservation.
 6. **Report.** `report.overlaps = unresolved_enrollment_overlaps(re-read events)`. This walks the journal in order: every `Claim` or `Widen` with an `Enrollment` authorization adds one `EnrollmentOverlap` per bound counterpart, and a `ResolveDefer` whose `(deferred, blocker)` equals `(first, second)` removes it. `sequence` writes the stored deferral's orientation into `ResolveDefer` (`prepare_edge` uses the endpoints `deferred_overlap_between` returns), so either command order clears the pair.
 
 ### Types

@@ -964,7 +964,7 @@ fn sweep_current_marker_against_active_reservations(
             },
             |active_runs| {
                 worktree_context
-                    .sweep_coordination_run_marker(|run| active_runs.contains(&run))
+                    .sweep_coordination_run_marker(worktree_id, |run| active_runs.contains(&run))
                     .map_err(ReleaseError::Ledger)
             },
         )
@@ -2666,7 +2666,7 @@ fn marker_plan_for(
     } else if reservations.has_other_active_reservation(holder_run_id, reservation_id) {
         CoordinationRunMarkerPlan::PreserveForActiveReservation
     } else {
-        CoordinationRunMarkerPlan::Remove(holder_run_id)
+        CoordinationRunMarkerPlan::Remove(holder_worktree_id, holder_run_id)
     }
 }
 
@@ -3226,7 +3226,7 @@ impl ReleasePayloadSeed {
 }
 
 enum CoordinationRunMarkerPlan {
-    Remove(CoordinationRunId),
+    Remove(WorktreeId, CoordinationRunId),
     PreserveForActiveReservation,
     PreserveDifferentWorktree,
 }
@@ -3240,8 +3240,8 @@ impl CoordinationRunMarkerPlan {
             Self::PreserveDifferentWorktree => {
                 CoordinationRunMarkerRetirement::PreservedDifferentWorktree
             },
-            Self::Remove(coordination_run_id) => worktree_context
-                .remove_coordination_run_marker(*coordination_run_id)
+            Self::Remove(worktree_id, coordination_run_id) => worktree_context
+                .remove_coordination_run_marker(*worktree_id, *coordination_run_id)
                 .map_or_else(
                     |error| CoordinationRunMarkerRetirement::Unavailable {
                         diagnostic: error.to_string(),

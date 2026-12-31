@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rollback reads the checkout entry when Git has no run marker (List 7478).
 - The ledger can restore a lost Git identity and keeps a separate Bash baseline for each checkout identity (List 7478, row A).
 
 - Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).

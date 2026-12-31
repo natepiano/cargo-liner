@@ -1,11 +1,9 @@
 //! Edit authorization: the run identity a process can prove, and where it came from.
 
 use std::ffi::OsString;
-use std::fs;
-use std::path::Path;
 
 use super::constants::COORDINATION_RUN_ENVIRONMENT;
-use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
+use super::worktree_context::ExistingCoordinationRun;
 use super::worktree_context::WorktreeContext;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
@@ -149,7 +147,7 @@ impl EditAuthorization {
         Self::resolve_from_sources(
             session::resolve(&worktree_context.ledger_directory()),
             EnvironmentCoordinationRunSelection::from_current_process(),
-            worktree_context.administrative_directory(),
+            worktree_context,
             worktree_id,
         )
     }
@@ -168,7 +166,7 @@ impl EditAuthorization {
     fn resolve_from_sources(
         session_identity: SessionIdentityLookup,
         environment_run_selection: EnvironmentCoordinationRunSelection,
-        worktree_administrative_directory: &Path,
+        worktree_context: &WorktreeContext,
         worktree_id: WorktreeId,
     ) -> Self {
         if let SessionIdentityLookup::Mapped(identity) = session_identity {
@@ -186,18 +184,15 @@ impl EditAuthorization {
                 worktree_id,
             };
         }
-        let marker_path = worktree_administrative_directory.join(COORDINATION_RUN_MARKER_FILE_NAME);
-        if let Some(marker) = fs::read_to_string(marker_path)
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .map(|coordination_run_id| Self::Marker {
-                coordination_run_id,
-                worktree_id,
-            })
-        {
-            return marker;
+        let Ok(ExistingCoordinationRun::Present(coordination_run_id)) =
+            worktree_context.existing_coordination_run(worktree_id)
+        else {
+            return Self::Unidentified;
+        };
+        Self::Marker {
+            coordination_run_id,
+            worktree_id,
         }
-        Self::Unidentified
     }
 }
 
@@ -225,12 +220,16 @@ mod tests {
     use crate::ledger::worktree_context::WorktreeContext;
     use crate::session::SessionIdentityLookup;
 
-    fn linked_checkout() -> (TempDir, WorktreeId) {
-        let directory = tempfile::tempdir().expect("create the Git directory");
-        fs::write(directory.path().join("commondir"), "../..\n").expect("write commondir");
-        let identity = identity::worktree_identity(directory.path(), WorktreeKind::Linked)
+    fn linked_checkout() -> (TempDir, WorktreeContext, WorktreeId) {
+        let root = tempfile::tempdir().expect("create the checkout");
+        let directory = root.path().join("worktrees/linked");
+        fs::create_dir_all(&directory).expect("create the Git directory");
+        fs::write(root.path().join(".git"), "gitdir: worktrees/linked").expect("write gitdir");
+        fs::write(directory.join("commondir"), "../..\n").expect("write commondir");
+        let context = WorktreeContext::discover(root.path()).expect("discover the checkout");
+        let identity = identity::worktree_identity(&directory, WorktreeKind::Linked)
             .expect("create the checkout identity");
-        (directory, identity.id)
+        (root, context, identity.id)
     }
 
     /// A live session mapping outranks `CARGO_BERTH_RUN`, so a mapped caller presents nothing.
@@ -246,7 +245,7 @@ mod tests {
     /// that is what the occupancy rule actually consults.
     #[test]
     fn a_live_session_mapping_outranks_a_presented_run() {
-        let (administrative_directory, administrative_worktree) = linked_checkout();
+        let (_root, context, administrative_worktree) = linked_checkout();
         let environment_run = CoordinationRunId::new();
         let session_run = CoordinationRunId::new();
         let session_reservation = ReservationId::new();
@@ -257,7 +256,7 @@ mod tests {
                 session_reservation,
             )),
             EnvironmentCoordinationRunSelection::Identified(environment_run),
-            administrative_directory.path(),
+            &context,
             administrative_worktree,
         );
 
@@ -287,7 +286,7 @@ mod tests {
 
     #[test]
     fn edit_authorization_prefers_environment_then_marker_then_unidentified() {
-        let (administrative_directory, administrative_worktree) = linked_checkout();
+        let (_root, context, administrative_worktree) = linked_checkout();
         let environment_run = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b"
             .parse::<CoordinationRunId>()
             .expect("environment run should parse");
@@ -295,8 +294,8 @@ mod tests {
             .parse::<CoordinationRunId>()
             .expect("marker run should parse");
         fs::write(
-            administrative_directory
-                .path()
+            context
+                .administrative_directory()
                 .join(COORDINATION_RUN_MARKER_FILE_NAME),
             format!("{marker_run}\n"),
         )
@@ -306,7 +305,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::Identified(environment_run),
-                administrative_directory.path(),
+                &context,
                 administrative_worktree,
             ),
             EditAuthorization::Environment {
@@ -326,7 +325,7 @@ mod tests {
                     ),
                 ),
                 EnvironmentCoordinationRunSelection::Identified(environment_run),
-                administrative_directory.path(),
+                &context,
                 administrative_worktree,
             ),
             EditAuthorization::Session {
@@ -340,7 +339,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::NotSupplied,
-                administrative_directory.path(),
+                &context,
                 administrative_worktree,
             ),
             EditAuthorization::Marker {
@@ -349,8 +348,8 @@ mod tests {
             }
         );
         fs::remove_file(
-            administrative_directory
-                .path()
+            context
+                .administrative_directory()
                 .join(COORDINATION_RUN_MARKER_FILE_NAME),
         )
         .expect("coordination marker should remove");
@@ -358,7 +357,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::Identified(environment_run),
-                administrative_directory.path(),
+                &context,
                 administrative_worktree,
             ),
             EditAuthorization::Environment {
@@ -370,7 +369,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::NotSupplied,
-                administrative_directory.path(),
+                &context,
                 administrative_worktree,
             ),
             EditAuthorization::Unidentified
@@ -383,13 +382,13 @@ mod tests {
 
     #[test]
     fn unusable_environment_coordination_run_falls_back_to_marker_then_unidentified() {
-        let (administrative_directory, administrative_worktree) = linked_checkout();
+        let (_root, context, administrative_worktree) = linked_checkout();
         let marker_run = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c"
             .parse::<CoordinationRunId>()
             .expect("marker run should parse");
         fs::write(
-            administrative_directory
-                .path()
+            context
+                .administrative_directory()
                 .join(COORDINATION_RUN_MARKER_FILE_NAME),
             format!("{marker_run}\n"),
         )
@@ -406,7 +405,7 @@ mod tests {
                 EditAuthorization::resolve_from_sources(
                     crate::session::SessionIdentityLookup::Unavailable,
                     environment_run_selection,
-                    administrative_directory.path(),
+                    &context,
                     administrative_worktree,
                 ),
                 EditAuthorization::Marker {
@@ -417,8 +416,8 @@ mod tests {
         }
 
         fs::remove_file(
-            administrative_directory
-                .path()
+            context
+                .administrative_directory()
                 .join(COORDINATION_RUN_MARKER_FILE_NAME),
         )
         .expect("coordination marker should remove");
@@ -427,7 +426,7 @@ mod tests {
                 EditAuthorization::resolve_from_sources(
                     crate::session::SessionIdentityLookup::Unavailable,
                     environment_run_selection,
-                    administrative_directory.path(),
+                    &context,
                     administrative_worktree,
                 ),
                 EditAuthorization::Unidentified

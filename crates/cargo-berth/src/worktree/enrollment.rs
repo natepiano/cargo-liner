@@ -943,7 +943,7 @@ fn enroll_candidate(
         LedgerTransactionOutcome::Appended { .. } => {
             candidate
                 .context
-                .publish_coordination_run_marker(run)
+                .publish_coordination_run_marker(candidate.worktree_id, run)
                 .map_err(|error| {
                     git_failure(format!("publish coordination run marker: {error}"))
                 })?;

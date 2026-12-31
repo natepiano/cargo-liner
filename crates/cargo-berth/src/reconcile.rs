@@ -1901,7 +1901,7 @@ struct ReconciliationAction {
     journal:                       PathBuf,
     active_holders:                Vec<ActiveHolder>,
     common_git_directory:          PathBuf,
-    cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
+    cover_marker_publications:     Vec<(WorktreeContext, WorktreeId, CoordinationRunId)>,
     covers:                        TargetCovers,
     uncovered_paths:               UncoveredPaths,
     unread_holders:                UnreadHolders,
@@ -2599,9 +2599,9 @@ fn drift_observation_reservations_after_current_marker_sweep(
             reservation.is_active_for_coordination_run_and_worktree(run, worktree_identity.id)
         })
     };
-    if !Ledger::has_coordination_run_marker(worktree_context)
+    if !Ledger::has_coordination_run_marker(worktree_context, worktree_identity.id)
         || matches!(
-            worktree_context.existing_coordination_run(),
+            worktree_context.existing_coordination_run(worktree_identity.id),
             Ok(ExistingCoordinationRun::Present(run)) if names_active_run(run)
         )
     {
@@ -2625,7 +2625,7 @@ fn drift_observation_reservations_after_current_marker_sweep(
             },
             |observed| {
                 worktree_context
-                    .sweep_coordination_run_marker(|run| {
+                    .sweep_coordination_run_marker(worktree_identity.id, |run| {
                         observed.reservations.iter().any(|reservation| {
                             reservation.is_active_for_coordination_run_and_worktree(
                                 run,
@@ -5976,7 +5976,7 @@ fn append_cover_for_branch(
     let JournalOperation::Claim { reservation_id, .. } = &operation else {
         return Err(CoverFailure::UnexpectedOperation);
     };
-    let (run, publish) = match context.existing_coordination_run() {
+    let (run, publish) = match context.existing_coordination_run(identity.id) {
         Ok(ExistingCoordinationRun::Present(run)) => (run, false),
         Ok(ExistingCoordinationRun::Absent) => (CoordinationRunId::new(), true),
         Err(error) => return Err(CoverFailure::RunMarker(error.to_string())),
@@ -5995,7 +5995,7 @@ fn append_cover_for_branch(
     if publish {
         plan.action
             .cover_marker_publications
-            .push((context.clone(), run));
+            .push((context.clone(), identity.id, run));
     }
     // The proof of a new cover reads the released reservations of each worktree.
     reservations.require_complete_history();
@@ -9370,7 +9370,7 @@ impl ReconciliationAction {
     fn finish_cover_markers(
         marker_contexts: &[WorktreeMarkerSweepContext],
         active_holders: &[ActiveHolder],
-        cover_marker_publications: &[(WorktreeContext, CoordinationRunId)],
+        cover_marker_publications: &[(WorktreeContext, WorktreeId, CoordinationRunId)],
     ) -> Result<(), ReconcileError> {
         for marker_context in marker_contexts {
             marker_context.sweep_coordination_run_marker(|worktree_id, coordination_run_id| {
@@ -9380,8 +9380,8 @@ impl ReconciliationAction {
                 })
             })?;
         }
-        for (context, run) in cover_marker_publications {
-            context.publish_coordination_run_marker(*run)?;
+        for (context, worktree_id, run) in cover_marker_publications {
+            context.publish_coordination_run_marker(*worktree_id, *run)?;
         }
         Ok(())
     }
@@ -10594,7 +10594,7 @@ mod tests {
             let run = CoordinationRunId::new();
             let reservation_id =
                 append_file_claim(root, worktree.id, run, Self::CLAIMED_FILE, "main", None)?;
-            worktree_context.publish_coordination_run_marker(run)?;
+            worktree_context.publish_coordination_run_marker(worktree.id, run)?;
             std::fs::write(root.join(Self::CHANGED_FILE), "changed content\n")?;
             assert!(matches!(
                 super::reconcile_for_drift(root, |_, _, _| ((), ForeignHolderRead::Complete)),

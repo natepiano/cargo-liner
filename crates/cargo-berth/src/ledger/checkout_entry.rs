@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::constants::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
 use super::constants::LEDGER_DIRECTORY_NAME;
 use super::error::LedgerError;
 use super::identity;
@@ -82,6 +83,11 @@ impl CheckoutEntry {
 
     pub(crate) fn baseline(&self, id: WorktreeId) -> PathBuf {
         self.0.join(format!("bash-{id}.json"))
+    }
+
+    pub(super) fn run_marker(&self, id: WorktreeId) -> PathBuf {
+        self.0
+            .join(format!("{COORDINATION_RUN_MARKER_ENTRY_PREFIX}{id}"))
     }
 
     pub(crate) fn prepare(&self) -> io::Result<()> { fs::create_dir_all(&self.0) }
@@ -162,22 +168,33 @@ impl CheckoutEntry {
             return;
         }
         let baseline = entry.baseline(id);
-        for path in entry.baselines().filter(|path| path != &baseline) {
+        let marker = entry.run_marker(id);
+        for path in entry
+            .files_matching(|name| {
+                Self::is_baseline(name)
+                    || name
+                        .strip_prefix(COORDINATION_RUN_MARKER_ENTRY_PREFIX)
+                        .is_some_and(|id| id.parse::<WorktreeId>().is_ok())
+            })
+            .filter(|path| path != &baseline && path != &marker)
+        {
             drop(fs::remove_file(path));
         }
         publication::publish_record(&entry.0.join(IDENTITY), &CheckoutIdentity { id, mark });
     }
 
     pub(crate) fn baselines(&self) -> impl Iterator<Item = PathBuf> {
+        self.files_matching(Self::is_baseline)
+    }
+
+    fn is_baseline(name: &str) -> bool { name.starts_with("bash-") && name.ends_with(".json") }
+
+    fn files_matching(&self, matches: impl Fn(&str) -> bool) -> impl Iterator<Item = PathBuf> {
         fs::read_dir(&self.0)
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
-            .filter(|file| {
-                let name = file.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("bash-") && name.ends_with(".json")
-            })
+            .filter(move |file| matches(&file.file_name().to_string_lossy()))
             .map(|file| file.path())
     }
 
@@ -194,5 +211,39 @@ impl CheckoutEntry {
                 drop(fs::remove_dir_all(entry.path()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+
+    use super::CheckoutEntry;
+    use super::WorktreeContext;
+    use super::identity;
+    use crate::ids::WorktreeId;
+    use crate::ids::WorktreeKind;
+    use crate::ledger::test_support;
+
+    #[test]
+    fn repair_keeps_only_the_current_baseline_and_marker() -> Result<(), Box<dyn Error>> {
+        let root = test_support::scratch_repository();
+        let context = WorktreeContext::discover(root.path())?;
+        let directory = context.administrative_directory();
+        let id = identity::worktree_identity(directory, WorktreeKind::Main)?.id;
+        let old = WorktreeId::new();
+        let entry = CheckoutEntry::for_context(&context);
+        entry.prepare()?;
+        for checkout in [old, id] {
+            fs::write(entry.baseline(checkout), "baseline")?;
+            fs::write(entry.run_marker(checkout), "marker")?;
+        }
+        CheckoutEntry::repair(&context, id);
+        assert!(!entry.baseline(old).try_exists()?);
+        assert!(!entry.run_marker(old).try_exists()?);
+        assert_eq!(fs::read_to_string(entry.baseline(id))?, "baseline");
+        assert_eq!(fs::read_to_string(entry.run_marker(id))?, "marker");
+        Ok(())
     }
 }
