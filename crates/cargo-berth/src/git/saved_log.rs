@@ -13,20 +13,29 @@ use std::process::Output;
 
 use sha2::Digest as _;
 use sha2::Sha256;
+use uuid::Uuid;
+use uuid::fmt::Hyphenated;
 
 use super::child;
 use super::command;
 use super::command::GitReply;
+use super::constants::GIT_ANCESTOR_RANGE_INFIX;
+use super::constants::GIT_DIFF_MERGES_ARG_PREFIX;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
+use super::constants::GIT_LOG_COMMAND;
+use super::constants::GIT_NO_COMMIT_FORMAT_ARG;
 use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::constants::HISTORY_LOG_DIRECTORY;
 use super::constants::LOG_ANSWER_VERSION;
+use super::constants::LOG_EXACT_OPTIONS;
 use super::constants::MAXIMUM_LOG_BYTES;
 use super::constants::MAXIMUM_SAVED_LOGS;
 use super::constants::SUBMODULE_FILE;
+use super::constants::TEMPORARY_LOG_LIFETIME;
 use super::merge_settings;
 use super::object::CommitObjectResolution;
+use super::paths;
 use super::read;
 use super::read::CommitRepositoryReader;
 use super::read::RepositoryRead;
@@ -68,8 +77,7 @@ impl SavedLog {
         {
             return None;
         }
-        let settings =
-            merge_settings::log_settings(repository.config_snapshot().plumbing()).ok()?;
+        let settings = merge_settings::log_settings(repository).ok()?;
         let arguments = resolve_revisions(&reader, arguments)?;
         let mut question = Sha256::new();
         question.update(LOG_ANSWER_VERSION.to_le_bytes());
@@ -152,24 +160,47 @@ fn resolve_revisions(
     let end = arguments
         .iter()
         .position(|argument| argument == GIT_PATHSPEC_SEPARATOR)?;
-    for revision in arguments[..end].iter_mut().rev() {
+    let (command, revisions) = arguments[..end].split_first_mut()?;
+    if command != GIT_LOG_COMMAND {
+        return None;
+    }
+    let mut has_target = false;
+    for revision in revisions {
+        if let Some(option) = revision.strip_prefix('-') {
+            if LOG_EXACT_OPTIONS.contains(&revision.as_str())
+                || revision.starts_with(GIT_DIFF_MERGES_ARG_PREFIX)
+                || (revision.starts_with(GIT_NO_COMMIT_FORMAT_ARG)
+                    && revision.as_str() == paths::incursion_record_format())
+                || (!option.starts_with('+') && option.parse::<usize>().is_ok())
+            {
+                continue;
+            }
+            return None;
+        }
         if let Some(excluded) = revision.strip_prefix(GIT_EXCLUDE_REVISION_PREFIX) {
-            resolve(reader, excluded)?;
+            let id = resolve(reader, excluded)?;
+            *revision = format!("{GIT_EXCLUDE_REVISION_PREFIX}{id}");
             continue;
         }
+        if has_target {
+            return None;
+        }
+        has_target = true;
         if let Some((start, branch)) = revision.split_once(GIT_SYMMETRIC_RANGE_INFIX) {
             let start = resolve(reader, start)?;
             let tip = resolve(reader, branch)?;
             *revision = format!("{start}{GIT_SYMMETRIC_RANGE_INFIX}{tip}");
         } else {
-            resolve(reader, revision)?;
+            *revision = resolve(reader, revision)?.to_string();
         }
-        return Some(arguments);
     }
-    None
+    has_target.then_some(arguments)
 }
 
 fn resolve(reader: &CommitRepositoryReader<'_>, revision: &str) -> Option<GitObjectId> {
+    if revision.contains(GIT_ANCESTOR_RANGE_INFIX) {
+        return None;
+    }
     let RepositoryRead::InProcess(CommitObjectResolution::Resolved(id)) =
         reader.commit(revision).ok()?
     else {
@@ -186,7 +217,21 @@ fn hex(bytes: &[u8]) -> String {
     digest
 }
 
-/// Ignore temporary files that another writer can still publish.
+fn is_digest(name: &str) -> bool {
+    name.len() == SavedLog::DIGEST_DIGITS && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_temporary_log(name: &str) -> bool {
+    let Some((digest, id)) = name
+        .strip_suffix(".tmp")
+        .and_then(|stem| stem.split_once('.'))
+    else {
+        return false;
+    };
+    is_digest(digest) && id.len() == Hyphenated::LENGTH && Uuid::try_parse(id).is_ok()
+}
+
+/// Keep recent temporary files so their writers can still publish them.
 fn trim(directory: &Path) -> io::Result<()> {
     let mut records = Vec::new();
     for entry in fs::read_dir(directory)? {
@@ -196,23 +241,41 @@ fn trim(directory: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         };
         let name = entry.file_name();
-        if name.len() == SavedLog::DIGEST_DIGITS
-            && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let record = is_digest(name);
+        if !record && !is_temporary_log(name) {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let modified = metadata.modified()?;
+        if record {
+            records.push((modified, entry.path()));
+        } else if metadata.is_file()
+            && modified
+                .elapsed()
+                .is_ok_and(|age| age > TEMPORARY_LOG_LIFETIME)
         {
-            match entry.metadata() {
-                Ok(metadata) => records.push((metadata.modified()?, entry.path())),
-                Err(error) if error.kind() == ErrorKind::NotFound => {},
-                Err(error) => return Err(error),
-            }
+            remove_log(&entry.path())?;
         }
     }
     records.sort_unstable();
     for (_, path) in records.into_iter().rev().skip(MAXIMUM_SAVED_LOGS) {
-        if let Err(error) = fs::remove_file(path)
-            && error.kind() != ErrorKind::NotFound
-        {
-            return Err(error);
-        }
+        remove_log(&path)?;
+    }
+    Ok(())
+}
+
+fn remove_log(path: &Path) -> io::Result<()> {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        return Err(error);
     }
     Ok(())
 }
@@ -400,12 +463,35 @@ mod tests {
 mod retention_tests {
     use std::fs;
     use std::fs::File;
+    use std::time::Duration;
     use std::time::SystemTime;
+
+    use uuid::Uuid;
 
     use super::MAXIMUM_LOG_BYTES;
     use super::MAXIMUM_SAVED_LOGS;
     use super::SavedLog;
     use crate::git::fixture::FixtureResult;
+
+    #[test]
+    fn trim_removes_only_old_temporary_logs() -> FixtureResult {
+        let temporary = tempfile::tempdir()?;
+        let directory = temporary.path();
+        let digest = "a".repeat(SavedLog::DIGEST_DIGITS);
+        let old = directory.join(format!("{digest}.{}.tmp", Uuid::now_v7()));
+        let young = directory.join(format!("{digest}.{}.tmp", Uuid::now_v7()));
+        let other = directory.join(format!("{digest}.other.tmp"));
+        let now = SystemTime::now();
+        for path in [&old, &other] {
+            File::create(path)?.set_modified(now - Duration::from_mins(65))?;
+        }
+        File::create(&young)?.set_modified(now - Duration::from_mins(55))?;
+        super::trim(directory)?;
+        assert!(!old.try_exists()?);
+        assert!(young.try_exists()?);
+        assert!(other.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn only_the_newest_small_replies_stay() -> FixtureResult {

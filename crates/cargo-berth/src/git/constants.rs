@@ -212,6 +212,8 @@ pub(super) const GIT_CONFIG_GET_REGEXP_ARG: &str = "--get-regexp";
 pub(super) const GIT_COUNT_ARG: &str = "--count";
 /// Show a merge path only when its result differs from every parent.
 pub(super) const GIT_DENSE_COMBINED_ARG: &str = "--diff-merges=dense-combined";
+/// The value selects how Git shows a merge in the log.
+pub(super) const GIT_DIFF_MERGES_ARG_PREFIX: &str = "--diff-merges=";
 /// Follow only the first parent, so a walk stays on one branch's own line.
 pub(super) const GIT_FIRST_PARENT_ARG: &str = "--first-parent";
 /// List merge changes against the first parent.
@@ -451,8 +453,25 @@ pub(super) const LOG_PATHSPEC_ENVIRONMENT: [&str; 4] = [
     "GIT_LITERAL_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
 ];
+/// These exact options do not add revisions to a path log.
+pub(super) const LOG_EXACT_OPTIONS: [&str; 12] = [
+    GIT_FULL_HISTORY_ARG,
+    GIT_IGNORE_NO_SUBMODULES_ARG,
+    GIT_NAME_ONLY_ARG,
+    GIT_NO_COMMIT_FORMAT_ARG,
+    GIT_NO_FOLLOW_ARG,
+    GIT_NO_RENAMES_ARG,
+    GIT_NO_SHOW_SIGNATURE_ARG,
+    GIT_NUL_TERMINATED_ARG,
+    GIT_ROOT_ARG,
+    "--format=%H",
+    "--format=%h",
+    "--format=%s",
+];
 pub(super) const MAXIMUM_LOG_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAXIMUM_SAVED_LOGS: usize = 16;
+/// Keep a temporary log for one hour after the last write so its writer can publish it.
+pub(super) const TEMPORARY_LOG_LIFETIME: Duration = Duration::from_hours(1);
 pub(super) const SUBMODULE_FILE: &str = ".gitmodules";
 pub(super) const UNCERTAIN_LOG_ENVIRONMENT: [&str; 4] = [
     "GIT_DIFF_OPTS",

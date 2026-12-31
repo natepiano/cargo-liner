@@ -71,7 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Repeated hook checks can reuse a slow Git history read while an incursion stays open. The incursion still blocks the work (List 7534).
+- Hook checks can reuse a slow Git path log for the same commits, paths and settings.
+  After a branch moves, the new commit ID selects the corresponding saved reply if one exists.
+  In linked worktrees, `gitdir:` and `gitdir/i:` conditions prevent saving and reusing path logs and merge answers.
+  An open incursion still blocks the work (List 7534).
 
 - The revised `holder_unread` text for replacement refs, shallow history or grafts can trigger one more alert per folder within 24 hours after upgrade (List 7534).
 
