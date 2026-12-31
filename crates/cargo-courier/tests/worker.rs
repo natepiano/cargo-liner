@@ -333,6 +333,41 @@ fn tool_events_report_one_settings_fault_and_deliver_mail_after_repair() -> IoRe
 }
 
 #[test]
+fn a_paused_director_gets_routine_notices_at_send_and_stop() -> IoResult<()> {
+    for in_turn in [false, true] {
+        let worker = Worker::new("claude")?;
+        let machine = &worker.machine;
+        let path = machine.0.path().join("staff.json");
+        let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        staff["rows"][1]["paused"] = json!({});
+        fs::write(path, staff.to_string())?;
+        if in_turn {
+            worker.event("UserPromptSubmit")?;
+            fs::write(
+                machine.mailbox(WORKER).join("turn"),
+                process::id().to_string(),
+            )?;
+        }
+        let id = support::saved(&machine.send(ADDRESS, "URGENT: change").output()?)?;
+        if in_turn {
+            assert!(!machine.mailbox(INBOX).try_exists()?);
+            worker.event("Stop")?;
+        }
+        let notices = worker.new_mail(INBOX)?;
+        assert_eq!(notices.len(), 1);
+        let notice: Value = serde_json::from_slice(&fs::read(&notices[0])?)?;
+        assert_eq!(notice["priority"], "routine", "in_turn={in_turn}");
+        assert!(notice["body"].to_string().contains(&id));
+        let messages = worker.new_mail(WORKER)?;
+        assert_eq!(messages.len(), 1);
+        let message: Value = serde_json::from_slice(&fs::read(&messages[0])?)?;
+        assert_eq!(message["id"], id);
+        assert_eq!(message["priority"], "urgent");
+    }
+    Ok(())
+}
+
+#[test]
 fn tools_and_stop_respect_helpers_and_unread_mail() -> IoResult<()> {
     for (family, prefix) in [("claude", "session"), ("codex", "codex")] {
         let worker = Worker::new(family)?;

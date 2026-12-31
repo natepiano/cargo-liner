@@ -39,6 +39,7 @@ Neither `send` nor `Stop` notifies the director about mail from a program that t
 The program that starts the run must start the worker or tell the director.
 The rule applies only while the worker has the same conversation.
 After a change of the conversation, `Stop` notifies the director about such unread mail.
+For a paused director, `send` and `Stop` save routine notices. The director's waiter holds them until the pause ends.
 
 The hook prints nothing without mail.
 A tool event without worker mail takes no lock and creates no files or folders.

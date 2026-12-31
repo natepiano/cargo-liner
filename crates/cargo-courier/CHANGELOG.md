@@ -17,7 +17,8 @@
   During a pause, `read` prints only due urgent mail or `No due mail.`
   It adds the count of routine messages if any wait. The waiter can signal them again after the pause.
   Mail to workers and earlier messages keep their priority.
-  Service notices keep their priority except for unread notices to paused senders.
+  Paused senders receive unread notices as routine mail. Paused directors receive notices about unread worker mail as routine mail.
+  Other service notices keep their priority.
 
 - Accept program input up to the larger of the inline limit and the mailbox byte limit for its priority.
   Use standard input for 128 KiB or more. Linux limits each command argument.

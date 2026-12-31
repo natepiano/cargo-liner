@@ -57,7 +57,9 @@ The program that starts the run must start the worker or tell the director.
 The check compares the conversation ID and family of the starter with the worker row.
 Mail from the worker without `--program` and mail from programs with no known starter still follow the usual rules.
 
-The notice uses the original priority and identifies the worker, message ID and sender.
+The notice identifies the worker, message ID and sender.
+It keeps the original priority unless the director is paused.
+A paused director receives a routine notice. The director's waiter holds it until the pause ends.
 For program mail, the notice names the program even when the director started it.
 The service identity uses the original sender for `send` and the worker for `Stop`.
 Both paths lock `unread-notices` during the check and update.
@@ -126,7 +128,8 @@ It omits the pause from the answer. Urgent mailbox limits and key checks still a
 For a paused agent, the option also skips the urgent repeat guard.
 The option has no effect for workers or agents without a pause.
 Mail to workers and earlier messages keep their priority.
-Service notices keep their priority except for unread notices to paused senders.
+Paused senders receive unread notices as routine mail. Paused directors receive notices about unread worker mail as routine mail.
+Other service notices keep their priority.
 
 Urgent mail uses the send time.
 For other recipients, routine mail adds the quiet period from `send.conf` to the send time in milliseconds.

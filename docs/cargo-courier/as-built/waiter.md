@@ -36,7 +36,9 @@ The waiter and `read` use the same rule for the due time of each message.
 - Urgent mail uses the time in its name. A later pause does not change the priority.
 - During a pause, `send` saves new mail from agents and programs for the paused agent as routine mail.
   With `--during-pause`, mail for a paused agent becomes urgent and gets an immediate signal.
-  Mail to workers keeps its priority. Service notices keep their priority except for unread notices to paused senders.
+  Mail to workers keeps its priority.
+  Paused senders receive unread notices as routine mail. Paused directors receive notices about unread worker mail as routine mail.
+  Other service notices keep their priority.
 - Routine mail uses the later of that time and `quiet-until`.
 - The waiter checks the staff record for due routine mail that can receive a first or second signal. A matching row with a non-null `paused` value holds this mail.
 - A missing file or row permits delivery. An unreadable or damaged file holds routine mail. The pause and the Codex account check share one watch on the staff folder.

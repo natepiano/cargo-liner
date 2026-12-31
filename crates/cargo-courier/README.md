@@ -95,7 +95,8 @@ Any value of `paused` in the staff row except `null` means a pause. A missing fi
 The waiter signals this mail only after the pause and the usual delay end.
 A key still limits repeats. The urgent repeat guard does not apply.
 Mail to workers and earlier messages keep their priority.
-Service notices keep their priority except for unread notices to paused senders.
+Paused senders receive unread notices as routine mail. Paused directors receive notices about unread worker mail as routine mail.
+Other service notices keep their priority.
 
 Use `--during-pause` for a message about the pause itself or an announcement from the user.
 For a paused agent, this option makes mail urgent and due immediately, with or without `--program`.

@@ -399,6 +399,14 @@ pub(crate) fn update_unread(
     result
 }
 
+fn unread_priority(recipient: &StaffRow, original: Priority) -> Priority {
+    if recipient.pause_holds_mail() {
+        Priority::Routine
+    } else {
+        original
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn stalled(
     recipient: &StaffRow,
@@ -407,11 +415,7 @@ pub(crate) fn stalled(
     original: &StoredMessage,
     caller: Sender,
 ) -> Result<(), Problem> {
-    let priority = if sender.pause_holds_mail() {
-        Priority::Routine
-    } else {
-        original.priority
-    };
+    let priority = unread_priority(sender, original.priority);
     let minutes = settings.stall_minutes;
     let unit = if minutes == 1 { "minute" } else { "minutes" };
     let message = service_mail(
@@ -444,21 +448,18 @@ fn report_unread(
     original: &StoredMessage,
     caller: &Sender,
 ) -> Result<(), Problem> {
-    let message = StoredMessage {
-        id:        MessageId::new(),
-        key:       None,
-        from:      Sender::started_by(PROGRAM, caller.clone()),
-        to:        format!("{}{}", constants::STAFF_PREFIX, director.id),
-        recipient: director.id.clone(),
-        priority:  original.priority,
-        body:      format!(
+    let priority = unread_priority(director, original.priority);
+    let message = service_mail(
+        Sender::started_by(PROGRAM, caller.clone()),
+        format!("{}{}", constants::STAFF_PREFIX, director.id),
+        director.id.clone(),
+        priority,
+        format!(
             "{} is not in a turn. It did not read {} from {}. It gets this mail at the start of its next turn.",
             worker.name, original.id, original.from.name
         ),
-        sent_at:   Timestamp::now(),
-    };
+    );
     let mailbox = Mailbox::open(&director.id)?;
-    let priority = original.priority;
     if let StoreResult::Full(limit) =
         mailbox.store(&message, Delivery::Immediate, settings.limits(priority))?
     {
