@@ -288,7 +288,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 
 #### As-built
 
-- `read_git_status` (`project/git/checkout_info.rs`) takes the `HeadState`. With a commit it runs `git diff-index --name-only -z HEAD`, then `git diff --quiet --no-ext-diff HEAD -- :(literal)<first>`, then `git ls-files --others --exclude-standard -z`. The clean filter runs for one file, not for each modified file. A failed probe or a stat-only first path runs the full `git status`.
+- `read_git_status` (`project/git/status.rs`) takes the `HeadState`. Below the repository root, it runs `git check-ignore` and returns `Ignored` for ignored paths. If `HEAD` points to a commit, `tracked_change` runs `git diff-index --name-only -z HEAD`. If Git lists paths, `tracked_change` checks only the first with `git diff --quiet --no-ext-diff HEAD -- :(literal)<first>`. The clean filter runs for at most one file. If `git diff-index` succeeds and lists no paths, `untracked_status` runs `git ls-files --others --exclude-standard -z`. If `git check-ignore` or `git ls-files` fails, `read_git_status` returns `Unreadable` directly. With a commit, `read_git_status` runs the full `git status` only for `TrackedChange::Unproved`: a command of `tracked_change` failed, or `git diff` found no difference in the first path.
 - `GitRefreshScope` (`RefsOnly`, `Full`; `project/git/refresh_scope.rs`) and `GitRefreshScope::of_event(event_path, git_dir, common_git_dir)` set the refresh for one Git event. A ref that the checkout's `HEAD` does not name (another branch, a remote ref, their reflogs) gives `RefsOnly`. The `HEAD` branch, a folder that holds it, `packed-refs`, a `HEAD` read error and each other Git path give `Full`. A checkout with no known Git dir gets `Full` (`watcher::refresh::git_refresh_scope`).
 - `GitRefreshDemand` (`watcher/runtime.rs`) keeps the widest request with `fetch_max` on its rank consts `ABSENT`, `REFS_ONLY` and `FULL`. `requested_git_checkouts` returns (path, scope) pairs. `spawn_git_refresh` sends `CheckoutInfo` for `Full` and `BackgroundMsg::CheckoutRefs` for `RefsOnly`.
 - `CheckoutRefs` holds each `CheckoutInfo` field except `status`. `handle_checkout_refs` merges it into the stored info with `apply_refs`. The shown Git fields do not change.
@@ -297,7 +297,8 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 - Tests: `branch_ref_event_runs_git_status_only_for_checkouts_on_that_branch`, `applied_refs_change_the_branch_and_keep_the_status`, `modified_status_filters_only_one_changed_file`, `staged_change_reverted_in_the_worktree_is_modified`, `untracked_file_alone_is_untracked`, `rewritten_file_with_the_same_content_is_clean`, `change_outside_a_member_leaves_the_member_clean`.
 
 **Files:**
-- `crates/cargo-port/src/project/git/checkout_info.rs` — status probe sequence, `CheckoutRefs`, `apply_refs`
+- `crates/cargo-port/src/project/git/status.rs` — status probe sequence
+- `crates/cargo-port/src/project/git/checkout_info.rs` — `CheckoutRefs`, `apply_refs`
 - `crates/cargo-port/src/project/git/refresh_scope.rs` — `GitRefreshScope`, `of_event`
 - `crates/cargo-port/src/project/git/constants.rs`, `mod.rs`, `src/project/mod.rs` — Git constants, re-exports
 - `crates/cargo-port/src/watcher/refresh.rs`, `runtime.rs`, `events.rs` — scope per checkout, `GitRefreshDemand`

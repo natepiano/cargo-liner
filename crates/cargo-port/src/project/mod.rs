@@ -65,9 +65,11 @@ pub(crate) use git::AheadBehind;
 pub(crate) use git::BisectProgress;
 #[cfg(test)]
 pub(crate) use git::CheckoutBisect;
+pub(crate) use git::CheckoutDetection;
 pub(crate) use git::CheckoutEventVisibility;
 pub(crate) use git::CheckoutGitDirectory;
 pub(crate) use git::CheckoutInfo;
+pub(crate) use git::CheckoutProbe;
 pub(crate) use git::CheckoutRefs;
 pub(crate) use git::CheckoutRetention;
 pub(crate) use git::CommitDate;

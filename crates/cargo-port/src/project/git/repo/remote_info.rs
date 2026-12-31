@@ -12,7 +12,6 @@ use crate::config::CargoPortConfig;
 use crate::constants::GIT_REMOTE_SUFFIX;
 use crate::project::git::branches;
 use crate::project::git::branches::ResolvedBranch;
-use crate::project::git::checkout_info::Comparison;
 use crate::project::git::constants::GIT_GET_URL_ARG;
 use crate::project::git::constants::GIT_HEAD_REVSPEC_PREFIX;
 use crate::project::git::constants::GIT_REMOTE_COMMAND;
@@ -20,6 +19,7 @@ use crate::project::git::constants::GIT_REMOTE_ORIGIN;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
 use crate::project::git::head_state::HeadState;
 use crate::project::git::support;
+use crate::project::git::support::Comparison;
 use crate::project::git::support::GitReadError;
 use crate::project::git::support::TrackedRef;
 

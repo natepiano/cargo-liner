@@ -1067,15 +1067,15 @@ impl ProjectList {
 
     pub(in crate::tui) fn git_info_for(&self, path: &Path) -> Option<&CheckoutInfo> {
         match self.at_path(path) {
-            ProjectPathLookup::Found(project) => project.local_git_state.info(),
+            ProjectPathLookup::Found(project) => project.local_git_state.info().into(),
             ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => None,
         }
     }
 
-    /// Per-repo info (remotes, workflows, default branch, ...) for the
-    /// entry containing `path`. `None` means either the path isn't in a
-    /// known entry, the entry isn't in a git repo, or the background
-    /// `LocalGitInfo::get` call hasn't completed yet.
+    /// Return repository data for the entry or submodule at `path`.
+    /// Return `None` if `git_repo_for` finds no `GitRepo`.
+    /// `RepositoryProbe::Awaiting` and `RepositoryProbe::NoRepository` also give `None`.
+    /// A refresh can leave cached data available while `RepoInfo::get` runs.
     pub(in crate::tui) fn repo_info_for(&self, path: &Path) -> Option<&RepoInfo> {
         self.git_repo_for(path)
             .and_then(|repo| repo.repo_info.as_ref())

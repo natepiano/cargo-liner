@@ -11,6 +11,7 @@ use std::process::Command;
 use std::process::Output;
 
 pub(crate) use ahead_behind::AheadBehind;
+pub(crate) use ahead_behind::Comparison;
 pub(super) use ahead_behind::parse_ahead_behind;
 pub(super) use branches::AbbreviatedHeadProbe;
 pub(crate) use branches::HeadBranch;
@@ -22,7 +23,11 @@ use tui_pane::DiskReadMeasurement;
 use tui_pane::PERF_LOG_TARGET;
 
 #[cfg(test)]
+pub(super) use self::tests::committed_repo;
+#[cfg(test)]
 pub(super) use self::tests::git_ceiling;
+#[cfg(test)]
+pub(super) use self::tests::run_git;
 use super::constants::GIT_BINARY;
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 
@@ -209,7 +214,44 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::OnceLock;
 
+    use tempfile::TempDir;
+
     use super::*;
+
+    pub(in crate::project::git) fn run_git(dir: &Path, args: &[&str]) {
+        assert!(
+            std::process::Command::new(crate::test_support::git_binary())
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git")
+                .status
+                .success()
+        );
+    }
+
+    /// A repository on `main` with one commit that holds `files`. Each file is
+    /// 10 s older than the index. Git then trusts the file stats of the index
+    /// entries, as it does in a checkout that is not new.
+    pub(in crate::project::git) fn committed_repo(files: &[(&str, &str)]) -> TempDir {
+        let repo = tempfile::tempdir().expect("fixture");
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        for (name, text) in files {
+            let path = repo.path().join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("fixture directory");
+            }
+            std::fs::write(&path, text).expect("fixture file");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("fixture file")
+                .set_modified(older)
+                .expect("fixture time");
+        }
+        crate::test_support::init_git_repo(repo.path());
+        repo
+    }
 
     /// Stop Git discovery at the temporary directory, even when a test resolves symlinks.
     pub(in crate::project::git) fn git_ceiling(directory: &Path) -> &'static Path {

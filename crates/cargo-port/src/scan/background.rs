@@ -19,6 +19,7 @@ use crate::lint::LintRunOrigin;
 use crate::lint::LintStatus;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
+use crate::project::CheckoutProbe;
 use crate::project::CheckoutRefs;
 use crate::project::CommitDate;
 use crate::project::CratesIoRelease;
@@ -373,7 +374,7 @@ pub(crate) fn emit_git_info(sender: &Sender<BackgroundMsg>, path: &AbsolutePath)
         path: path.clone(),
         info: repo,
     });
-    if let Some(checkout) = checkout {
+    if let CheckoutProbe::Detected(checkout) = checkout {
         let _ = sender.send(BackgroundMsg::CheckoutInfo {
             path: path.clone(),
             info: checkout,

@@ -14,6 +14,15 @@ pub(crate) struct AheadBehind {
     pub behind: usize,
 }
 
+/// A comparison is absent only when git did not need to compare.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) enum Comparison {
+    Counted(AheadBehind),
+    #[default]
+    NotCompared,
+    Unreadable,
+}
+
 /// Parse `git rev-list --left-right --count` output into `(ahead, behind)`.
 pub(in crate::project::git) fn parse_ahead_behind(
     project_dir: &Path,
