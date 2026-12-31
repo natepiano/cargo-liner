@@ -88,7 +88,7 @@ fn resolve_package_title(app: &App, item: &RootItem) -> String {
         return "Workspace".to_string();
     }
     if app.project_list.is_workspace_member_path(item.path()) {
-        "Workspace Member".to_string()
+        PackageData::WORKSPACE_MEMBER_TITLE.to_string()
     } else {
         "Package".to_string()
     }
@@ -99,7 +99,7 @@ fn resolve_package_title_for_package(app: &App, pkg: &Package) -> String {
     if app.project_list.is_vendored_path(pkg.path()) {
         "Vendored Crate".to_string()
     } else if app.project_list.is_workspace_member_path(pkg.path()) {
-        "Workspace Member".to_string()
+        PackageData::WORKSPACE_MEMBER_TITLE.to_string()
     } else {
         "Package".to_string()
     }

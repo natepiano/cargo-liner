@@ -446,11 +446,9 @@ fn lint_on_headings_sit_over_their_columns_at_sixty_and_eighty() -> anyhow::Resu
     Ok(())
 }
 
-#[test]
-fn project_width_keeps_the_workspace_member_title_whole() -> anyhow::Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let mut app = app_with_names(scratch.path(), LONG_NAME)?;
-    app.config.current_mut().lint.enabled = LintIndicator::Disabled;
+fn app_with_workspace_member(root: &Path, lint: LintIndicator) -> anyhow::Result<App> {
+    let mut app = app_with_names(root, LONG_NAME)?;
+    app.config.current_mut().lint.enabled = lint;
     install_targets(&mut app)?;
     let PackageContent::Selected(package_data) = app.panes.package.content() else {
         anyhow::bail!("Package content");
@@ -458,6 +456,28 @@ fn project_width_keeps_the_workspace_member_title_whole() -> anyhow::Result<()> 
     let mut data = PackageData::clone(package_data);
     data.title = "Workspace Member".to_string();
     app.panes.package.set_content(data);
+    Ok(app)
+}
+
+#[test]
+fn workspace_member_title_shortens_to_member_only_when_needed() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let mut app = app_with_workspace_member(scratch.path(), LintIndicator::Enabled)?;
+    for (width, expected) in [(80, "Member"), (82, "Workspace Member")] {
+        let buffer = test_support::draw_ui(&mut app, width)?;
+        let area = app.panes.tiled_layout.area(PaneId::Package);
+        assert_eq!(buffer[(area.right() - 1, area.y)].symbol(), "┐");
+        let inner = tui_pane::frame_inner(area);
+        let title = text_row(&buffer, inner, area.y);
+        assert_eq!(title.trim_matches(['─', ' ']), expected, "width {width}");
+    }
+    Ok(())
+}
+
+#[test]
+fn project_width_keeps_the_workspace_member_title_whole() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let mut app = app_with_workspace_member(scratch.path(), LintIndicator::Disabled)?;
     for mode in [ColorMode::Colored, ColorMode::NoColor] {
         app.framework.color_mode = mode;
         for width in [80, 81, 95] {

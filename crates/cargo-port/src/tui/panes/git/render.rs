@@ -184,6 +184,16 @@ struct SectionRule {
     section_focus: SectionFocus,
 }
 
+impl SectionRule {
+    fn label(&self, area: Rect, style: Style) -> PaneFrameLabel {
+        PaneFrameLabel {
+            area,
+            text: section_title_with_count(&self.title, usize::from(area.width)),
+            style,
+        }
+    }
+}
+
 /// Result of building the Git pane paragraph, used to register row
 /// hitboxes at the correct screen rows after rendering.
 struct GitRenderLayout {
@@ -767,12 +777,36 @@ fn push_section_overlays(
 ) {
     for (index, rule) in section_rules.iter().enumerate() {
         let relative_y = u16::try_from(rule.inner_y).unwrap_or(u16::MAX);
+        let title_style = match rule.section_focus {
+            SectionFocus::Focused => Style::default()
+                .fg(title_color())
+                .add_modifier(Modifier::BOLD),
+            SectionFocus::Unfocused => Style::default().fg(inactive_title_color()),
+        };
         let abs_y = if relative_y < scroll_y {
-            if inner_area.height <= 2
-                || section_rules
-                    .get(index + 1)
-                    .is_some_and(|next| next.inner_y <= usize::from(scroll_y))
+            if section_rules
+                .get(index + 1)
+                .is_some_and(|next| next.inner_y <= usize::from(scroll_y))
             {
+                continue;
+            }
+            // Keep the only list row for its entry. Use the free divider above it.
+            if inner_area.height == 1
+                && let Some(divider) = chrome
+                    .rules
+                    .iter()
+                    .find(|rule| rule.height == 1 && rule.bottom() == inner_area.y)
+                && !chrome
+                    .labels
+                    .iter()
+                    .any(|label| label.area.intersects(*divider))
+            {
+                chrome.labels.push(rule.label(
+                    Rect::new(inner_area.x, divider.y, inner_area.width, 1),
+                    title_style,
+                ));
+            }
+            if inner_area.height <= 2 {
                 continue;
             }
             inner_area.y
@@ -782,21 +816,14 @@ fn push_section_overlays(
         if abs_y < inner_area.y || abs_y >= inner_area.y.saturating_add(inner_area.height) {
             continue;
         }
-        let title_style = match rule.section_focus {
-            SectionFocus::Focused => Style::default()
-                .fg(title_color())
-                .add_modifier(Modifier::BOLD),
-            SectionFocus::Unfocused => Style::default().fg(inactive_title_color()),
-        };
         // The first content row sits under the top border or under the description
         // divider, so the section names itself in text there and draws no second rule.
         if abs_y == inner_area.y {
             let width = outer_area.width.saturating_sub(2);
-            chrome.labels.push(PaneFrameLabel {
-                area:  Rect::new(outer_area.x.saturating_add(1), abs_y, width, 1),
-                text:  section_title_with_count(&rule.title, usize::from(width)),
-                style: title_style,
-            });
+            chrome.labels.push(rule.label(
+                Rect::new(outer_area.x.saturating_add(1), abs_y, width, 1),
+                title_style,
+            ));
             continue;
         }
         let rule_area = Rect {
