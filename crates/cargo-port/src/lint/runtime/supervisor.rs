@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::sync::Condvar;
 use std::time::Duration;
 #[cfg(test)]
 use std::time::SystemTime;
@@ -50,6 +52,7 @@ use super::handle::StartupLintRequestTime;
 use super::latest_lint_record;
 use super::mpsc;
 use super::paths;
+use super::pause_state;
 use super::project_availability;
 use super::project_availability::ProjectAvailability;
 use super::publish_status;
@@ -68,7 +71,6 @@ use crate::lint::CacheRetentionLimit;
 use crate::lint::LintRunDuration;
 #[cfg(test)]
 use crate::lint::LintRunFinishTime;
-use crate::lint::PersistedLintPause;
 #[cfg(test)]
 use crate::lint::constants::RUNTIME_TEST_DEBOUNCE;
 #[cfg(test)]
@@ -257,6 +259,13 @@ pub(super) struct ProjectWorker {
     pub(super) handle:     JoinHandle<()>,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct WorkerStarts {
+    starts:  Mutex<HashMap<AbsolutePath, WorkerStart>>,
+    started: Condvar,
+}
+
 /// Shared configuration for spawning lint workers.
 pub(super) struct WorkerConfig {
     pub(super) cache_root:      AbsolutePath,
@@ -266,6 +275,8 @@ pub(super) struct WorkerConfig {
     /// Every worker reads this before starting a run and bails mid-run when a
     /// global or project pause kills its child.
     pub(super) pause_state:     Arc<PauseState>,
+    #[cfg(test)]
+    worker_starts:              Arc<WorkerStarts>,
     /// Projects whose runs were killed or whose triggers arrived while paused.
     /// Drained on resume to re-dispatch the catch-up runs.
     pub(super) catch_up:        Arc<Mutex<HashSet<AbsolutePath>>>,
@@ -312,6 +323,8 @@ struct WorkerContext {
     child_slot:      ChildSlot,
     background_tx:   Sender<BackgroundMsg>,
     pause_state:     Arc<PauseState>,
+    #[cfg(test)]
+    worker_starts:   Arc<WorkerStarts>,
     catch_up:        Arc<Mutex<HashSet<AbsolutePath>>>,
     stop:            Arc<AtomicBool>,
     trigger_rx:      StdReceiver<DispatchedTrigger>,
@@ -328,9 +341,9 @@ impl WorkerContext {
                 LintRunSchedule::Pending(_) => WorkerStart::RunNow,
                 LintRunSchedule::Unscheduled => WorkerStart::Idle,
             };
-            if let Ok(mut starts) = self.pause_state.worker_starts.lock() {
+            if let Ok(mut starts) = self.worker_starts.starts.lock() {
                 starts.insert(self.project_root.clone(), start);
-                self.pause_state.worker_started.notify_all();
+                self.worker_starts.started.notify_all();
             }
         }
         loop {
@@ -565,6 +578,8 @@ pub(super) enum SupervisorMsg {
 pub struct RuntimeHandle {
     pub(super) supervisor_sender: StdSender<SupervisorMsg>,
     pub(super) pause_state:       Arc<PauseState>,
+    #[cfg(test)]
+    worker_starts:                Arc<WorkerStarts>,
 }
 
 impl RuntimeHandle {
@@ -690,16 +705,32 @@ pub(super) fn spawn_with_timing(
     let (supervisor_sender, supervisor_receiver) = mpsc::channel();
     let pause_state = Arc::new(PauseState::default());
     let supervisor_pause_state = Arc::clone(&pause_state);
+    #[cfg(test)]
+    let worker_starts = Arc::new(WorkerStarts::default());
+    #[cfg(test)]
+    let supervisor_worker_starts = Arc::clone(&worker_starts);
     let supervisor = thread::spawn(move || {
-        supervisor_loop(
-            &supervisor_receiver,
-            &cache_root,
-            &lint,
+        // `status_cache` starts empty; `cached_status_for_project` reads disk on
+        // a miss. `read_status_from_disk` excludes `LintRunStatus::Running` records
+        // from the cached status and clears abandoned markers from disk.
+        // The previous eager scan walked every cache subdirectory: roughly 8000
+        // stale project keys after months of use delayed the supervisor's first
+        // registration by about 2s.
+        let status_cache: Arc<Mutex<HashMap<String, CachedLintStatus>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let catch_up: Arc<Mutex<HashSet<AbsolutePath>>> = Arc::new(Mutex::new(HashSet::new()));
+        let worker_config = WorkerConfig {
+            cache_root,
+            commands: lint.resolved_commands(),
             cache_retention,
-            &background_tx,
-            &supervisor_pause_state,
+            status_cache,
+            pause_state: supervisor_pause_state,
+            catch_up,
+            #[cfg(test)]
+            worker_starts: supervisor_worker_starts,
             timing,
-        );
+        };
+        supervisor_loop(&supervisor_receiver, &lint, &background_tx, &worker_config);
     });
     #[cfg(not(test))]
     drop(supervisor);
@@ -707,6 +738,8 @@ pub(super) fn spawn_with_timing(
         handle: RuntimeHandle {
             supervisor_sender,
             pause_state,
+            #[cfg(test)]
+            worker_starts,
         },
         #[cfg(test)]
         supervisor,
@@ -715,43 +748,29 @@ pub(super) fn spawn_with_timing(
 
 fn supervisor_loop(
     supervisor_receiver: &StdReceiver<SupervisorMsg>,
-    cache_root: &AbsolutePath,
     lint: &LintConfig,
-    cache_retention: CacheRetentionLimit,
     background_tx: &Sender<BackgroundMsg>,
-    pause_state: &Arc<PauseState>,
-    timing: LintTiming,
+    worker_config: &WorkerConfig,
 ) {
     let mut workers: HashMap<AbsolutePath, ProjectWorker> = HashMap::new();
-    // `status_cache` starts empty; `cached_status_for_project` reads disk on
-    // a miss. `read_status_from_disk` excludes `LintRunStatus::Running` records
-    // from the cached status and clears abandoned markers from disk.
-    // The previous eager scan walked every cache subdirectory: roughly 8000
-    // stale project keys after months of use delayed the supervisor's first
-    // registration by about 2s.
-    let status_cache: Arc<Mutex<HashMap<String, CachedLintStatus>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let catch_up: Arc<Mutex<HashSet<AbsolutePath>>> = Arc::new(Mutex::new(HashSet::new()));
-    let worker_config = WorkerConfig {
-        cache_root: cache_root.clone(),
-        commands: lint.resolved_commands(),
-        cache_retention,
-        status_cache: Arc::clone(&status_cache),
-        pause_state: Arc::clone(pause_state),
-        catch_up: Arc::clone(&catch_up),
-        timing,
-    };
+    let WorkerConfig {
+        cache_root,
+        status_cache,
+        pause_state,
+        catch_up,
+        ..
+    } = worker_config;
 
     loop {
         match supervisor_receiver.recv() {
             Ok(SupervisorMsg::SyncProjects { projects }) => {
-                emit_current_statuses(&projects, &status_cache, cache_root, background_tx);
+                emit_current_statuses(&projects, status_cache, cache_root, background_tx);
                 let desired = desired_projects(lint, &projects);
-                sync_persisted_project_pauses(pause_state, cache_root, desired.keys());
+                pause_state::sync_persisted_project_pauses(pause_state, cache_root, desired.keys());
                 reconcile_workers(
                     &mut workers,
                     desired,
-                    &worker_config,
+                    worker_config,
                     WorkerStart::Idle,
                     background_tx,
                 );
@@ -767,12 +786,12 @@ fn supervisor_loop(
                     "lint_supervisor_register_project"
                 );
                 if eligibility == WatchEligibility::Eligible {
-                    sync_persisted_project_pause(pause_state, cache_root, &abs_path);
+                    pause_state::sync_persisted_project_pause(pause_state, cache_root, &abs_path);
                     workers.entry(abs_path.clone()).or_insert_with(|| {
                         spawn_project_worker(
                             project.project_label.clone(),
                             abs_path.clone(),
-                            &worker_config,
+                            worker_config,
                             WorkerStart::for_discovery(lint.on_discovery),
                             background_tx.clone(),
                         )
@@ -780,7 +799,7 @@ fn supervisor_loop(
                 }
                 let _ = background_tx.send(BackgroundMsg::LintStartupStatus {
                     path:   abs_path.clone(),
-                    status: cached_status_for_project(&status_cache, cache_root, &abs_path),
+                    status: cached_status_for_project(status_cache, cache_root, &abs_path),
                 });
             },
             Ok(SupervisorMsg::UnregisterProject { abs_path }) => {
@@ -795,12 +814,12 @@ fn supervisor_loop(
             },
             Ok(SupervisorMsg::LintTriggered { trigger }) => dispatch_trigger(&workers, trigger),
             Ok(SupervisorMsg::Pause) => pause_all_workers(pause_state, &workers),
-            Ok(SupervisorMsg::Resume) => resume_all_workers(pause_state, &catch_up, &workers),
+            Ok(SupervisorMsg::Resume) => resume_all_workers(pause_state, catch_up, &workers),
             Ok(SupervisorMsg::PauseProject { project_root }) => {
                 pause_project_workers(pause_state, &project_root, &workers);
             },
             Ok(SupervisorMsg::ResumeProject { project_root }) => {
-                resume_project_workers(pause_state, &project_root, &catch_up, &workers);
+                resume_project_workers(pause_state, &project_root, catch_up, &workers);
             },
             Err(_) => {
                 for (_, worker) in workers.drain() {
@@ -832,39 +851,6 @@ fn dispatch_trigger(workers: &HashMap<AbsolutePath, ProjectWorker>, trigger: Dis
             workers = workers.len(),
             "lint_supervisor_trigger_dropped_no_worker"
         );
-    }
-}
-
-/// Refresh the in-memory project pause set from the markers belonging to the
-/// projects a runtime now owns. A runtime swap starts with an empty set, so
-/// this restores individual pauses before any new worker can run lint.
-fn sync_persisted_project_pauses<'a>(
-    pause_state: &PauseState,
-    cache_root: &Path,
-    project_roots: impl Iterator<Item = &'a AbsolutePath>,
-) {
-    let project_roots: HashSet<AbsolutePath> = project_roots.cloned().collect();
-    let persisted_pauses: HashSet<AbsolutePath> = project_roots
-        .iter()
-        .filter(|project_root| {
-            lint::persisted_project_pause_under(cache_root, project_root.as_path())
-                == PersistedLintPause::Paused
-        })
-        .cloned()
-        .collect();
-    pause_state.replace_persisted_pauses(persisted_pauses);
-}
-
-/// Refresh one persisted project pause before its newly discovered worker can
-/// start an immediate discovery lint.
-fn sync_persisted_project_pause(
-    pause_state: &PauseState,
-    cache_root: &Path,
-    project_root: &AbsolutePath,
-) {
-    match lint::persisted_project_pause_under(cache_root, project_root.as_path()) {
-        PersistedLintPause::Paused => pause_state.pause_project(project_root),
-        PersistedLintPause::Resumed => pause_state.resume_project(project_root),
     }
 }
 
@@ -1090,6 +1076,8 @@ fn spawn_project_worker(
         child_slot: Arc::clone(&child),
         background_tx,
         pause_state: Arc::clone(&config.pause_state),
+        #[cfg(test)]
+        worker_starts: Arc::clone(&config.worker_starts),
         catch_up: Arc::clone(&config.catch_up),
         stop: Arc::clone(&stop),
         trigger_rx,
@@ -1180,11 +1168,11 @@ mod tests {
         /// Wait for worker initialization and inspect its actual initial schedule.
         pub(crate) fn assert_idle_worker_for_test(&self, project_root: &Path) {
             let (starts, _) = self
-                .pause_state
-                .worker_started
+                .worker_starts
+                .started
                 .wait_timeout_while(
-                    self.pause_state
-                        .worker_starts
+                    self.worker_starts
+                        .starts
                         .lock()
                         .expect("worker starts lock"),
                     Duration::from_secs(5),
@@ -2150,6 +2138,7 @@ mod tests {
             cache_retention: CacheRetentionLimit::Unlimited,
             status_cache:    Arc::new(Mutex::new(HashMap::new())),
             pause_state:     Arc::new(PauseState::default()),
+            worker_starts:   Arc::new(WorkerStarts::default()),
             catch_up:        Arc::new(Mutex::new(HashSet::new())),
             timing:          LintTiming::for_test(),
         };
@@ -2193,6 +2182,7 @@ mod tests {
             cache_retention: CacheRetentionLimit::Unlimited,
             status_cache:    Arc::new(Mutex::new(HashMap::new())),
             pause_state:     Arc::new(PauseState::default()),
+            worker_starts:   Arc::new(WorkerStarts::default()),
             catch_up:        Arc::new(Mutex::new(HashSet::new())),
             timing:          LintTiming::for_test(),
         };
