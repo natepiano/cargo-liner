@@ -69,6 +69,8 @@ use super::reachability::MergeTreeProcess;
 use super::reachability::MergeTreeReply;
 use super::reachability::MergeTreeStatus;
 use super::reachability::PathLogRange;
+use super::saved_log;
+use super::saved_log::SavedLog;
 use super::snapshot::RepositorySnapshot;
 use super::timing;
 use super::timing::LogContext;
@@ -1475,32 +1477,44 @@ fn mark(value: impl Hash) -> String {
     format!("{:012x}", hash.finish() >> 16)
 }
 
-fn question(head: Option<&GitObjectId>, arguments: &mut [String]) -> String {
-    // Only the exclusions come from an unordered set. Git already received the original order.
-    for exclusions in arguments.split_mut(|arg| !arg.starts_with(GIT_EXCLUDE_REVISION_PREFIX)) {
-        exclusions.sort_unstable();
-    }
-    mark((head, arguments))
+fn question(head: Option<&GitObjectId>, arguments: &[String]) -> String {
+    mark((head, saved_log::ordered_arguments(arguments)))
+}
+
+fn slow_log_limit() -> Duration {
+    static LIMIT: OnceLock<Duration> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        ledger::shortened_by_environment(SLOW_LOG_LIMIT_ENVIRONMENT, SLOW_LOG_LIMIT)
+    })
 }
 
 fn query_log(
     root: &Path,
-    mut arguments: Vec<String>,
+    arguments: &[String],
     paths: usize,
     context: LogContext,
     head: Option<&GitObjectId>,
     commits: Option<usize>,
+    limit: Duration,
 ) -> Result<GitReply, GitError> {
-    static LIMIT: OnceLock<Duration> = OnceLock::new();
+    let saved = SavedLog::prepare(root, arguments);
+    if let Some(reply) = saved.as_ref().and_then(|log| log.reply(root)) {
+        return Ok(reply);
+    }
+    let live = saved.as_ref().map_or(arguments, SavedLog::arguments);
     timing::LAST_PROCESS_TIME.set(None);
-    let result = command::query(root, &arguments);
+    let result = command::query(root, live);
     let Some(elapsed) = timing::LAST_PROCESS_TIME.take() else {
         return result;
     };
-    let limit = LIMIT.get_or_init(|| {
-        ledger::shortened_by_environment(SLOW_LOG_LIMIT_ENVIRONMENT, SLOW_LOG_LIMIT)
-    });
-    if elapsed >= *limit {
+    if elapsed >= limit {
+        // Check the settings again after Git finishes. A log can take several seconds.
+        if let (Some(log), Ok(reply)) = (&saved, &result)
+            && reply.output.status.success()
+            && SavedLog::prepare(root, live).as_ref() == Some(log)
+        {
+            log.save(&reply.output.stdout);
+        }
         timing::record_log(elapsed, || SlowLog {
             context,
             elapsed,
@@ -1508,7 +1522,7 @@ fn query_log(
             commits: commits
                 .filter(|_| matches!(&result, Ok(reply) if reply.output.status.success())),
             checkout: mark(root),
-            question: question(head, &mut arguments),
+            question: question(head, arguments),
         });
     }
     result
@@ -1536,7 +1550,7 @@ pub(crate) fn incursion_path_log(
     let args = path_log_arguments(target, &range.excluded, paths, history);
     query_log(
         root,
-        args,
+        &args,
         paths.len(),
         LogContext {
             kind,
@@ -1545,6 +1559,7 @@ pub(crate) fn incursion_path_log(
         },
         Some(target),
         range.commits,
+        slow_log_limit(),
     )
 }
 
@@ -1680,7 +1695,15 @@ fn touched_file_log(
                 reason,
                 history: PathLogHistory::AllParents,
             };
-            query_log(root, arguments, files.len(), context, head, None)
+            query_log(
+                root,
+                &arguments,
+                files.len(),
+                context,
+                head,
+                None,
+                slow_log_limit(),
+            )
         },
         FileLog::Changes => command::query(root, arguments),
     }?
@@ -1730,6 +1753,7 @@ mod tests {
     use super::unlanded_commit_paths_fit;
     use crate::git;
     use crate::git::ScopedPatchComparison;
+    use crate::git::constants::HISTORY_LOG_DIRECTORY;
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
@@ -1739,9 +1763,47 @@ mod tests {
     use crate::git::reachability::MergeTreeReply;
     use crate::git::reachability::MergeTreeStatus;
     use crate::git::refs;
+    use crate::git::saved_log::SavedLog;
+    use crate::git::slow_log_fixture;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn fast_and_failed_logs_leave_no_file() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("fast_and_failed_logs_leave_no_file", || {
+            let fixture = PatchEquivalenceFixture::new()?;
+            let root = fixture.root();
+            let target = &fixture.phase_start_head;
+            let paths = [PRIMARY_PATH.parse()?];
+            let context = LogContext {
+                kind:    LogKind::UnitWrites,
+                reason:  LogReason::Requested,
+                history: PathLogHistory::Simplified,
+            };
+            let read = |arguments: &[String], limit| {
+                super::query_log(
+                    root,
+                    arguments,
+                    paths.len(),
+                    context,
+                    Some(target),
+                    None,
+                    limit,
+                )
+            };
+            let mut arguments = super::path_log_arguments(target, &[], &paths, context.history);
+            let directory = root.join(".git").join(HISTORY_LOG_DIRECTORY);
+            read(&arguments, Duration::MAX)?.success()?;
+            assert!(!directory.try_exists()?);
+            // Keep the commit and settings unchanged. Only Git rejects the option.
+            arguments.insert(1, "--invalid-log-option".to_owned());
+            assert!(SavedLog::prepare(root, &arguments).is_some());
+            assert!(!read(&arguments, Duration::ZERO)?.output.status.success());
+            assert!(!directory.try_exists()?);
+            Ok(())
+        })
+    }
 
     #[test]
     fn log_questions_distinguish_heads_boundaries_and_paths() -> FixtureResult {
@@ -1758,11 +1820,11 @@ mod tests {
             "c",
         ]
         .map(str::to_owned);
-        let original = super::question(Some(&head), &mut args);
+        let original = super::question(Some(&head), &args);
         args.swap(3, 4);
-        assert_eq!(original, super::question(Some(&head), &mut args));
-        assert_ne!(original, super::question(Some(&other), &mut args));
-        assert_ne!(original, super::question(None, &mut args));
+        assert_eq!(original, super::question(Some(&head), &args));
+        assert_ne!(original, super::question(Some(&other), &args));
+        assert_ne!(original, super::question(None, &args));
         for (index, value) in [
             (1, "--format=%s"),
             (2, "--first-parent"),
@@ -1771,11 +1833,11 @@ mod tests {
         ] {
             let mut changed = args.clone();
             changed[index] = value.to_owned();
-            assert_ne!(original, super::question(Some(&head), &mut changed));
+            assert_ne!(original, super::question(Some(&head), &changed));
         }
         args[6] = "a".to_owned();
         args[7] = "bc".to_owned();
-        assert_ne!(original, super::question(Some(&head), &mut args));
+        assert_ne!(original, super::question(Some(&head), &args));
         Ok(())
     }
 

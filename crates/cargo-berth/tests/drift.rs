@@ -8499,14 +8499,114 @@ fn a_released_siblings_checkpoint_raises_no_incursion_against_the_reservation_th
 
 #[cfg(debug_assertions)]
 mod slow_logs {
+    use std::env;
+    use std::process::Command;
+
     use serde_json::Value;
 
     use super::*;
+    use crate::git::CommandDeadlineExt as _;
+    use crate::git::TestProcessGroup;
 
     pub(super) const LIMITS: [(&str, &str); 2] = [
         ("CARGO_BERTH_SLOW_CALL_MS", "0"),
         ("CARGO_BERTH_SLOW_LOG_MS", "0"),
     ];
+
+    #[test]
+    fn an_open_incursion_keeps_its_report_without_a_second_log() -> Result<(), Box<dyn Error>> {
+        // This test crate cannot import the binary's Git constants. Start the entire fixture
+        // without inherited Git settings. Keep the test runner's discovery ceiling.
+        const CHILD: &str = "CARGO_BERTH_REPEAT_HOOK_TEST";
+        if env::var_os(CHILD).is_none() {
+            let mut command = Command::new(env::current_exe()?);
+            for (key, _) in env::vars_os() {
+                if key.as_encoded_bytes().starts_with(b"GIT_") && key != "GIT_CEILING_DIRECTORIES" {
+                    command.env_remove(key);
+                }
+            }
+            for (name, _) in LIMITS {
+                command.env_remove(name);
+            }
+            let output = command
+                .args([
+                    "an_open_incursion_keeps_its_report_without_a_second_log",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .bounded_output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+            return Ok(());
+        }
+        let fixture = CommittedIncursionFixture::new();
+        let root = &fixture.subject_root;
+        // Each reader gets a notice once. Both readers check the same open incursion.
+        // The script prevents this first observation from saving a reply.
+        let observation = drift_with_git_environment(
+            root,
+            &["--full", "--reservation", &fixture.subject_id],
+            TRACING_GIT_WRAPPER,
+            &LIMITS,
+        );
+        assert_eq!(json_output(&observation.output)["status"], "incursion");
+        // The Git installation provides its own binary in the directory of Git commands.
+        #[cfg(target_os = "macos")]
+        let git_path = format!(
+            "{}:{}",
+            git_stdout(root, &["--exec-path"]).trim(),
+            std::env::var("PATH")?
+        );
+        let hook = |agent: &str| -> Result<Value, Box<dyn Error>> {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "cwd": root,
+                "session_id": "repeat-incursion",
+                "agent_id": agent,
+                "tool_name": "Bash",
+                "tool_input": { "command": "true" },
+            }))?;
+            let mut command = berth_command(BERTH_EXECUTABLE);
+            #[cfg(target_os = "macos")]
+            command.env("PATH", &git_path);
+            for (name, value) in LIMITS {
+                command.env(name, value);
+            }
+            let child = TestProcessGroup::spawn(
+                command
+                    .args(["hook", "post-tool-use"])
+                    .current_dir(root)
+                    .env_remove(RUN_ENVIRONMENT)
+                    .env_remove(SESSION_ENVIRONMENT)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )?;
+            let output = child.output_with_input(&payload)?;
+            assert_success(&output);
+            let report = json_output(&output);
+            let berth = &report["hookSpecificOutput"]["berth"];
+            assert_eq!(berth["stop"], true, "{report}");
+            assert_eq!(
+                berth["stop_causes"],
+                serde_json::json!(["incursion"]),
+                "{report}"
+            );
+            Ok(report)
+        };
+        let report = hook("first")?;
+        let context = report["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .ok_or("missing report")?;
+        assert!(context.contains(&fixture.subject_id), "{report}");
+        let call = last_call(root)?;
+        assert!(call["git_logs"].is_array(), "{call}");
+        assert_eq!(hook("second")?, report);
+        let repeated = last_call(root)?;
+        assert!(repeated.get("git_logs").is_none(), "{repeated}");
+        Ok(())
+    }
 
     fn measured_log(root: &Path, reservation: &str, kind: &str) -> Result<Value, Box<dyn Error>> {
         let output = drift_with_git_environment(

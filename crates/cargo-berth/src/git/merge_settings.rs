@@ -31,8 +31,11 @@ use super::constants::GIT_ATTRIBUTES_FILE_KEY;
 use super::constants::GIT_ATTRIBUTES_TREE_KEY;
 use super::constants::GIT_BINARY;
 use super::constants::GIT_MERGE_RENORMALIZE_KEY;
+use super::constants::LOG_PATHSPEC_ENVIRONMENT;
 use super::constants::SCRIPT_START;
+use super::constants::UNCERTAIN_ATTRIBUTE_ENVIRONMENT;
 use super::constants::UNCERTAIN_ENVIRONMENT;
+use super::constants::UNCERTAIN_LOG_ENVIRONMENT;
 use super::constants::UNRELATED_SECTIONS;
 use super::reachability::BranchMergeSession;
 use super::read;
@@ -100,10 +103,28 @@ impl MergeSettings {
             let file = folder.join(ATTRIBUTES_FILE);
             setting_inputs.attributes(&file, &checkout.join(&file))?;
         }
-        Ok(Self(
-            Sha256::digest(format!("{:?}", setting_inputs.0).as_bytes()).into(),
-        ))
+        Ok(Self(setting_inputs.digest()))
     }
+}
+
+/// A path log uses Git and its configuration without the merge drivers or their attributes.
+pub(super) fn log_settings(configuration: &File) -> Result<[u8; 32], UncertainSetting> {
+    if UNCERTAIN_LOG_ENVIRONMENT
+        .iter()
+        .chain(&UNCERTAIN_ATTRIBUTE_ENVIRONMENT)
+        .any(|name| env::var_os(name).is_some())
+    {
+        return Err(UncertainSetting);
+    }
+    let mut inputs = SettingInputs::default();
+    inputs.git_program()?;
+    inputs.configuration(configuration)?;
+    for name in LOG_PATHSPEC_ENVIRONMENT {
+        if let Some(value) = env::var_os(name) {
+            inputs.add(name, value.as_bytes());
+        }
+    }
+    Ok(inputs.digest())
 }
 
 /// How one version of cargo-berth asks for a merge and reads the answer.
@@ -125,6 +146,8 @@ impl AnswerForm {
 struct SettingInputs(Vec<(PathBuf, BString)>);
 
 impl SettingInputs {
+    fn digest(&self) -> [u8; 32] { Sha256::digest(format!("{:?}", self.0).as_bytes()).into() }
+
     fn add(&mut self, name: impl Into<PathBuf>, content: impl Into<Vec<u8>>) {
         self.0.push((name.into(), content.into().into()));
     }
@@ -187,11 +210,18 @@ impl SettingInputs {
         }
         for section in configuration.sections() {
             let header = section.header();
-            let name = header
-                .name()
-                .to_str()
-                .map_err(|_| UncertainSetting)?
-                .to_ascii_lowercase();
+            let spelling = header.name().to_str().map_err(|_| UncertainSetting)?;
+            let name = spelling.to_ascii_lowercase();
+            // gix checks the exact spelling. Git can also find remote URLs in later files.
+            if (name == "include" && spelling != "include")
+                || (name == "includeif"
+                    && (spelling != "includeIf"
+                        || header
+                            .subsection_name()
+                            .is_some_and(|condition| condition.starts_with(b"hasconfig:"))))
+            {
+                return Err(UncertainSetting);
+            }
             // A merge driver is a program of the user, and its answer can depend on anything.
             if name == "merge" && header.subsection_name().is_some() {
                 return Err(UncertainSetting);
@@ -239,9 +269,35 @@ fn user_attributes() -> Option<PathBuf> {
 mod tests {
     use super::AnswerForm;
     use super::MergeSettings;
+    use super::SettingInputs;
+    use super::UncertainSetting;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::reachability::MergeTreeMessages;
+
+    #[test]
+    fn an_include_spelling_that_gix_skips_prevents_saving() -> FixtureResult {
+        for section in ["Include", "includeif \"gitdir:/repo/\""] {
+            let config = format!("[{section}]\npath = settings\n").parse()?;
+            assert_eq!(
+                SettingInputs::default().configuration(&config),
+                Err(UncertainSetting)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_include_that_depends_on_remote_urls_prevents_saving() -> FixtureResult {
+        let config =
+            "[includeIf \"hasconfig:remote.*.url:https://example.org/**\"]\npath = settings\n"
+                .parse()?;
+        assert_eq!(
+            SettingInputs::default().configuration(&config),
+            Err(UncertainSetting)
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_changed_call_or_reading_changes_the_settings() -> FixtureResult {
