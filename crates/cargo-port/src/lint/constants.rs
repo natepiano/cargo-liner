@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-// `cache_size_index::index_path` places `INDEX_FILENAME` under the lint cache root.
+// `indexed_cache_size::index_path` places `INDEX_FILENAME` under the lint cache root.
 /// Hidden filename at the cache root holding the byte count as plain
 /// text decimal (one line, no trailing newline required).
 pub(super) const INDEX_FILENAME: &str = ".cache_size";

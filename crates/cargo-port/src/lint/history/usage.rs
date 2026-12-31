@@ -2,8 +2,8 @@ use std::path::Path;
 
 use tui_pane::total_bytes_under;
 
-use crate::lint::cache_size_index;
-use crate::lint::cache_size_index::IndexedCacheSize;
+use crate::lint::indexed_cache_size;
+use crate::lint::indexed_cache_size::IndexedCacheSize;
 use crate::lint::paths;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -14,11 +14,11 @@ pub struct CacheUsage {
 pub fn retained_cache_usage() -> CacheUsage { retained_cache_usage_under(&paths::cache_root()) }
 
 fn retained_cache_usage_under(cache_root: &Path) -> CacheUsage {
-    let bytes = match cache_size_index::read(cache_root) {
+    let bytes = match indexed_cache_size::read(cache_root) {
         IndexedCacheSize::Bytes(bytes) => bytes,
         IndexedCacheSize::RecountRequired => {
             let bytes = total_bytes_under(cache_root);
-            let _ = cache_size_index::write(cache_root, bytes);
+            let _ = indexed_cache_size::write(cache_root, bytes);
             bytes
         },
     };
