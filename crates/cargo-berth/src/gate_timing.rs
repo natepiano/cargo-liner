@@ -270,6 +270,26 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_reports_identity_files_as_validation() {
+        let start = Reading::now();
+        let after = |micros| Reading {
+            wall: start.wall + Duration::from_micros(micros),
+            ..start
+        };
+        let mut timing = GateTiming {
+            active:  GateStep::Validation,
+            started: start,
+            since:   start,
+            elapsed: BTreeMap::new(),
+        };
+        timing.switch(GateStep::IdentityFiles, after(3));
+        let report = timing.report(after(8));
+        assert!(report.contains(" Validation=8 "));
+        assert!(!report.contains("IdentityFiles"));
+        assert!(report.ends_with("active=Validation"));
+    }
+
+    #[test]
     fn deadline_counts_the_active_step_and_resumes_the_parent() {
         let start = Reading::now();
         let after = |micros, nanoseconds| Reading {

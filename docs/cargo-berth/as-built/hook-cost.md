@@ -1003,11 +1003,13 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 - `git_logs` lists up to eight drift logs that took at least 500 ms, longest first.
   The recorder omits an empty list. Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
   - `kind` identifies `UnitWrites`, `HolderIncursions` or `ReservationRemoval`.
+  - `history` is `AllParents` when Git uses `--full-history` and `Simplified` otherwise.
   - `ms` measures the process lifetime. `paths` counts pathspecs.
   - `commits` counts the commits that the boundary calculation visits before Git filters paths.
     The recorder reports `null` for removal logs, unavailable boundaries and failed queries.
-  - `full_check` gives the reason for the history read.
+  - `reason` gives the reason for the history read.
     `Requested` means a full comparison. `StateUnavailable` covers missing or unreadable state.
+    `StateUnavailable` also covers state that `cargo-berth` removed after a refusal, another blocking effect or a failed attempt to mark history as unchecked.
     `HistoryUnchecked` means the saved state lacks a history check.
     `ChangedFiles` means a cheap comparison found candidates for removal.
   - `checkout` marks the checkout root. `question` marks the Git arguments and the observed HEAD when available.

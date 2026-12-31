@@ -4,9 +4,9 @@ use super::classification::DriftTransactionDecision;
 use super::observation::FingerprintObservation;
 use super::observation::ObservedDriftChanges;
 use crate::git;
-use crate::git::FullCheck;
 use crate::git::GitError;
 use crate::git::HeadAttachment;
+use crate::git::LogReason;
 use crate::git::RepositorySnapshot;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
@@ -161,8 +161,8 @@ fn files_without_work(
     for start in std::iter::once(phase_start).chain(claim_head) {
         if !unchanged.is_empty() {
             let reason = match &observation.changes {
-                ObservedDriftChanges::Cheap(_) => FullCheck::ChangedFiles,
-                ObservedDriftChanges::Full(full) => full.full_check,
+                ObservedDriftChanges::Cheap(_) => LogReason::ChangedFiles,
+                ObservedDriftChanges::Full(full) => full.reason,
             };
             let head = snapshot
                 .reservation(reservation.id())

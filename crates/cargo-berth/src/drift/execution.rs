@@ -2713,7 +2713,7 @@ mod tests {
             let super::observation::ObservedDriftChanges::Full(full) = observation.changes else {
                 return Err("expected a full check".into());
             };
-            assert_eq!(to_value(full.full_check)?, reason);
+            assert_eq!(to_value(full.reason)?, reason);
             if reason == "StateUnavailable" {
                 super::fingerprint::publish_fingerprint(&cache, &observation.cache_value);
                 super::fingerprint::mark_unchecked_history(&cache);

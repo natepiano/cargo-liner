@@ -71,8 +71,10 @@ use super::reachability::MergeTreeStatus;
 use super::reachability::PathLogRange;
 use super::snapshot::RepositorySnapshot;
 use super::timing;
-use super::timing::FullCheck;
+use super::timing::LogContext;
 use super::timing::LogKind;
+use super::timing::LogReason;
+use super::timing::PathLogHistory;
 use super::timing::SlowLog;
 use crate::constants::SLOW_LOG_LIMIT;
 use crate::constants::SLOW_LOG_LIMIT_ENVIRONMENT;
@@ -1466,13 +1468,6 @@ pub(super) fn incursion_record_format() -> String {
     format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathLogHistory {
-    Simplified,
-    /// `GIT_FULL_HISTORY_ARG` keeps commits that a merge rejected.
-    AllParents,
-}
-
 fn mark(value: impl Hash) -> String {
     // The constructor uses fixed keys across processes of the same build.
     let mut hash = DefaultHasher::new();
@@ -1492,8 +1487,7 @@ fn query_log(
     root: &Path,
     mut arguments: Vec<String>,
     paths: usize,
-    kind: LogKind,
-    full_check: FullCheck,
+    context: LogContext,
     head: Option<&GitObjectId>,
     commits: Option<usize>,
 ) -> Result<GitReply, GitError> {
@@ -1508,12 +1502,11 @@ fn query_log(
     });
     if elapsed >= *limit {
         timing::record_log(elapsed, || SlowLog {
-            kind,
+            context,
             elapsed,
             paths,
             commits: commits
                 .filter(|_| matches!(&result, Ok(reply) if reply.output.status.success())),
-            full_check,
             checkout: mark(root),
             question: question(head, &mut arguments),
         });
@@ -1538,15 +1531,18 @@ pub(crate) fn incursion_path_log(
     paths: &[ReservationScopePath],
     history: PathLogHistory,
     kind: LogKind,
-    reason: FullCheck,
+    reason: LogReason,
 ) -> Result<GitReply, GitError> {
     let args = path_log_arguments(target, &range.excluded, paths, history);
     query_log(
         root,
         args,
         paths.len(),
-        kind,
-        reason,
+        LogContext {
+            kind,
+            reason,
+            history,
+        },
         Some(target),
         range.commits,
     )
@@ -1590,7 +1586,7 @@ pub(super) fn path_log_arguments(
 enum FileLog<'a> {
     Changes,
     Removal {
-        reason: FullCheck,
+        reason: LogReason,
         head:   &'a WorktreeHead,
     },
 }
@@ -1604,7 +1600,7 @@ pub(crate) fn files_without_commits_since(
     start: &GitObjectId,
     branch: &FullRefName,
     mut files: Vec<ReservationScopePath>,
-    reason: FullCheck,
+    reason: LogReason,
     head: &WorktreeHead,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
     let reply = touched_file_log(
@@ -1679,8 +1675,12 @@ fn touched_file_log(
                 WorktreeHead::Resolved(id) => Some(id),
                 WorktreeHead::Unavailable => None,
             };
-            let kind = LogKind::ReservationRemoval;
-            query_log(root, arguments, files.len(), kind, reason, head, None)
+            let context = LogContext {
+                kind: LogKind::ReservationRemoval,
+                reason,
+                history: PathLogHistory::AllParents,
+            };
+            query_log(root, arguments, files.len(), context, head, None)
         },
         FileLog::Changes => command::query(root, arguments),
     }?
@@ -1722,8 +1722,10 @@ mod tests {
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
     use super::timing;
-    use super::timing::FullCheck;
+    use super::timing::LogContext;
     use super::timing::LogKind;
+    use super::timing::LogReason;
+    use super::timing::PathLogHistory;
     use super::timing::SlowLog;
     use super::unlanded_commit_paths_fit;
     use crate::git;
@@ -1783,11 +1785,14 @@ mod tests {
         for ms in [501, 503, 502, 506, 504, 505, 509, 507, 508] {
             let elapsed = Duration::from_millis(ms);
             finished.insert_log(elapsed, || SlowLog {
-                kind: LogKind::UnitWrites,
+                context: LogContext {
+                    kind:    LogKind::UnitWrites,
+                    reason:  LogReason::Requested,
+                    history: PathLogHistory::Simplified,
+                },
                 elapsed,
                 paths: 1,
                 commits: Some(1),
-                full_check: FullCheck::Requested,
                 checkout: String::new(),
                 question: String::new(),
             });

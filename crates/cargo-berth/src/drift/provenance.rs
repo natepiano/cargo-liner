@@ -36,11 +36,11 @@ use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::FirstParentChain;
-use crate::git::FullCheck;
 use crate::git::HeadArrival;
 use crate::git::HolderTipPaths;
 use crate::git::LocalTargetUpstream;
 use crate::git::LogKind;
+use crate::git::LogReason;
 use crate::git::PathLogHistory;
 use crate::git::PathLogRange;
 use crate::git::PhaseStartTargetFirstParentHistories;
@@ -181,7 +181,7 @@ impl HolderLogRequest {
         root: &Path,
         target: &GitObjectId,
         path_log_history: PathLogHistory,
-        full_check: FullCheck,
+        reason: LogReason,
     ) -> Result<HolderPathLog, DriftFingerprintError> {
         if self.paths.is_empty() {
             return Ok(HolderPathLog::default());
@@ -193,7 +193,7 @@ impl HolderLogRequest {
             &self.paths,
             path_log_history,
             LogKind::HolderIncursions,
-            full_check,
+            reason,
         ))?;
         let commits = git_output::parse_incursion_path_log(&log.output.stdout)
             .map_err(|error| error.output_at(&log.source))?;
@@ -205,11 +205,11 @@ impl HolderLogRequest {
 }
 
 struct IncursionAttributionSubjects {
-    full_check: FullCheck,
-    target:     GitObjectId,
-    anchors:    Vec<IncursionAttributionSubjectAnchor>,
-    logs:       HolderLogs<HolderLogRequest>,
-    covers:     CoveredIntegrationAnchors,
+    reason:  LogReason,
+    target:  GitObjectId,
+    anchors: Vec<IncursionAttributionSubjectAnchor>,
+    logs:    HolderLogs<HolderLogRequest>,
+    covers:  CoveredIntegrationAnchors,
 }
 
 #[derive(Default)]
@@ -855,7 +855,7 @@ pub(super) fn read_committed_foreign_paths(
     logs.known.prepare(ancestry, &anchors);
     logs.newly_recorded.prepare(ancestry, &anchors);
     let subjects = IncursionAttributionSubjects {
-        full_check: full_changes.full_check,
+        reason: full_changes.reason,
         target: observed_tip.clone(),
         anchors,
         logs,
@@ -1173,7 +1173,7 @@ fn read_holder_logs<'scope>(
     let read = move |mode| {
         requests
             .get(mode)
-            .read(repository_root, &subjects.target, mode, subjects.full_check)
+            .read(repository_root, &subjects.target, mode, subjects.reason)
     };
     let known = scope.spawn(move || read(PathLogHistory::Simplified));
     let newly_recorded = scope.spawn(move || read(PathLogHistory::AllParents));

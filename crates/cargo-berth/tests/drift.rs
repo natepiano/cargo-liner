@@ -77,6 +77,7 @@ mod recorded_history;
 #[path = "support/stale_session_index.rs"]
 mod stale_session_index;
 
+use std::error::Error;
 use std::fmt::Write as _;
 
 // Shared fixture operations and recorded histories for drift.
@@ -5312,7 +5313,8 @@ fn holder_merge_first_drift_keeps_the_collision_when_the_history_read_fails() {
 }
 
 #[test]
-fn holder_merge_first_drift_keeps_known_receipt_when_the_new_log_fails() {
+fn holder_merge_first_drift_keeps_known_receipt_when_the_new_log_fails()
+-> Result<(), Box<dyn Error>> {
     let fixture = HolderMerge::new();
     commit_path_without_hooks(&fixture.holder, HELD_PATH, "known work\n");
     assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
@@ -5326,9 +5328,27 @@ case " $* " in
 esac
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
+    #[cfg(not(debug_assertions))]
     let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], wrapper);
+    #[cfg(debug_assertions)]
+    let failed = {
+        let failed =
+            drift_with_git_environment(&fixture.lane, &["--full"], wrapper, &slow_logs::LIMITS);
+        let line = slow_logs::last_call(&fixture.lane)?;
+        let mut modes = line["git_logs"]
+            .as_array()
+            .ok_or("missing logs")?
+            .iter()
+            .filter(|log| log["kind"] == "HolderIncursions")
+            .filter_map(|log| log["history"].as_str())
+            .collect::<Vec<_>>();
+        modes.sort_unstable();
+        assert_eq!(modes, ["AllParents", "Simplified"]);
+        failed
+    };
     assert_eq!(failed.commands(), ["full"]);
     assert_holder_collision(&fixture, &failed.output, FREE_PATH, "own.txt");
+    Ok(())
 }
 
 fn assert_first_drift_collision(fixture: &HolderMerge) {
@@ -8479,13 +8499,11 @@ fn a_released_siblings_checkpoint_raises_no_incursion_against_the_reservation_th
 
 #[cfg(debug_assertions)]
 mod slow_logs {
-    use std::error::Error;
-
     use serde_json::Value;
 
     use super::*;
 
-    const LIMITS: [(&str, &str); 2] = [
+    pub(super) const LIMITS: [(&str, &str); 2] = [
         ("CARGO_BERTH_SLOW_CALL_MS", "0"),
         ("CARGO_BERTH_SLOW_LOG_MS", "0"),
     ];
@@ -8501,18 +8519,24 @@ mod slow_logs {
         log_entry(root, kind, "Requested", &output)
     }
 
+    pub(super) fn last_call(root: &Path) -> Result<Value, Box<dyn Error>> {
+        let common = git_stdout(root, &["rev-parse", "--git-common-dir"]);
+        let path = root
+            .join(common.trim())
+            .join("cargo-berth/slow-calls.jsonl");
+        let text = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(
+            text.lines().last().ok_or("missing call")?,
+        )?)
+    }
+
     fn log_entry(
         root: &Path,
         kind: &str,
         reason: &str,
         output: &Output,
     ) -> Result<Value, Box<dyn Error>> {
-        let common = git_stdout(root, &["rev-parse", "--git-common-dir"]);
-        let path = root
-            .join(common.trim())
-            .join("cargo-berth/slow-calls.jsonl");
-        let text = fs::read_to_string(path)?;
-        let line: Value = serde_json::from_str(text.lines().last().ok_or("missing call")?)?;
+        let line = last_call(root)?;
         let logs = line["git_logs"].as_array().ok_or("missing logs")?;
         let mut matching = logs.iter().filter(|log| log["kind"] == kind);
         let entry = matching.next();
@@ -8521,7 +8545,7 @@ mod slow_logs {
         }
         assert!(entry.is_some(), "{line} {output:?}");
         let entry = entry.ok_or("missing log")?;
-        assert_eq!(entry["full_check"], reason);
+        assert_eq!(entry["reason"], reason);
         let total = line["git_ms"].as_u64().ok_or("Git time")?;
         assert!(entry["ms"].as_u64().ok_or("log time")? <= total);
         for field in ["checkout", "question"] {
@@ -8547,6 +8571,7 @@ mod slow_logs {
             "Requested",
             &failed.output,
         )?;
+        assert_eq!(entry["history"], "Simplified");
         assert_eq!(entry.get("commits"), Some(&Value::Null));
         Ok(())
     }
@@ -8564,6 +8589,7 @@ mod slow_logs {
         let log = measured_log(&lane, id, "UnitWrites")?;
         assert_eq!(log["paths"], 1);
         assert_eq!(log["commits"], 1);
+        assert_eq!(log["history"], "Simplified");
         Ok(())
     }
 
@@ -8577,6 +8603,7 @@ mod slow_logs {
         )?;
         assert_eq!(log["paths"], 1);
         assert_eq!(log["commits"], 1);
+        assert_eq!(log["history"], "Simplified");
         Ok(())
     }
 
@@ -8597,6 +8624,48 @@ mod slow_logs {
             &cheap.output,
         )?;
         assert_eq!(log["paths"], 1);
+        assert_eq!(log["history"], "AllParents");
+        Ok(())
+    }
+
+    #[test]
+    fn recording_a_removal_log_preserves_the_drift_answer() -> Result<(), Box<dyn Error>> {
+        let work = DriftAddedFiles::new(&["design.md"]);
+        let root = work.root();
+        // Both checks keep the file because the two commits changed it and restored it.
+        commit_path_without_hooks(root, "design.md", "committed work\n");
+        commit_path_without_hooks(root, "design.md", "original\n");
+        let run = |limits: &[(&str, &str)]| {
+            let mut command = berth_command(BERTH_EXECUTABLE);
+            for (name, _) in LIMITS {
+                command.env_remove(name);
+            }
+            for &(name, value) in limits {
+                command.env(name, value);
+            }
+            command
+                .current_dir(root)
+                .args([
+                    "drift",
+                    "--full",
+                    "--reservation",
+                    &work.reservation_id,
+                    "--json",
+                ])
+                .env_remove(BYPASS_ENVIRONMENT)
+                .env_remove(RUN_ENVIRONMENT)
+                .output()
+        };
+        let measured = run(&LIMITS)?;
+        assert_success(&measured);
+        log_entry(root, "ReservationRemoval", "Requested", &measured)?;
+        let record = root.join(".git/cargo-berth/slow-calls.jsonl");
+        let before = fs::read(&record)?;
+        let plain = run(&[])?;
+        assert_eq!(fs::read(record)?, before);
+        assert_eq!(plain.status.code(), measured.status.code());
+        assert_eq!(plain.stdout, measured.stdout);
+        assert_eq!(work.removals().len(), 0);
         Ok(())
     }
 
@@ -8607,6 +8676,7 @@ mod slow_logs {
         work.restore("other.md");
         let log = measured_log(work.root(), &work.reservation_id, "ReservationRemoval")?;
         assert_eq!(log["paths"], 2);
+        assert_eq!(log["history"], "AllParents");
         assert_eq!(log.get("commits"), Some(&Value::Null));
         Ok(())
     }

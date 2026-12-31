@@ -143,7 +143,7 @@ thread_local! {
 }
 
 #[derive(Clone, Copy, Serialize)]
-pub(crate) enum FullCheck {
+pub(crate) enum LogReason {
     Requested,
     StateUnavailable,
     HistoryUnchecked,
@@ -157,16 +157,30 @@ pub(crate) enum LogKind {
     ReservationRemoval,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum PathLogHistory {
+    Simplified,
+    /// Git keeps commits that a merge rejected with `--full-history`.
+    AllParents,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct LogContext {
+    pub(super) kind:    LogKind,
+    pub(super) reason:  LogReason,
+    pub(super) history: PathLogHistory,
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct SlowLog {
-    pub(super) kind:       LogKind,
+    #[serde(flatten)]
+    pub(super) context:  LogContext,
     #[serde(rename = "ms", serialize_with = "serialize_milliseconds")]
-    pub(super) elapsed:    Duration,
-    pub(super) paths:      usize,
-    pub(super) commits:    Option<usize>,
-    pub(super) full_check: FullCheck,
-    pub(super) checkout:   String,
-    pub(super) question:   String,
+    pub(super) elapsed:  Duration,
+    pub(super) paths:    usize,
+    pub(super) commits:  Option<usize>,
+    pub(super) checkout: String,
+    pub(super) question: String,
 }
 
 pub(super) fn record_log(elapsed: Duration, log: impl FnOnce() -> SlowLog) {

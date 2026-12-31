@@ -124,7 +124,6 @@ pub(crate) use paths::ForeignCheckpointWork;
 pub(crate) use paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 pub(crate) use paths::MarkedLogError;
 pub(crate) use paths::OpenCheckpointOwner;
-pub(crate) use paths::PathLogHistory;
 pub(crate) use paths::UnownedCheckpointPath;
 pub(crate) use paths::UnprovedEndedWork;
 pub(crate) use paths::checkout_imported_linear_candidate;
@@ -237,8 +236,9 @@ use spawn_observation::observe_spawn_contention;
 #[cfg(test)]
 pub(crate) use test_process_group::TestProcessGroup;
 pub(crate) use timing::FinishedGit;
-pub(crate) use timing::FullCheck;
 pub(crate) use timing::LogKind;
+pub(crate) use timing::LogReason;
+pub(crate) use timing::PathLogHistory;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
 pub(crate) use worktree::ObservedWorktreeHead;
 pub(crate) use worktree::WorktreeHeadComparison;

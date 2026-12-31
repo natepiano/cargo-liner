@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The revised `holder_unread` text for replacement refs, shallow history or grafts can trigger one more alert per folder within 24 hours after upgrade (List 7534).
+
 - The board can compare committed files for stale reservations without starting Git (List 7534).
 
 - Linked checkouts share one trunk history walk when Git history permits it. The final merge settings checks run in parallel (List 6127).
