@@ -26,6 +26,9 @@ use crate::gate_timing;
 use crate::gate_timing::CallTime;
 use crate::git::FinishedGit;
 use crate::git::GIT_PROCESSES;
+use crate::git::SCOPE_COMPARISON_MICROSECONDS;
+use crate::git::SCOPE_COMPARISONS;
+use crate::git::SCOPE_GIT_FALLBACKS;
 use crate::git::STATUS_MICROSECONDS;
 use crate::git::STATUS_PROCESSOR_MICROSECONDS;
 use crate::git::STATUS_READS;
@@ -51,6 +54,9 @@ struct SlowCall {
     git_processes:       u64,
     #[serde(flatten)]
     finished_git:        FinishedGit,
+    scope_comparisons:   u64,
+    scope_comparison_ms: u128,
+    scope_git_fallbacks: u64,
     status_reads:        u64,
     status_ms:           u128,
     status_processor_ms: u128,
@@ -107,6 +113,9 @@ fn record_if_slow(
         reserved_files: counts.map(|counts| counts.reserved_files),
         git_processes: GIT_PROCESSES.load(Ordering::Relaxed),
         finished_git,
+        scope_comparisons: SCOPE_COMPARISONS.load(Ordering::Relaxed),
+        scope_comparison_ms: milliseconds(SCOPE_COMPARISON_MICROSECONDS.load(Ordering::Relaxed)),
+        scope_git_fallbacks: SCOPE_GIT_FALLBACKS.load(Ordering::Relaxed),
         status_reads: STATUS_READS.load(Ordering::Relaxed),
         status_ms: milliseconds(STATUS_MICROSECONDS.load(Ordering::Relaxed)),
         status_processor_ms: milliseconds(STATUS_PROCESSOR_MICROSECONDS.load(Ordering::Relaxed)),

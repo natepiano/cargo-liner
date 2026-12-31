@@ -7,14 +7,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::drift;
-use crate::git;
 use crate::git::CheckoutStatus;
 use crate::git::GitError;
-use crate::git::GitOutputSource;
-use crate::git::GitReply;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
-use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScopeSet;
 use crate::scope::PathCase;
 
@@ -52,19 +48,9 @@ impl HolderScopeChanges {
         target: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<Self, String> {
-        let range = format!("{target}...{head}");
-        let mut paths = Self::git_paths(
-            root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                &range,
-                "--",
-            ],
-        )?;
+        let mut paths = repository
+            .committed_scope_paths(root, target, head)
+            .map_err(|error| error.to_string())?;
         // Cached porcelain is shared with merge-extent observation. Its path parser includes
         // both sides of renames and keeps staged and unstaged changes independently.
         let status = repository
@@ -89,19 +75,6 @@ impl HolderScopeChanges {
             target_commit: head.clone(),
             paths:         drift::unparsed_working_tree_changed_paths(status)?,
         })
-    }
-
-    fn git_paths(root: &Path, arguments: &[&str]) -> Result<Vec<ReservationScopePath>, String> {
-        let reply = git::query(root, arguments)
-            .and_then(GitReply::success)
-            .map_err(|error| error.to_string())?;
-        let source = GitOutputSource::Child(&reply.source);
-        source
-            .text(reply.output.stdout)
-            .map_err(|error| error.to_string())?
-            .split_terminator('\0')
-            .map(|path| source.path(path).map_err(|error| error.to_string()))
-            .collect()
     }
 
     pub(crate) fn for_scopes(

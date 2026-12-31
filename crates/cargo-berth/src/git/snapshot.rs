@@ -70,6 +70,9 @@ use crate::ledger::ReservationScope;
 use crate::ledger::WorktreeContext;
 use crate::scope::PathCase;
 
+pub(crate) static SCOPE_COMPARISONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SCOPE_COMPARISON_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SCOPE_GIT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STATUS_READS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STATUS_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STATUS_PROCESSOR_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
@@ -373,6 +376,23 @@ impl RepositorySnapshot {
     ) -> Result<WorktreeHeadComparison, GitError> {
         let root = self.repository_root();
         worktree::compare_heads(root, self.common_directory(), observed)?.without_git(root)
+    }
+
+    /// Count only scope comparisons. Git records its own elapsed time on fallback.
+    pub(crate) fn committed_scope_paths(
+        &self,
+        root: &Path,
+        target: &GitObjectId,
+        head: &GitObjectId,
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        let started = Instant::now();
+        let Ok(paths) = read::scope_paths(root, target, head, &self.merge_base_history) else {
+            SCOPE_GIT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            return read::git_scope_paths(root, target, head);
+        };
+        child::add_microseconds(&SCOPE_COMPARISON_MICROSECONDS, started.elapsed());
+        SCOPE_COMPARISONS.fetch_add(1, Ordering::Relaxed);
+        Ok(paths)
     }
 
     /// Keep one status result for staged, unstaged and untracked paths.

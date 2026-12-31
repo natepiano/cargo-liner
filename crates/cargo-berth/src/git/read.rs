@@ -16,13 +16,13 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use gix::AttributeStack;
+use gix::Commit;
 use gix::ObjectId;
 use gix::Reference;
 use gix::Repository;
@@ -32,7 +32,11 @@ use gix::bstr::BStr;
 use gix::bstr::BString;
 use gix::config::File;
 use gix::config::Source;
+use gix::diff;
 use gix::diff::index::Change;
+use gix::diff::tree::Recorder;
+use gix::diff::tree::State;
+use gix::diff::tree::recorder::Change as TreeChange;
 use gix::filter::Pipeline;
 use gix::fs::Capabilities;
 use gix::index::Entry;
@@ -43,6 +47,7 @@ use gix::index::entry::stat::Options;
 use gix::index::fs::Metadata;
 use gix::object::Kind;
 use gix::object::tree::EntryMode;
+use gix::objs::TreeRefIter;
 use gix::progress::Discard;
 use gix::remote::Direction;
 use gix::sec::Permission;
@@ -81,7 +86,12 @@ use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::constants::GIT_LOCAL_REMOTE_VALUE;
 use super::constants::GIT_MAINTENANCE_AUTO_KEY;
+use super::constants::GIT_NAME_ONLY_ARG;
+use super::constants::GIT_NO_EXTERNAL_DIFF_ARG;
+use super::constants::GIT_NO_RENAMES_ARG;
+use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_OBJECT_FORMAT_KEY;
+use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REF_STORAGE_KEY;
 use super::constants::GIT_REFTABLE_STORAGE_VALUE;
 use super::constants::GIT_REMOTE_ADDRESS_KEY;
@@ -92,6 +102,7 @@ use super::constants::GIT_SHA256_OBJECT_FORMAT_VALUE;
 use super::constants::GIT_SPARSE_CHECKOUT_KEY;
 use super::constants::GIT_SPLIT_INDEX_KEY;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
+use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::constants::MAX_REF_DEPTH;
 use super::constants::MAXIMUM_HEAD_LOOKUPS;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
@@ -149,7 +160,7 @@ pub(super) enum GitReadRequirement {
     AnnotatedTag,
     /// Revision syntax and abbreviated object names retain the existing batch protocol.
     RevisionExpression,
-    /// Git owns shallow boundaries and legacy grafted parent links.
+    /// Git must resolve object and history overrides.
     HistoryOverrides,
     /// Git chooses the first merge ref when a branch configures several upstreams.
     MultipleUpstreamBranches,
@@ -211,7 +222,7 @@ impl Display for GitReadRequirement {
             Self::SymbolicReference => "a symbolic reference has no direct commit",
             Self::AnnotatedTag => "a reference names an annotated tag",
             Self::RevisionExpression => "a revision is not a full reference or a commit",
-            Self::HistoryOverrides => "the history is shallow or has grafts",
+            Self::HistoryOverrides => "Git must resolve the object store or history",
             Self::MultipleUpstreamBranches => "a branch has more than one upstream branch",
             Self::LocalUpstreamHead => "the upstream branch of a local branch is HEAD",
         })
@@ -1416,6 +1427,128 @@ pub(super) fn dirty_file_changes(
     Ok(changes)
 }
 
+/// The commits that define a comparison with one merge base.
+struct ComparisonCommits<'repo> {
+    base:   Commit<'repo>,
+    target: Commit<'repo>,
+    holder: Commit<'repo>,
+}
+
+/// Read both tips and the base even when shared history already has their parent links.
+fn comparison_commits<'repo>(
+    root: &Path,
+    repository: &'repo Repository,
+    target: &GitObjectId,
+    commit: &GitObjectId,
+    shared_history: &Mutex<SharedHistory>,
+) -> Result<ComparisonCommits<'repo>, GitError> {
+    let object_id = |id: &GitObjectId| {
+        ObjectId::from_hex(id.to_string().as_bytes())
+            .map_err(|error| failure(root, "read exact object id", error))
+    };
+    let target = object_id(target)?;
+    let commit = object_id(commit)?;
+    let base = unique_merge_base(repository, target, commit, shared_history).map_err(|_| {
+        failure(
+            root,
+            COMPARE_GIT_TREES,
+            "a branch of the worktree and its target do not have exactly one merge base",
+        )
+    })?;
+    let read = |id| {
+        repository
+            .find_commit(id)
+            .map_err(|error| failure(root, "read a commit tree", error))
+    };
+    Ok(ComparisonCommits {
+        base:   read(base)?,
+        target: read(target)?,
+        holder: read(commit)?,
+    })
+}
+
+/// Compare the merge base with the holder. A squash can give both tips the same tree.
+pub(super) fn scope_paths(
+    root: &Path,
+    target: &GitObjectId,
+    head: &GitObjectId,
+    shared_history: &Mutex<SharedHistory>,
+) -> Result<Vec<ReservationScopePath>, MergeRequired> {
+    let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
+        return Err(MergeRequired);
+    };
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
+        return Err(MergeRequired);
+    };
+    if repository
+        .objects
+        .store_ref()
+        .replacements()
+        .next()
+        .is_some()
+        || repository.namespace().is_some()
+        || repository.shallow_file().map_err(|_| MergeRequired)?
+            != repository.common_dir().join("shallow")
+        || [
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_GRAFT_FILE",
+            "GIT_SHALLOW_FILE",
+            "GIT_NAMESPACE",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err(MergeRequired);
+    }
+    if repository
+        .config_snapshot()
+        .plumbing()
+        .sections_by_name("diff")
+        .is_some_and(|mut sections| {
+            sections.any(|section| section.contains_value_name("orderFile"))
+        })
+    {
+        return Err(MergeRequired);
+    }
+    let ComparisonCommits { base, holder, .. } =
+        comparison_commits(root, &repository, target, head, shared_history)
+            .map_err(|_| MergeRequired)?;
+    let base = base.tree().map_err(|_| MergeRequired)?;
+    let holder = holder.tree().map_err(|_| MergeRequired)?;
+    command::with_spawn_lock(|| changed_tree_paths(root, &base, &holder, GitlinkPolicy::RequireGit))
+        .map_err(|_| MergeRequired)?
+        .map_err(|_| MergeRequired)
+}
+
+/// Let Git apply its history and diff settings. Validate every path before scope selection.
+pub(super) fn git_scope_paths(
+    root: &Path,
+    target: &GitObjectId,
+    head: &GitObjectId,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let range = format!("{target}{GIT_SYMMETRIC_RANGE_INFIX}{head}");
+    let reply = command::query(
+        root,
+        [
+            GIT_DIFF_COMMAND,
+            GIT_NO_EXTERNAL_DIFF_ARG,
+            GIT_NAME_ONLY_ARG,
+            GIT_NO_RENAMES_ARG,
+            GIT_NUL_TERMINATED_ARG,
+            &range,
+            GIT_PATHSPEC_SEPARATOR,
+        ],
+    )?
+    .success()?;
+    let source = GitOutputSource::Child(&reply.source);
+    source
+        .text(reply.output.stdout)?
+        .split_terminator('\0')
+        .map(|path| source.path(path))
+        .collect()
+}
+
 /// Judge the requested files in one commit of a holder against the target of the holder.
 ///
 /// This read compares trees and merges nothing, so it starts no Git process. A file that only the
@@ -1431,29 +1564,18 @@ pub(super) fn committed_files_status(
     let root = request.root;
     let repository = open(root)?.without_git(root)?;
     history_overrides(&repository)?.without_git(root)?;
-    let object_id = |id: &GitObjectId| {
-        ObjectId::from_hex(id.to_string().as_bytes())
-            .map_err(|error| failure(root, "read exact object id", error))
-    };
-    let target = object_id(request.target)?;
-    let commit = object_id(commit)?;
-    let base = unique_merge_base(&repository, target, commit, shared_history).map_err(|_| {
-        failure(
-            root,
-            COMPARE_GIT_TREES,
-            "a branch of the worktree and its target do not have exactly one merge base",
-        )
-    })?;
-    let tree = |id: ObjectId| {
-        repository
-            .find_commit(id)
-            .and_then(|commit| commit.tree())
-            .map_err(|error| failure(root, "read a commit tree", error))
-    };
-    let [base, target, commit] = [tree(base)?, tree(target)?, tree(commit)?];
+    let ComparisonCommits {
+        base,
+        target,
+        holder,
+    } = comparison_commits(root, &repository, request.target, commit, shared_history)?;
+    let tree_error = |error| failure(root, "read a commit tree", error);
+    let base = base.tree().map_err(tree_error)?;
+    let target = target.tree().map_err(tree_error)?;
+    let commit = holder.tree().map_err(tree_error)?;
     command::with_spawn_lock(|| {
         let requested_changes = |from: &Tree<'_>| {
-            changed_tree_paths(root, from, &commit).map(|mut paths| {
+            changed_tree_paths(root, from, &commit, GitlinkPolicy::Include).map(|mut paths| {
                 paths.retain(|path| request.selects(path));
                 paths
             })
@@ -1486,6 +1608,13 @@ pub(super) fn committed_files_status(
     .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
 }
 
+/// Git can hide a changed submodule in a scope comparison.
+#[derive(Clone, Copy)]
+enum GitlinkPolicy {
+    Include,
+    RequireGit,
+}
+
 /// Name the files that differ between two trees, with both sides of a rename.
 ///
 /// The caller holds the spawn lock.
@@ -1493,25 +1622,44 @@ fn changed_tree_paths(
     root: &Path,
     from: &Tree<'_>,
     to: &Tree<'_>,
+    gitlinks: GitlinkPolicy,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
-    let mut names = Vec::new();
-    from.changes()
-        .map_err(|error| failure(root, "prepare tree comparison", error))?
-        .options(|options| {
-            options.track_path().track_rewrites(None);
-        })
-        .for_each_to_obtain_tree(to, |change| {
-            if !change.entry_mode().is_tree() {
-                names.push(change.location().to_vec());
-            }
-            Ok(ControlFlow::Continue(()))
-        })
-        .map_err(|error| failure(root, COMPARE_GIT_TREES, error))?;
+    let mut recorder = Recorder::default();
+    diff::tree(
+        TreeRefIter::from_bytes(&from.data, from.id.kind()),
+        TreeRefIter::from_bytes(&to.data, to.id.kind()),
+        State::default(),
+        &from.repo.objects,
+        &mut recorder,
+    )
+    .map_err(|error| failure(root, COMPARE_GIT_TREES, error))?;
     let source = GitOutputSource::InProcess(GIT_DIFF_COMMAND, root);
-    names
-        .into_iter()
-        .map(|name| source.path(&source.text(name)?))
-        .collect()
+    let mut paths = Vec::new();
+    for change in recorder.records {
+        let (path, mode, previous) = match change {
+            TreeChange::Addition {
+                path, entry_mode, ..
+            }
+            | TreeChange::Deletion {
+                path, entry_mode, ..
+            } => (path, entry_mode, entry_mode),
+            TreeChange::Modification {
+                path,
+                entry_mode,
+                previous_entry_mode,
+                ..
+            } => (path, entry_mode, previous_entry_mode),
+        };
+        if matches!(gitlinks, GitlinkPolicy::RequireGit)
+            && (mode.is_commit() || previous.is_commit())
+        {
+            return Err(failure(root, COMPARE_GIT_TREES, "changed gitlink"));
+        }
+        if !mode.is_tree() {
+            paths.push(source.path(&source.text(path.into())?)?);
+        }
+    }
+    Ok(paths)
 }
 
 /// Compare a commit tree with a merge-result tree, retaining both sides of a rename.
@@ -1537,7 +1685,8 @@ pub(super) fn merge_result_paths(
         let result = repository
             .find_tree(object_id(result_tree, "parse merge result tree id")?)
             .map_err(|error| failure(root, "read merge result tree", error))?;
-        changed_tree_paths(root, &trunk, &result).map(RepositoryRead::InProcess)
+        changed_tree_paths(root, &trunk, &result, GitlinkPolicy::Include)
+            .map(RepositoryRead::InProcess)
     })
     .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
 }
@@ -1686,9 +1835,12 @@ pub(super) fn branches_at(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::ffi::OsStr;
     use std::ffi::OsString;
     use std::io::Error;
     use std::io::ErrorKind;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::path::PathBuf;
@@ -1727,17 +1879,25 @@ mod tests {
     use crate::git::constants::GIT_ATTRIBUTES_FILE_KEY;
     use crate::git::constants::GIT_COMMAND_DEADLINE;
     use crate::git::constants::GIT_CONFIG_COMMAND;
+    use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
+    use crate::git::fixture::SCRIPT_PATH;
+    use crate::git::fixture::SECONDARY_PATH;
     use crate::git::object::BranchUpstream;
     use crate::git::object::CommitObjectResolution;
     use crate::git::object::OperationObjectReader;
+    use crate::git::refs;
     use crate::git::refs::IntegrationProofRef;
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;
     use crate::git::worktree;
+    use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
+    use crate::reservation::HolderScopeChanges;
+    use crate::reservation::ScopeChangeEvidence;
+    use crate::scope::PathCase;
 
     /// The one modification time of the files that a test compares by their metadata.
     const FIXED_MODIFICATION_TIME: Duration = Duration::from_secs(1_000_000_000);
@@ -1883,7 +2043,6 @@ mod tests {
             "parse recorded HEAD",
             "parse recorded HEAD reference",
             "prepare history walk",
-            "prepare tree comparison",
             "read HEAD",
             "read HEAD attachment",
             "read branch for upstreams",
@@ -2291,6 +2450,445 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ScopeRoute {
+        InProcess,
+        Git,
+        GitFailure,
+    }
+
+    #[track_caller]
+    fn assert_scope_paths(
+        snapshot: &RepositorySnapshot,
+        root: &Path,
+        target: &GitObjectId,
+        head: &GitObjectId,
+        expected: ScopeRoute,
+    ) -> FixtureResult<Vec<ReservationScopePath>> {
+        let history = Mutex::new(SharedHistory::default());
+        let direct = super::scope_paths(root, target, head, &history);
+        assert_eq!(
+            direct.is_ok(),
+            expected == ScopeRoute::InProcess,
+            "{target}...{head}"
+        );
+        let actual = snapshot.committed_scope_paths(root, target, head);
+        let git = command::query(
+            root,
+            [
+                "diff",
+                "--no-ext-diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &format!("{target}...{head}"),
+                "--",
+            ],
+        )?
+        .success()
+        .and_then(|reply| {
+            let source = GitOutputSource::Child(&reply.source);
+            source
+                .text(reply.output.stdout)?
+                .split_terminator('\0')
+                .map(|name| source.path(name))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        assert_eq!(
+            git.is_err(),
+            expected == ScopeRoute::GitFailure,
+            "{target}...{head}: {git:?}"
+        );
+        if let Err(error) = git {
+            assert_eq!(
+                actual
+                    .err()
+                    .ok_or("expected a failed comparison")?
+                    .to_string(),
+                error.to_string()
+            );
+            return Ok(Vec::new());
+        }
+        let actual = actual?;
+        let expected = git?.into_iter().collect::<HashSet<_>>();
+        if let Ok(direct) = direct {
+            assert_eq!(
+                direct.into_iter().collect::<HashSet<_>>(),
+                expected,
+                "{target}...{head}"
+            );
+        }
+        assert_eq!(
+            actual.iter().cloned().collect::<HashSet<_>>(),
+            expected,
+            "{target}...{head}"
+        );
+        Ok(actual)
+    }
+
+    #[test]
+    fn scope_paths_follow_the_holder_from_one_merge_base() -> FixtureResult {
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path();
+        let commits = fixture::import_commits(
+            root,
+            &[
+                (&[], &[("file", "base")]),
+                (&[1], &[("file", "holder")]),
+                (&[1], &[("target", "only")]),
+                (&[1], &[("file", "holder")]),
+                (&[4], &[("file", "base")]),
+                (&[2, 3], &[("target", "only")]),
+                (&[3, 2], &[]),
+                (&[], &[("other", "root")]),
+            ],
+        )?;
+        let snapshot = RepositorySnapshot::discover(root)?;
+        // The numbers are fast-import marks. Mark 4 squashes mark 2. Mark 5 reverts it.
+        for (target, head, route) in [
+            (1, 1, ScopeRoute::InProcess),
+            (1, 2, ScopeRoute::InProcess),
+            (2, 1, ScopeRoute::InProcess),
+            (3, 2, ScopeRoute::InProcess),
+            (4, 2, ScopeRoute::InProcess),
+            (5, 2, ScopeRoute::InProcess),
+            (2, 5, ScopeRoute::InProcess),
+            (3, 6, ScopeRoute::InProcess),
+            (6, 7, ScopeRoute::Git),
+            (8, 2, ScopeRoute::GitFailure),
+        ] {
+            assert_scope_paths(
+                &snapshot,
+                root,
+                &commits[target - 1],
+                &commits[head - 1],
+                route,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scope_paths_recheck_history_overrides_and_path_order() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let base = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "work")?;
+        fixture.write(SECONDARY_PATH, "other")?;
+        let head = fixture.commit("work")?;
+        let snapshot = RepositorySnapshot::discover(root)?;
+        let check = |route| assert_scope_paths(&snapshot, root, base, &head, route);
+        for file in [".git/info/grafts", ".git/shallow"] {
+            fixture.write(file, &format!("{head}\n"))?;
+            check(ScopeRoute::GitFailure)?;
+            fixture.remove(file)?;
+            check(ScopeRoute::InProcess)?;
+        }
+        fixture.git(&["replace", &head.to_string(), &base.to_string()])?;
+        check(ScopeRoute::GitFailure)?;
+        fixture.git(&["replace", "-d", &head.to_string()])?;
+        fixture.git(&["config", "diff.orderFile", "order"])?;
+        fixture.write("order", &format!("{SECONDARY_PATH}\n"))?;
+        let ordered = check(ScopeRoute::Git)?;
+        assert_eq!(
+            ordered
+                .iter()
+                .map(ReservationScopePath::as_str)
+                .collect::<Vec<_>>(),
+            [SECONDARY_PATH, PRIMARY_PATH]
+        );
+        fixture.remove("order")?;
+        check(ScopeRoute::GitFailure)?;
+        Ok(())
+    }
+
+    #[test]
+    fn scope_paths_use_git_for_a_custom_replacement_namespace() -> FixtureResult {
+        if let Some(root) = std::env::var_os("CARGO_BERTH_SCOPE_ROOT") {
+            let root = Path::new(&root);
+            let snapshot = RepositorySnapshot::discover(root)?;
+            let base = std::env::var("CARGO_BERTH_SCOPE_BASE")?.parse()?;
+            let head = std::env::var("CARGO_BERTH_SCOPE_HEAD")?.parse()?;
+            let route = if std::env::var_os("CARGO_BERTH_SCOPE_SHELL").is_some() {
+                ScopeRoute::InProcess
+            } else {
+                ScopeRoute::Git
+            };
+            assert_scope_paths(&snapshot, root, &base, &head, route)?;
+            return Ok(());
+        }
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        fixture.write("added", "work")?;
+        let head = fixture.commit("holder")?;
+        fixture.reset_to_phase_start()?;
+        fixture.write("added", "work")?;
+        let target = fixture.commit("target")?;
+        let directory = tempfile::tempdir()?;
+        let linked = directory.path().join("linked");
+        let root = linked.to_str().ok_or("linked path")?;
+        fixture.git(&["worktree", "add", "--detach", root, &head.to_string()])?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let check = |route| assert_scope_paths(&snapshot, &linked, &target, &head, route);
+        check(ScopeRoute::InProcess)?;
+        let tree = |id: &GitObjectId| -> FixtureResult<String> {
+            let reply =
+                command::query(&linked, ["rev-parse", &format!("{id}^{{tree}}")])?.success()?;
+            Ok(String::from_utf8(reply.output.stdout)?.trim().to_owned())
+        };
+        let old = tree(base)?;
+        let new = tree(&head)?;
+        fixture.git(&["update-ref", &format!("refs/custom/{old}"), &new])?;
+        let boundary = directory.path().join("boundary");
+        std::fs::write(&boundary, format!("{base}\n"))?;
+        let boundary = boundary.to_str().ok_or("boundary path")?;
+        check_scope_environment(&fixture, root, &target, &head, boundary)?;
+        fixture.git(&["config", "extensions.worktreeConfig", "true"])?;
+        let configure = |key: &str, value: &str| -> FixtureResult {
+            command::query(&linked, ["config", "--worktree", key, value])?.success()?;
+            Ok(())
+        };
+        configure("core.useReplaceRefs", "false")?;
+        configure("gitoxide.objects.replaceRefBase", "refs/custom/")?;
+        assert_eq!(check(ScopeRoute::Git)?[0].as_str(), "added");
+        command::query(
+            &linked,
+            [
+                "config",
+                "--worktree",
+                "--unset",
+                "gitoxide.objects.replaceRefBase",
+            ],
+        )?
+        .success()?;
+        configure("core.useReplaceRefs", "true")?;
+        configure("gitoxide.core.shallowFile", boundary)?;
+        fixture.write(".git/shallow", &format!("{head}\n"))?;
+        check(ScopeRoute::GitFailure)?;
+        fixture.remove(".git/shallow")?;
+        command::query(
+            &linked,
+            [
+                "config",
+                "--worktree",
+                "--unset",
+                "gitoxide.core.shallowFile",
+            ],
+        )?
+        .success()?;
+        configure("gitoxide.core.refsNamespace", "custom")?;
+        fixture.git(&["update-ref", &format!("refs/replace/{old}"), &new])?;
+        check(ScopeRoute::Git)?;
+        Ok(())
+    }
+
+    fn check_scope_environment(
+        fixture: &PatchEquivalenceFixture,
+        root: &str,
+        target: &GitObjectId,
+        head: &GitObjectId,
+        boundary: &str,
+    ) -> FixtureResult {
+        const TEST: &str = "scope_paths_use_git_for_a_custom_replacement_namespace";
+        let objects = fixture.root().join(".git/objects");
+        let objects = objects.to_str().ok_or("objects path")?;
+        for (key, value) in [
+            ("CARGO_BERTH_SCOPE_SHELL", "1"),
+            ("GIT_REPLACE_REF_BASE", "refs/custom/"),
+            ("GIT_GRAFT_FILE", boundary),
+            ("GIT_SHALLOW_FILE", boundary),
+            ("GIT_NAMESPACE", "custom"),
+            ("GIT_OBJECT_DIRECTORY", objects),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects),
+        ] {
+            environment_child(
+                TEST,
+                &[
+                    ("TERM", "xterm"),
+                    ("EDITOR", "vi"),
+                    ("GIT_TERMINAL_PROMPT", "0"),
+                    ("NO_PROXY", "localhost"),
+                    ("CARGO_BERTH_SCOPE_ROOT", root),
+                    ("CARGO_BERTH_SCOPE_BASE", &target.to_string()),
+                    ("CARGO_BERTH_SCOPE_HEAD", &head.to_string()),
+                    (key, value),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scope_paths_recheck_missing_objects_after_a_successful_read() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let base = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "work")?;
+        let side = fixture.commit("side")?;
+        fixture.reset_to_phase_start()?;
+        fixture.write("other", "other")?;
+        fixture.commit("other")?;
+        fixture.git(&["merge", "--no-edit", &side.to_string()])?;
+        let head = refs::head_object_id(root)?;
+        fixture.reset_to_phase_start()?;
+        fixture.write("target", "target")?;
+        let target = fixture.commit("target")?;
+        let snapshot = RepositorySnapshot::discover(root)?;
+        let check = |route| assert_scope_paths(&snapshot, root, &target, &head, route);
+        for expression in [
+            head.to_string(),
+            format!("{head}^{{tree}}"),
+            base.to_string(),
+            format!("{base}^{{tree}}"),
+            target.to_string(),
+        ] {
+            let output = command::git_output(root, ["rev-parse", &expression])?;
+            assert!(output.status.success(), "{output:?}");
+            let id = String::from_utf8(output.stdout)?;
+            let (prefix, suffix) = id.trim().split_at(2);
+            let object = root.join(".git/objects").join(prefix).join(suffix);
+            let saved = root.join(".git/saved-object");
+            check(ScopeRoute::InProcess)?;
+            std::fs::rename(&object, &saved)?;
+            check(ScopeRoute::GitFailure)?;
+            std::fs::rename(saved, object)?;
+        }
+        check(ScopeRoute::InProcess)?;
+        Ok(())
+    }
+
+    #[test]
+    fn scope_paths_delegate_gitlinks_on_either_side_to_git() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let base = &fixture.phase_start_head;
+        let entry = format!("160000,{base},module");
+        fixture.git(&["update-index", "--add", "--cacheinfo", &entry])?;
+        fixture.git(&["commit", "--quiet", "-m", "submodule"])?;
+        let link = refs::head_object_id(root)?;
+        let snapshot = RepositorySnapshot::discover(root)?;
+        let check = |expected: &[&str]| -> FixtureResult {
+            let paths = assert_scope_paths(&snapshot, root, base, &link, ScopeRoute::Git)?;
+            assert_eq!(
+                paths
+                    .iter()
+                    .map(ReservationScopePath::as_str)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            Ok(())
+        };
+        check(&["module"])?;
+        fixture.git(&["config", "diff.ignoreSubmodules", "all"])?;
+        check(&[])?;
+        fixture.git(&["config", "--unset", "diff.ignoreSubmodules"])?;
+        fixture.write(
+            ".gitmodules",
+            "[submodule \"module\"]\npath = module\nignore = all\n",
+        )?;
+        check(&[])?;
+        fixture.remove(".gitmodules")?;
+        fixture.git(&["rm", "--cached", "module"])?;
+        fixture.write("module", "regular file")?;
+        let file = fixture.commit("replace the gitlink with a file")?;
+        assert_scope_paths(&snapshot, root, &link, &file, ScopeRoute::Git)?;
+        Ok(())
+    }
+
+    #[test]
+    fn scope_paths_validate_every_name_before_scope_selection() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let base = &fixture.phase_start_head;
+        fixture.remove(SECONDARY_PATH)?;
+        fixture.set_executable(SCRIPT_PATH)?;
+        fixture.write(PRIMARY_PATH, "modified")?;
+        fixture.write("tab\tname", "tab")?;
+        fixture.write("line\nbreak", "newline")?;
+        std::os::unix::fs::symlink(PRIMARY_PATH, root.join("link"))?;
+        let head = fixture.commit("file changes")?;
+        let snapshot = RepositorySnapshot::discover(root)?;
+        assert_scope_paths(&snapshot, root, base, &head, ScopeRoute::InProcess)?;
+        let blob =
+            command::query(root, ["rev-parse", &format!("HEAD:{PRIMARY_PATH}")])?.success()?;
+        let blob = String::from_utf8(blob.output.stdout)?;
+        for name in [b"outside\\scope".as_slice(), b"outside\xff"] {
+            command::query(
+                root,
+                [
+                    OsStr::new("update-index"),
+                    OsStr::new("--add"),
+                    OsStr::new("--cacheinfo"),
+                    OsStr::new("100644"),
+                    OsStr::new(blob.trim()),
+                    OsStr::from_bytes(name),
+                ],
+            )?
+            .success()?;
+            fixture.git(&["commit", "-qm", "invalid name"])?;
+            let invalid = refs::head_object_id(root)?;
+            assert_scope_paths(&snapshot, root, &head, &invalid, ScopeRoute::GitFailure)?;
+            let observation = HolderScopeChanges::observe(&snapshot, root, &head, &invalid);
+            assert!(observation.is_err());
+            fixture.git(&["reset", "--mixed", &head.to_string()])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scope_observation_keeps_staged_imports_configuration_and_case_changes() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let configuration = ".claude/config/berth.toml";
+        fixture.write(configuration, "# original\n")?;
+        let base = fixture.commit("policy")?;
+        fixture.write("import.rs", "target work")?;
+        let target = fixture.commit("target")?;
+        fixture.reset_to(&base)?;
+        fixture.git(&["mv", PRIMARY_PATH, "temporary"])?;
+        fixture.git(&["mv", "temporary", "src/Primary.rs"])?;
+        let head = fixture.commit("change letter case")?;
+        fixture.git(&["checkout", &target.to_string(), "--", "import.rs"])?;
+        fixture.write(configuration, "# local edit\n")?;
+        fixture.write(SECONDARY_PATH, "staged")?;
+        fixture.git(&["add", SECONDARY_PATH])?;
+        fixture.write(SECONDARY_PATH, "secondary\n")?;
+        for route in [ScopeRoute::InProcess, ScopeRoute::Git] {
+            if route == ScopeRoute::Git {
+                fixture.git(&["config", "diff.orderFile", "/dev/null"])?;
+            }
+            let snapshot = RepositorySnapshot::discover(root)?;
+            assert_scope_paths(&snapshot, root, &target, &head, route)?;
+            let changes = HolderScopeChanges::observe(&snapshot, root, &target, &head)?;
+            for path in [
+                PRIMARY_PATH,
+                "src/Primary.rs",
+                SECONDARY_PATH,
+                "import.rs",
+                configuration,
+            ] {
+                let scopes = fixture::file_scopes(&[path])?;
+                assert!(
+                    matches!(
+                        changes.for_scopes(&scopes, PathCase::Sensitive),
+                        ScopeChangeEvidence::Changed
+                    ),
+                    "{path}"
+                );
+            }
+            let scopes = fixture::file_scopes(&["SRC/PRIMARY.RS"])?;
+            assert!(matches!(
+                changes.for_scopes(&scopes, PathCase::Insensitive),
+                ScopeChangeEvidence::Changed
+            ));
+            assert!(matches!(
+                changes.for_scopes(&scopes, PathCase::Sensitive),
+                ScopeChangeEvidence::Unchanged(_)
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn merge_result_paths_match_git_for_renames_and_file_directory_transitions() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
@@ -2303,6 +2901,14 @@ mod tests {
         std::fs::remove_dir_all(fixture.root().join("was-directory"))?;
         fixture.write("was-directory", "new file\n")?;
         let head = fixture.commit("after path transitions")?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        assert_scope_paths(
+            &snapshot,
+            fixture.root(),
+            &trunk,
+            &head,
+            ScopeRoute::InProcess,
+        )?;
         let tree_expression = format!("{head}^{{tree}}");
         let tree = command::git_output(fixture.root(), ["rev-parse", &tree_expression])?;
         assert!(tree.status.success(), "{tree:?}");
@@ -2329,6 +2935,13 @@ mod tests {
         let expected = expected.split_terminator('\0').collect::<Vec<_>>();
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 6);
+        let observed = HolderScopeChanges::observe(&snapshot, fixture.root(), &trunk, &head)?;
+        for path in [PRIMARY_PATH, "renamed file"] {
+            assert!(matches!(
+                observed.for_scopes(&fixture::file_scopes(&[path])?, PathCase::Sensitive),
+                ScopeChangeEvidence::Changed
+            ));
+        }
         Ok(())
     }
 
@@ -3458,6 +4071,15 @@ mod tests {
         }
         let fixture = PatchEquivalenceFixture::new()?;
         fixture.set_executable(PRIMARY_PATH)?;
-        assert_status_route(&fixture, GitReadRequirement::ConfigurationEnvironment)
+        assert_status_route(&fixture, GitReadRequirement::ConfigurationEnvironment)?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        assert_scope_paths(
+            &snapshot,
+            fixture.root(),
+            &fixture.phase_start_head,
+            &fixture.phase_start_head,
+            ScopeRoute::Git,
+        )?;
+        Ok(())
     }
 }
