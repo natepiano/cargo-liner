@@ -18,7 +18,6 @@ use super::package_record::PackageRecord;
 use crate::constants::CARGO_TOML;
 use crate::project::AbsolutePath;
 use crate::scan::DiskUsageMeasurements;
-use crate::scan::MetadataRefreshQueue;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TargetSizeUpdate {
@@ -102,10 +101,9 @@ pub(crate) enum PackageMetadataLookup<T> {
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceMetadataStore {
     /// `DiskUsageMeasurements` shares disk indexes between startup scans and watcher updates.
-    pub(crate) disk_usage:         DiskUsageMeasurements,
-    by_checkout_root:              HashMap<AbsolutePath, WorkspaceMetadata>,
-    pub dispatch_generations:      DispatchGenerations,
-    pub(crate) metadata_refreshes: MetadataRefreshQueue,
+    pub(crate) disk_usage:    DiskUsageMeasurements,
+    by_checkout_root:         HashMap<AbsolutePath, WorkspaceMetadata>,
+    pub dispatch_generations: DispatchGenerations,
 }
 
 impl WorkspaceMetadataStore {

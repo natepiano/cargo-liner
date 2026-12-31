@@ -204,6 +204,7 @@ impl AppBuilder<Channeled> {
             client:              inputs.startup_environment.http_client.clone(),
             lint_runtime:        lint_spawn.handle.clone(),
             metadata_store:      Arc::clone(&inputs.startup_environment.metadata_store),
+            metadata_refreshes:  inputs.startup_environment.metadata_refreshes.clone(),
         });
         let built = scan::build_tree(
             &inputs.raw_projects,
@@ -234,6 +235,7 @@ impl AppBuilder<Started> {
             http_client,
             scan_started_at,
             metadata_store,
+            metadata_refreshes,
             source_measurements,
             startup_services,
         } = inputs.startup_environment;
@@ -257,7 +259,11 @@ impl AppBuilder<Started> {
             keymap::ResolvedKeymap::defaults(),
         );
         let themes = ThemeRuntime::new(started.themes_dir_resolution.into_external_path());
-        let mut scan = Scan::new(ScanState::new(scan_started_at), metadata_store);
+        let mut scan = Scan::new(
+            ScanState::new(scan_started_at),
+            metadata_store,
+            metadata_refreshes,
+        );
         scan.source_measurements = source_measurements;
         let mut overlays = Overlays::new();
         if let Some(warning) = started.lint_warning {

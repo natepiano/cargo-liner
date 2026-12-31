@@ -22,6 +22,7 @@ use crate::project::CommitDate;
 use crate::project::ManifestFingerprint;
 use crate::project::TargetSizeUpdate;
 use crate::project::WorkspaceMetadataStore;
+use crate::scan::MetadataRefreshQueue;
 use crate::scan::SourceMeasurements;
 use crate::tui::app::DiscoveryShimmer;
 use crate::tui::app::ManifestMetadataStates;
@@ -49,6 +50,7 @@ pub(crate) struct Scan {
     discovery_shimmers:                     HashMap<AbsolutePath, DiscoveryShimmer>,
     pending_git_first_commit:               HashMap<AbsolutePath, CommitDate>,
     metadata_store:                         Arc<Mutex<WorkspaceMetadataStore>>,
+    pub(in crate::tui) metadata_refreshes:  MetadataRefreshQueue,
     pub(in crate::tui) manifest_metadata:   ManifestMetadataStates,
     pub(in crate::tui) target_dir_index:    TargetDirIndex,
     priority_fetch_path:                    PriorityFetchHistory<AbsolutePath>,
@@ -60,6 +62,7 @@ impl Scan {
     pub(crate) fn new(
         state: ScanState,
         metadata_store: Arc<Mutex<WorkspaceMetadataStore>>,
+        metadata_refreshes: MetadataRefreshQueue,
     ) -> Self {
         Self {
             state,
@@ -68,6 +71,7 @@ impl Scan {
             discovery_shimmers: HashMap::new(),
             pending_git_first_commit: HashMap::new(),
             metadata_store,
+            metadata_refreshes,
             manifest_metadata: ManifestMetadataStates::default(),
             target_dir_index: TargetDirIndex::new(),
             priority_fetch_path: PriorityFetchHistory::NotRequested,
@@ -245,6 +249,7 @@ mod tests {
         Scan::new(
             ScanState::new(Instant::now()),
             Arc::new(Mutex::new(WorkspaceMetadataStore::new())),
+            MetadataRefreshQueue::default(),
         )
     }
 

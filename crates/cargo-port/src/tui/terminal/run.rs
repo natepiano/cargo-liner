@@ -39,6 +39,8 @@ use crate::project::WorkspaceMetadataStore;
 use crate::scan;
 use crate::scan::BackgroundMsg;
 use crate::scan::ExcludeDirs;
+use crate::scan::MetadataRefreshQueue;
+use crate::scan::StreamingScanStartup;
 use crate::tui::app::App;
 use crate::tui::constants::PERF_LOG_FILE;
 use crate::tui::constants::PREVIOUS_PERF_LOG_FILE;
@@ -151,6 +153,22 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Re
     Ok(())
 }
 
+/// Install a panic hook that restores the terminal before it calls the original hook.
+fn restore_terminal_on_panic() {
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            KeyboardEnhancement::Pop,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableFocusChange
+        );
+        original_hook(panic_info);
+    }));
+}
+
 /// Report a fatal startup/teardown error to both the perf log and
 /// stderr. The tracing subscriber writes to a temp file (see
 /// [`tui_pane::init_perf_log`]), not the terminal, so a bare
@@ -212,33 +230,24 @@ pub fn run() -> ExitCode {
     );
     let scan_dirs = scan::resolve_include_dirs(&cargo_port_config.tui.include_dirs);
     let metadata_store = Arc::new(Mutex::new(WorkspaceMetadataStore::new()));
+    let metadata_refreshes = MetadataRefreshQueue::default();
     let source_measurements = Arc::new(crate::scan::SourceMeasurements::default());
-    let (background_tx, background_rx) = scan::spawn_streaming_scan(
+    let (background_tx, background_rx) = scan::spawn_streaming_scan(StreamingScanStartup {
         scan_dirs,
-        &cargo_port_config.tui.inline_dirs,
-        cargo_port_config.tui.include_non_rust,
-        ExcludeDirs::from(cargo_port_config.tui.exclude_dirs.as_slice()),
-        http_client.clone(),
-        Arc::clone(&metadata_store),
-        Arc::clone(&source_measurements),
-    );
+        inline_dirs: &cargo_port_config.tui.inline_dirs,
+        non_rust: cargo_port_config.tui.include_non_rust,
+        exclude_dirs: ExcludeDirs::from(cargo_port_config.tui.exclude_dirs.as_slice()),
+        client: http_client.clone(),
+        metadata_store: Arc::clone(&metadata_store),
+        metadata_refreshes: metadata_refreshes.clone(),
+        source_measurements: Arc::clone(&source_measurements),
+    });
     let appearance_tx = background_tx.clone();
     tui_pane::spawn_appearance_poller(rt.handle(), move |appearance| {
         let _ = appearance_tx.send(BackgroundMsg::AppearanceChanged(appearance));
     });
 
-    let original_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            KeyboardEnhancement::Pop,
-            LeaveAlternateScreen,
-            DisableMouseCapture,
-            DisableFocusChange
-        );
-        original_hook(panic_info);
-    }));
+    restore_terminal_on_panic();
 
     let mut terminal = match setup_terminal() {
         Ok(t) => t,
@@ -257,6 +266,7 @@ pub fn run() -> ExitCode {
             http_client,
             scan_started_at,
             metadata_store,
+            metadata_refreshes,
             source_measurements,
         ),
         tui_pane::ColorMode::from_environment(),
