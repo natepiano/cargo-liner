@@ -252,6 +252,16 @@ pub struct PackageData {
 }
 
 impl PackageData {
+    pub(super) const WORKSPACE_MEMBER_TITLE: &'static str = "Workspace Member";
+    const SHORT_WORKSPACE_MEMBER_TITLE: &'static str = "Member";
+
+    pub(in crate::tui::panes) fn narrow_title(&self) -> &str {
+        match self.title.as_str() {
+            Self::WORKSPACE_MEMBER_TITLE => Self::SHORT_WORKSPACE_MEMBER_TITLE,
+            title => title,
+        }
+    }
+
     pub const fn has_package(&self) -> bool { self.package_presence.has_package() }
 }
 

@@ -1362,6 +1362,14 @@ fn fit_package_title(data: &PackageData, width: usize) -> String {
     if title.trim().width() <= width {
         return title;
     }
+    if data.title.width() > width {
+        let narrow = data.narrow_title();
+        return if narrow == data.title {
+            data.title.clone()
+        } else {
+            tui_pane::pane_title(narrow, &PaneTitleCount::None)
+        };
+    }
     let label = if data.title.width() < width {
         format!(" {}", data.title)
     } else {
@@ -1373,10 +1381,8 @@ fn fit_package_title(data: &PackageData, width: usize) -> String {
             "{label} - {} ",
             render::truncate_with_ellipsis(&data.name, available - 3, "…")
         )
-    } else if data.title.width() <= width {
-        tui_pane::pane_title(&data.title, &PaneTitleCount::None)
     } else {
-        label
+        tui_pane::pane_title(&data.title, &PaneTitleCount::None)
     }
 }
 
