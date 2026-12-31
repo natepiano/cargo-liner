@@ -12,8 +12,10 @@ use super::ordering;
 use super::selection::CommittedWriteSelection;
 use crate::edge::RepositorySnapshot;
 use crate::git;
+use crate::git::FullCheck;
 use crate::git::HeadAttachment;
 use crate::git::LocalTargetUpstream;
+use crate::git::LogKind;
 use crate::git::PathLogHistory;
 use crate::git::PhaseMergeHistory;
 use crate::git::PhaseStartTargetFirstParentHistories;
@@ -168,6 +170,7 @@ impl CommittedWriteSelection {
         snapshot: &RepositorySnapshot,
         history: &FullPhaseHistoryObservation,
         paths: &[ReservationScopePath],
+        full_check: FullCheck,
     ) -> Result<Self, DriftFingerprintError> {
         let FullPhaseHistoryObservation::Anchored {
             target,
@@ -208,9 +211,11 @@ impl CommittedWriteSelection {
         let invocation = git::incursion_path_log(
             repository.repository_root(),
             target,
-            &ancestry.path_log_boundary(&starts),
+            &ancestry.path_log_range(&starts),
             paths,
             PathLogHistory::Simplified,
+            LogKind::UnitWrites,
+            full_check,
         );
         let output = git_output::completed_git_output(invocation)?;
         let mut commits = git_output::parse_incursion_path_log(&output.output.stdout)

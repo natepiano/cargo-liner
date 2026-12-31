@@ -152,6 +152,7 @@ pub(crate) use reachability::FirstParentChain;
 pub(crate) use reachability::HEAD_COMMIT_LIMIT;
 pub(crate) use reachability::HeadArrival;
 pub(crate) use reachability::HeadCommitRecord;
+pub(crate) use reachability::PathLogRange;
 pub(crate) use reachability::PhaseMergeHistory;
 pub(crate) use reachability::PhaseStartTargetFirstParentHistories;
 pub(crate) use reachability::ProtectedTipSuccessorHeadClassification;
@@ -236,6 +237,8 @@ use spawn_observation::observe_spawn_contention;
 #[cfg(test)]
 pub(crate) use test_process_group::TestProcessGroup;
 pub(crate) use timing::FinishedGit;
+pub(crate) use timing::FullCheck;
+pub(crate) use timing::LogKind;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
 pub(crate) use worktree::ObservedWorktreeHead;
 pub(crate) use worktree::WorktreeHeadComparison;

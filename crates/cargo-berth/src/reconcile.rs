@@ -9407,10 +9407,13 @@ impl ReconciliationAction {
         git::remove_landed_kept_work(&self.repository_root, &self.landed_kept_work);
         permit::update_branch_rewrite_markers(&self.updated_rewrite_markers)?;
         permit::delete_branch_rewrite_markers(&self.completed_rewrite_markers)?;
-        for item in &self.marker_contexts {
-            item.repair_entry();
+        {
+            let _step = GateStep::IdentityFiles.enter();
+            for item in &self.marker_contexts {
+                item.repair_entry();
+            }
+            CheckoutEntry::sweep(&self.common_git_directory);
         }
-        CheckoutEntry::sweep(&self.common_git_directory);
         Self::finish_cover_markers(
             &self.marker_contexts,
             &self.active_holders,

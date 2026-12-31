@@ -36,10 +36,13 @@ use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::FirstParentChain;
+use crate::git::FullCheck;
 use crate::git::HeadArrival;
 use crate::git::HolderTipPaths;
 use crate::git::LocalTargetUpstream;
+use crate::git::LogKind;
 use crate::git::PathLogHistory;
+use crate::git::PathLogRange;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::ScopedPatchTargetHistory;
 use crate::ids::GitObjectId;
@@ -138,7 +141,7 @@ impl<T> HolderLogs<T> {
 struct HolderLogRequest {
     paths:    Vec<ReservationScopePath>,
     starts:   Vec<GitObjectId>,
-    boundary: Vec<GitObjectId>,
+    boundary: PathLogRange,
 }
 
 impl HolderLogRequest {
@@ -178,6 +181,7 @@ impl HolderLogRequest {
         root: &Path,
         target: &GitObjectId,
         path_log_history: PathLogHistory,
+        full_check: FullCheck,
     ) -> Result<HolderPathLog, DriftFingerprintError> {
         if self.paths.is_empty() {
             return Ok(HolderPathLog::default());
@@ -188,6 +192,8 @@ impl HolderLogRequest {
             &self.boundary,
             &self.paths,
             path_log_history,
+            LogKind::HolderIncursions,
+            full_check,
         ))?;
         let commits = git_output::parse_incursion_path_log(&log.output.stdout)
             .map_err(|error| error.output_at(&log.source))?;
@@ -199,10 +205,11 @@ impl HolderLogRequest {
 }
 
 struct IncursionAttributionSubjects {
-    target:  GitObjectId,
-    anchors: Vec<IncursionAttributionSubjectAnchor>,
-    logs:    HolderLogs<HolderLogRequest>,
-    covers:  CoveredIntegrationAnchors,
+    full_check: FullCheck,
+    target:     GitObjectId,
+    anchors:    Vec<IncursionAttributionSubjectAnchor>,
+    logs:       HolderLogs<HolderLogRequest>,
+    covers:     CoveredIntegrationAnchors,
 }
 
 #[derive(Default)]
@@ -848,6 +855,7 @@ pub(super) fn read_committed_foreign_paths(
     logs.known.prepare(ancestry, &anchors);
     logs.newly_recorded.prepare(ancestry, &anchors);
     let subjects = IncursionAttributionSubjects {
+        full_check: full_changes.full_check,
         target: observed_tip.clone(),
         anchors,
         logs,
@@ -1127,13 +1135,13 @@ fn attribution_anchor_ids(subjects: &IncursionAttributionSubjects) -> Vec<GitObj
 fn attribution_boundary(
     ancestry: &PhaseStartTargetFirstParentHistories,
     anchors: &[IncursionAttributionSubjectAnchor],
-) -> Vec<GitObjectId> {
+) -> PathLogRange {
     let starts = anchors
         .iter()
         .filter(|anchor| anchor.state == IncursionAttributionAnchorState::UsableAncestor)
         .map(|anchor| anchor.object_id.clone())
         .collect::<Vec<_>>();
-    ancestry.path_log_boundary(&starts)
+    ancestry.path_log_range(&starts)
 }
 
 fn initial_anchor_attributions(
@@ -1159,19 +1167,16 @@ fn initial_anchor_attributions(
 fn read_holder_logs<'scope>(
     scope: &'scope Scope<'scope, '_>,
     repository_root: &'scope Path,
-    target: &'scope GitObjectId,
-    requests: &'scope HolderLogs<HolderLogRequest>,
+    subjects: &'scope IncursionAttributionSubjects,
 ) -> Result<HolderLogs<HolderPathLog>, DriftFingerprintError> {
-    let known = scope.spawn(move || {
+    let requests = &subjects.logs;
+    let read = move |mode| {
         requests
-            .known
-            .read(repository_root, target, PathLogHistory::Simplified)
-    });
-    let newly_recorded = scope.spawn(move || {
-        requests
-            .newly_recorded
-            .read(repository_root, target, PathLogHistory::AllParents)
-    });
+            .get(mode)
+            .read(repository_root, &subjects.target, mode, subjects.full_check)
+    };
+    let known = scope.spawn(move || read(PathLogHistory::Simplified));
+    let newly_recorded = scope.spawn(move || read(PathLogHistory::AllParents));
     let log_error = |_| DriftFingerprintError::IncursionAttributionWorkerPanicked {
         root:     repository_root.to_owned(),
         activity: IncursionAttributionActivity::PathLog,
@@ -1222,7 +1227,7 @@ fn attribution_batch(
                     repository_root,
                 ))
         });
-        let logs = read_holder_logs(scope, repository_root, &subjects.target, &subjects.logs)?;
+        let logs = read_holder_logs(scope, repository_root, subjects)?;
         let range_commits_by_anchor = commit_graph_worker.join().map_err(|_| {
             DriftFingerprintError::IncursionAttributionWorkerPanicked {
                 root:     repository_root.to_owned(),
@@ -1601,7 +1606,7 @@ mod tests {
             object_id: "1111111111111111111111111111111111111111".parse()?,
             state:     IncursionAttributionAnchorState::NotAncestorOfHead,
         });
-        let boundary = super::attribution_boundary(&ancestry, &anchors);
+        let boundary = super::attribution_boundary(&ancestry, &anchors).excluded;
         assert_eq!(
             boundary.iter().collect::<HashSet<_>>(),
             HashSet::from([&commits[2], &commits[3]])

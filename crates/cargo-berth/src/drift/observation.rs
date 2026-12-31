@@ -29,6 +29,7 @@ use crate::git::CheckoutStatus;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::FailedGitRead;
+use crate::git::FullCheck;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
@@ -163,14 +164,15 @@ impl CheapDeltaChanges {
 }
 
 pub(super) struct FullPhaseStartChanges {
-    bash_writes: HashSet<ReservationScopePath>,
-    committed:   HashMap<ReservationId, FullReservationPhaseHistory>,
-    authorship:  CommittedHistoryAuthorship,
-    head_commit: HeadCommitOwnAttribution,
-    history:     FullPhaseHistoryObservation,
-    staged:      StagedWorkingTreeChanges,
-    unstaged:    UnstagedWorkingTreeChanges,
-    untracked:   UntrackedWorkingTreeChanges,
+    pub(super) full_check: FullCheck,
+    bash_writes:           HashSet<ReservationScopePath>,
+    committed:             HashMap<ReservationId, FullReservationPhaseHistory>,
+    authorship:            CommittedHistoryAuthorship,
+    head_commit:           HeadCommitOwnAttribution,
+    history:               FullPhaseHistoryObservation,
+    staged:                StagedWorkingTreeChanges,
+    unstaged:              UnstagedWorkingTreeChanges,
+    untracked:             UntrackedWorkingTreeChanges,
 }
 
 /// Whether write selection established the unit line, or retained all contributions.
@@ -258,6 +260,7 @@ impl ObservedDriftChanges {
             snapshot,
             &changes.history,
             &paths,
+            changes.full_check,
         )?
         else {
             return Ok(());
@@ -737,7 +740,7 @@ pub(super) fn observe(
     reservation_ids: &[ReservationId],
     cache_path: &Path,
 ) -> Result<FingerprintObservation, FailedComparison> {
-    let comparison = match choice {
+    let (comparison, full_check) = match choice {
         DriftComparisonChoice::CheapDelta => {
             match (fingerprint::read_fingerprint(cache_path), reservation_ids) {
                 (StoredWorkingTreeFingerprint::Available(previous), _)
@@ -749,20 +752,30 @@ pub(super) fn observe(
                         }
                     });
                 },
-                (
-                    StoredWorkingTreeFingerprint::HistoryUnchecked(_)
-                    | StoredWorkingTreeFingerprint::Unavailable,
-                    _,
-                ) => DriftComparisonMode::FullPhaseStartFallback,
+                (StoredWorkingTreeFingerprint::HistoryUnchecked(_), _) => (
+                    DriftComparisonMode::FullPhaseStartFallback,
+                    FullCheck::HistoryUnchecked,
+                ),
+                (StoredWorkingTreeFingerprint::Unavailable, _) => (
+                    DriftComparisonMode::FullPhaseStartFallback,
+                    FullCheck::StateUnavailable,
+                ),
             }
         },
-        DriftComparisonChoice::FullPhaseStart => DriftComparisonMode::FullPhaseStart,
+        DriftComparisonChoice::FullPhaseStart => {
+            (DriftComparisonMode::FullPhaseStart, FullCheck::Requested)
+        },
     };
-    observe_full(repository, reservations, reservation_ids, comparison).map_err(|error| {
-        FailedComparison {
-            error,
-            compared_history: ComparedHistory::for_reservation_count(reservation_ids.len()),
-        }
+    observe_full(
+        repository,
+        reservations,
+        reservation_ids,
+        comparison,
+        full_check,
+    )
+    .map_err(|error| FailedComparison {
+        error,
+        compared_history: ComparedHistory::for_reservation_count(reservation_ids.len()),
     })
 }
 
@@ -800,6 +813,7 @@ fn observe_full(
     reservations: &RetainedReservationSet,
     reservation_ids: &[ReservationId],
     comparison: DriftComparisonMode,
+    full_check: FullCheck,
 ) -> Result<FingerprintObservation, DriftFingerprintError> {
     let mut reservation_anchors = HashMap::new();
     let mut anchors = Vec::new();
@@ -881,6 +895,7 @@ fn observe_full(
         repository,
         comparison,
         ObservedDriftChanges::Full(FullPhaseStartChanges {
+            full_check,
             bash_writes: HashSet::new(),
             committed,
             authorship: CommittedHistoryAuthorship::Unclassified,
@@ -1168,6 +1183,7 @@ mod tests {
     use super::UnstagedWorkingTreeChanges;
     use super::UntrackedWorkingTreeChanges;
     use crate::git;
+    use crate::git::FullCheck;
     use crate::verb::claim::FreePathDecision;
 
     #[test]
@@ -1183,6 +1199,7 @@ mod tests {
             &reservations,
             &[id],
             DriftComparisonMode::FullPhaseStart,
+            FullCheck::Requested,
         )
         .err()
         .ok_or("expected unknown reservation")?;
@@ -1226,6 +1243,7 @@ mod tests {
                 untracked_paths: vec![alias.clone(), committed.clone()],
             };
             let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+                full_check:  FullCheck::Requested,
                 bash_writes: HashSet::new(),
                 committed:   HashMap::from([(
                     ReservationId::new(),
@@ -1263,6 +1281,7 @@ mod tests {
         };
         let missing = "1111111111111111111111111111111111111111".parse()?;
         let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+            full_check:  FullCheck::Requested,
             bash_writes: HashSet::new(),
             committed:   HashMap::from([
                 (

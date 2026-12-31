@@ -9,7 +9,12 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -63,11 +68,20 @@ use super::reachability::MergeTreeMessages;
 use super::reachability::MergeTreeProcess;
 use super::reachability::MergeTreeReply;
 use super::reachability::MergeTreeStatus;
+use super::reachability::PathLogRange;
 use super::snapshot::RepositorySnapshot;
+use super::timing;
+use super::timing::FullCheck;
+use super::timing::LogKind;
+use super::timing::SlowLog;
+use crate::constants::SLOW_LOG_LIMIT;
+use crate::constants::SLOW_LOG_LIMIT_ENVIRONMENT;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ledger;
 use crate::ledger::FullRefName;
+use crate::worktree::WorktreeHead;
 
 /// Check every changed path in the candidate range, including changes a later commit reverts.
 pub(crate) fn commit_range_touches_only(
@@ -1459,23 +1473,91 @@ pub(crate) enum PathLogHistory {
     AllParents,
 }
 
+fn mark(value: impl Hash) -> String {
+    // The constructor uses fixed keys across processes of the same build.
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    format!("{:012x}", hash.finish() >> 16)
+}
+
+fn question(head: Option<&GitObjectId>, arguments: &mut [String]) -> String {
+    // Only the exclusions come from an unordered set. Git already received the original order.
+    for exclusions in arguments.split_mut(|arg| !arg.starts_with(GIT_EXCLUDE_REVISION_PREFIX)) {
+        exclusions.sort_unstable();
+    }
+    mark((head, arguments))
+}
+
+fn query_log(
+    root: &Path,
+    mut arguments: Vec<String>,
+    paths: usize,
+    kind: LogKind,
+    full_check: FullCheck,
+    head: Option<&GitObjectId>,
+    commits: Option<usize>,
+) -> Result<GitReply, GitError> {
+    static LIMIT: OnceLock<Duration> = OnceLock::new();
+    timing::LAST_PROCESS_TIME.set(None);
+    let result = command::query(root, &arguments);
+    let Some(elapsed) = timing::LAST_PROCESS_TIME.take() else {
+        return result;
+    };
+    let limit = LIMIT.get_or_init(|| {
+        ledger::shortened_by_environment(SLOW_LOG_LIMIT_ENVIRONMENT, SLOW_LOG_LIMIT)
+    });
+    if elapsed >= *limit {
+        timing::record_log(elapsed, || SlowLog {
+            kind,
+            elapsed,
+            paths,
+            commits: commits
+                .filter(|_| matches!(&result, Ok(reply) if reply.output.status.success())),
+            full_check,
+            checkout: mark(root),
+            question: question(head, &mut arguments),
+        });
+    }
+    result
+}
+
 /// Read commits for the selected paths. For attribution,
 /// `IncursionAnchorAttribution::range_commits` then selects the commits of each anchor.
 ///
 /// Each record gives the commit, its committer time in whole seconds, its subject and the selected
-/// paths it changed. [`super::PhaseStartTargetFirstParentHistories::path_log_boundary`] supplies
-/// `boundary` to limit the walk.
+/// paths it changed. [`super::PhaseStartTargetFirstParentHistories::path_log_range`] supplies
+/// `range` to limit the walk.
 ///
 /// With `PathLogHistory::Simplified`, Git can omit a merge side that has no effect on the selected
 /// paths in the merge result, also when that side changed them. A log with more paths can name more
 /// commits for one path and cannot replace a log with fewer paths.
 pub(crate) fn incursion_path_log(
-    repository_root: &Path,
+    root: &Path,
+    target: &GitObjectId,
+    range: &PathLogRange,
+    paths: &[ReservationScopePath],
+    history: PathLogHistory,
+    kind: LogKind,
+    reason: FullCheck,
+) -> Result<GitReply, GitError> {
+    let args = path_log_arguments(target, &range.excluded, paths, history);
+    query_log(
+        root,
+        args,
+        paths.len(),
+        kind,
+        reason,
+        Some(target),
+        range.commits,
+    )
+}
+
+pub(super) fn path_log_arguments(
     target: &GitObjectId,
     boundary: &[GitObjectId],
     reservation_scope_paths: &[ReservationScopePath],
     path_log_history: PathLogHistory,
-) -> Result<GitReply, GitError> {
+) -> Vec<String> {
     let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 10);
     arguments.extend([
         GIT_LOG_COMMAND.to_owned(),
@@ -1501,7 +1583,16 @@ pub(crate) fn incursion_path_log(
             .iter()
             .map(|path| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{path}")),
     );
-    command::query(repository_root, arguments)
+    arguments
+}
+
+#[derive(Clone, Copy)]
+enum FileLog<'a> {
+    Changes,
+    Removal {
+        reason: FullCheck,
+        head:   &'a WorktreeHead,
+    },
 }
 
 /// Return the `files` that no commit between `start` and `branch` touches, with one Git call.
@@ -1513,12 +1604,15 @@ pub(crate) fn files_without_commits_since(
     start: &GitObjectId,
     branch: &FullRefName,
     mut files: Vec<ReservationScopePath>,
+    reason: FullCheck,
+    head: &WorktreeHead,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
     let reply = touched_file_log(
         repository_root,
         GIT_MERGE_DIFF_PER_PARENT_ARG,
         format!("{start}{GIT_SYMMETRIC_RANGE_INFIX}{branch}"),
         &files,
+        FileLog::Removal { reason, head },
     )?;
     let touched = touched_file_names(&reply).collect::<HashSet<_>>();
     files.retain(|file| !touched.contains(file.as_str().as_bytes()));
@@ -1540,6 +1634,7 @@ pub(crate) fn files_changed_since(
         GIT_DENSE_COMBINED_ARG,
         format!("{start}{GIT_ANCESTOR_RANGE_INFIX}{end}"),
         &[],
+        FileLog::Changes,
     )?;
     touched_file_names(&reply)
         .collect::<BTreeSet<_>>()
@@ -1550,10 +1645,11 @@ pub(crate) fn files_changed_since(
 
 /// Read the files that each commit of `range` touches. An empty list of `files` selects all files.
 fn touched_file_log(
-    repository_root: &Path,
+    root: &Path,
     merge_diff: &str,
     range: String,
     files: &[ReservationScopePath],
+    query: FileLog<'_>,
 ) -> Result<GitReply, GitError> {
     let mut arguments = [
         GIT_LOG_COMMAND,
@@ -1577,7 +1673,18 @@ fn touched_file_log(
             .iter()
             .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}")),
     );
-    command::query(repository_root, arguments)?.success()
+    match query {
+        FileLog::Removal { reason, head } => {
+            let head = match head {
+                WorktreeHead::Resolved(id) => Some(id),
+                WorktreeHead::Unavailable => None,
+            };
+            let kind = LogKind::ReservationRemoval;
+            query_log(root, arguments, files.len(), kind, reason, head, None)
+        },
+        FileLog::Changes => command::query(root, arguments),
+    }?
+    .success()
 }
 
 /// The file names of a [`touched_file_log`] reply.
@@ -1600,6 +1707,7 @@ pub(crate) const INCURSION_ATTRIBUTION_RECORD_MARKER: &str = "cargo-berth-incurs
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::Duration;
 
     use super::CheckpointEvidenceStep;
     use super::CheckpointOwnershipCheck;
@@ -1613,6 +1721,10 @@ mod tests {
     use super::merge_bases;
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
+    use super::timing;
+    use super::timing::FullCheck;
+    use super::timing::LogKind;
+    use super::timing::SlowLog;
     use super::unlanded_commit_paths_fit;
     use crate::git;
     use crate::git::ScopedPatchComparison;
@@ -1628,6 +1740,68 @@ mod tests {
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn log_questions_distinguish_heads_boundaries_and_paths() -> FixtureResult {
+        let head: GitObjectId = "1111111111111111111111111111111111111111".parse()?;
+        let other: GitObjectId = "2222222222222222222222222222222222222222".parse()?;
+        let mut args = [
+            "log",
+            "--format=%H",
+            "--full-history",
+            "^aaa",
+            "^bbb",
+            "--",
+            "ab",
+            "c",
+        ]
+        .map(str::to_owned);
+        let original = super::question(Some(&head), &mut args);
+        args.swap(3, 4);
+        assert_eq!(original, super::question(Some(&head), &mut args));
+        assert_ne!(original, super::question(Some(&other), &mut args));
+        assert_ne!(original, super::question(None, &mut args));
+        for (index, value) in [
+            (1, "--format=%s"),
+            (2, "--first-parent"),
+            (3, "^ccc"),
+            (7, "d"),
+        ] {
+            let mut changed = args.clone();
+            changed[index] = value.to_owned();
+            assert_ne!(original, super::question(Some(&head), &mut changed));
+        }
+        args[6] = "a".to_owned();
+        args[7] = "bc".to_owned();
+        assert_ne!(original, super::question(Some(&head), &mut args));
+        Ok(())
+    }
+
+    #[test]
+    fn nine_long_logs_keep_the_eight_longest() -> FixtureResult {
+        let mut finished = timing::FinishedGit::EMPTY;
+        for ms in [501, 503, 502, 506, 504, 505, 509, 507, 508] {
+            let elapsed = Duration::from_millis(ms);
+            finished.insert_log(elapsed, || SlowLog {
+                kind: LogKind::UnitWrites,
+                elapsed,
+                paths: 1,
+                commits: Some(1),
+                full_check: FullCheck::Requested,
+                checkout: String::new(),
+                question: String::new(),
+            });
+        }
+        let record = serde_json::to_value(finished)?;
+        let logs = record["git_logs"].as_array().ok_or("missing logs")?;
+        assert_eq!(
+            logs.iter()
+                .filter_map(|log| log["ms"].as_u64())
+                .collect::<Vec<_>>(),
+            [509, 508, 507, 506, 505, 504, 503, 502]
+        );
+        Ok(())
+    }
 
     fn diagnostic<T>(result: Result<T, CheckpointRefusal>) -> FixtureResult<String> {
         let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = result else {

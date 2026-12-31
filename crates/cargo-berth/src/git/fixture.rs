@@ -22,6 +22,7 @@ use tempfile::TempDir;
 #[cfg(test)]
 use super::CommandDeadlineExt as _;
 use super::TestProcessGroup;
+use super::command;
 use super::error::GitError;
 use super::patch;
 use super::patch::ScopedPatchComparison;
@@ -250,14 +251,8 @@ pub(crate) fn path_log(
         .iter()
         .map(|path| path.parse())
         .collect::<Result<Vec<ReservationScopePath>, _>>()?;
-    let log = paths::incursion_path_log(
-        checkout,
-        target,
-        boundary,
-        &paths,
-        PathLogHistory::Simplified,
-    )?
-    .success()?;
+    let arguments = paths::path_log_arguments(target, boundary, &paths, PathLogHistory::Simplified);
+    let log = command::query(checkout, arguments)?.success()?;
     paths::marked_log_records::<3>(&log.output.stdout, INCURSION_ATTRIBUTION_RECORD_MARKER)
         .map_err(|error| error.to_string())?
         .into_iter()

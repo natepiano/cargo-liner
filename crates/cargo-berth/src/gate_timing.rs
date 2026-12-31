@@ -36,6 +36,7 @@ pub(crate) enum GateStep {
     LockWait,
     JournalReplay,
     Validation,
+    IdentityFiles,
     Reconciliation,
     JournalWrite,
     ProjectionPublication,
@@ -123,6 +124,9 @@ impl GateTiming {
 
     fn report(&self, now: Reading) -> String {
         let mut elapsed = self.snapshot(now);
+        if let Some(identity) = elapsed.remove(&GateStep::IdentityFiles) {
+            elapsed.entry(GateStep::Validation).or_default().wall += identity.wall;
+        }
         let replay = [
             GateStep::CheckpointLoad,
             GateStep::JournalRead,
@@ -139,7 +143,7 @@ impl GateTiming {
         format!(
             "Gate times (us) {} active={:?}",
             times.join(" "),
-            self.active
+            self.active.report_step()
         )
     }
 }
@@ -220,12 +224,19 @@ impl GateStep {
         Self::RecordDecode,
     ];
 
+    const fn report_step(self) -> Self {
+        match self {
+            Self::IdentityFiles => Self::Validation,
+            step => step,
+        }
+    }
+
     pub(crate) fn enter(self) -> Option<ResumeStep> { self.switch().map(ResumeStep) }
 
     fn switch(self) -> Option<Self> {
         match ROLE.get() {
             ClockRole::Observer | ClockRole::GatePreparation => return None,
-            ClockRole::Gate if !Self::GATE.contains(&self) => return None,
+            ClockRole::Gate if !Self::GATE.contains(&self.report_step()) => return None,
             ClockRole::Gate | ClockRole::Command => {},
         }
         let mut timing = TIMING.get()?.lock().unwrap_or_else(PoisonError::into_inner);

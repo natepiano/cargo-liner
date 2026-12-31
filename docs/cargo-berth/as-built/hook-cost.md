@@ -977,6 +977,8 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   `Other` includes work without a step, including hook output.
   The hooks read input and make decisions inside `write_response`, so only command output has an `AnswerWrite` step.
   The gate report keeps its 11 steps. The record also includes `EnginePreparation`.
+  `IdentityFiles` measures checkout identity repairs and the sweep during a complete pass.
+  The gate report includes this time in `Validation`.
   Outside the gate, `BashStateRead` includes the digest and Git status.
   `EditPathObservation` covers the first edit check across worktrees.
   `RemoteRead` covers the reads of target branches from their remotes.
@@ -998,6 +1000,21 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   It excludes options, paths and revisions. It is `null` if no Git process finished.
   The line does not show whether a Git process still ran when the recorder took the measurement.
   After a gate timeout, the line can omit the slowest process.
+- `git_logs` lists up to eight drift logs that took at least 500 ms, longest first.
+  The recorder omits an empty list. Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
+  - `kind` identifies `UnitWrites`, `HolderIncursions` or `ReservationRemoval`.
+  - `ms` measures the process lifetime. `paths` counts pathspecs.
+  - `commits` counts the commits that the boundary calculation visits before Git filters paths.
+    The recorder reports `null` for removal logs, unavailable boundaries and failed queries.
+  - `full_check` gives the reason for the history read.
+    `Requested` means a full comparison. `StateUnavailable` covers missing or unreadable state.
+    `HistoryUnchecked` means the saved state lacks a history check.
+    `ChangedFiles` means a cheap comparison found candidates for removal.
+  - `checkout` marks the checkout root. `question` marks the Git arguments and the observed HEAD when available.
+    The arguments include the boundaries, pathspecs, mode and format.
+    Boundary order does not affect the mark. Removal checks use the HEAD from reconciliation.
+    If reconciliation lacks HEAD, the mark includes that state.
+    Each mark has 12 hexadecimal digits. Compare marks from the same build.
 - `scope_comparisons` counts completed comparisons of committed paths inside the process.
   `scope_comparison_ms` sums their elapsed milliseconds.
   `scope_git_fallbacks` counts comparisons that required Git, including failed attempts.
@@ -1016,6 +1033,12 @@ With a current engine and a held file, the usual edit hook enters three steps wi
 `EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
 A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
 Each Git process adds two clock reads. Each successful status read inside the program adds four.
+A failed status read or a status read that requires Git adds two initial clock reads.
+A successful comparison of committed paths adds two clock reads. A comparison that requires Git adds one.
+Each Git fallback adds the clock reads for its Git processes.
+Each complete pass adds four clock reads for `IdentityFiles`.
+Drift logs reuse the process time. A short log adds no clock read, hash or path list.
+A qualifying log can allocate two marks and space in the list. The recorder copies the list only for a slow call.
 When a Git process ends, the recorder updates the total and maximum times under one mutex.
 It copies the operation name only when the process sets a new maximum.
 
