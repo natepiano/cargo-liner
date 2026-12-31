@@ -32,6 +32,7 @@ mod reachability;
 mod read;
 mod refs;
 mod remote;
+mod saved_log;
 mod saved_merge;
 mod snapshot;
 mod spawn_lock;
@@ -47,6 +48,8 @@ mod fixture;
 #[cfg(test)]
 #[path = "../../tests/support/fixtures/command_deadline.rs"]
 mod fixture_commands;
+#[cfg(test)]
+mod slow_log_fixture;
 #[cfg(test)]
 #[path = "../../tests/support/fixtures/spawn_observation.rs"]
 mod spawn_observation;
