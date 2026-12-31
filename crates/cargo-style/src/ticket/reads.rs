@@ -115,7 +115,7 @@ pub(super) fn finding_renames(input: &str) -> Result<Value, Box<dyn Error>> {
                 }
                 !only_renames
             },
-            RenameIntent::Binding => true,
+            RenameIntent::Binding { .. } => true,
             RenameIntent::OtherKind => false,
         };
         let splits = parser.split_destinations(&path, &edit)?;

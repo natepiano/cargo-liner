@@ -510,3 +510,85 @@ fn next(root: &Path, directory: &Path, unit: &str, state: &Path) -> TestResult<V
     }
     Ok(serde_json::from_slice(&output.stdout)?)
 }
+
+#[test]
+fn next_reports_four_rename_waits_after_the_first_merge() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-renames-");
+    let root = fixture.path();
+    restore(root, "next/follow-withdrawals")?;
+    let directory = root.join(MISSING);
+    let repo = directory.join("repo");
+    let origin = "https://github.com/example/alpha";
+    git(&repo, &["remote", "add", "origin", origin])?;
+    let source = "fn measure() {\n    let height = 1;\n    let width = 2;\n}\n";
+    fs::write(repo.join(PATH), source)?;
+    fs::write(repo.join(FILE), OTHER)?;
+    fs::write(repo.join(TESTS), "fn check_group() {}\n")?;
+    let judged = commit(&repo, "Read the original declarations")?;
+    fs::write(repo.join(PATH), source.replace("height", "size"))?;
+    fs::rename(repo.join(FILE), repo.join("crates/alpha/src/group.rs"))?;
+    let ledger = sync_change(&directory, "Rename height and move other.rs")?;
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    ledger.execute(
+        "UPDATE tickets SET base=?1, files=json_array(?2,?3,?4)",
+        [judged.as_str(), PATH, FILE, TESTS],
+    )?;
+    let width = "5439809667f674c8";
+    let height = "1111111111111111";
+    let destination = "2222222222222222";
+    let companion = "3333333333333333";
+    ledger.execute(
+        "UPDATE held_findings SET anchor_commit=?1, kind='rename', line=3,
+         text='let width = 2;', before='width', after='size' WHERE finding_id=?2",
+        [&judged, width],
+    )?;
+    let shared = "Rename other_tests.rs to group.rs.";
+    let pair = "Rename other_tests.rs to checks.rs and other.rs to detail.rs.";
+    let check = "fn check_group() {}";
+    for (id, path, line, text, before, after) in [
+        (height, PATH, 2, "let height = 1;", "height", "pixels"),
+        (destination, TESTS, 1, check, "other_tests.rs", shared),
+        (companion, TESTS, 1, check, "other_tests.rs", pair),
+    ] {
+        let inserted = ledger.execute(
+            "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,
+                 rule_blob,ticket,state,proposal,created_at,updated_at,anchor_commit)
+             SELECT ?1,rule,?2,?3,?4,kind,?5,?6,rule_blob,ticket,state,proposal,created_at,
+                    updated_at,anchor_commit FROM held_findings WHERE finding_id=?7",
+            rusqlite::params![id, path, line, text, before, after, width],
+        )?;
+        assert_eq!(inserted, 1);
+    }
+    let unit: String = ledger.query_row("SELECT unit FROM tickets", [], |row| row.get(0))?;
+    let state = tempfile::tempdir_in(root)?;
+    let reply = next(root, &directory, &unit, state.path())?;
+    let notes = reply["notes"].as_array().ok_or("missing notes")?;
+    let waits = notes
+        .iter()
+        .filter(|note| note["kind"] == "finding_wait")
+        .collect::<Vec<_>>();
+    assert_eq!(waits.len(), 4, "{reply}");
+    let group = "crates/alpha/src/group.rs";
+    for (path, reason) in [
+        (PATH, format!("size is already in use. Read {width} again.")),
+        (PATH, format!("Cannot find height. Read {height} again.")),
+        (
+            TESTS,
+            format!(
+                "rename path {group} already exists. Read {destination} again, unless an approved rename moves it away."
+            ),
+        ),
+        (
+            TESTS,
+            format!("{FILE} is gone. Its code may have moved and needs a new reading."),
+        ),
+    ] {
+        assert!(
+            waits
+                .iter()
+                .any(|note| note["path"] == path && note["reason"] == reason && note["count"] == 1),
+            "{reply}"
+        );
+    }
+    Ok(())
+}

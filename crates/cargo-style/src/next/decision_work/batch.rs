@@ -155,9 +155,21 @@ fn deferred_changes<'a>(ordered: &[(&'a str, &'a PlannedChange)]) -> HashSet<&'a
         renamed.extend(files);
     }
     let mut bindings = Vec::new();
+    let mut sources = HashMap::new();
+    let mut targets = HashMap::new();
     for &(id, change) in ordered {
-        if let PlannedChange::Binding(files) = change {
-            if blocked(files)
+        if let PlannedChange::Binding {
+            path,
+            old,
+            new,
+            files,
+        } = change
+        {
+            let first_new = *sources.entry((path, old)).or_insert(new);
+            let first_old = *targets.entry((path, new)).or_insert(old);
+            if first_new != new
+                || first_old != old
+                || blocked(files)
                 || files
                     .iter()
                     .any(|file| edited.contains(file) || renamed.contains(file))
@@ -418,9 +430,23 @@ mod tests {
                 pair.reverse();
             }
         }
-        let binding = PlannedChange::Binding(vec![FIRST.to_owned()]);
+        let local = |old: &str, new: &str| PlannedChange::Binding {
+            path:  FIRST.into(),
+            old:   old.into(),
+            new:   new.into(),
+            files: vec![FIRST.into()],
+        };
+        let binding = local("height", "size");
+        let requests = [
+            ("a", &binding),
+            ("b", &local("width", "size")),
+            ("c", &local("width", "pixels")),
+        ];
+        assert_eq!(deferred_changes(&requests), ["b", "c"].into());
         let original = qualified("Kind", "Old", "Current");
         for (first, second) in [
+            (&binding, local("width", "size")),
+            (&binding, local("height", "rows")),
             (&change, file_move(SECOND, "src/meter.rs")),
             (&original, qualified("::Kind", "Current", "Latest")),
             (&original, qualified("Kind", "Other", "Current")),
@@ -458,8 +484,13 @@ mod tests {
                 pair.reverse();
             }
         }
-        let other_binding = PlannedChange::Binding(vec![FIRST.to_owned()]);
-        for (left, right) in [(&binding, &other_binding), (&original, &second)] {
+        let other_binding = local("width", "columns");
+        let equal = local("height", "size");
+        for (left, right) in [
+            (&binding, &other_binding),
+            (&binding, &equal),
+            (&original, &second),
+        ] {
             let mut pair = [("left", left), ("right", right)];
             for _ in 0..2 {
                 assert!(deferred_changes(&pair).is_empty());

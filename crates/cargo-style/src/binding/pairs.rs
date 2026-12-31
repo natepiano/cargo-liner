@@ -158,7 +158,7 @@ mod tests {
             assert!(
                 matches!(
                     RenameIntent::read("src/lib.rs", &edit),
-                    RenameIntent::Binding
+                    RenameIntent::Binding { .. }
                 ),
                 "{before}"
             );

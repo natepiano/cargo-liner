@@ -174,9 +174,11 @@ pub(crate) fn applied_at(
         RenameIntent::FileMoves(_) | RenameIntent::Unparsed => Ok(RenameApplied::NotApplied {
             path: path.to_owned(),
         }),
-        RenameIntent::Binding | RenameIntent::OtherKind => Ok(RenameApplied::NoAppliedCheck {
-            kind: edit.kind.as_str().to_owned(),
-        }),
+        RenameIntent::Binding { .. } | RenameIntent::OtherKind => {
+            Ok(RenameApplied::NoAppliedCheck {
+                kind: edit.kind.as_str().to_owned(),
+            })
+        },
     }
 }
 

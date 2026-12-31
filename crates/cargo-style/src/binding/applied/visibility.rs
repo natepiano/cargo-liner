@@ -14,6 +14,9 @@ use crate::binding::scan;
 use crate::binding::scan::BindingScan;
 use crate::enclosing_items::OwnerBody;
 use crate::rename_admission::BindingRename;
+use crate::rename_classifiers::RenameIntent;
+use crate::tokenizer;
+use crate::tokenizer::Token;
 use crate::tokenizer::TokenKind;
 
 #[derive(Clone, Copy)]
@@ -23,6 +26,41 @@ pub(super) enum CaptureEdit {
 }
 
 impl BindingScan {
+    pub(crate) fn check_rename(
+        &self,
+        intent: &RenameIntent<'_>,
+        line: usize,
+        text: &str,
+    ) -> Result<(), String> {
+        let old = match intent {
+            RenameIntent::Binding { old, new } => {
+                let rename = BindingRename {
+                    line,
+                    text,
+                    old,
+                    new,
+                };
+                if self.locate(&rename).is_ok() && self.new_name_conflicts(&rename) {
+                    return Err(format!("{new} is already in use"));
+                }
+                *old
+            },
+            RenameIntent::Qualified(name) => name.old,
+            _ => return Ok(()),
+        };
+        let names_old = |token: &Token| token.kind == TokenKind::Identifier && token.value == old;
+        if !self.tokens.iter().any(names_old)
+            && (matches!(intent, RenameIntent::Qualified(_))
+                || tokenizer::read_with_comments(&text.chars().collect::<Vec<_>>())
+                    .tokens
+                    .iter()
+                    .any(names_old))
+        {
+            return Err(format!("Cannot find {old}"));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_file_names(&self, rename: &BindingRename<'_>) -> Result<(), EditRefusal> {
         if self.new_name_conflicts(rename) || self.has_glob() || self.names_item_or_type(rename.old)
         {

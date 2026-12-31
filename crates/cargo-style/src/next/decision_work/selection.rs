@@ -17,6 +17,7 @@ use super::evidence::FindingDisposition;
 use super::evidence::FindingRank;
 use super::evidence::SiteAdmission;
 use super::evidence::SiteReading;
+use crate::binding::BindingScan;
 use crate::constants::SHORT_COMMIT_WIDTH;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::declaration_reading::FilingEligibility;
@@ -200,7 +201,12 @@ pub(super) enum PlannedChange {
         new:   String,
         files: Vec<String>,
     },
-    Binding(Vec<String>),
+    Binding {
+        path:  String,
+        old:   String,
+        new:   String,
+        files: Vec<String>,
+    },
     Edit(Vec<String>),
 }
 
@@ -594,6 +600,20 @@ impl DecisionSelection<'_, '_> {
             let disposition = evidence.disposition(self.source, row, &admission, rule)?;
             match disposition {
                 FindingDisposition::Available => {
+                    if matches!(admission.access, FindingAccess::Free)
+                        && let Some(site) = self.decisions.held.get(id)
+                        && let intent @ (RenameIntent::Binding { .. } | RenameIntent::Qualified(_)) =
+                            RenameIntent::read(&row.path, &site.finding.edit)
+                        && let Some(entry) = tip.entry(&row.path)
+                        && entry.is_regular_file()
+                        && let Ok(scan) =
+                            BindingScan::read(self.source.text(&entry.object)?.to_owned())
+                        && let Err(reason) = scan.check_rename(&intent, row.line, &row.text)
+                    {
+                        let reason = format!("{reason}. Read {id} again.");
+                        *waits.entry((row.path.clone(), reason)).or_insert(0) += 1;
+                        continue;
+                    }
                     files.entry(row.path.clone()).or_default().push(id.clone());
                 },
                 FindingDisposition::Waive(reason) => {
@@ -775,7 +795,9 @@ impl DecisionSelection<'_, '_> {
                         reason: format!("{id}: cannot parse all file renames in {path}"),
                     };
                 },
-                RenameIntent::Qualified(_) | RenameIntent::Binding | RenameIntent::OtherKind => {},
+                RenameIntent::Qualified(_)
+                | RenameIntent::Binding { .. }
+                | RenameIntent::OtherKind => {},
             }
         }
         let reused = FileRenamePlan::reused_paths(&plans)
@@ -936,6 +958,7 @@ fn occupied_destination(
     synced: &str,
     unit: &CommitResolution,
     plan: &FileRenamePlan,
+    id: &str,
 ) -> Result<Option<String>, QueueError> {
     let head = match unit {
         CommitResolution::Resolved(head) if head != synced => Some(head.as_str()),
@@ -958,7 +981,9 @@ fn occupied_destination(
                 item.new.strip_suffix(".rs").unwrap_or(&item.new),
             ] {
                 if entries.contains_key(path) {
-                    return Ok(Some(format!("rename path {path} already exists")));
+                    return Ok(Some(format!(
+                        "rename path {path} already exists. Read {id} again, unless an approved rename moves it away."
+                    )));
                 }
             }
         }
@@ -1219,7 +1244,7 @@ impl DecisionSelection<'_, '_> {
                 QueuedRenamePlan::Valid(mut plans) => {
                     if let Some(plan) = plans.pop() {
                         if let Some(reason) =
-                            occupied_destination(self.source, self.synced, self.unit, &plan)?
+                            occupied_destination(self.source, self.synced, self.unit, &plan, id)?
                         {
                             *waits.entry((path.to_owned(), reason)).or_insert(0) += 1;
                             continue;
@@ -1237,7 +1262,12 @@ impl DecisionSelection<'_, '_> {
                                 new: rename.new.to_owned(),
                                 files,
                             },
-                            RenameIntent::Binding => PlannedChange::Binding(files),
+                            RenameIntent::Binding { old, new } => PlannedChange::Binding {
+                                path: path.to_owned(),
+                                old: old.into(),
+                                new: new.into(),
+                                files,
+                            },
                             _ => PlannedChange::Edit(files),
                         }
                     }
@@ -1276,7 +1306,7 @@ impl DecisionSelection<'_, '_> {
                 let files = match change {
                     PlannedChange::File { files, .. }
                     | PlannedChange::Qualified { files, .. }
-                    | PlannedChange::Binding(files)
+                    | PlannedChange::Binding { files, .. }
                     | PlannedChange::Edit(files) => files,
                 };
                 files.extend(at_main.files().iter().cloned());

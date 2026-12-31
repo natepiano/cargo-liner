@@ -27,7 +27,7 @@ use crate::word_syntax;
 pub(crate) enum RenameIntent<'a> {
     FileMoves(FileRenamePlan),
     Qualified(QualifiedRename<'a>),
-    Binding,
+    Binding { old: &'a str, new: &'a str },
     Unparsed,
     OtherKind,
 }
@@ -53,12 +53,10 @@ impl<'a> RenameIntent<'a> {
             || edit
                 .before
                 .contains(['(', ')', ':', '=', '{', '}', '[', ']', '.']))
-            && matches!(
-                SingleNameChange::read(&edit.before, &edit.after, NameChangePolicy::Refactor),
-                SingleNameChange::Changed { .. }
-            )
+            && let SingleNameChange::Changed { old, new } =
+                SingleNameChange::read(&edit.before, &edit.after, NameChangePolicy::Refactor)
         {
-            Self::Binding
+            Self::Binding { old, new }
         } else {
             Self::Unparsed
         }
