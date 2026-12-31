@@ -116,7 +116,6 @@ pub(crate) use git::resolve_common_git_dir;
 pub(crate) use git::resolve_git_dir;
 pub(crate) use git_repo::GitHubInfo;
 pub(crate) use git_repo::GitRepo;
-pub(crate) use git_repo::RepositoryDescription;
 pub(crate) use git_repo::RepositoryProbe;
 pub(crate) use nodes::PinnedCommit;
 pub(crate) use nodes::ProjectFields;

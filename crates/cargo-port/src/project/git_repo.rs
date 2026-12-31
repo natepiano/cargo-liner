@@ -27,30 +27,6 @@ impl RepositoryProbe {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum RepositoryDescription {
-    NotProvided,
-    Text(String),
-}
-
-impl From<Option<&str>> for RepositoryDescription {
-    fn from(description: Option<&str>) -> Self {
-        match description {
-            None | Some("") => Self::NotProvided,
-            Some(text) => Self::Text(text.to_string()),
-        }
-    }
-}
-
-impl From<RepositoryDescription> for Option<String> {
-    fn from(description: RepositoryDescription) -> Self {
-        match description {
-            RepositoryDescription::NotProvided => None,
-            RepositoryDescription::Text(text) => Some(text),
-        }
-    }
-}
-
 /// GitHub repository metadata fetched from the GitHub API.
 /// `GitHubMetadata::Loaded` can contain zero stars or no description.
 #[derive(Clone, Debug)]
@@ -95,24 +71,6 @@ impl GitRepo {
         Self {
             repo_info: RepositoryProbe::NoRepository,
             ..Self::default()
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::RepositoryDescription;
-
-    #[test]
-    fn repository_description_preserves_nonempty_text() {
-        for (input, expected) in [
-            (None, None),
-            (Some(""), None),
-            (Some("   "), Some("   ")),
-            (Some("Build results"), Some("Build results")),
-        ] {
-            let description = RepositoryDescription::from(input);
-            assert_eq!(Option::<String>::from(description).as_deref(), expected);
         }
     }
 }

@@ -4,6 +4,7 @@ use tempfile::TempDir;
 use tui_pane::ColorMode;
 
 use super::App;
+use crate::http::RepositoryDescription;
 use crate::http::ServiceKind;
 use crate::project::AbsolutePath;
 use crate::project::FirstCommit;
@@ -14,7 +15,6 @@ use crate::project::RemoteList;
 use crate::project::RemoteOwnerName;
 use crate::project::RemoteRepositoryName;
 use crate::project::RepoInfo;
-use crate::project::RepositoryDescription;
 use crate::project::ResolvedBranch;
 use crate::project::TrackedRef;
 use crate::project::WorkflowPresence;

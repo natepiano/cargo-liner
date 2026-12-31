@@ -11,6 +11,7 @@ mod service_signal;
 mod workflow_runs;
 
 pub(crate) use self::github_jobs_and_meta::RepoMetadataAvailability;
+pub(crate) use self::github_jobs_and_meta::RepositoryDescription;
 pub(crate) use self::http_client::HttpClient;
 pub(crate) use self::service_recovery::ServiceRecovery;
 pub(super) use self::service_signal::HttpOutcome;
