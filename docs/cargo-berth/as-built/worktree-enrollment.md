@@ -8,13 +8,10 @@
 
 ### Configuration location
 
-- `BerthConfig::initialize(&ConfigurationLookup)` decides where to write:
-  - For `ConfigurationLookup::OwnThenMain`, it writes `.claude/config/berth.toml` at `main_repository_root`.
-  - For `ConfigurationLookup::Own`, it writes at the invoking root.
-  - `WorktreeContext::configuration_lookup()` returns `OwnThenMain` only for a linked worktree whose common git directory is named `.git`; the main root is that directory's parent. Everything else gets `Own`.
-- If a valid file already exists at the target, it is kept (`InitializationState::Existing`), and the linked worktree's file is never read.
-- If the target is missing and the invoking linked worktree has its own valid file, that file's `trunk`, `gate_mode`, `maximum_reservations` and `maximum_ordering_edges` are written into the new main file. Otherwise defaults are written. The linked file is left alone. Its limits take precedence locally, while the main file alone supplies `trunk` and `gate_mode` once it exists.
-- `read_file` returns a private `ConfigurationFilePresence::{Missing, Present(BerthConfig)}`. `read` checks the worktree's own file first; when the main file exists, its `trunk` replaces the linked value. Without a main file, the own file supplies the fallback.
+- `WorktreeContext::configuration_lookup()` returns `ConfigurationLookup::MainThenOwn` for a linked worktree when the common Git directory has the name `.git`. Its parent is the main worktree root. All other worktrees use `ConfigurationLookup::Own`.
+- For `MainThenOwn`, `BerthConfig::initialize` writes `.claude/config/berth.toml` at `main_repository_root`. For `Own`, it writes at the root of the worktree that runs `init`.
+- `initialize` keeps a valid existing file (`InitializationState::Existing`). If the main file is missing, `initialize` copies all settings from the linked file and leaves that file unchanged. If neither file exists, it writes the defaults.
+- `BerthConfig::read` uses the main file for every setting, including both limits. It reads the linked file only if `read_file` returns `ConfigurationFilePresence::Missing` for the main file.
 - `BerthConfig::relative_path()` (`.claude/config/berth.toml` relative to a worktree root) owns the path used for configuration writes, the Git exclude entry, and drift observation.
 - `Ledger::initialize` calls `WorktreeContext::discover` before taking the initialization lock and passes `configuration_lookup()` to `BerthConfig::initialize`.
 - After `Ledger::initialize`, every plain `init` calls `BerthConfig::exclude_from_git` with the discovered common Git directory. It creates `info/` if absent and appends `/.claude/config/berth.toml` to `info/exclude` unless the entry already exists with or without its leading `/`. Existing content is preserved, including a final line without a newline. The exclude applies to every worktree and leaves tracked configurations visible. Re-running `init` adds the entry for repositories initialized by older versions, even when the configuration already exists.
@@ -131,7 +128,7 @@ The report lists individual worktree failures in `report.failures`.
 - **Locked and prunable worktrees.** Locked worktrees are enrolled. Prunable or undiscoverable registrations are reported as `unavailable`. An entry whose name `linked_head_name` refuses is also reported as `unavailable`, even when its path is again a checkout. `refused_entry_failures` checks only the name, not the age or the process, so it also reports a removal in progress.
 - **Entry with an unreadable `gitdir`.** `init` does not name an entry with a `gitdir` file that is empty or not readable. `registration_directory` keeps such an error only as text, and the entry gives no worktree root for `WorktreeEnrollmentFailure`. While the entry exists, each command that reads the worktree list starts `git worktree list`.
 - **Clean repository.** Managed hooks install into Git's hooks directory and the configuration is ignored through the common `info/exclude`, so `init` leaves no untracked `.claude/` entry and enrolls nothing in a clean repository.
-- **Config errors.** An invalid linked `berth.toml` makes `init` from that worktree fail before the main file exists. A present main file is accepted without reading the linked file.
+- **Config errors.** Both `init` and `read` report an invalid or unreadable main file. They check the linked file for errors only if the main file is missing.
 - **Test fixtures.** `tests/hooks.rs` `add_worktree` copies the main configuration into the new worktree. Fixtures that need a linked-only or unconfigured worktree use `add_worktree_without_configuration` or remove the file after adding. The shared cargo target directory can serve integration binaries built in another worktree; `touch crates/cargo-berth/tests/*.rs` forces a rebuild.
 - **Not automatic.** Enrollment does not happen at later hook contacts. A worktree added after `init` that already has commits needs `init` run again before its first edit.
 - **Out of scope** (single user, a few worktrees): unordered overlap dismissal, reporting config disagreement, crash recovery partway through `init`, squash merges, stashes, bare repositories, coordination across clones.
@@ -147,7 +144,7 @@ The report lists individual worktree failures in `report.failures`.
 
 - **Why `Enrollment` and the recorded answers ignore `scope_revision`:** so that when either side widens into unrelated paths, the pair is not blocked again. A holder's revision changes whenever its merge extent does, including a first touch or a dirtied file elsewhere, so revision equality would withdraw an approved answer from files it still names. A newly shared path still gets the ordinary conflict handling.
 - **Why `Enrollment` is its own variant and not a `Defer`:** it binds every counterpart at once, with no single blocker and no user-written reason. `DeferralOrigin` lets the board tell engine-made deferrals from user answers without scanning the journal again.
-- **Why the config goes at the main worktree root:** every worktree without its own file reads it there. Linked worktrees added later need no copy.
+- **Configuration location.** The main file gives every worktree the same settings. New worktrees need no copy.
 - **Why one transaction per candidate, with a history recheck under the lock:** one failure stays with its worktree, and a worktree that gains a reservation concurrently is skipped instead of claimed twice.
 - **Why the run marker is published:** so a session's edits in the enrolled worktree join that run and reuse the reservation, instead of taking a first-touch claim in a run of their own.
 - **Why enrolled claims publish no session mapping:** `init` runs in one session but claims for every worktree. Mapping them would tie the invoking session to other worktrees' reservations.
