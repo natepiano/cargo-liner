@@ -3,15 +3,18 @@
 use std::env;
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::LazyLock;
 
 use anyhow::Context;
 use anyhow::Error;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::ensure;
 
 use crate::constants::BUILD_RUSTC_RELEASE;
@@ -19,8 +22,8 @@ use crate::constants::TOOLCHAIN_DISPATCH_ENV;
 use crate::constants::VERSIONED_MEND_PREFIX;
 #[cfg(not(unix))]
 use crate::reporting::EXIT_CODE_ERROR;
-use crate::rustc_release;
-use crate::rustc_release::RUSTC_BIN;
+use crate::rustc_identity;
+use crate::rustc_identity::RUSTC_BIN;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Dispatch {
@@ -55,23 +58,59 @@ impl Dispatch {
     }
 }
 
+pub(crate) fn active_version() -> Result<&'static str> {
+    static VERSION: LazyLock<Result<String, String>> =
+        LazyLock::new(|| rustc_identity::read(OsStr::new(RUSTC_BIN)));
+    VERSION.as_deref().map_err(|error| anyhow!("{error}"))
+}
+
+pub(crate) fn compiler_exists(path: &Path, build: &Path) -> Result<bool> {
+    match path.metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(anyhow!("{} is not a file", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+    .with_context(|| format!("mend build sysroot: {}", build.display()))
+}
+
 pub(super) fn dispatch() -> Result<()> {
-    let tree_release = rustc_release::read(OsStr::new(RUSTC_BIN)).map_err(Error::msg)?;
+    let build = Path::new(env!("MEND_BUILD_SYSROOT"));
+    let build_rustc = rustc_identity::compiler_path(build);
+    let version = active_version();
+    let failure = if version.is_err() {
+        "no active toolchain was found"
+    } else {
+        "the active rustc gave an incomplete answer"
+    };
+    let tree_release =
+        match version.and_then(|text| rustc_identity::release(text).map_err(Error::msg)) {
+            Ok(release) => release,
+            Err(error) if compiler_exists(&build_rustc, build)? => return Err(error),
+            Err(error) => {
+                return Err(error.context(format!(
+                    "mend cannot find rustc in its build sysroot ({}): {failure}",
+                    build.display()
+                )));
+            },
+        };
 
     let executable = env::current_exe().context("cannot find the current mend executable")?;
-    let path = candidate_path(&executable, &tree_release);
+    let path = candidate_path(&executable, tree_release);
     let candidate = if path.is_file() {
         CandidateBuild::Available(path)
     } else {
         CandidateBuild::Missing(path)
     };
-    match Dispatch::select(&tree_release, BUILD_RUSTC_RELEASE, candidate) {
+    match Dispatch::select(tree_release, BUILD_RUSTC_RELEASE, candidate) {
         Dispatch::RunHere => Ok(()),
         Dispatch::Fallback(notice) => {
-            eprintln!("mend: {notice}");
+            if compiler_exists(&build_rustc, build)? {
+                eprintln!("mend: {notice}");
+            }
             Ok(())
         },
-        Dispatch::RunOther(path) => run_other(&executable, &path, &tree_release),
+        Dispatch::RunOther(path) => run_other(&executable, &path, tree_release),
     }
 }
 

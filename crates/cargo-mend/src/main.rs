@@ -19,7 +19,7 @@ mod constants;
 mod fixes;
 mod reporting;
 mod rust_syntax;
-mod rustc_release;
+mod rustc_identity;
 mod selection;
 mod toolchain_dispatch;
 
@@ -46,6 +46,8 @@ use config::FixApplication;
 use config::OperationMode;
 use config::WarningPolicy;
 use constants::BUILD_INFO_UNKNOWN;
+use constants::BUILD_RUSTC_COMMIT_HASH;
+use constants::BUILD_RUSTC_HOST;
 use constants::BUILD_RUSTC_RELEASE;
 use fixes::MendRunner;
 use reporting::BuildOutcome;
@@ -117,7 +119,9 @@ fn build_info_text() -> String {
          git_hash: {git_hash}\n\
          build_id: {build_id}\n\
          build_sysroot: {build_sysroot}\n\
-         build_rustc_release: {BUILD_RUSTC_RELEASE}"
+         build_rustc_release: {BUILD_RUSTC_RELEASE}\n\
+         build_rustc_commit_hash: {BUILD_RUSTC_COMMIT_HASH}\n\
+         build_rustc_host: {BUILD_RUSTC_HOST}"
     )
 }
 
@@ -158,6 +162,7 @@ fn run() -> Result<ExitCode, MendFailure> {
         println!("{}", build_info_text());
         return Ok(ExitCode::SUCCESS);
     }
+    compiler::RunWrapper::select_compiler()?;
     let selection = selection::resolve_cargo_selection(cli.cargo.explicit_manifest_path())
         .map_err(MendFailure::Unexpected)?;
     let cargo_plan = selection::build_cargo_check_plan(&selection, &cli.cargo);

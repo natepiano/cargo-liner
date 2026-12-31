@@ -1,5 +1,7 @@
 // `BUILD_INFO_UNKNOWN` is the fallback for unavailable build metadata.
 pub(crate) const BUILD_INFO_UNKNOWN: &str = "unknown";
+pub(crate) const BUILD_RUSTC_COMMIT_HASH: &str = env!("MEND_BUILD_RUSTC_COMMIT_HASH");
+pub(crate) const BUILD_RUSTC_HOST: &str = env!("MEND_BUILD_RUSTC_HOST");
 pub(crate) const BUILD_RUSTC_RELEASE: &str = env!("MEND_BUILD_RUSTC_RELEASE");
 
 pub(crate) const TOOLCHAIN_DISPATCH_ENV: &str = "MEND_TOOLCHAIN_DISPATCHED";

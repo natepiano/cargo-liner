@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Use the same Rust compiler in another folder when the build folder lacks rustc.
+- Show the build compiler's commit hash and host at the end of `cargo mend --build-info`.
+
 ### Fixed
 - Add new imports to the first import block. `--fix` could put them after a test import near the end of the file.
 - Keep modules visible when a re-export needs them, including glob imports and feature-gated paths.

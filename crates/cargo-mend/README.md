@@ -166,8 +166,10 @@ Install the `rustc-dev` component, then install `cargo-mend` with the stable too
 
 Mend runs `rustc -vV` from `PATH` in the current directory to read the release that rustup selects.
 If the release differs from the build release, mend runs `cargo-mend-<release>` from its executable directory.
-If the matching executable is missing, Mend prints an install notice and uses its build rustc.
-For analysis and fix validation, the selected build uses the rustc in its build sysroot.
+If the matching executable is missing and the build rustc exists, Mend prints an install notice and uses the build rustc.
+If both are missing, Mend refuses the different release without the notice.
+For analysis and fix validation, mend first uses rustc in its build sysroot.
+If that file is missing, mend accepts the active rustc only when the release, known commit hash and host match the build.
 
 ```bash
 rustup component add rustc-dev

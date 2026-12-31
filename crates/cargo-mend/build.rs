@@ -1,25 +1,20 @@
-//! Build script for `cargo-mend`.
-//!
-//! Stamps the binary with the git commit and a per-build id that mend's
-//! findings cache is keyed on, records the sysroot the driver was built
-//! against, records the rustc release, and on Unix points the linker and runtime loader at the
-//! `librustc_driver` and LLVM shared libraries that `rustc_private` needs.
+//! Record the Git commit, build ID, sysroot and compiler identity for `cargo-mend`.
+//! The findings cache uses the build ID.
+//! On Unix, set the library paths for `librustc_driver` and LLVM.
 
 use std::env;
-use std::env::consts::EXE_SUFFIX;
-use std::ffi::OsStr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-#[path = "src/rustc_release.rs"]
-mod rustc_release;
+#[path = "src/rustc_identity.rs"]
+mod rustc_identity;
 
-use rustc_release::RUSTC_BIN;
-use rustc_release::RUSTC_ENV;
+use rustc_identity::RUSTC_BIN;
+use rustc_identity::RUSTC_ENV;
+use rustc_identity::RustcIdentity;
 
 const TOOLCHAIN_ENVIRONMENT: [&str; 3] = [RUSTC_ENV, "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
 
@@ -52,13 +47,21 @@ pub(crate) fn main() {
 
 fn configure_compiler() -> Result<(), String> {
     let rustc = env::var_os(RUSTC_ENV).unwrap_or_else(|| RUSTC_BIN.into());
-    let sysroot = build_sysroot(&rustc)?;
-    let release = rustc_release::read(&rustc)?;
+    let sysroot = rustc_identity::sysroot(&rustc)?;
+    let version = rustc_identity::read(&rustc)?;
+    let RustcIdentity {
+        release,
+        commit_hash,
+        host,
+    } = RustcIdentity::try_from(version.as_str())
+        .map_err(|error| error.replacen(RUSTC_BIN, &rustc.to_string_lossy(), 1))?;
     // Cargo reruns this script if a move removes the recorded compiler path.
-    let recorded_rustc = sysroot.join("bin").join(format!("{RUSTC_BIN}{EXE_SUFFIX}"));
+    let recorded_rustc = rustc_identity::compiler_path(&sysroot);
     println!("cargo:rerun-if-changed={}", recorded_rustc.display());
     println!("cargo:rustc-env=MEND_BUILD_SYSROOT={}", sysroot.display());
     println!("cargo:rustc-env=MEND_BUILD_RUSTC_RELEASE={release}");
+    println!("cargo:rustc-env=MEND_BUILD_RUSTC_COMMIT_HASH={commit_hash}");
+    println!("cargo:rustc-env=MEND_BUILD_RUSTC_HOST={host}");
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     configure_unix_rpath(&sysroot)?;
@@ -108,20 +111,4 @@ fn configure_unix_rpath(sysroot: &Path) -> Result<(), String> {
         target_lib_dir.display()
     );
     Ok(())
-}
-
-fn build_sysroot(rustc: &OsStr) -> Result<PathBuf, String> {
-    let output = Command::new(rustc)
-        .args(["--print", "sysroot"])
-        .output()
-        .map_err(|error| format!("failed to run `rustc --print sysroot`: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "`rustc --print sysroot` failed with status {}",
-            output.status
-        ));
-    }
-    let stdout = String::from_utf8(output.stdout)
-        .map_err(|error| format!("sysroot output was not UTF-8: {error}"))?;
-    Ok(PathBuf::from(stdout.trim()))
 }
