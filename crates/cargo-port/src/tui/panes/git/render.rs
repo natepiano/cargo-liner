@@ -775,6 +775,10 @@ fn push_section_overlays(
     inner_area: Rect,
     chrome: &mut PaneFrameChrome,
 ) {
+    // Without a list row there is no entry to name.
+    if inner_area.height == 0 {
+        return;
+    }
     for (index, rule) in section_rules.iter().enumerate() {
         let relative_y = u16::try_from(rule.inner_y).unwrap_or(u16::MAX);
         let title_style = match rule.section_focus {
@@ -790,23 +794,22 @@ fn push_section_overlays(
             {
                 continue;
             }
-            // Keep the only list row for its entry. Use the free divider above it.
-            if inner_area.height == 1
-                && let Some(divider) = chrome
+            if inner_area.height <= 2 {
+                // Keep the one or two list rows for entries. Use the free divider above the list.
+                if let Some(divider) = chrome
                     .rules
                     .iter()
                     .find(|rule| rule.height == 1 && rule.bottom() == inner_area.y)
-                && !chrome
-                    .labels
-                    .iter()
-                    .any(|label| label.area.intersects(*divider))
-            {
-                chrome.labels.push(rule.label(
-                    Rect::new(inner_area.x, divider.y, inner_area.width, 1),
-                    title_style,
-                ));
-            }
-            if inner_area.height <= 2 {
+                    && !chrome
+                        .labels
+                        .iter()
+                        .any(|label| label.area.intersects(*divider))
+                {
+                    chrome.labels.push(rule.label(
+                        Rect::new(inner_area.x, divider.y, inner_area.width, 1),
+                        title_style,
+                    ));
+                }
                 continue;
             }
             inner_area.y

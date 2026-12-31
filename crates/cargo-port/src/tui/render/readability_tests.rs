@@ -1083,16 +1083,17 @@ fn install_thirteen_worktrees(app: &mut App) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn two_description_rows_keep_the_worktree_title_at_80_by_18() -> anyhow::Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let mut app = app_with_paged_worktrees(scratch.path())?;
+fn app_with_four_targets_and_thirteen_worktrees(
+    root: &Path,
+    description: &str,
+) -> anyhow::Result<App> {
+    let mut app = app_with_paged_worktrees(root)?;
     install_thirteen_worktrees(&mut app)?;
     let PackageContent::Selected(package) = app.panes.package.content() else {
         anyhow::bail!("Package content");
     };
     let mut package = PackageData::clone(package);
-    package.description = DescriptionState::Known("Project tools for builds".to_string());
+    package.description = DescriptionState::Known(description.to_string());
     app.panes.package.set_content(package);
 
     // Four binaries and the heading fill the five rows inside Targets.
@@ -1106,6 +1107,14 @@ fn two_description_rows_keep_the_worktree_title_at_80_by_18() -> anyhow::Result<
     }
     app.panes.targets.set_content(targets);
     app.set_focus_to_pane(PaneId::Git);
+    Ok(app)
+}
+
+#[test]
+fn two_description_rows_keep_the_worktree_title_at_80_by_18() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let mut app =
+        app_with_four_targets_and_thirteen_worktrees(scratch.path(), "Project tools for builds")?;
     draw_paged_ui(&mut app)?;
     app.panes.git.viewport.end();
     let last = app.panes.git.viewport.pos();
@@ -1127,6 +1136,44 @@ fn two_description_rows_keep_the_worktree_title_at_80_by_18() -> anyhow::Result<
                     "{width} columns, {mode:?}, worktree {index}"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn two_list_rows_keep_the_worktree_title_at_80_by_18() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let mut app = app_with_four_targets_and_thirteen_worktrees(scratch.path(), "Tools")?;
+    let mut data = app.panes.git.content().context("Git content")?.clone();
+    data.description = DescriptionState::Known("Tools".to_string());
+    app.panes.git.set_content(data);
+    draw_paged_ui(&mut app)?;
+    app.panes.git.viewport.end();
+    let last = app.panes.git.viewport.pos();
+    for mode in [ColorMode::Colored, ColorMode::NoColor] {
+        app.framework.color_mode = mode;
+        for index in 0..13 {
+            app.panes.git.viewport.set_pos(last - 12 + index);
+            let buffer = draw_paged_ui(&mut app)?;
+            let git = app.panes.tiled_layout.area(PaneId::Git);
+            let content_area = app.panes.git.viewport.content_area();
+            assert_eq!(git.height, 6);
+            assert_eq!(content_area.y, git.y + 3);
+            assert_eq!(content_area.height, 2);
+            for row in 0..content_area.height {
+                let entry = index / 2 * 2 + usize::from(row);
+                let area = Rect::new(content_area.x, content_area.y + row, content_area.width, 1);
+                if entry < 13 {
+                    test_support::find_text_cell(&buffer, area, &format!("b{entry:02}"))
+                        .with_context(|| format!("missing worktree {entry} in row {row}"))?;
+                } else {
+                    assert!((area.x..area.right()).all(|x| buffer[(x, area.y)].symbol() == " "));
+                }
+            }
+            let divider = Rect::new(content_area.x, content_area.y - 1, content_area.width, 1);
+            test_support::find_text_cell(&buffer, divider, "Worktrees (13)")
+                .context("missing Worktrees (13) on the divider above two list rows at 80 x 18")?;
         }
     }
     Ok(())

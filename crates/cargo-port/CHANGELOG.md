@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Show the Git section title on the free divider above a one-row list.
+- Show the Git section title on the free divider above a list with one or two rows.
 - Show `Member` in the Package pane when the full `Workspace Member` title does not fit.
 - Finish the startup disk usage step for trees with large hard-link groups; each new link updates only its own and the counted link's totals.
 - Apply background results fast under high load: compare the project rows once per frame, not twice per result, and drop Cargo home events other than its config file at the watcher.
