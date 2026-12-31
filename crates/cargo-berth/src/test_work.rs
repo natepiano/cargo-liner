@@ -50,6 +50,7 @@ pub(crate) enum Work {
     AncestryParents,
     HistoryObjectDecode,
     HistoryRead,
+    LinearCommitRead,
     MutationLockAttempt,
     MutationLockWait,
 }
@@ -64,6 +65,7 @@ pub(crate) struct WorkCounts {
     pub(crate) ancestry_parents:       usize,
     pub(crate) history_object_decodes: usize,
     pub(crate) history_reads:          usize,
+    pub(crate) linear_commit_reads:    usize,
     pub(crate) mutation_lock_attempts: usize,
     pub(crate) mutation_lock_waits:    usize,
 }
@@ -77,6 +79,7 @@ thread_local! {
         ancestry_parents: 0,
         history_object_decodes: 0,
         history_reads: 0,
+        linear_commit_reads: 0,
         mutation_lock_attempts: 0,
         mutation_lock_waits: 0,
     }) };
@@ -109,6 +112,7 @@ pub(crate) fn record(work: Work) {
             Work::AncestryParents => counts.ancestry_parents += 1,
             Work::HistoryObjectDecode => counts.history_object_decodes += 1,
             Work::HistoryRead => counts.history_reads += 1,
+            Work::LinearCommitRead => counts.linear_commit_reads += 1,
             Work::MutationLockAttempt => counts.mutation_lock_attempts += 1,
             Work::MutationLockWait => counts.mutation_lock_waits += 1,
         }
