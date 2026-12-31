@@ -68,7 +68,8 @@ A missing director or a full director mailbox gives one error line. The original
 
 ## Unread mail for members with a waiter
 
-The prompt hook records the process ID for all members. An interrupt or Claude error ends a turn without a director notice.
+The prompt hook tries to record the process ID for all members. A record error does not prevent the signal reset or waiter start.
+An interrupt or Claude error ends a turn without a director notice.
 The waiter checks `turn` before it sends a notice about mail that remains unread after `stall_alert.minutes`.
 The waiter and the worker hook share the locked record `unread-notices`.
 Each update keeps only IDs that still wait in `new/`.
@@ -80,6 +81,7 @@ A paused agent receives the notice as routine mail. The waiter holds it until th
 A worker receives the notice with the original priority even during a pause.
 A routine notice joins any routine mail that already waits for the sender. The sender receives them together.
 If a turn, pause or read starts while the timer runs, the waiter wakes once more and sends no notice.
+If the prompt hook cannot write the turn record, the sender can receive a notice during a turn.
 A worker sender receives mail without a new turn.
 Program mail cannot cause another notice.
 
@@ -235,13 +237,17 @@ A signal after `/clear` can reach the old conversation before the row changes. T
 The waiter records the names after the queue command succeeds or exceeds its time limit.
 After a start error or an unsuccessful exit, it records no names and scans again after the retry delay.
 
-The waiter uses `signal-notice` in the affected mailbox for both errors and timeouts.
-It stores one urgent notice for the holder of `courier.alert.duty` unless the holder owns that mailbox.
+The waiter stores one urgent notice per continuous Codex queue fault, including errors and timeouts.
+The holder of `courier.alert.duty` receives the notice unless the holder owns the affected mailbox.
 The notice uses the delivery service identity and the configured urgent limits.
-The waiter writes the notice ID under the mark lock. A successful queue command empties only that mailbox's signal mark.
+The waiter writes the notice ID to `signal-notice` in that mailbox under the mark lock.
+A successful queue command empties the mark.
 Neither write renames a file, so the mark cannot wake the waiter.
 
-Codex needs `Stop` for all members. For members with a waiter, each turn end renews `signaled` if a recorded message still waits. For Claude, `Stop` changes each plain name for unread mail in `signaled` to `NAME again`.
+Codex needs `Stop` for all members.
+For members with a waiter, the hook renews `signaled` at turn end if a recorded message still waits.
+If the hook cannot open the mailbox or empty `turn`, it skips renewal. At `Stop`, it still starts the waiter.
+For Claude, `Stop` changes each plain name for unread mail in `signaled` to `NAME again`.
 A later scan can signal that mail once more and record `NAME twice`. Routine mail still respects quiet time and a pause.
 A user prompt, a generated prompt or `SessionStart` clears all signal states, except for Codex `SessionStart` with source `startup`, `resume` or `clear`.
 After archiving mail, `read` also resets signals if a batch limit leaves names on the due list.
@@ -397,7 +403,7 @@ The alert reads that line independently. An unreadable file or a missing or empt
 The command splits at spaces without a shell. A leading `~/` in the first word uses `HOME`.
 The program appends `--value` before each of `program=NAME`, `recipient=ADDRESS` and `reason=TEXT`.
 Each pair uses two arguments. Each value has at most 200 Unicode characters on one line.
-The phone reason omits file and folder paths. The answer and the journal keep the full reason.
+The phone reason names the key of a missing setting. It omits file and folder paths. The answer and the journal keep the full reason.
 The program uses the original address and the delivery error. It excludes the message body.
 If the staff lookup fails or the name remains in use, the command uses the program name before the staff check.
 

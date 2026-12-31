@@ -10,6 +10,10 @@ use crate::zone::ZoneError;
 use crate::zone::ZoneFileError;
 
 #[derive(Debug, thiserror::Error)]
+#[error("missing line {0}")]
+struct MissingLine(String);
+
+#[derive(Debug, thiserror::Error)]
 #[error("{context}: {cause}")]
 pub(crate) struct SettingFault {
     pub(super) context: String,
@@ -18,6 +22,9 @@ pub(crate) struct SettingFault {
 
 impl SettingFault {
     pub(crate) fn short_reason(&self) -> String {
+        if self.cause.is::<MissingLine>() {
+            return self.to_string();
+        }
         let conf = self.cause.downcast_ref::<ConfFileError>();
         let zone = self.cause.downcast_ref::<ZoneError>();
         match (conf, zone) {
@@ -63,7 +70,7 @@ impl<'a> SettingReader<'a> {
             .line(key, self.host)
             .ok_or_else(|| SettingFault {
                 context: self.file.to_owned(),
-                cause:   format!("missing line {key}").into(),
+                cause:   MissingLine(key.to_owned()).into(),
             })?;
         rule(line.value).map_err(|reason| SettingFault {
             context: format!("{}: {}", self.file, line.name),
@@ -93,5 +100,25 @@ impl<'a> SettingReader<'a> {
                 Ok(text.to_owned())
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfFile;
+    use super::SettingReader;
+
+    #[test]
+    fn short_reason_names_the_missing_line() {
+        let reader = SettingReader {
+            file:   "send.conf",
+            host:   "host",
+            source: ConfFile::from(""),
+        };
+        let reason = reader.duty().err().map(|fault| fault.short_reason());
+        assert_eq!(
+            reason.as_deref(),
+            Some("send.conf: missing line courier.alert.duty")
+        );
     }
 }

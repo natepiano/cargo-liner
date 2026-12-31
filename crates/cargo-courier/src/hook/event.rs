@@ -206,12 +206,7 @@ fn start(args: &Arguments, load: LoadSettings) -> Result<(), Problem> {
                 let settings = load_settings(load, &conversation);
                 return worker::stop(&staff, row, conversation, settings);
             }
-            let guard = Mailbox::open(&row.id)?.end_turn()?;
-            if row.is_worker() {
-                return Ok(());
-            }
-            let update = prompt::stop(&row.id.to_string(), normal && family == Family::Claude);
-            drop(guard);
+            let update = end_turn(row, normal && family == Family::Claude);
             if !normal {
                 return update;
             }
@@ -246,6 +241,14 @@ fn start(args: &Arguments, load: LoadSettings) -> Result<(), Problem> {
     start_waiter(row, family, pid, &event, settings)
 }
 
+fn end_turn(row: &StaffRow, permit_second: bool) -> Result<(), Problem> {
+    let _guard = Mailbox::open(&row.id)?.end_turn()?;
+    if row.is_worker() {
+        return Ok(());
+    }
+    prompt::stop(&row.id.to_string(), permit_second)
+}
+
 fn start_waiter(
     row: &StaffRow,
     family: Family,
@@ -254,8 +257,11 @@ fn start_waiter(
     settings: Result<Settings, Problem>,
 ) -> Result<(), Problem> {
     let id = row.id.to_string();
-    if matches!(event, Event::UserPromptSubmit(_)) {
-        Mailbox::open(&row.id)?.begin_turn(pid)?;
+    if matches!(event, Event::UserPromptSubmit(_))
+        && let Err(error) = Mailbox::open(&row.id)
+            .and_then(|mailbox| mailbox.begin_turn(pid).map_err(Problem::from))
+    {
+        report(&error);
     }
     let program =
         env::current_exe().map_err(|error| outcome::failed("find the program path", error))?;

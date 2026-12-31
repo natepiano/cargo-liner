@@ -34,7 +34,7 @@
 
 - Add `courier.alert.phone_command` to `send.conf` before installation.
   If both mailboxes fail, start one phone alert.
-  The phone reason omits file and folder paths. The answer and the journal keep the full reason.
+  The phone reason names the key of a missing setting. It omits file and folder paths. The answer and the journal keep the full reason.
   Check the mark after saving program mail or a failure notice.
   Clear it only if the holder has room for both priorities.
   A command failure permits a retry. A timeout keeps the mark.
@@ -71,7 +71,9 @@
   Read the current staff account and conversation before each signal.
   Without a usable row, wait for a staff or mailbox rename without recording a signal.
   A signal after `/clear` can reach the old conversation until the row changes. The next user prompt permits another signal.
-  Codex `Stop` only starts a missing waiter.
+  Codex `Stop` renews the record for unread mail and starts a missing waiter.
+- Start the waiter even if the hook cannot update `turn` at a prompt or `Stop`.
+  Keep the usual prompt reset rules. Skip the signal update at `Stop` after this error.
 - Identify the agent in hook settings notices by its family and the session ID in the event.
 - Release clean pages just before the waiter calls `poll`. Release the program code last.
 - Start each nonempty batch from `read` with `Mail from other agents of your user:` and a blank line.

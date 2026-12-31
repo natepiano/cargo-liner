@@ -477,6 +477,44 @@ fn codex_defers_startup_resume_and_clear_to_the_first_prompt() -> io::Result<()>
 }
 
 #[test]
+fn claude_prompt_resets_signals_and_starts_a_waiter_after_a_turn_error() -> io::Result<()> {
+    let _children = own_children();
+    let machine = Machine::new(&[])?;
+    let folder = mailbox(&machine, INBOX);
+    fs::create_dir_all(folder.join("turn"))?;
+    let path = folder.join("signaled");
+    fs::write(&path, "old\n")?;
+    let agent = Agent::start(&machine, "claude", &prompt(READER))?;
+    agent.verify_claude()?;
+    let error = fs::read_to_string(machine.0.path().join("err"))?;
+    assert_eq!(error.lines().count(), 1);
+    assert!(error.contains("/turn"), "{error}");
+    assert_eq!(fs::read(path)?, [] as [u8; 0]);
+    Ok(())
+}
+
+#[test]
+fn codex_stop_starts_a_waiter_without_renewing_signals_after_a_turn_error() -> io::Result<()> {
+    let _children = own_children();
+    let machine = Machine::new(&[])?;
+    let folder = mailbox(&machine, CODEX_INBOX);
+    fs::create_dir_all(folder.join("turn"))?;
+    fs::create_dir(folder.join("new"))?;
+    fs::write(folder.join("new").join(URGENT), "")?;
+    let path = folder.join("signaled");
+    fs::write(&path, format!("{URGENT}\n"))?;
+    let original = path.metadata()?.ino();
+    let input = json!({"hook_event_name":"Stop","session_id":SENDER});
+    let agent = Agent::start(&machine, "codex", &input)?;
+    let error = agent.result(0)?;
+    assert_eq!(error.lines().count(), 1);
+    assert!(error.contains("/turn"), "{error}");
+    agent.waiter(CODEX_INBOX);
+    assert_eq!(path.metadata()?.ino(), original);
+    Ok(())
+}
+
+#[test]
 fn codex_stop_starts_a_missing_waiter_and_preserves_signals() -> io::Result<()> {
     let _children = own_children();
     let machine = Machine::new(&[])?;

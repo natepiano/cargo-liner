@@ -292,8 +292,8 @@ Use `cargo-courier hook` for Linux hook entries. It reads one JSON object from s
 Codex needs the `Stop` entry for all members.
 
 The hook ignores events with a non-null `agent_id`.
-Each prompt writes the agent process ID to `turn` before any signal reset or waiter start.
-`Stop`, `Interrupt` and `StopFailure` empty the record.
+At each prompt, the hook tries to write the agent process ID to `turn` before any signal reset or waiter start.
+At `Stop`, `Interrupt` and `StopFailure`, the hook tries to empty the record.
 `Interrupt` and `StopFailure` start no waiter and send no notice to the director.
 
 A tool event checks settings only when the worker has mail.
@@ -308,7 +308,9 @@ For other members, only a user prompt starts quiet time. The hook then resets ma
 Generated prompts and `SessionStart` reset signals and preserve quiet time.
 A waiter signal preserves both.
 For Codex `SessionStart` with source `startup`, `resume` or `clear`, the next prompt handles signals and starts the waiter.
-A Claude agent that did not read its mail during its turn gets one more signal after the turn.
+If the hook cannot update `turn`, it reports the error and still starts the waiter at a prompt or `Stop`.
+A prompt still follows its signal reset rules. At `Stop`, the hook skips the signal update after this error.
+A successful Claude `Stop` update permits one more signal for unread mail that received one signal.
 For Codex, `Stop` preserves signal states and starts a missing waiter.
 The hook uses the agent family and the event session ID for settings notices.
 The hook starts a waiter at a prompt, an eligible start or a normal stop.
@@ -343,7 +345,8 @@ For `wait`, exit code 2 wakes Claude and exit code 1 indicates an error.
 ### Unread mail
 
 After a signal, the waiter checks for unread mail when the live recipient has no active turn record.
-The period starts at the last signal, turn end or observed end of a pause, whichever comes last.
+The period starts at the last signal or the observed end of a pause, whichever comes later.
+At turn end, the period restarts if the hook renews `signaled`.
 After `stall_alert.minutes`, `cargo-courier` sends one notice to the sender.
 The notice keeps the original priority unless the sender is a paused agent.
 A paused agent receives the notice as routine mail. The waiter holds it until the pause ends.
@@ -355,6 +358,7 @@ The line uses `1 minute` for one minute.
 The waiter skips program mail, mail to self and senders without an active staff row.
 A routine notice joins any routine mail that already waits for the sender. The sender receives them together.
 If a turn, pause or read starts while the timer runs, the waiter wakes once more and sends no notice.
+If the prompt hook cannot write the turn record, the sender can receive a notice during a turn.
 The notice starts no worker.
 A full mailbox causes a retry after another full period.
 
@@ -457,7 +461,7 @@ The program starts the command without a shell. It appends these arguments.
 ```
 
 Each value occupies one argument with its key. Each value uses one line of at most 200 characters.
-The phone reason omits file and folder paths. The answer and the journal keep the full reason.
+The phone reason names the key of a missing setting. It omits file and folder paths. The answer and the journal keep the full reason.
 The command receives no message body. It uses null streams for input, output and errors.
 
 The first fault sets `cargo-courier-phone-alert` in the runtime folder.

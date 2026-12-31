@@ -15,8 +15,8 @@ Codex needs the `Stop` entry for all members.
 
 ## Turn records
 
-Each prompt writes the agent process ID to `turn` before any signal reset or waiter start.
-`Stop`, `Interrupt` and `StopFailure` empty the record.
+At each prompt, the hook tries to write the agent process ID to `turn` before any signal reset or waiter start.
+At `Stop`, `Interrupt` and `StopFailure`, the hook tries to empty the record.
 `Interrupt` and `StopFailure` start no waiter and send no notice to the director.
 The two abnormal end events skip settings and print nothing on success.
 
@@ -129,8 +129,11 @@ If it writes between the read and the rename at Stop, a message can receive a th
 A scan that spans Stop can erase `again` until the next Stop, but its signal wakes the agent to read another batch.
 If the reader moves mail between the check and the rename, the waiter drops the stale line on its next write.
 If the waiter saves `signaled` during a reset, unread mail can miss a second signal until the next reset.
-For members with waiters, the hook still resets signals if the settings or the deadline write fail.
-The hook reports file errors on standard error, including errors at Stop. The hook still starts the waiter.
+For members with waiters, settings errors and errors writing `turn` or the deadline do not change the prompt reset rules.
+The hook reports file errors on standard error.
+At `Stop`, a mailbox open or turn record error prevents the signal update.
+At a prompt or `Stop`, these file errors do not prevent the waiter start.
+At `Interrupt` or `StopFailure`, the hook returns status 1 on a file error.
 For a settings fault, the hook identifies the caller by the agent family and the session ID in the event.
 For a main prompt, start or stop, it sends the notice even if the conversation has no mailbox.
 An invalid event or a missing agent prevents the notice. The next eligible command can send it.
