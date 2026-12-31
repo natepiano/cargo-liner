@@ -1142,7 +1142,8 @@ impl Ledger {
         worktree_context: &WorktreeContext,
         worktree_id: WorktreeId,
     ) -> bool {
-        // An unreadable directory counts as a marker, so the sweep reports the error.
+        // An unreadable path counts as a marker so the sweep runs.
+        // Only an error in the Git folder stops the sweep.
         worktree_context
             .probe_marker(worktree_id, false, |path| fs::metadata(path).map(|_| true))
             .unwrap_or(true)

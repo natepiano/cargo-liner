@@ -385,7 +385,9 @@ If removal fails, the Git marker still takes priority.
 Retirement checks both paths.
 
 A sweep keeps the marker of an active run when cargo-berth can verify the checkout identity.
-Otherwise, the sweep checks only the Git marker.
+Without an identity, the sweep removes the Git marker and does not touch the entry.
+Known limit: a plain claim can start a second run if cargo-berth cannot read the only marker of the active run in the checkout entry.
+The original reservation stays active. The new Git marker takes priority after publication.
 
 `CARGO_BERTH_RUN` therefore outranks the marker, but not a valid session
 mapping. A successful command can still report that its mapping was not

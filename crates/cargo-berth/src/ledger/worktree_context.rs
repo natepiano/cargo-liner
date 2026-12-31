@@ -502,7 +502,8 @@ impl WorktreeContext {
             format!("{coordination_run_id}\n").as_bytes(),
         )
         .map_err(LedgerError::Io)?;
-        // Git takes priority if removal fails. A later sweep or retirement tries again.
+        // Git takes priority if removal fails. A later sweep tries to remove an ended run's copy.
+        // Retirement removes the copy only if it names the released run.
         drop(fs::remove_file(self.entry_marker(worktree_id)));
         Ok(())
     }
@@ -575,7 +576,7 @@ impl WorktreeContext {
         }
     }
 
-    /// Without an identity the registry can inspect only the Git marker.
+    /// Without an identity, the sweep removes the Git marker and does not touch the entry.
     pub(crate) fn sweep_unidentified_git_marker(&self) -> Result<(), LedgerError> {
         Self::sweep_marker(self.git_marker(), |_| false)
     }
@@ -588,7 +589,9 @@ impl WorktreeContext {
         let entry = self.entry_marker(worktree_id);
         // Most checkouts have no entry marker. Avoid an open and a rename in that case.
         if !fs::symlink_metadata(&entry).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
-            Self::sweep_marker(entry, &active_run_matches)?;
+            // Readers use the entry only when Git has no marker. An entry error must not
+            // prevent the Git sweep or stop the complete pass for other checkouts.
+            drop(Self::sweep_marker(entry, &active_run_matches));
         }
         Self::sweep_marker(self.git_marker(), active_run_matches)
     }

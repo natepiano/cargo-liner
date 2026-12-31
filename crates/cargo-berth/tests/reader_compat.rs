@@ -144,6 +144,24 @@ impl RollbackMarkers {
 }
 
 #[test]
+fn board_keeps_the_active_git_marker_with_a_damaged_entry() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let git_marker = root.join(".git/cargo-berth-run-id");
+    let original = fs::read(&git_marker)?;
+    let entry = root.join(".git/cargo-berth/main-worktree");
+    if entry.is_dir() {
+        fs::remove_dir_all(&entry)?;
+    }
+    fs::write(&entry, "damaged")?;
+
+    let board = run_reader(Path::new(BUILT_EXECUTABLE), root, &["board", "--json"])?;
+    require_readable(&board, "read the board with a damaged checkout entry")?;
+    assert_eq!(fs::read(git_marker)?, original);
+    Ok(())
+}
+
+#[test]
 fn rollback_keeps_the_run() -> TestResult {
     let repository = fixture_repository()?;
     let root = repository.path();
@@ -298,38 +316,116 @@ fn publication_removes_the_entry_marker() -> TestResult {
     Ok(())
 }
 
+struct LinkedClaim {
+    linked:   PathBuf,
+    admin:    PathBuf,
+    entry:    PathBuf,
+    original: Value,
+}
+
+fn linked_claim(
+    root: &Path,
+    parent: &Path,
+    name: &str,
+    branch: &str,
+    file: &str,
+) -> TestResult<LinkedClaim> {
+    let linked = parent.join(name);
+    let path = linked.to_str().ok_or("the checkout path must be UTF-8")?;
+    git(
+        root,
+        &["worktree", "add", "--quiet", "-b", branch, path, "HEAD"],
+    )?;
+    let first = run_reader(
+        Path::new(BUILT_EXECUTABLE),
+        &linked,
+        &["claim", "--path", &format!("file:{file}"), "--json"],
+    )?;
+    require_readable(&first, "claim the file in the linked checkout")?;
+    let original = fixtures::journal_events(root, "claim")
+        .pop()
+        .ok_or("missing linked claim")?;
+    Ok(LinkedClaim {
+        linked,
+        admin: root.join(".git/worktrees").join(name),
+        entry: root.join(".git/cargo-berth/worktrees").join(name),
+        original,
+    })
+}
+
+#[test]
+fn rollback_keeps_the_linked_run_for_a_plain_claim() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let parent = tempfile::tempdir()?;
+    let LinkedClaim {
+        linked,
+        admin,
+        entry,
+        original,
+    } = linked_claim(root, parent.path(), "linked", "work", "held.txt")?;
+    assert_eq!(original["scopes"][0]["path"], "held.txt");
+    let run = original["actor"]["run"]
+        .as_str()
+        .ok_or("missing linked run")?;
+    let markers = RollbackMarkers::migrate(&admin, &entry)?;
+
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let check = run_reader(reader, &linked, &["check", "file:held.txt", "--json"])?;
+    require_readable(&check, "check the held file in the linked checkout")?;
+    let answer: Value = serde_json::from_slice(&check.stdout)?;
+    let acquisition = &answer["payload"]["data"]["acquisition"];
+    assert_eq!(acquisition["kind"], "already_held");
+    assert_eq!(acquisition["reservation_id"], original["reservation_id"]);
+    assert_eq!(acquisition["coordination_run_id"], run);
+    assert!(!markers.entry.try_exists()?);
+    assert_eq!(fs::read_to_string(&markers.git)?.trim(), run);
+
+    RollbackMarkers::migrate(&admin, &entry)?;
+    let next = run_reader(
+        reader,
+        &linked,
+        &["claim", "--path", "file:next.txt", "--json"],
+    )?;
+    require_readable(&next, "continue the linked run with a plain claim")?;
+    let events = fixtures::journal_events(root, "claim");
+    let claim = events.last().ok_or("missing next claim")?;
+    assert_eq!(claim["scopes"][0]["path"], "next.txt");
+    assert_eq!(claim["actor"]["run"], run);
+    Ok(())
+}
+
 #[test]
 fn reused_checkout_name_does_not_inherit_the_run() -> TestResult {
     let repository = fixture_repository()?;
     let root = repository.path();
     let parent = tempfile::tempdir()?;
-    let linked = parent.path().join("reused");
-    let path = linked.to_str().ok_or("the checkout path must be UTF-8")?;
-    let add = |branch: &str| {
-        git(
-            root,
-            &["worktree", "add", "--quiet", "-b", branch, path, "HEAD"],
-        )
-    };
-    add("original")?;
-    let first = run_reader(
-        Path::new(BUILT_EXECUTABLE),
-        &linked,
-        &["claim", "--path", "file:original.txt", "--json"],
-    )?;
-    require_readable(&first, "claim in the original checkout")?;
-    let claims = fixtures::journal_events(root, "claim");
-    let original = claims.last().ok_or("missing original claim")?;
+    let LinkedClaim {
+        linked,
+        admin,
+        entry,
+        original,
+    } = linked_claim(root, parent.path(), "reused", "original", "original.txt")?;
     assert_eq!(original["scopes"][0]["path"], "original.txt");
-    let admin = root.join(".git/worktrees/reused");
-    let entry = root.join(".git/cargo-berth/worktrees/reused");
     let markers = RollbackMarkers::migrate(&admin, &entry)?;
     assert_eq!(
         original["actor"]["run"],
         fs::read_to_string(&markers.entry)?.trim()
     );
+    let path = linked.to_str().ok_or("the checkout path must be UTF-8")?;
     git(root, &["worktree", "remove", path])?;
-    add("replacement")?;
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "replacement",
+            path,
+            "HEAD",
+        ],
+    )?;
     assert!(admin.is_dir());
     assert!(markers.entry.try_exists()?);
     let next = run_reader(
