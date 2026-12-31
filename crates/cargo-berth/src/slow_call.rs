@@ -28,7 +28,6 @@ use crate::git::FinishedGit;
 use crate::git::GIT_PROCESSES;
 use crate::git::SCOPE_COMPARISON_MICROSECONDS;
 use crate::git::SCOPE_COMPARISONS;
-use crate::git::SCOPE_GIT_FALLBACKS;
 use crate::git::STATUS_MICROSECONDS;
 use crate::git::STATUS_PROCESSOR_MICROSECONDS;
 use crate::git::STATUS_READS;
@@ -112,10 +111,10 @@ fn record_if_slow(
         holders: counts.map(|counts| counts.holders),
         reserved_files: counts.map(|counts| counts.reserved_files),
         git_processes: GIT_PROCESSES.load(Ordering::Relaxed),
+        scope_git_fallbacks: finished_git.scope_git_fallbacks(),
         finished_git,
         scope_comparisons: SCOPE_COMPARISONS.load(Ordering::Relaxed),
         scope_comparison_ms: milliseconds(SCOPE_COMPARISON_MICROSECONDS.load(Ordering::Relaxed)),
-        scope_git_fallbacks: SCOPE_GIT_FALLBACKS.load(Ordering::Relaxed),
         status_reads: STATUS_READS.load(Ordering::Relaxed),
         status_ms: milliseconds(STATUS_MICROSECONDS.load(Ordering::Relaxed)),
         status_processor_ms: milliseconds(STATUS_PROCESSOR_MICROSECONDS.load(Ordering::Relaxed)),

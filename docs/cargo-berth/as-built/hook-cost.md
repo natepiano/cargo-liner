@@ -1018,8 +1018,23 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
     If reconciliation lacks HEAD, the mark includes that state.
     Each mark has 12 hexadecimal digits. Compare marks from the same build.
 - `scope_comparisons` counts completed comparisons of committed paths inside the process.
-  `scope_comparison_ms` sums their elapsed milliseconds.
+  `scope_comparison_ms` sums only the time of these completed comparisons.
   `scope_git_fallbacks` counts comparisons that required Git, including failed attempts.
+  If this count exceeds zero, `scope_fallbacks` lists one entry per reason in alphabetical order.
+  Each entry gives the `reason` and its `count`. The counts sum to `scope_git_fallbacks`.
+  `search_ms` sums the time before Git. `git_ms` sums the time of the subsequent
+  `git diff` calls, including failures. `longest_ms` gives the longest single search and
+  Git call together. The recorder converts microseconds to milliseconds after aggregation.
+  The recorder uses these reasons.
+  - `DiffOrder` means a `diff` section contains an `orderFile` key. This includes named subsections.
+  - `Gitlink` means a gitlink changed.
+  - `NoMergeBase` means the search found no common ancestor.
+  - `RepositorySettings` means the program could not open the repository or its settings required Git.
+  - `SeveralMergeBases` means the search found more than one merge base.
+  - `SpawnLock` means the program could not acquire the spawn lock before the tree comparison.
+  - `UnreadableHistory` means the program could not read the commit history.
+  - `UnreadableTree` means the program could not read a tree or compare its objects.
+  - `UnsupportedPath` means the program could not accept a path.
 - `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
   `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
   The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
@@ -1036,7 +1051,8 @@ With a current engine and a held file, the usual edit hook enters three steps wi
 A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
 Each Git process adds two clock reads. Each successful status read inside the program adds four.
 A failed status read or a status read that requires Git adds two initial clock reads.
-A successful comparison of committed paths adds two clock reads. A comparison that requires Git adds one.
+A completed comparison of committed paths inside the program adds two clock reads.
+A comparison that requires Git adds three clock reads and one short lock for the record.
 Each Git fallback adds the clock reads for its Git processes.
 Each complete pass adds four clock reads for `IdentityFiles`.
 Drift logs reuse the process time. A short log adds no clock read, hash or path list.

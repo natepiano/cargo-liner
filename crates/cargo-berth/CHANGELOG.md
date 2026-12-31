@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The common Git directory holds `cargo-berth/slow-calls.jsonl`.
   It gives step times, Git process times and status reads.
   It times checkout identity work separately and lists up to eight drift logs that took at least 500 ms each.
+  When a comparison of committed paths requires Git, `scope_fallbacks` groups the calls by reason.
+  Each entry gives the count, total search time, total Git time and longest combined time.
   `slowest_git` names the slowest finished Git operation and gives its time in milliseconds.
   If the new line would increase the file above 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
   It then adds the new line.

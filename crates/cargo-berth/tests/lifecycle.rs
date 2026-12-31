@@ -3139,6 +3139,7 @@ mod merge_extent {
     use crate::fixtures;
     use crate::fixtures::AmbientHarnessSession;
     use crate::fixtures::FIRST_RUN;
+    use crate::fixtures::FixtureCommand;
     use crate::fixtures::GitDriver;
     use crate::fixtures::HOLDER_MERGE_EXTENT_OBSERVED;
     use crate::fixtures::IntegrationRepository;
@@ -13805,14 +13806,22 @@ mod merge_extent {
 
     fn board_command_counts(fixture: &Repository, name: &str) -> (Value, BTreeMap<String, usize>) {
         let mut command = berth_command(BERTH);
+        #[cfg(debug_assertions)]
+        command.env("CARGO_BERTH_SLOW_CALL_MS", "0");
+        traced_board(fixture, name, &mut command)
+    }
+
+    fn traced_board(
+        fixture: &Repository,
+        name: &str,
+        command: &mut FixtureCommand,
+    ) -> (Value, BTreeMap<String, usize>) {
         command
             .args(["board", "--json"])
             .env("CARGO_BERTH_RUN", THIRD_RUN)
             .current_dir(fixture.trunk());
-        #[cfg(debug_assertions)]
-        command.env("CARGO_BERTH_SLOW_CALL_MS", "0");
         let (output, events) =
-            fixtures::capture_git_events(&mut command, &fixture.worktrees.path().join(name))
+            fixtures::capture_git_events(command, &fixture.worktrees.path().join(name))
                 .expect("trace board");
         succeed(&output);
         let mut counts = BTreeMap::new();
@@ -13852,12 +13861,16 @@ mod merge_extent {
     }
 
     #[cfg(debug_assertions)]
-    fn scope_counts(fixture: &Repository) -> (u64, u64) {
+    fn scope_record(fixture: &Repository) -> Value {
         let records = fs::read_to_string(fixture.trunk().join(".git/cargo-berth/slow-calls.jsonl"))
             .expect("read board measurements");
-        let record: Value =
-            serde_json::from_str(records.lines().last().expect("board measurement"))
-                .expect("decode board measurement");
+        serde_json::from_str(records.lines().last().expect("board measurement"))
+            .expect("decode board measurement")
+    }
+
+    #[cfg(debug_assertions)]
+    fn scope_counts(fixture: &Repository) -> (u64, u64) {
+        let record = scope_record(fixture);
         let comparisons = record["scope_comparisons"]
             .as_u64()
             .expect("scope comparisons");
@@ -13867,7 +13880,46 @@ mod merge_extent {
         if comparisons == 0 {
             assert_eq!(record["scope_comparison_ms"], 0);
         }
+        if fallbacks == 0 {
+            assert!(record.get("scope_fallbacks").is_none());
+        }
         (comparisons, fallbacks)
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn board_records_several_merge_bases_without_changing_the_answer() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let holder = &fixture.holder;
+        // Each branch merges the original tip of the other branch.
+        commit(trunk, "main.rs", "main work\n");
+        commit(holder, "side.rs", "side work\n");
+        let main = head_of(trunk);
+        let side = head_of(holder);
+        GIT.run(trunk, ["merge", "--no-edit", &side]);
+        GIT.run(holder, ["merge", "--no-edit", &main]);
+        commit(holder, "protected.rs", "holder work\n");
+        claim(holder, "file:protected.rs", FIRST_RUN);
+        age_claims(trunk);
+
+        // The first board call records the merge extent. Both later calls reuse it.
+        board(trunk);
+        let mut command = berth_command(BERTH);
+        command.env_remove("CARGO_BERTH_SLOW_CALL_MS");
+        let (without, _) = traced_board(&fixture, "without-record", &mut command);
+        let (with, counts) = board_command_counts(&fixture, "several-bases");
+        assert_eq!(with, without);
+        assert_eq!(counts.get(SCOPE_DIFF), Some(&1));
+        let record = scope_record(&fixture);
+        let entries = &record["scope_fallbacks"];
+        assert_eq!(entries.as_array().map(Vec::len), Some(1));
+        assert_eq!(entries[0]["reason"], "SeveralMergeBases");
+        assert_eq!(entries[0]["count"], 1);
+        assert_eq!(entries[0]["count"], record["scope_git_fallbacks"]);
+        for field in ["search_ms", "git_ms", "longest_ms"] {
+            assert!(entries[0][field].is_u64());
+        }
     }
 
     #[test]

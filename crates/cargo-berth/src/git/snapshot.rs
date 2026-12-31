@@ -60,6 +60,7 @@ use super::read::RepositoryRead;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::saved_merge::SavedMerges;
+use super::timing;
 use super::worktree;
 use super::worktree::ObservedWorktreeHead;
 use super::worktree::WorktreeHeadComparison;
@@ -72,7 +73,6 @@ use crate::scope::PathCase;
 
 pub(crate) static SCOPE_COMPARISONS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SCOPE_COMPARISON_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static SCOPE_GIT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STATUS_READS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STATUS_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STATUS_PROCESSOR_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
@@ -378,7 +378,7 @@ impl RepositorySnapshot {
         worktree::compare_heads(root, self.common_directory(), observed)?.without_git(root)
     }
 
-    /// Count only scope comparisons. Git records its own elapsed time on fallback.
+    /// Record completed comparisons separately from searches that need Git.
     pub(crate) fn committed_scope_paths(
         &self,
         root: &Path,
@@ -386,13 +386,23 @@ impl RepositorySnapshot {
         head: &GitObjectId,
     ) -> Result<Vec<ReservationScopePath>, GitError> {
         let started = Instant::now();
-        let Ok(paths) = read::scope_paths(root, target, head, &self.merge_base_history) else {
-            SCOPE_GIT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            return read::git_scope_paths(root, target, head);
-        };
-        child::add_microseconds(&SCOPE_COMPARISON_MICROSECONDS, started.elapsed());
-        SCOPE_COMPARISONS.fetch_add(1, Ordering::Relaxed);
-        Ok(paths)
+        match read::scope_paths(root, target, head, &self.merge_base_history) {
+            Ok(paths) => {
+                child::add_microseconds(&SCOPE_COMPARISON_MICROSECONDS, started.elapsed());
+                SCOPE_COMPARISONS.fetch_add(1, Ordering::Relaxed);
+                Ok(paths)
+            },
+            Err(reason) => {
+                let git = Instant::now();
+                let result = read::git_scope_paths(root, target, head);
+                timing::record_scope_fallback(
+                    reason,
+                    git.saturating_duration_since(started),
+                    git.elapsed(),
+                );
+                result
+            },
+        }
     }
 
     /// Keep one status result for staged, unstaged and untracked paths.
