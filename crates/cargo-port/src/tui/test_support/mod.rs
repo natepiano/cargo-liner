@@ -73,6 +73,7 @@ use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::WorkspaceMetadataStore;
 use crate::scan::BackgroundMsg;
+use crate::scan::MetadataRefreshQueue;
 use crate::test_support;
 use crate::themes;
 use crate::themes::ThemesDirOverrideGuard;
@@ -205,6 +206,7 @@ fn make_test_app_with_startup_services(
     let themes_dir_guard = themes::set_themes_dir_override_for_test(themes_path);
     let (background_tx, background_rx) = channel::unbounded();
     let metadata_store = Arc::new(Mutex::new(WorkspaceMetadataStore::new()));
+    let metadata_refreshes = MetadataRefreshQueue::default();
     let settings_spec = SettingsFileSpec::new(APP_NAME, CONFIG_FILE).with_path(&config_path);
     let mut loaded_settings =
         SettingsStore::load_for_startup(settings_spec, settings::cargo_port_settings_registry())
@@ -228,6 +230,7 @@ fn make_test_app_with_startup_services(
         http_client,
         Instant::now(),
         metadata_store,
+        metadata_refreshes,
         startup_services,
     );
     let mut app = App::new(

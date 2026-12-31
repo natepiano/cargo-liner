@@ -230,7 +230,6 @@ use super::startup_services::StartupEffect;
 use super::startup_services::StartupEffectCounts;
 use super::startup_services::StartupEnvironment;
 use super::startup_services::StartupServices;
-use super::startup_services::StreamingScanStartup;
 #[cfg(test)]
 use super::state;
 use super::state::Ci;
@@ -290,6 +289,7 @@ use crate::scan::BackgroundMsg;
 use crate::scan::DirSizes;
 use crate::scan::MetadataDispatchContext;
 use crate::scan::ProjectStorage;
+use crate::scan::StreamingScanStartup;
 use crate::tui;
 
 /// Ordered events for one Cargo Port-owned run.
@@ -1294,12 +1294,13 @@ impl App {
     /// enter the list without its metadata scheduled.
     pub(super) fn metadata_dispatch(&self) -> MetadataDispatchContext {
         MetadataDispatchContext {
-            handle:         self.net.http_client.handle.clone(),
-            sender:         self.background.background_sender(),
-            metadata_store: Arc::clone(self.scan.metadata_store()),
+            handle:             self.net.http_client.handle.clone(),
+            sender:             self.background.background_sender(),
+            metadata_store:     Arc::clone(self.scan.metadata_store()),
+            metadata_refreshes: self.scan.metadata_refreshes.clone(),
             // Bound by the scan-concurrency cap so these refreshes can't
             // monopolize the metadata blocking pool.
-            metadata_limit: Arc::new(tokio::sync::Semaphore::new(
+            metadata_limit:     Arc::new(tokio::sync::Semaphore::new(
                 config::active_config().scan.metadata_concurrency.get(),
             )),
         }
@@ -1948,6 +1949,7 @@ impl App {
                 non_rust: self.config.include_non_rust(),
                 client: self.net.http_client(),
                 metadata_store: self.scan.metadata_store_handle(),
+                metadata_refreshes: self.scan.metadata_refreshes.clone(),
             });
         let scan_effect = scan_start.effect;
         self.background

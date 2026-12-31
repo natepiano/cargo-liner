@@ -53,6 +53,7 @@ use crate::scan;
 use crate::scan::BackgroundMsg;
 use crate::scan::ExcludeDirs;
 use crate::scan::MetadataDispatchContext;
+use crate::scan::MetadataRefreshQueue;
 use crate::scan::SourceMeasurements;
 
 #[cfg(test)]
@@ -90,6 +91,7 @@ pub(crate) struct WatcherSpawn<'a> {
     pub client:              HttpClient,
     pub lint_runtime:        Option<RuntimeHandle>,
     pub metadata_store:      Arc<Mutex<WorkspaceMetadataStore>>,
+    pub metadata_refreshes:  MetadataRefreshQueue,
 }
 
 pub(crate) fn spawn_watcher(spawn: WatcherSpawn<'_>) -> Sender<WatcherMsg> {
@@ -102,6 +104,7 @@ pub(crate) fn spawn_watcher(spawn: WatcherSpawn<'_>) -> Sender<WatcherMsg> {
         client,
         lint_runtime,
         metadata_store,
+        metadata_refreshes,
     } = spawn;
     let (watch_tx, watch_rx) = channel::unbounded();
     let (notify_tx, notify_rx) = mpsc::channel();
@@ -134,6 +137,7 @@ pub(crate) fn spawn_watcher(spawn: WatcherSpawn<'_>) -> Sender<WatcherMsg> {
         handle: client.handle.clone(),
         sender: background_tx.clone(),
         metadata_store,
+        metadata_refreshes,
         metadata_limit: Arc::new(tokio::sync::Semaphore::new(
             config::active_config().scan.metadata_concurrency.get(),
         )),
@@ -867,6 +871,7 @@ mod tests {
             handle: client.handle.clone(),
             sender,
             metadata_store: Arc::new(std::sync::Mutex::new(WorkspaceMetadataStore::new())),
+            metadata_refreshes: MetadataRefreshQueue::default(),
             metadata_limit: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -1339,6 +1344,7 @@ mod tests {
             handle: test_support::test_runtime().handle().clone(),
             sender,
             metadata_store: Arc::new(std::sync::Mutex::new(WorkspaceMetadataStore::new())),
+            metadata_refreshes: MetadataRefreshQueue::default(),
             metadata_limit: Arc::new(tokio::sync::Semaphore::new(1)),
         };
 

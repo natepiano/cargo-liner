@@ -721,6 +721,7 @@ mod tests {
 
     use super::*;
     use crate::channel;
+    use crate::scan::MetadataRefreshQueue;
     use crate::test_support;
     use crate::watcher::events;
     use crate::watcher::watch_test_support;
@@ -825,10 +826,11 @@ mod tests {
 
     fn dispatch_with_git_lock_check(sender: &Sender<BackgroundMsg>) -> MetadataDispatchContext {
         let dispatch = MetadataDispatchContext {
-            handle:         test_support::test_runtime().handle().clone(),
-            sender:         sender.clone(),
-            metadata_store: Arc::new(Mutex::new(crate::project::WorkspaceMetadataStore::new())),
-            metadata_limit: Arc::new(tokio::sync::Semaphore::new(1)),
+            handle:             test_support::test_runtime().handle().clone(),
+            sender:             sender.clone(),
+            metadata_store:     Arc::new(Mutex::new(crate::project::WorkspaceMetadataStore::new())),
+            metadata_refreshes: MetadataRefreshQueue::default(),
+            metadata_limit:     Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let store = Arc::downgrade(&dispatch.metadata_store);
         crate::project::GIT_COMMAND_CHECK.set(Some(Box::new(move |op| {

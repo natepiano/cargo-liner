@@ -44,6 +44,7 @@ use crate::project::AbsolutePath;
 use crate::project::WorkspaceMetadataStore;
 use crate::scan::BackgroundMsg;
 use crate::scan::MetadataDispatchContext;
+use crate::scan::MetadataRefreshQueue;
 use crate::test_support;
 
 /// Records the subscriptions requested by production code without a kernel watcher.
@@ -425,10 +426,11 @@ fn ancestor_cargo_config_keeps_subscription_and_metadata_refresh() {
     state.projects.insert(project.clone(), entry);
     let (sender, receiver) = channel::unbounded();
     let dispatch = MetadataDispatchContext {
-        handle:         test_support::test_runtime().handle().clone(),
-        sender:         sender.clone(),
-        metadata_store: Arc::new(Mutex::new(WorkspaceMetadataStore::new())),
-        metadata_limit: Arc::new(tokio::sync::Semaphore::new(1)),
+        handle:             test_support::test_runtime().handle().clone(),
+        sender:             sender.clone(),
+        metadata_store:     Arc::new(Mutex::new(WorkspaceMetadataStore::new())),
+        metadata_refreshes: MetadataRefreshQueue::default(),
+        metadata_limit:     Arc::new(tokio::sync::Semaphore::new(1)),
     };
     // Force the metadata worker's missing-manifest reply, avoiding a Cargo subprocess.
     // The event still has to traverse the config subscription and dispatch path.
@@ -625,10 +627,11 @@ fn pathless_rescan_updates_every_owned_disk_tracker() {
         .collect();
     let (sender, receiver) = channel::unbounded();
     let dispatch = MetadataDispatchContext {
-        handle:         test_support::test_runtime().handle().clone(),
-        sender:         sender.clone(),
-        metadata_store: Arc::new(Mutex::new(WorkspaceMetadataStore::new())),
-        metadata_limit: Arc::new(tokio::sync::Semaphore::new(1)),
+        handle:             test_support::test_runtime().handle().clone(),
+        sender:             sender.clone(),
+        metadata_store:     Arc::new(Mutex::new(WorkspaceMetadataStore::new())),
+        metadata_refreshes: MetadataRefreshQueue::default(),
+        metadata_limit:     Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let mut state = watcher_state();
     for root in &roots {

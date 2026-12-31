@@ -24,6 +24,7 @@ pub(crate) use background_workers::spawn_watcher as spawn_watcher_work;
 pub(crate) use cargo_metadata::CargoMetadataError;
 pub(crate) use cargo_metadata::MetadataDispatchContext;
 pub(crate) use cargo_metadata::MetadataRefreshQueue;
+pub(crate) use cargo_metadata::StreamingScanStartup;
 pub(crate) use cargo_metadata::cargo_metadata_roots_for_item;
 pub(crate) use cargo_metadata::spawn_cargo_metadata_refresh;
 pub(crate) use cargo_metadata::spawn_out_of_tree_target_walk;

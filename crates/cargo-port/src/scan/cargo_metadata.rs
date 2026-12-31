@@ -94,7 +94,19 @@ pub(super) struct StreamingScanContext {
     pub(super) sender:              Sender<BackgroundMsg>,
     pub(super) disk_limit:          Arc<Semaphore>,
     pub(super) metadata_store:      Arc<Mutex<WorkspaceMetadataStore>>,
+    pub(super) metadata_refreshes:  MetadataRefreshQueue,
     pub(super) metadata_limit:      Arc<Semaphore>,
+}
+
+pub(crate) struct StreamingScanStartup<'a> {
+    pub source_measurements: Arc<SourceMeasurements>,
+    pub scan_dirs:           Vec<AbsolutePath>,
+    pub inline_dirs:         &'a [String],
+    pub exclude_dirs:        ExcludeDirs,
+    pub non_rust:            NonRustInclusion,
+    pub client:              HttpClient,
+    pub metadata_store:      Arc<Mutex<WorkspaceMetadataStore>>,
+    pub metadata_refreshes:  MetadataRefreshQueue,
 }
 
 /// Spawn a streaming scan using a hybrid approach:
@@ -111,14 +123,18 @@ pub(super) struct StreamingScanContext {
 /// `ScanResult` is sent after discovery/local work has finished, containing the complete tree
 /// and flat entries. Disk and HTTP results may continue to stream in afterward.
 pub(crate) fn spawn_streaming_scan(
-    scan_dirs: Vec<AbsolutePath>,
-    inline_dirs: &[String],
-    non_rust: NonRustInclusion,
-    exclude_dirs: ExcludeDirs,
-    client: HttpClient,
-    metadata_store: Arc<Mutex<WorkspaceMetadataStore>>,
-    source_measurements: Arc<SourceMeasurements>,
+    startup: StreamingScanStartup<'_>,
 ) -> (Sender<BackgroundMsg>, Receiver<BackgroundMsg>) {
+    let StreamingScanStartup {
+        source_measurements,
+        scan_dirs,
+        inline_dirs,
+        exclude_dirs,
+        non_rust,
+        client,
+        metadata_store,
+        metadata_refreshes,
+    } = startup;
     let (sender, receiver) = channel::unbounded();
     let inline_dirs = inline_dirs.to_vec();
 
@@ -132,6 +148,7 @@ pub(crate) fn spawn_streaming_scan(
                 config::active_config().scan.disk_concurrency.get(),
             )),
             metadata_store,
+            metadata_refreshes,
             metadata_limit: Arc::new(tokio::sync::Semaphore::new(
                 config::active_config().scan.metadata_concurrency.get(),
             )),
@@ -207,10 +224,11 @@ pub(crate) fn cargo_metadata_roots_for_item(item: &RootItem) -> Vec<AbsolutePath
 fn spawn_cargo_metadata_tree(scan_context: &StreamingScanContext, roots: Vec<AbsolutePath>) {
     for workspace_root in roots {
         let dispatch = MetadataDispatchContext {
-            handle:         scan_context.client.handle.clone(),
-            sender:         scan_context.sender.clone(),
-            metadata_store: Arc::clone(&scan_context.metadata_store),
-            metadata_limit: Arc::clone(&scan_context.metadata_limit),
+            handle:             scan_context.client.handle.clone(),
+            sender:             scan_context.sender.clone(),
+            metadata_store:     Arc::clone(&scan_context.metadata_store),
+            metadata_refreshes: scan_context.metadata_refreshes.clone(),
+            metadata_limit:     Arc::clone(&scan_context.metadata_limit),
         };
         spawn_cargo_metadata_refresh(dispatch, workspace_root);
     }
@@ -222,10 +240,11 @@ fn spawn_cargo_metadata_tree(scan_context: &StreamingScanContext, roots: Vec<Abs
 /// to re-run on manifest/config edits.
 #[derive(Clone)]
 pub(crate) struct MetadataDispatchContext {
-    pub handle:         Handle,
-    pub sender:         Sender<BackgroundMsg>,
-    pub metadata_store: Arc<Mutex<WorkspaceMetadataStore>>,
-    pub metadata_limit: Arc<Semaphore>,
+    pub handle:             Handle,
+    pub sender:             Sender<BackgroundMsg>,
+    pub metadata_store:     Arc<Mutex<WorkspaceMetadataStore>>,
+    pub metadata_refreshes: MetadataRefreshQueue,
+    pub metadata_limit:     Arc<Semaphore>,
 }
 
 impl MetadataDispatchContext {
@@ -281,28 +300,28 @@ pub(crate) fn spawn_cargo_metadata_refresh(
     let owner = workspace_root;
     let handle = dispatch.handle.clone();
     let limit = Arc::clone(&dispatch.metadata_limit);
-    let pending = {
-        let store = dispatch
-            .metadata_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(&store.metadata_refreshes.pending)
-    };
+    let pending = Arc::clone(&dispatch.metadata_refreshes.pending);
     let submission = {
+        let metadata_store = Arc::clone(&dispatch.metadata_store);
+        // Lock the store first so workers can take pending work while we wait for the store.
+        // Hold both locks through submission to keep refreshes in generation order.
+        let mut store = metadata_store.lock();
         let mut pending = pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = dispatch
-            .metadata_store
-            .lock()
-            .map_or(0, |mut store| store.next_generation(&owner));
-        pending.submit(
+        let generation = store
+            .as_mut()
+            .map_or(0, |store| store.next_generation(&owner));
+        let submission = pending.submit(
             owner.clone(),
             MetadataRefresh {
                 dispatch,
                 generation,
             },
-        )
+        );
+        drop(pending);
+        drop(store);
+        submission
     };
     if matches!(submission, WorkSubmission::JoinedWorker) {
         return;
@@ -320,7 +339,7 @@ pub(crate) fn spawn_cargo_metadata_refresh(
 }
 
 /// Own pending refreshes for one metadata store and its runtime.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MetadataRefreshQueue {
     pending: Arc<Mutex<PendingWork<AbsolutePath, MetadataRefresh>>>,
 }
@@ -527,6 +546,7 @@ mod tests {
             handle: runtime.handle().clone(),
             sender,
             metadata_store: Arc::clone(&store),
+            metadata_refreshes: MetadataRefreshQueue::default(),
             metadata_limit: Arc::new(Semaphore::new(SCAN_METADATA_CONCURRENCY)),
         };
         for _ in 0..128 {
@@ -568,6 +588,7 @@ mod tests {
             handle: runtime.handle().clone(),
             sender,
             metadata_store: Arc::new(Mutex::new(WorkspaceMetadataStore::new())),
+            metadata_refreshes: MetadataRefreshQueue::default(),
             metadata_limit: Arc::new(Semaphore::new(SCAN_METADATA_CONCURRENCY)),
         };
         runtime.block_on(async move {

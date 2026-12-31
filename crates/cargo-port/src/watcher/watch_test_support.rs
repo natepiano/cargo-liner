@@ -23,6 +23,7 @@ use crate::project::WorkspaceMetadata;
 use crate::project::WorkspaceMetadataStore;
 use crate::scan::BackgroundMsg;
 use crate::scan::MetadataDispatchContext;
+use crate::scan::MetadataRefreshQueue;
 use crate::test_support;
 
 #[derive(Default)]
@@ -72,6 +73,7 @@ pub(super) fn target_metadata(
         handle: test_support::test_runtime().handle().clone(),
         sender,
         metadata_store: Arc::new(Mutex::new(store)),
+        metadata_refreshes: MetadataRefreshQueue::default(),
         metadata_limit: Arc::new(tokio::sync::Semaphore::new(1)),
     }
 }

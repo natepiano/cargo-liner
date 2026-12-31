@@ -34,6 +34,8 @@ use crate::project::WorkspaceMetadataStore;
 use crate::scan;
 use crate::scan::BackgroundMsg;
 use crate::scan::ExcludeDirs;
+use crate::scan::MetadataRefreshQueue;
+use crate::scan::StreamingScanStartup;
 use crate::themes;
 use crate::watcher;
 use crate::watcher::WatcherMsg;
@@ -295,6 +297,7 @@ impl StartupServices {
                 client:              startup.client,
                 lint_runtime:        startup.lint_runtime,
                 metadata_store:      startup.metadata_store,
+                metadata_refreshes:  startup.metadata_refreshes,
             }))
         } else {
             self.record_suppressed(StartupEffectKind::Watcher);
@@ -317,15 +320,7 @@ impl StartupServices {
             };
         }
 
-        let (sender, receiver) = scan::spawn_streaming_scan(
-            startup.scan_dirs,
-            startup.inline_dirs,
-            startup.non_rust,
-            startup.exclude_dirs,
-            startup.client,
-            startup.metadata_store,
-            startup.source_measurements,
-        );
+        let (sender, receiver) = scan::spawn_streaming_scan(startup);
         StreamingScanStart {
             sender,
             receiver,
@@ -593,6 +588,7 @@ pub(super) struct StartupEnvironment {
     pub(super) http_client:         HttpClient,
     pub(super) scan_started_at:     Instant,
     pub(super) metadata_store:      Arc<Mutex<WorkspaceMetadataStore>>,
+    pub(super) metadata_refreshes:  MetadataRefreshQueue,
     pub(super) startup_services:    StartupServices,
 }
 
@@ -601,12 +597,14 @@ impl StartupEnvironment {
         http_client: HttpClient,
         scan_started_at: Instant,
         metadata_store: Arc<Mutex<WorkspaceMetadataStore>>,
+        metadata_refreshes: MetadataRefreshQueue,
         source_measurements: Arc<SourceMeasurements>,
     ) -> Self {
         Self {
             http_client,
             scan_started_at,
             metadata_store,
+            metadata_refreshes,
             startup_services: StartupServices::new(StartupProfile::production()),
             source_measurements,
         }
@@ -617,12 +615,14 @@ impl StartupEnvironment {
         http_client: HttpClient,
         scan_started_at: Instant,
         metadata_store: Arc<Mutex<WorkspaceMetadataStore>>,
+        metadata_refreshes: MetadataRefreshQueue,
         startup_services: StartupServices,
     ) -> Self {
         Self {
             http_client,
             scan_started_at,
             metadata_store,
+            metadata_refreshes,
             startup_services,
             source_measurements: Arc::default(),
         }
@@ -638,16 +638,7 @@ pub(super) struct WatcherStartup<'a> {
     pub(super) client:              HttpClient,
     pub(super) lint_runtime:        Option<RuntimeHandle>,
     pub(super) metadata_store:      Arc<Mutex<WorkspaceMetadataStore>>,
-}
-
-pub(super) struct StreamingScanStartup<'a> {
-    pub(super) source_measurements: Arc<SourceMeasurements>,
-    pub(super) scan_dirs:           Vec<AbsolutePath>,
-    pub(super) inline_dirs:         &'a [String],
-    pub(super) exclude_dirs:        ExcludeDirs,
-    pub(super) non_rust:            NonRustInclusion,
-    pub(super) client:              HttpClient,
-    pub(super) metadata_store:      Arc<Mutex<WorkspaceMetadataStore>>,
+    pub(super) metadata_refreshes:  MetadataRefreshQueue,
 }
 
 pub(super) struct StreamingScanStart {

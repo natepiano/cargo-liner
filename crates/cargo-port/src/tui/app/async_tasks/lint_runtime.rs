@@ -36,6 +36,7 @@ impl App {
             client:              self.net.http_client(),
             lint_runtime:        self.lint.runtime_clone(),
             metadata_store:      self.scan.metadata_store_handle(),
+            metadata_refreshes:  self.scan.metadata_refreshes.clone(),
         });
         self.background.replace_watcher(watcher_handle);
     }
