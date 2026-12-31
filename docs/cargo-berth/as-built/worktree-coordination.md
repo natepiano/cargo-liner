@@ -26,8 +26,10 @@ The main checkout uses `main-worktree/` there.
 A linked checkout uses `worktrees/<name>/`, where Git assigns the name of its administrative directory.
 The table calls either directory `<entry>`.
 
-The Git directory of each checkout holds the authoritative identity and the only run marker.
+The Git directory of each checkout holds the authoritative identity and the primary run marker.
 Older programs can use both files.
+During rollback, the reader also checks the checkout entry if Git has no marker.
+If both files are absent, it checks Git again to catch a concurrent publication.
 A clone gets a new ledger.
 
 Git creates `commondir` when it registers a linked checkout.
@@ -50,7 +52,8 @@ If the mark changes, creation removes its own file and reports failure.
 Only a complete reconciliation updates entry identities under the ledger lock.
 It skips matching records.
 For a repair, it reads the Git identity between two equal marks.
-It removes baselines of other identities and publishes the new record.
+It removes the Bash baselines and run markers of other identities.
+It then publishes the new record.
 It removes a linked entry only when Git's registration directory is absent.
 The main entry stays.
 The journal keeps the original identity of each open reservation.
@@ -72,6 +75,7 @@ Quick edit answers skip this work.
 | `repo-instance-id` | Identifies the ledger's repository instance. |
 | `<entry>/identity.json` | Copy of `cargo-berth-worktree-id` with the registration time for a linked checkout. |
 | `cargo-berth-run-id` | Run marker in the Git directory. Removal uses a `retiring` suffix. |
+| `<entry>/run-<identity>` | Run marker that a later version can leave in the entry. |
 | `<entry>/bash-<identity>.json` | Bash comparison baseline and its lock. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received, and the facts of each incursion line. `hook-told-repository.json` has the `holder_unread` alerts that the repository received. |

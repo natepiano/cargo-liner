@@ -832,9 +832,10 @@ fn recovery_operation(
                 return Err(RecoveryRejection::SameWorktreeRecovery);
             }
             let committed_action = match reservation.lifecycle() {
-                ReservationLifecycle::Active => {
-                    PostCommitRecoveryMarkerAction::PublishMarker(reservation.actor().run)
-                },
+                ReservationLifecycle::Active => PostCommitRecoveryMarkerAction::PublishMarker(
+                    current_worktree_id,
+                    reservation.actor().run,
+                ),
                 ReservationLifecycle::Outstanding { .. } => {
                     PostCommitRecoveryMarkerAction::NoMarkerPublicationRequired
                 },
@@ -1173,7 +1174,7 @@ enum PostCommitRecoveryMarkerAction {
     /// The reservation's lifecycle publishes no coordination-run marker.
     NoMarkerPublicationRequired,
     /// The reservation publishes this coordination run as its marker.
-    PublishMarker(CoordinationRunId),
+    PublishMarker(WorktreeId, CoordinationRunId),
 }
 
 impl RecoveryCommittedAction {
@@ -1187,8 +1188,9 @@ impl RecoveryCommittedAction {
         )?;
         match self.committed_action {
             PostCommitRecoveryMarkerAction::NoMarkerPublicationRequired => {},
-            PostCommitRecoveryMarkerAction::PublishMarker(coordination_run_id) => {
-                worktree_context.publish_coordination_run_marker(coordination_run_id)?;
+            PostCommitRecoveryMarkerAction::PublishMarker(worktree_id, coordination_run_id) => {
+                worktree_context
+                    .publish_coordination_run_marker(worktree_id, coordination_run_id)?;
             },
         }
         Ok(self.resolve_payload_seed)

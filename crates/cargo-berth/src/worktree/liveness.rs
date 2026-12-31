@@ -172,15 +172,11 @@ impl WorktreeMarkerSweepContext {
         &self,
         is_active: impl Fn(WorktreeId, CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
+        let RegisteredWorktreeIdentity::Resolved(worktree_id) = self.identity else {
+            return self.context.sweep_unidentified_git_marker();
+        };
         self.context
-            .sweep_coordination_run_marker(|coordination_run_id| match self.identity {
-                RegisteredWorktreeIdentity::Resolved(worktree_id) => {
-                    is_active(worktree_id, coordination_run_id)
-                },
-                RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable => {
-                    false
-                },
-            })
+            .sweep_coordination_run_marker(worktree_id, |run| is_active(worktree_id, run))
     }
 }
 

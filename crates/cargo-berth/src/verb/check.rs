@@ -935,7 +935,7 @@ mod cost_tests {
         let repository = RepositorySnapshot::discover(root)?;
         let removed = repository
             .context()
-            .remove_coordination_run_marker(actor.run)?;
+            .remove_coordination_run_marker(actor.worktree, actor.run)?;
         assert_eq!(removed, ledger::CoordinationRunMarkerRemoval::Removed);
         for (path, harness_session_id, expected) in [
             (UNRESERVED_PATH, Some(harness_session_id), "left_unmapped"),

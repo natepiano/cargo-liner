@@ -9,9 +9,9 @@ use crate::ids::CoordinationRunId;
 
 /// A coordination-run marker atomically detached for content-based retirement.
 pub(super) struct DetachedCoordinationRunMarker {
-    pub(super) administrative_directory: PathBuf,
-    pub(super) marker_path:              PathBuf,
-    pub(super) retirement_path:          PathBuf,
+    pub(super) marker_directory: PathBuf,
+    pub(super) marker_path:      PathBuf,
+    pub(super) retirement_path:  PathBuf,
 }
 
 /// Whether a marker was present when retirement atomically detached its pathname.
@@ -22,17 +22,24 @@ pub(super) enum CoordinationRunMarkerAtRetirement {
     Detached(DetachedCoordinationRunMarker),
 }
 
-/// The content-based decision for one atomically detached marker.
-enum DetachedCoordinationRunMarkerDisposition {
-    /// The detached marker names the released run.
+/// The marker contents determine whether retirement can remove the file.
+pub(super) enum MarkerDisposition {
     Remove,
-    /// The detached marker names another run.
     PreserveDifferentRun,
-    /// The detached marker does not contain a UUID-v7 run id.
     PreserveMalformed,
 }
 
-/// The filesystem result of retiring one coordination-run marker.
+impl MarkerDisposition {
+    pub(super) fn for_run(marker: &str, released_run_id: CoordinationRunId) -> Self {
+        match marker.trim().parse::<CoordinationRunId>() {
+            Ok(run) if run == released_run_id => Self::Remove,
+            Ok(_) => Self::PreserveDifferentRun,
+            Err(_) => Self::PreserveMalformed,
+        }
+    }
+}
+
+/// The result of retirement at one or both marker paths.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CoordinationRunMarkerRemoval {
     /// The marker named the released run and was removed.
@@ -43,6 +50,19 @@ pub(crate) enum CoordinationRunMarkerRemoval {
     PreservedDifferentRun,
     /// The marker was not a UUID-v7 run id and remains for reconciliation.
     PreservedMalformed,
+}
+
+impl CoordinationRunMarkerRemoval {
+    /// A marker that Git keeps takes priority over one that the entry keeps.
+    /// Removal takes priority over absence when neither path keeps a marker.
+    pub(super) const fn combined(git: Self, entry: Self) -> Self {
+        match (git, entry) {
+            (Self::PreservedDifferentRun | Self::PreservedMalformed, _) => git,
+            (_, Self::PreservedDifferentRun | Self::PreservedMalformed) => entry,
+            (Self::Removed, _) | (_, Self::Removed) => Self::Removed,
+            (Self::AlreadyAbsent, Self::AlreadyAbsent) => Self::AlreadyAbsent,
+        }
+    }
 }
 
 impl DetachedCoordinationRunMarker {
@@ -61,26 +81,16 @@ impl DetachedCoordinationRunMarker {
                 ));
             },
         };
-        let disposition = marker.trim().parse::<CoordinationRunId>().map_or(
-            DetachedCoordinationRunMarkerDisposition::PreserveMalformed,
-            |marker_run_id| {
-                if marker_run_id == released_run_id {
-                    DetachedCoordinationRunMarkerDisposition::Remove
-                } else {
-                    DetachedCoordinationRunMarkerDisposition::PreserveDifferentRun
-                }
-            },
-        );
-        match disposition {
-            DetachedCoordinationRunMarkerDisposition::Remove => {
+        match MarkerDisposition::for_run(&marker, released_run_id) {
+            MarkerDisposition::Remove => {
                 self.remove()?;
                 Ok(CoordinationRunMarkerRemoval::Removed)
             },
-            DetachedCoordinationRunMarkerDisposition::PreserveDifferentRun => {
+            MarkerDisposition::PreserveDifferentRun => {
                 self.restore()?;
                 Ok(CoordinationRunMarkerRemoval::PreservedDifferentRun)
             },
-            DetachedCoordinationRunMarkerDisposition::PreserveMalformed => {
+            MarkerDisposition::PreserveMalformed => {
                 self.restore()?;
                 Ok(CoordinationRunMarkerRemoval::PreservedMalformed)
             },
@@ -105,11 +115,11 @@ impl DetachedCoordinationRunMarker {
                 &self.retirement_path,
             ))?;
         }
-        fs::File::open(&self.administrative_directory)
+        fs::File::open(&self.marker_directory)
             .and_then(|directory| directory.sync_all())
             .map_err(LedgerError::io_at(
-                "sync the worktree administrative directory",
-                &self.administrative_directory,
+                "sync the marker directory",
+                &self.marker_directory,
             ))?;
         Ok(())
     }

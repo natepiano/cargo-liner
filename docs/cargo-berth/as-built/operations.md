@@ -368,8 +368,26 @@ Edit authorization resolves in this exact order:
 
 1. The harness session id, selected as above, through `session-identities.json`.
 2. The explicit `CARGO_BERTH_RUN` environment override.
-3. The worktree's `cargo-berth-run-id` marker file.
-4. An unidentified result.
+3. The `cargo-berth-run-id` file in the Git administrative directory of the checkout.
+4. Only if that file is absent, the `run-<worktree-id>` file in the shared checkout entry.
+5. An unidentified result.
+
+The shared Git directory holds the entry under `cargo-berth/main-worktree/`
+or `cargo-berth/worktrees/<registration>/`. Both files contain one run ID.
+The worktree ID prevents a new checkout with the same name from using an old run.
+
+This version reads the entry so an open run survives rollback from a version
+that stores its marker there. A malformed Git marker prevents fallback.
+If both files are absent, the reader checks Git again in case publication moved the marker.
+
+cargo-berth writes the Git marker first. It then tries to remove the entry marker.
+If removal fails, the Git marker still takes priority.
+Retirement checks both paths.
+
+A sweep keeps the marker of an active run when cargo-berth can verify the checkout identity.
+Without an identity, the sweep removes the Git marker and does not touch the entry.
+Known limit: a plain claim can start a second run if cargo-berth cannot read the only marker of the active run in the checkout entry.
+The original reservation stays active. The new Git marker takes priority after publication.
 
 `CARGO_BERTH_RUN` therefore outranks the marker, but not a valid session
 mapping. A successful command can still report that its mapping was not

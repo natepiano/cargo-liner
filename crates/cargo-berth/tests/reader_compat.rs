@@ -93,6 +93,356 @@ fn post_tool_use_reads_merge_extent_fixture() -> TestResult {
     assert_post_tool_use(fixture_repository()?.path())
 }
 
+/// Model the marker that the next version leaves in the shared checkout entry.
+struct RollbackMarkers {
+    git:   PathBuf,
+    entry: PathBuf,
+}
+
+impl RollbackMarkers {
+    fn main(root: &Path) -> TestResult<Self> {
+        Self::migrate(
+            &root.join(".git"),
+            &root.join(".git/cargo-berth/main-worktree"),
+        )
+    }
+
+    fn migrate(admin: &Path, entry: &Path) -> TestResult<Self> {
+        let id = fs::read_to_string(admin.join("cargo-berth-worktree-id"))?;
+        fs::create_dir_all(entry)?;
+        let markers = Self {
+            git:   admin.join("cargo-berth-run-id"),
+            entry: entry.join(format!("run-{}", id.trim())),
+        };
+        fs::rename(&markers.git, &markers.entry)?;
+        Ok(markers)
+    }
+
+    /// Keep the original run in the entry and the second run in Git.
+    fn two_open_runs(root: &Path) -> TestResult<Self> {
+        git(root, &["checkout", "--quiet", "-b", "work"])?;
+        let markers = Self::main(root)?;
+        let original = fs::read(&markers.entry)?;
+        fs::remove_file(&markers.entry)?;
+        let second = run_reader(
+            Path::new(BUILT_EXECUTABLE),
+            root,
+            &["claim", "--path", "file:other.txt", "--json"],
+        )?;
+        require_readable(&second, "start another run without a marker")?;
+        let claims = fixtures::journal_events(root, "claim");
+        assert_eq!(claims.len(), 2);
+        assert_eq!(
+            claims[0]["actor"]["worktree"],
+            claims[1]["actor"]["worktree"]
+        );
+        assert_ne!(claims[0]["actor"]["run"], claims[1]["actor"]["run"]);
+        assert_ne!(fs::read(&markers.git)?, original);
+        fs::write(&markers.entry, original)?;
+        Ok(markers)
+    }
+}
+
+#[test]
+fn board_keeps_the_active_git_marker_with_a_damaged_entry() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let git_marker = root.join(".git/cargo-berth-run-id");
+    let original = fs::read(&git_marker)?;
+    let entry = root.join(".git/cargo-berth/main-worktree");
+    if entry.is_dir() {
+        fs::remove_dir_all(&entry)?;
+    }
+    fs::write(&entry, "damaged")?;
+
+    let board = run_reader(Path::new(BUILT_EXECUTABLE), root, &["board", "--json"])?;
+    require_readable(&board, "read the board with a damaged checkout entry")?;
+    assert_eq!(fs::read(git_marker)?, original);
+    Ok(())
+}
+
+#[test]
+fn rollback_keeps_the_run() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let (claim, id) = fixture_claim()?;
+    let markers = RollbackMarkers::main(root)?;
+    let drift = run_reader(reader, root, &["drift", "--full", "--json"])?;
+    require_readable(&drift, "drift after rollback")?;
+    let report: Value = serde_json::from_slice(&drift.stdout)?;
+    assert_eq!(
+        report["payload"]["data"]["results"][0]["reservation_id"],
+        id
+    );
+    assert!(markers.entry.try_exists()?);
+    assert!(!markers.git.try_exists()?);
+
+    let check = run_reader(reader, root, &["check", "file:claimed.txt", "--json"])?;
+    require_readable(&check, "check the original file")?;
+    let answer: Value = serde_json::from_slice(&check.stdout)?;
+    let acquisition = &answer["payload"]["data"]["acquisition"];
+    assert_eq!(acquisition["kind"], "already_held");
+    assert_eq!(acquisition["reservation_id"], id);
+    assert_eq!(acquisition["coordination_run_id"], claim["actor"]["run"]);
+
+    if markers.git.try_exists()? {
+        RollbackMarkers::main(root)?;
+    }
+    git(root, &["checkout", "--quiet", "-b", "work"])?;
+    let next = run_reader(
+        reader,
+        root,
+        &[
+            "claim",
+            "--path",
+            "file:next.txt",
+            "--reservation",
+            &id,
+            "--json",
+        ],
+    )?;
+    require_readable(&next, "extend the original reservation")?;
+    let events = fixtures::journal_events(root, "widen");
+    let widen = events.last().ok_or("the next file needs a widen record")?;
+    assert_eq!(widen["reservation_id"], id);
+    assert_eq!(widen["actor"]["run"], claim["actor"]["run"]);
+    assert_eq!(widen["added_scopes"][0]["path"], "next.txt");
+    Ok(())
+}
+
+#[test]
+fn rollback_hooks_keep_the_owner() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let (claim, id) = fixture_claim()?;
+    let markers = RollbackMarkers::two_open_runs(root)?;
+    fs::remove_file(&markers.git)?;
+    let bash = reader_compat_hooks::begin_bash_with(reader, root, SESSION)?;
+    fs::write(root.join("additional.txt"), "Bash work")?;
+    let post = fixtures::spawn_hook_verb(
+        reader,
+        root,
+        "post-tool-use",
+        &serde_json::to_vec(&bash)?,
+        &AmbientHarnessSession::Absent,
+    )?;
+    require_readable(&post, "observe the Bash write")?;
+    assert_eq!(fixtures::journal_events(root, "claim").len(), 2);
+    let events = fixtures::journal_events(root, "widen");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor"]["run"], claim["actor"]["run"]);
+    assert_eq!(events[0]["reservation_id"], id);
+    assert_eq!(events[0]["added_scopes"][0]["path"], "additional.txt");
+    if markers.git.try_exists()? {
+        RollbackMarkers::main(root)?;
+    }
+    let edit = serde_json::json!({
+        "tool_name": "Edit",
+        "cwd": root,
+        "session_id": "rollback-edit",
+        "tool_input": {"file_path": root.join("edit.txt")},
+    });
+    let pre = fixtures::spawn_hook_verb(
+        reader,
+        root,
+        "pre-tool-use",
+        &serde_json::to_vec(&edit)?,
+        &AmbientHarnessSession::Absent,
+    )?;
+    require_readable(&pre, "authorize the edit")?;
+    assert_eq!(fixtures::journal_events(root, "claim").len(), 2);
+    let events = fixtures::journal_events(root, "widen");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["actor"]["run"], claim["actor"]["run"]);
+    assert_eq!(events[1]["reservation_id"], id);
+    assert_eq!(events[1]["added_scopes"][0]["path"], "edit.txt");
+    Ok(())
+}
+
+#[test]
+fn rollback_does_not_revive_an_ended_run() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let (_, id) = fixture_claim()?;
+    let markers = RollbackMarkers::main(root)?;
+    let run = fs::read(&markers.entry)?;
+    git(root, &["checkout", "--quiet", "-b", "work"])?;
+    git(root, &["add", "claimed.txt"])?;
+    git(root, &["commit", "--quiet", "-m", "checkpoint the work"])?;
+    let release = ["release", id.as_str(), "--json"];
+    let checkpoint = run_reader(reader, root, &release)?;
+    fixtures::assert_reservation_open(&checkpoint);
+    let answer: Value = serde_json::from_slice(&checkpoint.stdout)?;
+    assert_eq!(answer["status"], "outstanding");
+    let data = &answer["payload"]["data"];
+    assert_eq!(data["status"], "checkpointed");
+    assert_eq!(data["reservation_id"], id);
+    assert_eq!(data["marker"]["status"], "removed");
+    assert!(!markers.git.try_exists()?);
+    assert!(!markers.entry.try_exists()?);
+
+    git(root, &["remote", "remove", "origin"])?;
+    git(root, &["update-ref", "refs/heads/main", "HEAD"])?;
+    // Simulate a stale copy before the final release.
+    fs::write(&markers.entry, run)?;
+    let released = run_reader(reader, root, &release)?;
+    require_readable(&released, "release the integrated work")?;
+    assert!(!markers.git.try_exists()?);
+    assert!(!markers.entry.try_exists()?);
+    assert_eq!(
+        board_reservation(root, &id)?["lifecycle"]["status"],
+        "released_after_checkpoint"
+    );
+    Ok(())
+}
+
+#[test]
+fn publication_removes_the_entry_marker() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let markers = RollbackMarkers::two_open_runs(root)?;
+    let run = fs::read(&markers.git)?;
+    let claim = run_reader(
+        Path::new(BUILT_EXECUTABLE),
+        root,
+        &["claim", "--path", "file:next.txt", "--json"],
+    )?;
+    require_readable(&claim, "publish the next claim")?;
+    assert!(!markers.entry.try_exists()?);
+    assert_eq!(fs::read(markers.git)?, run);
+    Ok(())
+}
+
+struct LinkedClaim {
+    linked:   PathBuf,
+    admin:    PathBuf,
+    entry:    PathBuf,
+    original: Value,
+}
+
+fn linked_claim(
+    root: &Path,
+    parent: &Path,
+    name: &str,
+    branch: &str,
+    file: &str,
+) -> TestResult<LinkedClaim> {
+    let linked = parent.join(name);
+    let path = linked.to_str().ok_or("the checkout path must be UTF-8")?;
+    git(
+        root,
+        &["worktree", "add", "--quiet", "-b", branch, path, "HEAD"],
+    )?;
+    let first = run_reader(
+        Path::new(BUILT_EXECUTABLE),
+        &linked,
+        &["claim", "--path", &format!("file:{file}"), "--json"],
+    )?;
+    require_readable(&first, "claim the file in the linked checkout")?;
+    let original = fixtures::journal_events(root, "claim")
+        .pop()
+        .ok_or("missing linked claim")?;
+    Ok(LinkedClaim {
+        linked,
+        admin: root.join(".git/worktrees").join(name),
+        entry: root.join(".git/cargo-berth/worktrees").join(name),
+        original,
+    })
+}
+
+#[test]
+fn rollback_keeps_the_linked_run_for_a_plain_claim() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let parent = tempfile::tempdir()?;
+    let LinkedClaim {
+        linked,
+        admin,
+        entry,
+        original,
+    } = linked_claim(root, parent.path(), "linked", "work", "held.txt")?;
+    assert_eq!(original["scopes"][0]["path"], "held.txt");
+    let run = original["actor"]["run"]
+        .as_str()
+        .ok_or("missing linked run")?;
+    let markers = RollbackMarkers::migrate(&admin, &entry)?;
+
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let check = run_reader(reader, &linked, &["check", "file:held.txt", "--json"])?;
+    require_readable(&check, "check the held file in the linked checkout")?;
+    let answer: Value = serde_json::from_slice(&check.stdout)?;
+    let acquisition = &answer["payload"]["data"]["acquisition"];
+    assert_eq!(acquisition["kind"], "already_held");
+    assert_eq!(acquisition["reservation_id"], original["reservation_id"]);
+    assert_eq!(acquisition["coordination_run_id"], run);
+    assert!(!markers.entry.try_exists()?);
+    assert_eq!(fs::read_to_string(&markers.git)?.trim(), run);
+
+    RollbackMarkers::migrate(&admin, &entry)?;
+    let next = run_reader(
+        reader,
+        &linked,
+        &["claim", "--path", "file:next.txt", "--json"],
+    )?;
+    require_readable(&next, "continue the linked run with a plain claim")?;
+    let events = fixtures::journal_events(root, "claim");
+    let claim = events.last().ok_or("missing next claim")?;
+    assert_eq!(claim["scopes"][0]["path"], "next.txt");
+    assert_eq!(claim["actor"]["run"], run);
+    Ok(())
+}
+
+#[test]
+fn reused_checkout_name_does_not_inherit_the_run() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let parent = tempfile::tempdir()?;
+    let LinkedClaim {
+        linked,
+        admin,
+        entry,
+        original,
+    } = linked_claim(root, parent.path(), "reused", "original", "original.txt")?;
+    assert_eq!(original["scopes"][0]["path"], "original.txt");
+    let markers = RollbackMarkers::migrate(&admin, &entry)?;
+    assert_eq!(
+        original["actor"]["run"],
+        fs::read_to_string(&markers.entry)?.trim()
+    );
+    let path = linked.to_str().ok_or("the checkout path must be UTF-8")?;
+    git(root, &["worktree", "remove", path])?;
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "replacement",
+            path,
+            "HEAD",
+        ],
+    )?;
+    assert!(admin.is_dir());
+    assert!(markers.entry.try_exists()?);
+    let next = run_reader(
+        Path::new(BUILT_EXECUTABLE),
+        &linked,
+        &["claim", "--path", "file:next.txt", "--json"],
+    )?;
+    require_readable(&next, "claim in the replacement checkout")?;
+    let events = fixtures::journal_events(root, "claim");
+    let replacement = events.last().ok_or("missing replacement claim")?;
+    assert_eq!(replacement["scopes"][0]["path"], "next.txt");
+    let actor = &replacement["actor"];
+    assert_ne!(actor["worktree"], original["actor"]["worktree"]);
+    assert_ne!(actor["run"], original["actor"]["run"]);
+    Ok(())
+}
+
 #[test]
 fn init_pins_legacy_claim_target_once_and_keeps_it_after_trunk_edit() -> TestResult {
     let repository = fixture_repository()?;

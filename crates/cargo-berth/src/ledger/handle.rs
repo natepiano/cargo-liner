@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use super::compaction;
 use super::constants;
-use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::constants::CREATE_REPLACEMENT_JOURNAL;
 use super::constants::EARLIER_ENDS_CHECK_FILE_NAME;
 use super::constants::GATE_TARGETS_FILE_NAME;
@@ -1139,12 +1138,14 @@ impl Ledger {
     }
 
     /// Whether this worktree has a coordination-run marker, which can be malformed.
-    pub(crate) fn has_coordination_run_marker(worktree_context: &WorktreeContext) -> bool {
-        // An unreadable directory counts as a marker, so the sweep reports the error.
+    pub(crate) fn has_coordination_run_marker(
+        worktree_context: &WorktreeContext,
+        worktree_id: WorktreeId,
+    ) -> bool {
+        // An unreadable path counts as a marker so the sweep runs.
+        // Only an error in the Git folder stops the sweep.
         worktree_context
-            .administrative_directory()
-            .join(COORDINATION_RUN_MARKER_FILE_NAME)
-            .try_exists()
+            .probe_marker(worktree_id, false, |path| fs::metadata(path).map(|_| true))
             .unwrap_or(true)
     }
 

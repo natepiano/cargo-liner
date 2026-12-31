@@ -619,6 +619,7 @@ impl CheckAcquisitionDecision {
 /// The reservation selected by the lock-free check before any publication.
 pub(in crate::verb) struct HeldCheckAcquisition {
     committed:           Box<CommittedReservationAcquisition>,
+    worktree_id:         WorktreeId,
     coordination_run_id: CoordinationRunId,
     selection:           CheckReservationSelection,
 }
@@ -638,6 +639,7 @@ impl HeldCheckAcquisition {
         );
         Self {
             committed: Box::new(committed),
+            worktree_id: reservation.actor().worktree,
             coordination_run_id: reservation.actor().run,
             selection,
         }
@@ -670,7 +672,11 @@ impl HeldCheckAcquisition {
         let (acquisition, scopes, _) = first_touch_acquisition(
             *self.committed,
             self.coordination_run_id,
-            publish_coordination_run_marker(worktree_context, self.coordination_run_id),
+            publish_coordination_run_marker(
+                worktree_context,
+                self.worktree_id,
+                self.coordination_run_id,
+            ),
             self.selection
                 .reported_session_mapping_publication(session_mapping_publication),
         );
@@ -731,7 +737,8 @@ fn selected_active_reservation<'facts>(
 
 fn selection_is_published(context: &WorktreeContext, reservation: &Reservation) -> bool {
     let run = reservation.actor().run;
-    matches!(context.existing_coordination_run(), Ok(ExistingCoordinationRun::Present(marker)) if marker == run)
+    let marker = context.existing_coordination_run(reservation.actor().worktree);
+    matches!(marker, Ok(ExistingCoordinationRun::Present(id)) if id == run)
         && session::saved_mapping_names(
             &context.ledger_directory(),
             SessionReservationIdentity::new(run, reservation.id()),
@@ -1645,6 +1652,7 @@ fn transact_first_touch(
                             output,
                             session_mapping_publication,
                         },
+                        validation_context.worktree_id,
                         coordination_run_id,
                         reservation_selection,
                         &worktree_context,
@@ -1690,6 +1698,7 @@ fn transact_first_touch(
         |outcome| {
             first_touch_execution_from_outcome(
                 outcome,
+                validation_context.worktree_id,
                 coordination_run_id,
                 reservation_selection,
                 &worktree_context,
@@ -1786,6 +1795,7 @@ fn first_touch_execution_from_outcome(
         FirstTouchClaimRejection,
         CommittedReservationAcquisition,
     >,
+    worktree_id: WorktreeId,
     coordination_run_id: CoordinationRunId,
     reservation_selection: CheckReservationSelection,
     worktree_context: &WorktreeContext,
@@ -1823,7 +1833,7 @@ fn first_touch_execution_from_outcome(
             Ok(first_touch_acquired_execution(
                 output,
                 coordination_run_id,
-                publish_coordination_run_marker(worktree_context, coordination_run_id),
+                publish_coordination_run_marker(worktree_context, worktree_id, coordination_run_id),
                 reservation_selection.reported_session_mapping_publication(publication),
             ))
         },
@@ -1848,7 +1858,7 @@ fn first_touch_execution_from_outcome(
             Ok(first_touch_acquired_execution(
                 *output,
                 coordination_run_id,
-                publish_coordination_run_marker(worktree_context, coordination_run_id),
+                publish_coordination_run_marker(worktree_context, worktree_id, coordination_run_id),
                 session_mapping_publication,
             ))
         },
@@ -1991,10 +2001,11 @@ fn first_touch_acquisition(
 
 fn publish_coordination_run_marker(
     worktree_context: &WorktreeContext,
+    worktree_id: WorktreeId,
     coordination_run_id: CoordinationRunId,
 ) -> CoordinationRunMarkerPublication {
     worktree_context
-        .publish_coordination_run_marker(coordination_run_id)
+        .publish_coordination_run_marker(worktree_id, coordination_run_id)
         .map_or_else(
             |error| CoordinationRunMarkerPublication::Unavailable {
                 diagnostic: error.to_string(),
@@ -2032,7 +2043,11 @@ fn claim_execution_from_outcome(
         };
     }
     let coordination_run_id = event.actor.run;
-    let marker_publication = publish_coordination_run_marker(worktree_context, coordination_run_id);
+    let marker_publication = publish_coordination_run_marker(
+        worktree_context,
+        event.actor.worktree,
+        coordination_run_id,
+    );
     ClaimExecution::Claimed {
         reservation_id,
         target,
@@ -3888,6 +3903,7 @@ fn consume_named(
                     phase_start_head,
                     marker_publication: publish_coordination_run_marker(
                         &context.worktree_context,
+                        context.worktree_id,
                         context.run_validation.actor_run_id(),
                     ),
                     session_mapping_publication: publication,

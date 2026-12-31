@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- When Git has no run marker, marker readers check the checkout entry (List 7478).
+  Publication tries to remove the entry marker. Retirement removes only a marker for the released run.
+  A sweep tries to remove inactive or malformed markers.
 - The ledger can restore a lost Git identity and keeps a separate Bash baseline for each checkout identity (List 7478, row A).
 
 - Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).
