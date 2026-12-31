@@ -225,7 +225,6 @@ pub(crate) use snapshot::HolderFilesRequest;
 pub(crate) use snapshot::RepositorySnapshot;
 pub(crate) use snapshot::SCOPE_COMPARISON_MICROSECONDS;
 pub(crate) use snapshot::SCOPE_COMPARISONS;
-pub(crate) use snapshot::SCOPE_GIT_FALLBACKS;
 pub(crate) use snapshot::STATUS_MICROSECONDS;
 pub(crate) use snapshot::STATUS_PROCESSOR_MICROSECONDS;
 pub(crate) use snapshot::STATUS_READS;

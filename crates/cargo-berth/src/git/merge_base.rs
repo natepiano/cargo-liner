@@ -8,6 +8,7 @@ use gix::Repository;
 
 use super::parent_graph::CommitBits;
 use super::parent_graph::ParentGraph;
+use super::timing::ScopeFallback;
 #[cfg(test)]
 use crate::test_work;
 #[cfg(test)]
@@ -35,10 +36,12 @@ impl SharedHistory {
         repository: &Repository,
         acting: ObjectId,
         holder: ObjectId,
-    ) -> Result<ObjectId, MergeRequired> {
-        self.read(repository, acting, holder)?;
-        let acting = self.parent_graph.number(&acting).ok_or(MergeRequired)?;
-        let holder = self.parent_graph.number(&holder).ok_or(MergeRequired)?;
+    ) -> Result<ObjectId, ScopeFallback> {
+        let unreadable = ScopeFallback::UnreadableHistory;
+        self.read(repository, acting, holder)
+            .map_err(|_| unreadable)?;
+        let acting = self.parent_graph.number(&acting).ok_or(unreadable)?;
+        let holder = self.parent_graph.number(&holder).ok_or(unreadable)?;
         let acting_ancestors = self
             .acting_ancestors
             .entry(acting)
@@ -69,7 +72,8 @@ impl SharedHistory {
         }
         match candidates.as_slice() {
             [base] => Ok(*self.parent_graph.id(*base)),
-            _ => Err(MergeRequired),
+            [] => Err(ScopeFallback::NoMergeBase),
+            _ => Err(ScopeFallback::SeveralMergeBases),
         }
     }
 

@@ -123,6 +123,7 @@ use super::refs::RetentionRefMutation;
 use super::snapshot::CheckoutStatus;
 use super::snapshot::EditedPathStatus;
 use super::snapshot::HolderFilesRequest;
+use super::timing::ScopeFallback;
 use super::work;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -1362,7 +1363,7 @@ fn unique_merge_base(
     acting: ObjectId,
     holder: ObjectId,
     shared_history: &Mutex<SharedHistory>,
-) -> Result<ObjectId, MergeRequired> {
+) -> Result<ObjectId, ScopeFallback> {
     linear_merge_base(repository, acting, holder).or_else(|_| {
         shared_history
             .lock()
@@ -1391,7 +1392,8 @@ pub(super) fn dirty_file_changes(
     };
     let local = oid(acting)?;
     let foreign = oid(holder)?;
-    let base = unique_merge_base(&repository, local, foreign, shared_history)?;
+    let base = unique_merge_base(&repository, local, foreign, shared_history)
+        .map_err(|_| MergeRequired)?;
     // When the merge base is the holder commit, the target contains that commit.
     if base == foreign {
         return Ok(Vec::new());
@@ -1443,18 +1445,22 @@ fn comparison_commits<'repo>(
     target: &GitObjectId,
     commit: &GitObjectId,
     shared_history: &Mutex<SharedHistory>,
-) -> Result<ComparisonCommits<'repo>, GitError> {
+) -> Result<ComparisonCommits<'repo>, (ScopeFallback, GitError)> {
+    let unreadable = |error| (ScopeFallback::UnreadableHistory, error);
     let object_id = |id: &GitObjectId| {
         ObjectId::from_hex(id.to_string().as_bytes())
             .map_err(|error| failure(root, "read exact object id", error))
     };
-    let target = object_id(target)?;
-    let commit = object_id(commit)?;
-    let base = unique_merge_base(repository, target, commit, shared_history).map_err(|_| {
-        failure(
-            root,
-            COMPARE_GIT_TREES,
-            "a branch of the worktree and its target do not have exactly one merge base",
+    let target = object_id(target).map_err(unreadable)?;
+    let commit = object_id(commit).map_err(unreadable)?;
+    let base = unique_merge_base(repository, target, commit, shared_history).map_err(|reason| {
+        (
+            reason,
+            failure(
+                root,
+                COMPARE_GIT_TREES,
+                "a branch of the worktree and its target do not have exactly one merge base",
+            ),
         )
     })?;
     let read = |id| {
@@ -1463,9 +1469,9 @@ fn comparison_commits<'repo>(
             .map_err(|error| failure(root, "read a commit tree", error))
     };
     Ok(ComparisonCommits {
-        base:   read(base)?,
-        target: read(target)?,
-        holder: read(commit)?,
+        base:   read(base).map_err(unreadable)?,
+        target: read(target).map_err(unreadable)?,
+        holder: read(commit).map_err(unreadable)?,
     })
 }
 
@@ -1475,12 +1481,12 @@ pub(super) fn scope_paths(
     target: &GitObjectId,
     head: &GitObjectId,
     shared_history: &Mutex<SharedHistory>,
-) -> Result<Vec<ReservationScopePath>, MergeRequired> {
-    let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
-        return Err(MergeRequired);
+) -> Result<Vec<ReservationScopePath>, ScopeFallback> {
+    let Ok(RepositoryRead::InProcess(repository)) = open(root) else {
+        return Err(ScopeFallback::RepositorySettings);
     };
     let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
-        return Err(MergeRequired);
+        return Err(ScopeFallback::RepositorySettings);
     };
     if repository
         .objects
@@ -1489,7 +1495,9 @@ pub(super) fn scope_paths(
         .next()
         .is_some()
         || repository.namespace().is_some()
-        || repository.shallow_file().map_err(|_| MergeRequired)?
+        || repository
+            .shallow_file()
+            .map_err(|_| ScopeFallback::RepositorySettings)?
             != repository.common_dir().join("shallow")
         || [
             "GIT_OBJECT_DIRECTORY",
@@ -1501,7 +1509,7 @@ pub(super) fn scope_paths(
         .iter()
         .any(|key| std::env::var_os(key).is_some())
     {
-        return Err(MergeRequired);
+        return Err(ScopeFallback::RepositorySettings);
     }
     if repository
         .config_snapshot()
@@ -1511,16 +1519,16 @@ pub(super) fn scope_paths(
             sections.any(|section| section.contains_value_name("orderFile"))
         })
     {
-        return Err(MergeRequired);
+        return Err(ScopeFallback::DiffOrder);
     }
     let ComparisonCommits { base, holder, .. } =
         comparison_commits(root, &repository, target, head, shared_history)
-            .map_err(|_| MergeRequired)?;
-    let base = base.tree().map_err(|_| MergeRequired)?;
-    let holder = holder.tree().map_err(|_| MergeRequired)?;
+            .map_err(|(reason, _)| reason)?;
+    let base = base.tree().map_err(|_| ScopeFallback::UnreadableTree)?;
+    let holder = holder.tree().map_err(|_| ScopeFallback::UnreadableTree)?;
     command::with_spawn_lock(|| changed_tree_paths(root, &base, &holder, GitlinkPolicy::RequireGit))
-        .map_err(|_| MergeRequired)?
-        .map_err(|_| MergeRequired)
+        .map_err(|_| ScopeFallback::SpawnLock)?
+        .map_err(|(reason, _)| reason)
 }
 
 /// Let Git apply its history and diff settings. Validate every path before scope selection.
@@ -1570,17 +1578,20 @@ pub(super) fn committed_files_status(
         base,
         target,
         holder,
-    } = comparison_commits(root, &repository, request.target, commit, shared_history)?;
+    } = comparison_commits(root, &repository, request.target, commit, shared_history)
+        .map_err(|(_, error)| error)?;
     let tree_error = |error| failure(root, "read a commit tree", error);
     let base = base.tree().map_err(tree_error)?;
     let target = target.tree().map_err(tree_error)?;
     let commit = holder.tree().map_err(tree_error)?;
     command::with_spawn_lock(|| {
         let requested_changes = |from: &Tree<'_>| {
-            changed_tree_paths(root, from, &commit, GitlinkPolicy::Include).map(|mut paths| {
-                paths.retain(|path| request.selects(path));
-                paths
-            })
+            changed_tree_paths(root, from, &commit, GitlinkPolicy::Include)
+                .map_err(|(_, error)| error)
+                .map(|mut paths| {
+                    paths.retain(|path| request.selects(path));
+                    paths
+                })
         };
         let unmerged = requested_changes(&target)?;
         if unmerged.is_empty() {
@@ -1625,7 +1636,7 @@ fn changed_tree_paths(
     from: &Tree<'_>,
     to: &Tree<'_>,
     gitlinks: GitlinkPolicy,
-) -> Result<Vec<ReservationScopePath>, GitError> {
+) -> Result<Vec<ReservationScopePath>, (ScopeFallback, GitError)> {
     let mut recorder = Recorder::default();
     diff::tree(
         TreeRefIter::from_bytes(&from.data, from.id.kind()),
@@ -1634,7 +1645,12 @@ fn changed_tree_paths(
         &from.repo.objects,
         &mut recorder,
     )
-    .map_err(|error| failure(root, COMPARE_GIT_TREES, error))?;
+    .map_err(|error| {
+        (
+            ScopeFallback::UnreadableTree,
+            failure(root, COMPARE_GIT_TREES, error),
+        )
+    })?;
     let source = GitOutputSource::InProcess(GIT_DIFF_COMMAND, root);
     let mut paths = Vec::new();
     for change in recorder.records {
@@ -1655,10 +1671,18 @@ fn changed_tree_paths(
         if matches!(gitlinks, GitlinkPolicy::RequireGit)
             && (mode.is_commit() || previous.is_commit())
         {
-            return Err(failure(root, COMPARE_GIT_TREES, "changed gitlink"));
+            return Err((
+                ScopeFallback::Gitlink,
+                failure(root, COMPARE_GIT_TREES, "changed gitlink"),
+            ));
         }
         if !mode.is_tree() {
-            paths.push(source.path(&source.text(path.into())?)?);
+            paths.push(
+                source
+                    .text(path.into())
+                    .and_then(|name| source.path(&name))
+                    .map_err(|error| (ScopeFallback::UnsupportedPath, error))?,
+            );
         }
     }
     Ok(paths)
@@ -1688,6 +1712,7 @@ pub(super) fn merge_result_paths(
             .find_tree(object_id(result_tree, "parse merge result tree id")?)
             .map_err(|error| failure(root, "read merge result tree", error))?;
         changed_tree_paths(root, &trunk, &result, GitlinkPolicy::Include)
+            .map_err(|(_, error)| error)
             .map(RepositoryRead::InProcess)
     })
     .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
@@ -1864,6 +1889,7 @@ mod tests {
     use super::MAXIMUM_STATUS_PATHSPECS;
     use super::READ_WITHOUT_GIT_PROCESS;
     use super::RepositoryRead;
+    use super::ScopeFallback;
     use super::SharedHistory;
     use super::attributes_are_known;
     use super::dirty_file_changes;
@@ -2455,8 +2481,8 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ScopeRoute {
         InProcess,
-        Git,
-        GitFailure,
+        Git(ScopeFallback),
+        GitFailure(ScopeFallback),
     }
 
     #[track_caller]
@@ -2470,8 +2496,11 @@ mod tests {
         let history = Mutex::new(SharedHistory::default());
         let direct = super::scope_paths(root, target, head, &history);
         assert_eq!(
-            direct.is_ok(),
-            expected == ScopeRoute::InProcess,
+            direct.as_ref().err().copied(),
+            match expected {
+                ScopeRoute::InProcess => None,
+                ScopeRoute::Git(reason) | ScopeRoute::GitFailure(reason) => Some(reason),
+            },
             "{target}...{head}"
         );
         let actual = snapshot.committed_scope_paths(root, target, head);
@@ -2498,7 +2527,7 @@ mod tests {
         });
         assert_eq!(
             git.is_err(),
-            expected == ScopeRoute::GitFailure,
+            matches!(expected, ScopeRoute::GitFailure(_)),
             "{target}...{head}: {git:?}"
         );
         if let Err(error) = git {
@@ -2556,8 +2585,8 @@ mod tests {
             (5, 2, ScopeRoute::InProcess),
             (2, 5, ScopeRoute::InProcess),
             (3, 6, ScopeRoute::InProcess),
-            (6, 7, ScopeRoute::Git),
-            (8, 2, ScopeRoute::GitFailure),
+            (6, 7, ScopeRoute::Git(ScopeFallback::SeveralMergeBases)),
+            (8, 2, ScopeRoute::GitFailure(ScopeFallback::NoMergeBase)),
         ] {
             assert_scope_paths(
                 &snapshot,
@@ -2582,16 +2611,16 @@ mod tests {
         let check = |route| assert_scope_paths(&snapshot, root, base, &head, route);
         for file in [".git/info/grafts", ".git/shallow"] {
             fixture.write(file, &format!("{head}\n"))?;
-            check(ScopeRoute::GitFailure)?;
+            check(ScopeRoute::GitFailure(ScopeFallback::RepositorySettings))?;
             fixture.remove(file)?;
             check(ScopeRoute::InProcess)?;
         }
         fixture.git(&["replace", &head.to_string(), &base.to_string()])?;
-        check(ScopeRoute::GitFailure)?;
+        check(ScopeRoute::GitFailure(ScopeFallback::RepositorySettings))?;
         fixture.git(&["replace", "-d", &head.to_string()])?;
         fixture.git(&["config", "diff.orderFile", "order"])?;
         fixture.write("order", &format!("{SECONDARY_PATH}\n"))?;
-        let ordered = check(ScopeRoute::Git)?;
+        let ordered = check(ScopeRoute::Git(ScopeFallback::DiffOrder))?;
         assert_eq!(
             ordered
                 .iter()
@@ -2600,7 +2629,7 @@ mod tests {
             [SECONDARY_PATH, PRIMARY_PATH]
         );
         fixture.remove("order")?;
-        check(ScopeRoute::GitFailure)?;
+        check(ScopeRoute::GitFailure(ScopeFallback::DiffOrder))?;
         Ok(())
     }
 
@@ -2614,7 +2643,7 @@ mod tests {
             let route = if std::env::var_os("CARGO_BERTH_SCOPE_SHELL").is_some() {
                 ScopeRoute::InProcess
             } else {
-                ScopeRoute::Git
+                ScopeRoute::Git(ScopeFallback::RepositorySettings)
             };
             assert_scope_paths(&snapshot, root, &base, &head, route)?;
             return Ok(());
@@ -2652,7 +2681,10 @@ mod tests {
         };
         configure("core.useReplaceRefs", "false")?;
         configure("gitoxide.objects.replaceRefBase", "refs/custom/")?;
-        assert_eq!(check(ScopeRoute::Git)?[0].as_str(), "added");
+        assert_eq!(
+            check(ScopeRoute::Git(ScopeFallback::RepositorySettings))?[0].as_str(),
+            "added"
+        );
         command::query(
             &linked,
             [
@@ -2665,10 +2697,10 @@ mod tests {
         .success()?;
         configure("core.useReplaceRefs", "true")?;
         configure("gitoxide.core.shallowFile", &format!("{boundary}-absent"))?;
-        check(ScopeRoute::Git)?;
+        check(ScopeRoute::Git(ScopeFallback::RepositorySettings))?;
         configure("gitoxide.core.shallowFile", boundary)?;
         fixture.write(".git/shallow", &format!("{head}\n"))?;
-        check(ScopeRoute::GitFailure)?;
+        check(ScopeRoute::GitFailure(ScopeFallback::RepositorySettings))?;
         fixture.remove(".git/shallow")?;
         command::query(
             &linked,
@@ -2682,7 +2714,7 @@ mod tests {
         .success()?;
         configure("gitoxide.core.refsNamespace", "custom")?;
         fixture.git(&["update-ref", &format!("refs/replace/{old}"), &new])?;
-        check(ScopeRoute::Git)?;
+        check(ScopeRoute::Git(ScopeFallback::RepositorySettings))?;
         Ok(())
     }
 
@@ -2739,13 +2771,15 @@ mod tests {
         let target = fixture.commit("target")?;
         let snapshot = RepositorySnapshot::discover(root)?;
         let check = |route| assert_scope_paths(&snapshot, root, &target, &head, route);
-        for expression in [
-            head.to_string(),
-            format!("{head}^{{tree}}"),
-            format!("{head}:src"),
-            base.to_string(),
-            format!("{base}^{{tree}}"),
-            target.to_string(),
+        let history = ScopeFallback::UnreadableHistory;
+        let tree = ScopeFallback::UnreadableTree;
+        for (expression, reason) in [
+            (head.to_string(), history),
+            (format!("{head}^{{tree}}"), tree),
+            (format!("{head}:src"), tree),
+            (base.to_string(), history),
+            (format!("{base}^{{tree}}"), tree),
+            (target.to_string(), history),
         ] {
             let output = command::git_output(root, ["rev-parse", &expression])?;
             assert!(output.status.success(), "{output:?}");
@@ -2755,7 +2789,7 @@ mod tests {
             let saved = root.join(".git/saved-object");
             check(ScopeRoute::InProcess)?;
             std::fs::rename(&object, &saved)?;
-            check(ScopeRoute::GitFailure)?;
+            check(ScopeRoute::GitFailure(reason))?;
             std::fs::rename(saved, object)?;
         }
         check(ScopeRoute::InProcess)?;
@@ -2773,7 +2807,13 @@ mod tests {
         let link = refs::head_object_id(root)?;
         let snapshot = RepositorySnapshot::discover(root)?;
         let check = |expected: &[&str]| -> FixtureResult {
-            let paths = assert_scope_paths(&snapshot, root, base, &link, ScopeRoute::Git)?;
+            let paths = assert_scope_paths(
+                &snapshot,
+                root,
+                base,
+                &link,
+                ScopeRoute::Git(ScopeFallback::Gitlink),
+            )?;
             assert_eq!(
                 paths
                     .iter()
@@ -2796,7 +2836,13 @@ mod tests {
         fixture.git(&["rm", "--cached", "module"])?;
         fixture.write("module", "regular file")?;
         let file = fixture.commit("replace the gitlink with a file")?;
-        assert_scope_paths(&snapshot, root, &link, &file, ScopeRoute::Git)?;
+        assert_scope_paths(
+            &snapshot,
+            root,
+            &link,
+            &file,
+            ScopeRoute::Git(ScopeFallback::Gitlink),
+        )?;
         Ok(())
     }
 
@@ -2832,7 +2878,13 @@ mod tests {
             .success()?;
             fixture.git(&["commit", "-qm", "invalid name"])?;
             let invalid = refs::head_object_id(root)?;
-            assert_scope_paths(&snapshot, root, &head, &invalid, ScopeRoute::GitFailure)?;
+            assert_scope_paths(
+                &snapshot,
+                root,
+                &head,
+                &invalid,
+                ScopeRoute::GitFailure(ScopeFallback::UnsupportedPath),
+            )?;
             let observation = HolderScopeChanges::observe(&snapshot, root, &head, &invalid);
             assert!(observation.is_err());
             fixture.git(&["reset", "--mixed", &head.to_string()])?;
@@ -2858,8 +2910,11 @@ mod tests {
         fixture.write(SECONDARY_PATH, "staged")?;
         fixture.git(&["add", SECONDARY_PATH])?;
         fixture.write(SECONDARY_PATH, "secondary\n")?;
-        for route in [ScopeRoute::InProcess, ScopeRoute::Git] {
-            if route == ScopeRoute::Git {
+        for route in [
+            ScopeRoute::InProcess,
+            ScopeRoute::Git(ScopeFallback::DiffOrder),
+        ] {
+            if route == ScopeRoute::Git(ScopeFallback::DiffOrder) {
                 fixture.git(&["config", "diff.orderFile", "/dev/null"])?;
             }
             let snapshot = RepositorySnapshot::discover(root)?;
@@ -4083,7 +4138,7 @@ mod tests {
             fixture.root(),
             &fixture.phase_start_head,
             &fixture.phase_start_head,
-            ScopeRoute::Git,
+            ScopeRoute::Git(ScopeFallback::RepositorySettings),
         )?;
         Ok(())
     }

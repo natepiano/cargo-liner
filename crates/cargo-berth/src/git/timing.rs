@@ -87,20 +87,58 @@ impl SlowestGit {
     }
 }
 
+/// Declaration order gives the record alphabetical order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) enum ScopeFallback {
+    DiffOrder,
+    Gitlink,
+    NoMergeBase,
+    RepositorySettings,
+    SeveralMergeBases,
+    SpawnLock,
+    UnreadableHistory,
+    UnreadableTree,
+    UnsupportedPath,
+}
+
+#[derive(Clone, Serialize)]
+struct ScopeTimes {
+    reason:     ScopeFallback,
+    count:      u64,
+    #[serde(serialize_with = "serialize_milliseconds")]
+    search_ms:  Duration,
+    #[serde(serialize_with = "serialize_milliseconds")]
+    git_ms:     Duration,
+    #[serde(serialize_with = "serialize_milliseconds")]
+    longest_ms: Duration,
+}
+
+pub(super) fn record_scope_fallback(reason: ScopeFallback, search: Duration, git: Duration) {
+    let search = Duration::from_micros(microseconds(search));
+    let git = Duration::from_micros(microseconds(git));
+    FINISHED_GIT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert_scope_fallback(reason, search, git);
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct FinishedGit {
     #[serde(rename = "git_ms", serialize_with = "serialize_milliseconds")]
-    total:       Duration,
-    slowest_git: SlowestGit,
+    total:           Duration,
+    slowest_git:     SlowestGit,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    git_logs:    Vec<SlowLog>,
+    git_logs:        Vec<SlowLog>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scope_fallbacks: Vec<ScopeTimes>,
 }
 
 impl FinishedGit {
     pub(super) const EMPTY: Self = Self {
-        total:       Duration::ZERO,
-        slowest_git: SlowestGit::NoProcess,
-        git_logs:    Vec::new(),
+        total:           Duration::ZERO,
+        slowest_git:     SlowestGit::NoProcess,
+        git_logs:        Vec::new(),
+        scope_fallbacks: Vec::new(),
     };
 
     pub(crate) fn snapshot() -> Self {
@@ -108,6 +146,10 @@ impl FinishedGit {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn scope_git_fallbacks(&self) -> u64 {
+        self.scope_fallbacks.iter().map(|entry| entry.count).sum()
     }
 
     pub(super) fn record(&mut self, operation: &str, lifetime: Duration, work: GitWork) {
@@ -191,6 +233,29 @@ pub(super) fn record_log(elapsed: Duration, log: impl FnOnce() -> SlowLog) {
 }
 
 impl FinishedGit {
+    fn insert_scope_fallback(&mut self, reason: ScopeFallback, search: Duration, git: Duration) {
+        let entries = &mut self.scope_fallbacks;
+        match entries.binary_search_by_key(&reason, |entry| entry.reason) {
+            Ok(index) => {
+                let entry = &mut entries[index];
+                entry.count += 1;
+                entry.search_ms += search;
+                entry.git_ms += git;
+                entry.longest_ms = entry.longest_ms.max(search + git);
+            },
+            Err(index) => entries.insert(
+                index,
+                ScopeTimes {
+                    reason,
+                    count: 1,
+                    search_ms: search,
+                    git_ms: git,
+                    longest_ms: search + git,
+                },
+            ),
+        }
+    }
+
     pub(super) fn insert_log(&mut self, elapsed: Duration, log: impl FnOnce() -> SlowLog) {
         let logs = &mut self.git_logs;
         let index = logs.partition_point(|entry| entry.elapsed >= elapsed);
