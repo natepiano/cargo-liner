@@ -185,6 +185,11 @@ impl Drop for RunWrapper {
 }
 
 impl RunWrapper {
+    pub(crate) fn select_compiler() -> Result<()> {
+        DriverCompiler::for_build()?;
+        Ok(())
+    }
+
     pub(crate) fn resolve(
         target_directory: &Path,
         executable: &mut RunningExecutable,
@@ -583,7 +588,7 @@ const fn driver_setup_failure(error: Error) -> MendFailure {
 
 /// Run analysis and fix validation with mend as `RUSTC_WORKSPACE_WRAPPER`.
 ///
-/// `DriverCompiler` sets the workspace wrapper and selects rustc from the build sysroot together.
+/// `DriverCompiler` sets the workspace wrapper and uses rustc from the selected sysroot.
 /// This prevents metadata mismatches when the project selects another compiler release.
 /// Cargo retains artifacts for each compiler in the same target directory under separate hashes.
 /// The run opens its executable before Cargo metadata resolution.

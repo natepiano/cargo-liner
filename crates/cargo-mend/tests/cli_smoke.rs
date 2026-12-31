@@ -667,3 +667,198 @@ fn fix_dry_run_smoke_reports_and_preserves_files() {
         fs::read_to_string(temp.path().join(HELPERS_FILE_PATH)).expect(READ_HELPERS_EXPECTATION);
     assert!(helpers.contains(EXPECTED_PUBLIC_INTERNAL_FUNCTION));
 }
+
+#[cfg(target_os = "linux")]
+mod moved_compiler {
+    use std::env;
+    use std::ffi::OsStr;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::process::Command;
+
+    use anyhow::Context;
+    use anyhow::Result;
+    use anyhow::ensure;
+    use regex::bytes::Regex;
+    use serde::Deserialize;
+    use walkdir::WalkDir;
+
+    use super::MEMBER_MANIFEST;
+    use super::mend_command;
+    use super::single_compile_target;
+
+    const BUILD: &str = env!("MEND_BUILD_SYSROOT");
+    const HASH: &str = env!("MEND_BUILD_RUSTC_COMMIT_HASH");
+    const HOST: &str = env!("MEND_BUILD_RUSTC_HOST");
+    const RELEASE: &str = env!("MEND_BUILD_RUSTC_RELEASE");
+    const SHIM: &str = r#"#!/bin/sh
+case "$*" in
+    -vV) "$REAL_RUSTC" -vV | sed "s/^commit-hash: .*/commit-hash: $TEST_HASH/" ;;
+    "--print sysroot") echo "$ACTIVE_ROOT" ;;
+    *) exec "$REAL_RUSTC" --sysroot "$ACTIVE_ROOT" "$@" ;;
+esac
+"#;
+
+    fn copy_mend(source: &Path, destination: &Path) -> Result<String> {
+        let missing = format!("/{}", "x".repeat(BUILD.len() - 1));
+        assert!(!Path::new(&missing).try_exists()?);
+        let mut bytes = fs::read(source)?;
+        let pattern = Regex::new(&regex::escape(BUILD))?;
+        let offsets: Vec<_> = pattern
+            .find_iter(&bytes)
+            .map(|found| found.range())
+            .collect();
+        ensure!(
+            !offsets.is_empty(),
+            "The program contains no build sysroot text"
+        );
+        for range in offsets {
+            bytes[range].copy_from_slice(missing.as_bytes());
+        }
+        fs::write(destination, bytes)?;
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o755))?;
+        Ok(missing)
+    }
+
+    #[derive(Deserialize)]
+    struct Query {
+        request: Request,
+        stdout:  Vec<u8>,
+        stderr:  Vec<u8>,
+    }
+
+    #[derive(Deserialize)]
+    struct Request {
+        compiler:    String,
+        arguments:   Vec<OsString>,
+        environment: Vec<(String, OsString)>,
+    }
+
+    fn check_cache(cache: &Path, missing: &str, compiler: &Path, active: &Path) -> Result<()> {
+        let forbidden = Regex::new(&format!(
+            "{}|{}",
+            regex::escape(missing),
+            regex::escape(BUILD)
+        ))?;
+        let mut queries = 0;
+        let mut matching_answers = 0;
+        for entry in WalkDir::new(cache) {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type().is_file()
+                || path.parent().and_then(Path::file_name) != Some(OsStr::new("toolchain-queries"))
+                || path.extension() != Some(OsStr::new("json"))
+            {
+                continue;
+            }
+            let query: Query = serde_json::from_slice(&fs::read(path)?)?;
+            let request = query.request;
+            assert_eq!(
+                request.compiler,
+                compiler.to_str().context("compiler path")?
+            );
+            let check = |bytes: &[u8]| {
+                assert!(
+                    !forbidden.is_match(bytes),
+                    "wrong folder in toolchain query"
+                );
+            };
+            check(request.compiler.as_bytes());
+            for argument in &request.arguments {
+                check(argument.as_encoded_bytes());
+            }
+            for (name, value) in request.environment {
+                check(name.as_bytes());
+                check(value.as_encoded_bytes());
+            }
+            check(&query.stdout);
+            check(&query.stderr);
+            if request.arguments.iter().any(|arg| arg == "--print=sysroot")
+                && query
+                    .stdout
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line == active.as_os_str().as_encoded_bytes())
+            {
+                matching_answers += 1;
+            }
+            queries += 1;
+        }
+        assert!(queries > 0, "missing toolchain queries");
+        assert!(
+            matching_answers > 0,
+            "missing selected sysroot in compiler answers"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn copied_mend_requires_the_same_compiler_in_another_folder() -> Result<()> {
+        assert!(
+            !HASH.is_empty() && HASH.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "unknown build hash"
+        );
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let active = root.join("active");
+        let bin = active.join("bin");
+        fs::create_dir_all(&bin)?;
+        // The real path of librustc_driver gives BUILD here and the selected sysroot elsewhere.
+        symlink(Path::new(BUILD).join("lib"), active.join("lib"))?;
+        let compiler = bin.join("rustc");
+        fs::write(&compiler, SHIM)?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755))?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("Cargo.toml"), MEMBER_MANIFEST)?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        single_compile_target(root);
+
+        let original = mend_command();
+        let copy = root.join("cargo-mend");
+        let missing = copy_mend(Path::new(original.get_program()), &copy)?;
+        let mut command = Command::new(copy);
+        for (key, value) in original.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        let path = env::var_os("PATH").context("missing PATH")?;
+        let cache = root.join("cache");
+        command
+            .current_dir(root)
+            .env(
+                "PATH",
+                env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?,
+            )
+            .env("LD_LIBRARY_PATH", active.join("lib"))
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("ACTIVE_ROOT", &active)
+            .env("REAL_RUSTC", Path::new(BUILD).join("bin/rustc"));
+        let output = command.env("TEST_HASH", HASH).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(256)])
+        );
+        check_cache(&cache, &missing, &compiler, &active)?;
+
+        // The compiler mismatch must stop mend before Cargo reads the invalid manifest.
+        fs::write(root.join("Cargo.toml"), "[")?;
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        let refused = command.env("TEST_HASH", other).output()?;
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(&missing));
+        for hash in [HASH, other] {
+            assert!(stderr.contains(&format!(
+                "release {RELEASE}, commit hash {hash}, host {HOST}"
+            )));
+        }
+        Ok(())
+    }
+}

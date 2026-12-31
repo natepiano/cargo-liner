@@ -26,7 +26,7 @@ use super::toolchain_probes::ProbeInvocation;
 use super::visibility;
 use super::visibility::FindingsPersistence;
 use crate::reporting::EXIT_CODE_ERROR;
-use crate::rustc_release::RUSTC_BIN;
+use crate::rustc_identity::RUSTC_BIN;
 
 #[cfg(test)]
 mod fixture;

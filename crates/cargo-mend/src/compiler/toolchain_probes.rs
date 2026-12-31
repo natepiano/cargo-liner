@@ -272,7 +272,14 @@ mod tests {
             request(&compiler, "-vV")?,
             project,
         )?;
-        assert_eq!(fs::read(counter)?, b"xxxx");
+        assert_eq!(fs::read(&counter)?, b"xxxx");
+        // A hard link keeps the compiler size and modification time identical.
+        let other_compiler = project.join("other/compiler");
+        fs::create_dir(project.join("other"))?;
+        fs::hard_link(&compiler, &other_compiler)?;
+        let other = read_or_run(cache.directory(), request(&other_compiler, "-vV")?, project)?;
+        assert_eq!(other.request.compiler, other_compiler);
+        assert_eq!(fs::read(counter)?, b"xxxxx");
         Ok(())
     }
 

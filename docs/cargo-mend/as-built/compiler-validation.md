@@ -8,10 +8,29 @@ Paths below are relative to `crates/cargo-mend/src/`.
 ## Compiler selection
 
 `compiler/build/driver_compiler.rs` defines `DriverCompiler`.
-`DriverCompiler::for_build() -> Result<&'static DriverCompiler>` caches the compiler selected from `MEND_BUILD_SYSROOT`.
-The expected compiler is `bin/rustc` inside that sysroot.
-A missing compiler reports the expected location.
-The selected project's toolchain file does not replace this compiler.
+`DriverCompiler::for_build()` keeps one result for the run.
+It first checks for `bin/rustc` in `MEND_BUILD_SYSROOT`.
+If the file exists, the driver uses it without another compiler query.
+
+If the file is missing, the driver checks the active compiler.
+It uses the output of `rustc -vV` that release dispatch already read from `PATH` in the current directory.
+The release, commit hash and host must match the values that `build.rs` recorded.
+Both compilers must report a known commit hash.
+Only then does the driver ask for the folder with `rustc --print sysroot`.
+It repeats the identity check with `bin/rustc -vV` in that folder.
+Release dispatch alone still accepts a release without a host or hash.
+
+Each refusal names the build folder.
+A mismatch shows both identities.
+For equal releases, the message identifies each compiler that lacks a commit hash.
+If no active toolchain answers, the message gives the cause.
+If the active folder lacks `bin/rustc`, the message gives the expected path.
+
+The system loads `librustc_driver` before mend starts.
+On the other machine, the start script must set the library path before it runs mend.
+On Linux, set `LD_LIBRARY_PATH` to the toolchain's `lib` folder.
+The driver derives its sysroot from the real path of `librustc_driver`, which points to the original folder only through the test link.
+Only Linux has a full test for a second folder. No Mac test covers this case.
 
 `configure(&self, &mut Command, &Path)` sets `RUSTC` and `RUSTC_WORKSPACE_WRAPPER` together.
 It removes the passthrough wrapper setting.
@@ -59,11 +78,14 @@ Each start of a binary that links librustc_driver (mend, rustc, rustfmt) costs 2
 `MEND_TOOLCHAIN_PROBES` gives the directory to the wrapper process.
 
 `ProbeRequest` keys a query by the compiler path, `CompilerIdentity` (size and modified time), the arguments and the toolchain variables.
-The key holds no working directory and no wrapper path, so every project shares one answer.
+Two compiler folders have different keys even when both paths name the same file.
+Projects can share answers because the key omits the working directory and the wrapper path.
+The findings cache checks the mend build, schema, configuration and crate root.
+It needs no compiler folder in the key because the second folder must supply the same compiler.
 `read_or_run` keeps only successful answers.
 
 Cargo also keeps its own answers in `target/.rustc_info.json`.
-A run with a warm target directory therefore starts no compiler query, and the cache above serves only new target directories.
+A different compiler folder makes Cargo ask again, even when the target directory contains previous answers.
 
 `fixes/runner/function_length/formatter.rs::nightly_probe` returns Available without a `rustfmt --version` run when `rustup which` names an existing file.
 `nightly_executable` holds the one lookup for the command and the probe.
@@ -120,7 +142,9 @@ Launcher and machine-load costs must be separated from compiler work when invest
 7. Reuse validation only while its source and build context remain valid.
 8. Key a kept compiler answer by the compiler's identity, never by the project.
 
-A rustc-free wrapper binary would save no load in a warm run: Cargo makes no compiler query there, and a one-package crate passes no unit through.
+On a warm run, Cargo skips the compiler query only while the compiler fingerprint and the query stay the same.
+In a project with one package, the analysis wrapper forwards no compilation unit to a separate rustc process.
+A wrapper without rustc would save no library load.
 On the Mac, `DYLD_PRINT_LIBRARIES` does not reach Cargo's child processes, so it cannot count librustc_driver loads.
 
 Help and build-info currently open the executable before their early returns.

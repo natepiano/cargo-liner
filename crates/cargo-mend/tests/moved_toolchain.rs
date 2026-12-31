@@ -19,7 +19,7 @@ const TEST_TOOLCHAIN: &str = "MEND_TEST_MOVED_TOOLCHAIN";
 const TEST_HOST: &str = "test-host";
 const RUSTC_SHIM: &str = r#"#!/bin/sh
 case "$1" in
-    -vV) printf '%s\n' 'release: 1.100.1' ;;
+    -vV) printf '%s\n' 'release: 1.100.1' 'commit-hash: abc' 'host: test-host' ;;
     *) readlink "$MEND_TEST_MOVED_TOOLCHAIN" ;;
 esac
 "#;
@@ -78,12 +78,14 @@ fn run_build_script(command: &mut Command) -> Result<String> {
     assert!(
         output.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(1024)])
     );
     String::from_utf8(output.stdout).context("read build-script directives")
 }
 
 fn assert_sysroot_directives(output: &str, sysroot: &Path) {
+    assert_directive(output, "cargo:rustc-env=MEND_BUILD_RUSTC_COMMIT_HASH=abc");
+    assert_directive(output, "cargo:rustc-env=MEND_BUILD_RUSTC_HOST=test-host");
     let library = sysroot.join("lib");
     let rustlib = library.join("rustlib").join(TEST_HOST).join("lib");
     assert_directive(
@@ -105,6 +107,6 @@ fn assert_sysroot_directives(output: &str, sysroot: &Path) {
 fn assert_directive(output: &str, directive: &str) {
     assert!(
         output.lines().any(|line| line == directive),
-        "Missing {directive} in:\n{output}"
+        "Missing {directive}"
     );
 }
