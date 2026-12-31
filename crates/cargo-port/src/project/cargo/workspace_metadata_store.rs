@@ -6,9 +6,15 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 
+use cargo_metadata::Metadata;
+use cargo_metadata::PackageId;
+
+use super::dispatch_generations::DispatchFreshness;
+use super::dispatch_generations::DispatchGenerations;
+use super::manifest_fingerprint::ManifestFingerprint;
 use super::workspace_metadata::PackageRecord;
-use super::workspace_metadata::WorkspaceMetadata;
 use crate::constants::CARGO_TOML;
 use crate::project::AbsolutePath;
 use crate::scan::DiskUsageMeasurements;
@@ -20,10 +26,60 @@ pub(crate) enum TargetSizeUpdate {
     Stale,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum DispatchFreshness {
-    Current,
-    Stale,
+/// A single workspace's resolved `cargo metadata` output.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceMetadata {
+    /// Dispatch root used as the stable metadata-store key and checkout owner.
+    pub declared_checkout_root:   AbsolutePath,
+    pub target_directory:         AbsolutePath,
+    pub packages:                 HashMap<PackageId, PackageRecord>,
+    pub fingerprint:              ManifestFingerprint,
+    /// Byte size of `target_directory` when it lives *outside*
+    /// `declared_checkout_root` (a sharer — e.g. redirected by
+    /// `CARGO_TARGET_DIR` or an ancestor `.cargo/config.toml`).
+    /// `None` for in-tree targets (the scan walker's
+    /// `in_project_target` covers those) and until the
+    /// out-of-tree walk has reported back. Populated by
+    /// [`crate::scan::BackgroundMsg::OutOfTreeTargetSize`] arrivals
+    /// via `WorkspaceMetadataStore::set_out_of_tree_target_bytes`.
+    pub out_of_tree_target_bytes: Option<u64>,
+}
+
+impl WorkspaceMetadata {
+    pub(crate) fn from_cargo_metadata(
+        declared_checkout_root: AbsolutePath,
+        metadata: &Metadata,
+        fingerprint: ManifestFingerprint,
+    ) -> Self {
+        let target_directory =
+            AbsolutePath::from(PathBuf::from(metadata.target_directory.as_std_path()));
+        let packages = metadata
+            .packages
+            .iter()
+            .map(|package| (package.id.clone(), PackageRecord::from(package)))
+            .collect();
+        Self {
+            declared_checkout_root,
+            target_directory,
+            packages,
+            fingerprint,
+            out_of_tree_target_bytes: None,
+        }
+    }
+
+    /// Ignore the size if `target_directory` differs from `target_dir`.
+    /// A later `cargo metadata` run may have redirected the target before the walk finished.
+    fn set_out_of_tree_target_bytes(
+        &mut self,
+        target_dir: &AbsolutePath,
+        bytes: u64,
+    ) -> TargetSizeUpdate {
+        if self.target_directory != *target_dir {
+            return TargetSizeUpdate::Stale;
+        }
+        self.out_of_tree_target_bytes = Some(bytes);
+        TargetSizeUpdate::Applied
+    }
 }
 
 pub(crate) enum CheckoutMetadataCoverage<T> {
@@ -48,10 +104,7 @@ pub(crate) struct WorkspaceMetadataStore {
     /// `DiskUsageMeasurements` shares disk indexes between startup scans and watcher updates.
     pub(crate) disk_usage:         DiskUsageMeasurements,
     by_checkout_root:              HashMap<AbsolutePath, WorkspaceMetadata>,
-    /// Latest dispatch stamp for each checkout. The process-wide sequence
-    /// prevents a removed and recreated checkout from accepting old replies.
-    pub dispatch_generations:      HashMap<AbsolutePath, u64>,
-    latest_dispatch:               u64,
+    pub dispatch_generations:      DispatchGenerations,
     pub(crate) metadata_refreshes: MetadataRefreshQueue,
 }
 
@@ -60,12 +113,12 @@ impl WorkspaceMetadataStore {
 
     pub(crate) fn retain_checkouts(&mut self, mut is_active: impl FnMut(&AbsolutePath) -> bool) {
         self.by_checkout_root.retain(|root, _| is_active(root));
-        self.dispatch_generations.retain(|root, _| is_active(root));
+        self.dispatch_generations.retain_checkouts(is_active);
     }
 
     pub(crate) fn remove_checkout(&mut self, root: &AbsolutePath) {
         self.by_checkout_root.remove(root);
-        self.dispatch_generations.remove(root);
+        self.dispatch_generations.remove_checkout(root);
     }
 
     /// Look up the metadata keyed by `checkout_root`.
@@ -140,11 +193,9 @@ impl WorkspaceMetadataStore {
         );
     }
 
-    /// Stamp the cached out-of-tree target size onto an existing metadata
-    /// entry. No-op when `checkout_root` has no metadata (it may have
-    /// been replaced between dispatch and arrival) or when the entry's
-    /// current `target_directory` no longer matches `target_dir` (a follow-
-    /// up `cargo metadata` redirected the target before the walk landed).
+    /// Update the cached out-of-tree target size for `checkout_root`.
+    /// Return `TargetSizeUpdate::Stale` if the checkout has no metadata.
+    /// Another checkout may have replaced it between dispatch and arrival.
     pub(crate) fn set_out_of_tree_target_bytes(
         &mut self,
         checkout_root: &AbsolutePath,
@@ -154,35 +205,20 @@ impl WorkspaceMetadataStore {
         let Some(workspace_metadata) = self.by_checkout_root.get_mut(checkout_root) else {
             return TargetSizeUpdate::Stale;
         };
-        if workspace_metadata.target_directory != *target_dir {
-            return TargetSizeUpdate::Stale;
-        }
-        workspace_metadata.out_of_tree_target_bytes = Some(bytes);
-        TargetSizeUpdate::Applied
+        workspace_metadata.set_out_of_tree_target_bytes(target_dir, bytes)
     }
 
-    /// Bump the dispatch generation for `workspace_root` and return the new
-    /// value. Callers should stamp the spawned work with this value and use
-    /// [`Self::dispatch_freshness`] at merge time.
     pub(crate) fn next_generation(&mut self, workspace_root: &AbsolutePath) -> u64 {
-        self.latest_dispatch = self.latest_dispatch.saturating_add(1);
-        self.dispatch_generations
-            .insert(workspace_root.clone(), self.latest_dispatch);
-        self.latest_dispatch
+        self.dispatch_generations.next_generation(workspace_root)
     }
 
-    /// Return [`DispatchFreshness::Current`] when `generation` matches the latest dispatch for
-    /// `workspace_root`. Discard stale arrivals.
     pub(crate) fn dispatch_freshness(
         &self,
         workspace_root: &AbsolutePath,
         generation: u64,
     ) -> DispatchFreshness {
-        if self.dispatch_generations.get(workspace_root).copied() == Some(generation) {
-            DispatchFreshness::Current
-        } else {
-            DispatchFreshness::Stale
-        }
+        self.dispatch_generations
+            .dispatch_freshness(workspace_root, generation)
     }
 }
 
@@ -198,33 +234,6 @@ mod tests {
     use crate::project::FileStamp;
     use crate::project::ManifestFingerprint;
     use crate::project::PublishPolicy;
-
-    #[test]
-    fn next_generation_is_strictly_monotonic() {
-        let mut store = WorkspaceMetadataStore::new();
-        let root = AbsolutePath::from(PathBuf::from("/ws"));
-        let g1 = store.next_generation(&root);
-        let g2 = store.next_generation(&root);
-        let g3 = store.next_generation(&root);
-        assert!(g1 < g2 && g2 < g3);
-    }
-
-    #[test]
-    fn dispatch_freshness_rejects_stale_stamps() {
-        let mut store = WorkspaceMetadataStore::new();
-        let root = AbsolutePath::from(PathBuf::from("/ws"));
-        let gen_a = store.next_generation(&root);
-        assert_eq!(
-            store.dispatch_freshness(&root, gen_a),
-            DispatchFreshness::Current
-        );
-        let _ = store.next_generation(&root);
-        assert_eq!(
-            store.dispatch_freshness(&root, gen_a),
-            DispatchFreshness::Stale,
-            "older generation no longer current after a new dispatch"
-        );
-    }
 
     fn fake_metadata(
         checkout_root: AbsolutePath,
