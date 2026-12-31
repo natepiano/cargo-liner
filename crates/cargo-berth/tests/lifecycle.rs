@@ -2032,7 +2032,7 @@ fn an_incomplete_or_unknown_journal_record_preserves_the_ordinary_check() {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum OrdinaryCheck {
     NewSession,
     MissingMarker,
@@ -2144,25 +2144,31 @@ fn ordinary_check_result(
     )
 }
 
-#[test]
-fn accepting_held_files_preserves_other_checks() {
-    for case in [
-        OrdinaryCheck::NewSession,
-        OrdinaryCheck::MissingMarker,
-        OrdinaryCheck::DamagedIndex,
-        OrdinaryCheck::PartlyDeclared,
-        OrdinaryCheck::Undeclared,
-        OrdinaryCheck::TreeHolder,
-        OrdinaryCheck::TreeRequest,
-        OrdinaryCheck::Outstanding,
-        OrdinaryCheck::Released,
-    ] {
-        assert_eq!(
-            ordinary_check_result(case, &["--accept-held"]),
-            ordinary_check_result(case, &[]),
-            "{case:?}"
-        );
-    }
+macro_rules! ordinary_check_cases {
+    ($($name:ident => $case:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let case = OrdinaryCheck::$case;
+                assert_eq!(
+                    ordinary_check_result(case, &["--accept-held"]),
+                    ordinary_check_result(case, &[]),
+                );
+            }
+        )+
+    };
+}
+
+ordinary_check_cases! {
+    accept_held_preserves_the_ordinary_answer_for_a_session_without_a_reservation => NewSession,
+    accept_held_preserves_the_ordinary_answer_without_a_run_marker => MissingMarker,
+    accept_held_preserves_the_ordinary_answer_with_a_damaged_session_index => DamagedIndex,
+    accept_held_preserves_the_ordinary_answer_when_only_one_file_is_declared => PartlyDeclared,
+    accept_held_preserves_the_ordinary_answer_for_an_undeclared_file => Undeclared,
+    accept_held_preserves_the_ordinary_answer_when_the_reservation_declares_a_tree => TreeHolder,
+    accept_held_preserves_the_ordinary_answer_for_a_tree_request => TreeRequest,
+    accept_held_preserves_the_ordinary_answer_for_an_outstanding_reservation => Outstanding,
+    accept_held_preserves_the_ordinary_answer_for_a_released_reservation => Released,
 }
 
 #[test]
