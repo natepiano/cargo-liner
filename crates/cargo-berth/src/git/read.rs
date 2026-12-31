@@ -9,6 +9,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::env::VarError;
 use std::ffi::OsStr;
 use std::fmt;
@@ -20,6 +21,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use gix::AttributeStack;
 use gix::Commit;
@@ -127,6 +129,10 @@ use super::timing::ScopeFallback;
 use super::work;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
+#[cfg(test)]
+use crate::test_work;
+#[cfg(test)]
+use crate::test_work::Work;
 
 /// Cases outside the in-process reader's compatibility contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1332,44 +1338,79 @@ impl<'root> CommitRepositoryReader<'root> {
     }
 }
 
-/// Stop at the first merge on either side. A meeting before that boundary proves a unique base.
-fn linear_merge_base(
-    repository: &Repository,
-    acting: ObjectId,
-    holder: ObjectId,
-) -> Result<ObjectId, MergeRequired> {
-    let mut tips = [Some(acting), Some(holder)];
-    let mut visited = std::collections::HashSet::new();
-    while tips.iter().any(Option::is_some) {
-        for tip in &mut tips {
-            let Some(id) = *tip else { continue };
-            if !visited.insert(id) {
-                return Ok(id);
-            }
-            let commit = repository.find_commit(id).map_err(|_| MergeRequired)?;
-            let mut parents = commit.parent_ids();
-            *tip = match (parents.next(), parents.next()) {
-                (Some(parent), None) => Some(parent.detach()),
-                _ => None,
-            };
+struct LinearSearch {
+    tips:    [Option<ObjectId>; 2],
+    visited: HashSet<ObjectId>,
+}
+
+enum LinearStop {
+    Base(ObjectId),
+    BranchEnd,
+    Unreadable,
+}
+
+impl LinearSearch {
+    fn new(acting: ObjectId, holder: ObjectId) -> Self {
+        Self {
+            tips:    [Some(acting), Some(holder)],
+            visited: HashSet::new(),
         }
     }
-    Err(MergeRequired)
+
+    /// Follow single parents until the lines meet, one reaches a merge or root, or a read fails.
+    /// After a merge or root, a second call continues from the remaining tip.
+    fn advance(&mut self, repository: &Repository) -> LinearStop {
+        'walk: while self.tips.iter().any(Option::is_some) {
+            for tip in &mut self.tips {
+                let Some(id) = *tip else { continue };
+                if !self.visited.insert(id) {
+                    return LinearStop::Base(id);
+                }
+                #[cfg(test)]
+                test_work::record(Work::LinearCommitRead);
+                let Ok(commit) = repository.find_commit(id) else {
+                    return LinearStop::Unreadable;
+                };
+                let mut parents = commit.parent_ids();
+                let (Some(parent), None) = (parents.next(), parents.next()) else {
+                    *tip = None;
+                    break 'walk;
+                };
+                *tip = Some(parent.detach());
+            }
+        }
+        // The other tip can already be at the merge or root.
+        match self.tips.iter().flatten().next() {
+            Some(id) if self.visited.contains(id) => LinearStop::Base(*id),
+            _ => LinearStop::BranchEnd,
+        }
+    }
 }
 
 /// Find the one merge base of two commits, first without the shared history.
-fn unique_merge_base(
+pub(super) fn unique_merge_base(
     repository: &Repository,
     acting: ObjectId,
     holder: ObjectId,
     shared_history: &Mutex<SharedHistory>,
 ) -> Result<ObjectId, ScopeFallback> {
-    linear_merge_base(repository, acting, holder).or_else(|_| {
-        shared_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unique_merge_base(repository, acting, holder)
-    })
+    let mut search = LinearSearch::new(acting, holder);
+    let stop = search.advance(repository);
+    if let LinearStop::Base(base) = stop {
+        return Ok(base);
+    }
+    let result = shared_history
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .unique_merge_base(repository, acting, holder);
+    // An older missing commit can hide a base that the remaining line still reaches.
+    if result == Err(ScopeFallback::UnreadableHistory)
+        && matches!(stop, LinearStop::BranchEnd)
+        && let LinearStop::Base(base) = search.advance(repository)
+    {
+        return Ok(base);
+    }
+    result
 }
 
 /// Compare regular files with one merge base. A directory rename can create a missing path.

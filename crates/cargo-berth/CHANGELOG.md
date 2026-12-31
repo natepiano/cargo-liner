@@ -77,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The board can compare committed files for stale reservations without starting Git (List 7534).
 
+- Checks can finish sooner when several holders have recent merges. When the shared history search succeeds, checks avoid repeated reads of older target commits (List 7534).
+
 - Linked checkouts share one trunk history walk when Git history permits it. The final merge settings checks run in parallel (List 6127).
 
 - Saved merge answers share paths and lists in `merge-answers-v2.json`. The file keeps up to 4,096 answers within 1 MiB and starts with the old answers (List 7507).

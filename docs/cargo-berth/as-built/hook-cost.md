@@ -105,16 +105,24 @@ Otherwise, missing entries, different changes on both sides or uncertain history
 A directory rename can create a path that all three trees lack.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
-`linear_merge_base` (`git/read.rs`) is a fast search for the merge base. It follows the single parents of both commits.
-At a merge commit, the search stops on that side only. The other side continues, if necessary to its first commit.
-When that search finds no base, `SharedHistory` (`git/merge_base.rs`) reads the parent links of both commits.
-`RepositorySnapshot` keeps these links for the call, so `SharedHistory` reads each commit one time.
-A failed read adds nothing and stops only its own comparison. The full comparison can still use a saved merge.
+`LinearSearch::advance` (`git/read.rs`) follows the single parents of both commits.
+The fast search stops when the lines meet, either line reaches a merge or a root, or a read fails.
+If the lines meet, the search returns their common commit.
+Otherwise, `SharedHistory` (`git/merge_base.rs`) reads the parent links of both commits and their ancestors.
+`RepositorySnapshot` keeps these links for the call, so successful searches share one read of each commit.
+If the history has no merge base or several merge bases, the comparison returns that result immediately.
+
+A failed shared read adds no links and affects only that comparison.
+If `SharedHistory` returns `UnreadableHistory`, the comparison releases the lock.
+It resumes the fast search on the remaining line only if the first search stopped at a merge or a root.
+It stops at a common commit, a merge, a root or a read error.
+It returns the common commit if the lines meet. Otherwise, it keeps `UnreadableHistory`.
+The full comparison can still use a saved merge.
+
 `holders_with_merges_share_one_read_of_each_commit` counts the commits that `SharedHistory` reads.
+The test excludes these reads.
 
-The limit of one read applies only to `SharedHistory`. The test excludes these reads.
-
-- The fast search starts again for each holder. If the holder branch has a merge commit near its tip, the search can read a long linear history of the acting branch each time. A merge commit in the acting branch has the same effect on the history of the holder.
+- The fast search starts again for each holder. `a_merge_at_each_holder_stops_the_target_search` counts its reads when each holder starts at a merge.
 - When `SharedHistory` finds no single base, `unmerged_branch_paths` checks ancestry before it reads saved merges.
   For N checkouts with the same common Git folder, object folder and target commit, the snapshot makes N local checks and one history walk.
   Shallow history, grafts, replacement objects or uncertain folder identities keep reads local.

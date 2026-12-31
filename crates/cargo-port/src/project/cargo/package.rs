@@ -64,52 +64,6 @@ impl Package {
     pub(crate) const fn lang_icon() -> &'static str { "\u{1f980}" }
 }
 
-impl ProjectFields for Package {
-    fn path(&self) -> &AbsolutePath { &self.path }
-
-    fn name(&self) -> Option<&str> {
-        match self.name.as_deref() {
-            PackageDeclaredName::Unspecified => None,
-            PackageDeclaredName::Named(name) => Some(name),
-        }
-    }
-
-    fn visibility(&self) -> Visibility { self.rust.project_info.visibility }
-
-    fn worktree_health(&self) -> WorktreeHealth { self.rust.project_info.worktree_health }
-
-    fn disk_usage_bytes(&self) -> Option<u64> { self.rust.project_info.disk.total() }
-
-    fn git_info(&self) -> Option<&CheckoutInfo> { self.rust.project_info.local_git_state.info() }
-
-    fn info(&self) -> &ProjectInfo { &self.rust.project_info }
-
-    fn display_path(&self) -> DisplayPath { self.path.display_path() }
-
-    fn root_directory_name(&self) -> RootDirectoryName {
-        RootDirectoryName(paths::directory_leaf(self.path.as_path()))
-    }
-
-    fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
-
-    fn crates_io_name(&self) -> Option<&str> {
-        match self.rust.cargo.publish_status() {
-            PublishStatus::Publishable => self.name(),
-            PublishStatus::NotPublishable => None,
-        }
-    }
-}
-
-impl Deref for Package {
-    type Target = RustInfo;
-
-    fn deref(&self) -> &RustInfo { &self.rust }
-}
-
-impl DerefMut for Package {
-    fn deref_mut(&mut self) -> &mut RustInfo { &mut self.rust }
-}
-
 impl Package {
     pub(super) fn info_at_path(&self, path: &Path) -> Option<&ProjectInfo> {
         if self.path() == path {
@@ -175,6 +129,52 @@ impl Package {
             out.push((vendored.path().clone(), vendored.project_info.clone()));
         }
     }
+}
+
+impl ProjectFields for Package {
+    fn path(&self) -> &AbsolutePath { &self.path }
+
+    fn name(&self) -> Option<&str> {
+        match self.name.as_deref() {
+            PackageDeclaredName::Unspecified => None,
+            PackageDeclaredName::Named(name) => Some(name),
+        }
+    }
+
+    fn visibility(&self) -> Visibility { self.rust.project_info.visibility }
+
+    fn worktree_health(&self) -> WorktreeHealth { self.rust.project_info.worktree_health }
+
+    fn disk_usage_bytes(&self) -> Option<u64> { self.rust.project_info.disk.total() }
+
+    fn git_info(&self) -> Option<&CheckoutInfo> { self.rust.project_info.local_git_state.info() }
+
+    fn info(&self) -> &ProjectInfo { &self.rust.project_info }
+
+    fn display_path(&self) -> DisplayPath { self.path.display_path() }
+
+    fn root_directory_name(&self) -> RootDirectoryName {
+        RootDirectoryName(paths::directory_leaf(self.path.as_path()))
+    }
+
+    fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
+
+    fn crates_io_name(&self) -> Option<&str> {
+        match self.rust.cargo.publish_status() {
+            PublishStatus::Publishable => self.name(),
+            PublishStatus::NotPublishable => None,
+        }
+    }
+}
+
+impl Deref for Package {
+    type Target = RustInfo;
+
+    fn deref(&self) -> &RustInfo { &self.rust }
+}
+
+impl DerefMut for Package {
+    fn deref_mut(&mut self) -> &mut RustInfo { &mut self.rust }
 }
 
 #[cfg(test)]

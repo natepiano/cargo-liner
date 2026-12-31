@@ -1,4 +1,4 @@
-//! Merge bases for the commit pairs of one operation, from one read of each commit.
+//! The comparisons of one operation share parent links to find merge bases.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -19,9 +19,9 @@ pub(super) struct MergeRequired;
 
 /// The parent links that the comparisons of one operation read.
 ///
-/// A commit in this history has all its ancestors in it, so a later comparison reads only the
-/// commits that no earlier comparison read. The links of a commit never change. The caller must
-/// reject a repository that overrides them: a shallow history, a graft or a replacement.
+/// Each successful read saves the parent links of both commits and all their ancestors.
+/// A failed read adds nothing, so a later comparison can read the same commits again.
+/// Reject shallow history, grafts and replacements because they change parent links.
 #[derive(Default)]
 pub(super) struct SharedHistory {
     parent_graph:     ParentGraph<ObjectId>,
@@ -112,17 +112,27 @@ impl SharedHistory {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use gix::ObjectId;
 
     use super::SharedHistory;
     use crate::git::RepositorySnapshot;
     use crate::git::command;
+    use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
+    use crate::git::fixture::HistoryCommit;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
+    use crate::git::read;
+    use crate::git::timing::ScopeFallback;
     use crate::ids::GitObjectId;
     use crate::test_work::WorkCounter;
+
+    fn id(commit: &GitObjectId) -> FixtureResult<ObjectId> {
+        Ok(ObjectId::from_hex(commit.to_string().as_bytes())?)
+    }
 
     /// Commit one file on `first`, then merge `second` into it.
     fn merged(
@@ -153,6 +163,35 @@ mod tests {
             .lines()
             .map(ToOwned::to_owned)
             .collect())
+    }
+
+    #[test]
+    fn a_merge_at_each_holder_stops_the_target_search() -> FixtureResult {
+        let checkout = tempfile::tempdir()?;
+        // Marks 1 through 60 form the target line. Mark 61 branches from the root.
+        let parents = (1..60).map(|mark| [mark]).collect::<Vec<_>>();
+        let mut history: Vec<HistoryCommit<'_>> = vec![(&[], &[])];
+        for parent in &parents {
+            history.push((parent, &[]));
+        }
+        history.push((&[1], &[]));
+        for _ in 0..4 {
+            history.push((&[59, 61], &[]));
+        }
+        let commits = fixture::import_commits(checkout.path(), &history)?;
+        let repository = gix::open(checkout.path())?;
+        let target = id(&commits[59])?;
+        let base = id(&commits[58])?;
+        let shared = Mutex::new(SharedHistory::default());
+        let work = WorkCounter::start();
+        for holder in &commits[61..] {
+            assert_eq!(
+                read::unique_merge_base(&repository, target, id(holder)?, &shared),
+                Ok(base)
+            );
+        }
+        assert_eq!(work.finish().linear_commit_reads, 8);
+        Ok(())
     }
 
     #[test]
@@ -238,9 +277,9 @@ mod tests {
         let repository = gix::open(fixture.root())?;
         let mut shared_history = SharedHistory::default();
         let missing = ObjectId::from_hex(UNAVAILABLE_OBJECT_ID.as_bytes())?;
-        let mut undecided = 0;
+        let shared = Mutex::new(SharedHistory::default());
+        let mut saw_several_bases = false;
         for acting in &commits {
-            let id = |commit: &GitObjectId| ObjectId::from_hex(commit.to_string().as_bytes());
             assert!(
                 shared_history
                     .unique_merge_base(&repository, id(acting)?, missing)
@@ -255,23 +294,28 @@ mod tests {
                     .collect::<Vec<_>>();
                 let bases = git_lines(&fixture, &arguments)?;
                 let expected = match bases.as_slice() {
-                    [base] => Some(base.clone()),
-                    _ => None,
+                    [] => Err(ScopeFallback::NoMergeBase),
+                    [base] => Ok(ObjectId::from_hex(base.as_bytes())?),
+                    _ => {
+                        saw_several_bases = true;
+                        Err(ScopeFallback::SeveralMergeBases)
+                    },
                 };
-                undecided += usize::from(expected.is_none());
                 assert_eq!(
-                    shared_history
-                        .unique_merge_base(&repository, id(acting)?, id(holder)?)
-                        .ok()
-                        .map(|base| base.to_string()),
+                    shared_history.unique_merge_base(&repository, id(acting)?, id(holder)?),
+                    expected,
+                    "{acting} and {holder}"
+                );
+                assert_eq!(
+                    read::unique_merge_base(&repository, id(acting)?, id(holder)?, &shared),
                     expected,
                     "{acting} and {holder}"
                 );
             }
         }
         assert!(
-            undecided > 2 * (commits.len() - 1),
-            "the graph has a pair with two merge bases"
+            saw_several_bases,
+            "the graph has a pair with several merge bases"
         );
         Ok(())
     }
@@ -287,11 +331,15 @@ mod tests {
         let lost = fixture.commit("lost")?.to_string();
         fixture.write("tip", "tip")?;
         let tip = fixture.commit("tip")?;
+        let merge = merged(&fixture, "merge", &tip, &other)?;
+        fixture.write("next", "next")?;
+        fixture.commit("next")?;
+        fixture.write("last", "last")?;
+        let newest = fixture.commit("last")?;
         let (folder, name) = lost.split_at(2);
         std::fs::remove_file(fixture.root().join(".git/objects").join(folder).join(name))?;
 
         let repository = gix::open(fixture.root())?;
-        let id = |commit: &GitObjectId| ObjectId::from_hex(commit.to_string().as_bytes());
         let mut shared_history = SharedHistory::default();
         assert!(
             shared_history
@@ -307,6 +355,15 @@ mod tests {
                 .unique_merge_base(&repository, id(&other)?, id(&base)?)
                 .ok(),
             Some(id(&base)?)
+        );
+        let shared = Mutex::new(SharedHistory::default());
+        assert_eq!(
+            read::unique_merge_base(&repository, id(&newest)?, id(&merge)?, &shared),
+            Ok(id(&merge)?)
+        );
+        assert_eq!(
+            read::unique_merge_base(&repository, id(&merge)?, id(&other)?, &shared),
+            Err(ScopeFallback::UnreadableHistory)
         );
         Ok(())
     }
