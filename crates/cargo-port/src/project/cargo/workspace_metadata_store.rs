@@ -14,7 +14,7 @@ use cargo_metadata::PackageId;
 use super::dispatch_generations::DispatchFreshness;
 use super::dispatch_generations::DispatchGenerations;
 use super::manifest_fingerprint::ManifestFingerprint;
-use super::workspace_metadata::PackageRecord;
+use super::package_record::PackageRecord;
 use crate::constants::CARGO_TOML;
 use crate::project::AbsolutePath;
 use crate::scan::DiskUsageMeasurements;

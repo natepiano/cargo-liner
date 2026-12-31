@@ -5,13 +5,13 @@ mod dispatch_generations;
 mod manifest_fingerprint;
 mod member_group;
 mod package;
+mod package_record;
 mod parse;
 mod project_type;
 mod publish_status;
 mod rust_info;
 mod rust_project;
 mod workspace;
-mod workspace_metadata;
 mod workspace_metadata_store;
 
 use std::cmp::Ordering;
@@ -32,6 +32,9 @@ pub(crate) use manifest_fingerprint::ManifestFingerprint;
 pub(crate) use member_group::MemberGroup;
 pub(crate) use package::Package;
 pub(crate) use package::PackageDeclaredName;
+pub(crate) use package_record::PackageRecord;
+#[cfg(test)]
+pub(crate) use package_record::TargetRecord;
 pub(crate) use parse::CargoParseResult;
 pub(crate) use parse::ManifestTargets;
 pub(crate) use parse::from_cargo_toml;
@@ -46,9 +49,6 @@ pub(crate) use rust_project::RustProject;
 use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use workspace::Workspace;
-pub(crate) use workspace_metadata::PackageRecord;
-#[cfg(test)]
-pub(crate) use workspace_metadata::TargetRecord;
 pub(crate) use workspace_metadata_store::CheckoutMetadataCoverage;
 pub(crate) use workspace_metadata_store::PackageMetadataLookup;
 pub(crate) use workspace_metadata_store::TargetSizeUpdate;
