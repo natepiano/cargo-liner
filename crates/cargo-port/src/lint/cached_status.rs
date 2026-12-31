@@ -5,7 +5,7 @@ use chrono::DateTime;
 use chrono::FixedOffset;
 use tui_pane::parse_rfc3339_timestamp;
 
-use super::history_file;
+use super::history;
 use super::latest_lint_record;
 use super::latest_lint_record::LatestLintRecord;
 use super::paths;
@@ -153,7 +153,7 @@ pub(crate) fn read_status_from_disk(cache_root: &Path, project_root: &Path) -> C
             LatestLintRecord::Unavailable => None,
         };
     let run = terminal_latest.or_else(|| {
-        history_file::read_history_file(&project_dir.join(LINTS_HISTORY_JSONL))
+        history::read_history_file(&project_dir.join(LINTS_HISTORY_JSONL))
             .into_iter()
             .rev()
             .find(|r| !matches!(r.status, LintRunStatus::Running))

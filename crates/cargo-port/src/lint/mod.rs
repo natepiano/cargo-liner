@@ -7,7 +7,6 @@ mod cache_size_index;
 mod cached_status;
 mod command;
 mod history;
-mod history_file;
 mod latest_lint_record;
 mod latest_status;
 mod paths;
