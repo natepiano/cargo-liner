@@ -2,9 +2,11 @@
 
 use super::classification::DriftTransactionDecision;
 use super::observation::FingerprintObservation;
+use super::observation::ObservedDriftChanges;
 use crate::git;
 use crate::git::GitError;
 use crate::git::HeadAttachment;
+use crate::git::LogReason;
 use crate::git::RepositorySnapshot;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
@@ -15,6 +17,7 @@ use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeRemovalSet;
 use crate::reservation::Reservation;
 use crate::reservation::RetainedReservationSet;
+use crate::worktree::WorktreeHead;
 
 struct UnchangedReservationFiles {
     reservation_id: ReservationId,
@@ -37,6 +40,7 @@ impl UnchangedDriftFiles {
         reporting: &[ReservationId],
         worktree: WorktreeId,
         observation: &FingerprintObservation,
+        snapshot: &crate::edge::RepositorySnapshot,
     ) -> Self {
         Self(
             reporting
@@ -44,9 +48,14 @@ impl UnchangedDriftFiles {
                 .filter_map(|reservation_id| reservations.reservation(*reservation_id).ok())
                 .filter(|reservation| reservation.actor().worktree == worktree)
                 .filter_map(|reservation| {
-                    let files =
-                        files_without_work(repository, reservations, reservation, observation)
-                            .unwrap_or_default();
+                    let files = files_without_work(
+                        repository,
+                        reservations,
+                        reservation,
+                        observation,
+                        snapshot,
+                    )
+                    .unwrap_or_default();
                     (!files.is_empty()).then(|| UnchangedReservationFiles {
                         reservation_id: reservation.id(),
                         phase_start: reservation.phase_start_head().clone(),
@@ -107,6 +116,7 @@ fn files_without_work(
     reservations: &RetainedReservationSet,
     reservation: &Reservation,
     observation: &FingerprintObservation,
+    snapshot: &crate::edge::RepositorySnapshot,
 ) -> Result<Vec<ReservationScope>, GitError> {
     let removable = reservation.removable_drift_files();
     if removable.is_empty() {
@@ -150,8 +160,21 @@ fn files_without_work(
     let claim_head = Some(claim_head.as_ref()).filter(|claim_head| *claim_head != phase_start);
     for start in std::iter::once(phase_start).chain(claim_head) {
         if !unchanged.is_empty() {
-            unchanged =
-                git::files_without_commits_since(repository_root, start, branch, unchanged)?;
+            let reason = match &observation.changes {
+                ObservedDriftChanges::Cheap(_) => LogReason::ChangedFiles,
+                ObservedDriftChanges::Full(full) => full.reason,
+            };
+            let head = snapshot
+                .reservation(reservation.id())
+                .map_or(&WorktreeHead::Unavailable, |holder| &holder.worktree_head);
+            unchanged = git::files_without_commits_since(
+                repository_root,
+                start,
+                branch,
+                unchanged,
+                reason,
+                head,
+            )?;
         }
     }
     Ok(candidates

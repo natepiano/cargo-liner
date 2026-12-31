@@ -2979,7 +2979,7 @@ mod slow_calls {
                 assert!(line[field].is_u64(), "{line}");
             }
             let steps = line["steps"].as_array().expect("steps");
-            for name in ["Other", "Decision", "AnswerWrite"] {
+            for name in ["Other", "IdentityFiles", "Decision", "AnswerWrite"] {
                 assert!(steps.iter().any(|step| step["name"] == name), "{line}");
             }
             assert!(!steps.iter().any(|step| step["name"] == "Discovery"));

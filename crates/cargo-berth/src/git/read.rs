@@ -222,7 +222,9 @@ impl Display for GitReadRequirement {
             Self::SymbolicReference => "a symbolic reference has no direct commit",
             Self::AnnotatedTag => "a reference names an annotated tag",
             Self::RevisionExpression => "a revision is not a full reference or a commit",
-            Self::HistoryOverrides => "Git must resolve the object store or history",
+            Self::HistoryOverrides => {
+                "Git must resolve replacement refs, shallow history or grafts"
+            },
             Self::MultipleUpstreamBranches => "a branch has more than one upstream branch",
             Self::LocalUpstreamHead => "the upstream branch of a local branch is HEAD",
         })
@@ -2662,6 +2664,8 @@ mod tests {
         )?
         .success()?;
         configure("core.useReplaceRefs", "true")?;
+        configure("gitoxide.core.shallowFile", &format!("{boundary}-absent"))?;
+        check(ScopeRoute::Git)?;
         configure("gitoxide.core.shallowFile", boundary)?;
         fixture.write(".git/shallow", &format!("{head}\n"))?;
         check(ScopeRoute::GitFailure)?;
@@ -2738,6 +2742,7 @@ mod tests {
         for expression in [
             head.to_string(),
             format!("{head}^{{tree}}"),
+            format!("{head}:src"),
             base.to_string(),
             format!("{base}^{{tree}}"),
             target.to_string(),

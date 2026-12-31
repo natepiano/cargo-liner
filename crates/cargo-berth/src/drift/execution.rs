@@ -1485,36 +1485,34 @@ fn execute_inner(
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
-    let ObservedDriftExecution {
-        containment,
-        initial_reservations,
-        initial_subjects,
-        cache_path,
-        mut observation,
-        acting_identity,
-        resolved_edit_authorization,
-        identity_validation,
-    } = match prepared {
+    let mut observed = match prepared {
         PreparedDriftExecution::CompletedUnchanged(report) => {
             return Ok(Enrollment::Enrolled(*report));
         },
         PreparedDriftExecution::Observed(observed) => *observed,
     };
-    observation.changes.select_unit_writes(
+    observed.observation.changes.select_unit_writes(
         repository,
         &reconciliation_report.repository_snapshot,
-        &initial_reservations,
+        &observed.initial_reservations,
     )?;
-    let reporting = initial_subjects.reporting.as_slice();
     let unchanged_drift_files = find_unchanged_drift_files(
         request,
         repository,
-        &initial_reservations,
-        reporting,
-        acting_identity,
-        &identity_validation,
-        &observation,
+        &observed,
+        &reconciliation_report.repository_snapshot,
     );
+    let ObservedDriftExecution {
+        containment,
+        initial_reservations,
+        initial_subjects,
+        cache_path,
+        observation,
+        acting_identity,
+        resolved_edit_authorization,
+        identity_validation,
+    } = observed;
+    let reporting = initial_subjects.reporting.as_slice();
     if unchanged_drift_files.is_empty() && !observation.changes.has_changes_for(reporting) {
         let report = unchanged_report(repository, &cache_path, &observation, reporting);
         return Ok(Enrollment::Enrolled(report));
@@ -1587,12 +1585,12 @@ fn execute_inner(
 fn find_unchanged_drift_files(
     request: DriftRequest,
     repository: &RepositorySnapshot,
-    reservations: &RetainedReservationSet,
-    reporting: &[ReservationId],
-    acting_identity: DriftActingIdentity,
-    identity_validation: &CoordinationIdentityValidationContext,
-    observation: &FingerprintObservation,
+    observed: &ObservedDriftExecution,
+    snapshot: &crate::edge::RepositorySnapshot,
 ) -> UnchangedDriftFiles {
+    let reservations = &observed.initial_reservations;
+    let acting_identity = observed.acting_identity;
+    let identity_validation = &observed.identity_validation;
     let permitted = acting_identity
         .run_for_mutation(request.reservation)
         .is_ok()
@@ -1611,9 +1609,10 @@ fn find_unchanged_drift_files(
     UnchangedDriftFiles::find(
         repository,
         reservations,
-        reporting,
+        observed.initial_subjects.reporting.as_slice(),
         acting_identity.worktree(),
-        observation,
+        &observed.observation,
+        snapshot,
     )
 }
 
@@ -2691,6 +2690,35 @@ mod tests {
         assert_eq!(covered_files.len(), 1);
         assert_eq!(covered_files[0].reservation_id, first.min(second));
         assert_eq!(covered_files[0].files[0].as_str(), path);
+        Ok(())
+    }
+
+    #[test]
+    fn full_checks_distinguish_missing_state_and_unchecked_history() -> Result<(), Box<dyn Error>> {
+        let fixture = ChangedFileFixture::new()?;
+        let preflight = fixture.observe();
+        let Ok(PreparedDriftExecution::Observed(observed)) = preflight.observation else {
+            return Err("missing observation".into());
+        };
+        let cache = fixture.root().join(".git/test-fingerprint");
+        for reason in ["StateUnavailable", "HistoryUnchecked"] {
+            let observation = super::observation::observe(
+                DriftComparisonChoice::CheapDelta,
+                &preflight.repository,
+                &observed.initial_reservations,
+                &[fixture.reservation_id],
+                &cache,
+            )
+            .map_err(|failure| failure.error.to_string())?;
+            let super::observation::ObservedDriftChanges::Full(full) = observation.changes else {
+                return Err("expected a full check".into());
+            };
+            assert_eq!(to_value(full.reason)?, reason);
+            if reason == "StateUnavailable" {
+                super::fingerprint::publish_fingerprint(&cache, &observation.cache_value);
+                super::fingerprint::mark_unchecked_history(&cache);
+            }
+        }
         Ok(())
     }
 

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
   The common Git directory holds `cargo-berth/slow-calls.jsonl`.
   It gives step times, Git process times and status reads.
+  It times checkout identity work separately and lists up to eight drift logs that took at least 500 ms each.
   `slowest_git` names the slowest finished Git operation and gives its time in milliseconds.
   If the new line would increase the file above 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
   It then adds the new line.
@@ -67,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `journal-operations.json` has the new field `kept_history`: the kept records and bytes for each rule that keeps history, and the ids of the reservations that keep the most bytes. After the upgrade, a command that can compact makes one new plan if at least 16 MiB are due, also when an older program saved a result. The check for expired history runs at most once per minute, so this can be a later command. A refusal marker prevents this plan until the journal grows by 16 MiB, and a saved result that was not published delays it for at most 10 minutes. An automatic compaction now saves that result before its plan starts. If the command is killed during the plan, the next automatic plan waits 10 minutes, not only until the next check (List 3020).
 
 ### Changed
+
+- The revised `holder_unread` text for replacement refs, shallow history or grafts can trigger one more alert per folder within 24 hours after upgrade (List 7534).
 
 - The board can compare committed files for stale reservations without starting Git (List 7534).
 

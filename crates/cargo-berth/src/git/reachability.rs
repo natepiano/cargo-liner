@@ -154,6 +154,13 @@ pub(crate) struct CommitTargetReachabilityObservation {
     pub(crate) target_histories:    PhaseStartTargetFirstParentHistories,
 }
 
+/// The exclusions and the number of commits in the range before Git filters paths.
+#[derive(Default)]
+pub(crate) struct PathLogRange {
+    pub(crate) excluded: Vec<GitObjectId>,
+    pub(super) commits:  Option<usize>,
+}
+
 /// Target intervals and ancestry shared by scoped replay and historical nomination.
 #[derive(Default)]
 pub(crate) struct PhaseStartTargetFirstParentHistories {
@@ -274,6 +281,11 @@ impl PhaseStartTargetFirstParentHistories {
         }
     }
 
+    #[cfg(test)]
+    fn path_log_boundary(&self, starts: &[GitObjectId]) -> Vec<GitObjectId> {
+        self.path_log_range(starts).excluded
+    }
+
     /// The commits that a path log of the target leaves out with `^`. Without one, it reads the
     /// complete history.
     ///
@@ -284,13 +296,13 @@ impl PhaseStartTargetFirstParentHistories {
     /// thus selects the same commits of the range as the complete walk. To exclude only `starts`
     /// is not sufficient: a merge can have an older parent. Above [`MAXIMUM_BOUNDARY_COMMITS`]
     /// names, the log also reads the complete history.
-    pub(crate) fn path_log_boundary(&self, starts: &[GitObjectId]) -> Vec<GitObjectId> {
+    pub(crate) fn path_log_range(&self, starts: &[GitObjectId]) -> PathLogRange {
         match &self.candidate_history {
             HistoricalCandidateHistory::Available(history) => history
                 .graph
                 .boundary_after(&history.target, starts)
                 .unwrap_or_default(),
-            HistoricalCandidateHistory::NeedsGitQuery => Vec::new(),
+            HistoricalCandidateHistory::NeedsGitQuery => PathLogRange::default(),
         }
     }
 
@@ -697,11 +709,7 @@ impl CommitAncestryGraph {
     /// contain. A commit without a parent entry gives no boundary, and more than
     /// [`MAXIMUM_BOUNDARY_COMMITS`] commits give none. The edge commit of a shallow history has an
     /// entry with no parents, as a root has, so the boundary stays.
-    fn boundary_after(
-        &self,
-        target: &GitObjectId,
-        starts: &[GitObjectId],
-    ) -> Option<Vec<GitObjectId>> {
+    fn boundary_after(&self, target: &GitObjectId, starts: &[GitObjectId]) -> Option<PathLogRange> {
         let first_parent = self.parents_by_commit.get(target)?.first()?;
         if !starts.iter().all(|start| self.contains(start)) {
             return None;
@@ -711,7 +719,9 @@ impl CommitAncestryGraph {
             before.retain_common(&self.ancestors_including(start));
         }
         let mut boundary = HashSet::new();
+        let mut commits = 0;
         for commit in self.ancestors_including(target).difference(&before) {
+            commits += 1;
             for parent in self.parents_by_commit.get(commit)? {
                 if before.contains(parent) {
                     if !self.contains(parent) {
@@ -724,7 +734,10 @@ impl CommitAncestryGraph {
         if boundary.len() > MAXIMUM_BOUNDARY_COMMITS {
             return None;
         }
-        Some(boundary.into_iter().collect())
+        Some(PathLogRange {
+            excluded: boundary.into_iter().collect(),
+            commits:  Some(commits),
+        })
     }
 
     fn ancestors_including(&self, tip: &GitObjectId) -> Arc<AncestorSet> {
@@ -2934,7 +2947,8 @@ mod tests {
             };
             let boundary = graph
                 .boundary_after(&new[count - 1], std::slice::from_ref(start))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .excluded;
             assert_eq!(boundary.len(), named);
             assert!(boundary.iter().all(|commit| old.contains(commit)));
         }

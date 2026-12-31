@@ -36,6 +36,7 @@ pub(crate) enum GateStep {
     LockWait,
     JournalReplay,
     Validation,
+    IdentityFiles,
     Reconciliation,
     JournalWrite,
     ProjectionPublication,
@@ -123,6 +124,9 @@ impl GateTiming {
 
     fn report(&self, now: Reading) -> String {
         let mut elapsed = self.snapshot(now);
+        if let Some(identity) = elapsed.remove(&GateStep::IdentityFiles) {
+            elapsed.entry(GateStep::Validation).or_default().wall += identity.wall;
+        }
         let replay = [
             GateStep::CheckpointLoad,
             GateStep::JournalRead,
@@ -139,7 +143,7 @@ impl GateTiming {
         format!(
             "Gate times (us) {} active={:?}",
             times.join(" "),
-            self.active
+            self.active.report_step()
         )
     }
 }
@@ -220,12 +224,19 @@ impl GateStep {
         Self::RecordDecode,
     ];
 
+    const fn report_step(self) -> Self {
+        match self {
+            Self::IdentityFiles => Self::Validation,
+            step => step,
+        }
+    }
+
     pub(crate) fn enter(self) -> Option<ResumeStep> { self.switch().map(ResumeStep) }
 
     fn switch(self) -> Option<Self> {
         match ROLE.get() {
             ClockRole::Observer | ClockRole::GatePreparation => return None,
-            ClockRole::Gate if !Self::GATE.contains(&self) => return None,
+            ClockRole::Gate if !Self::GATE.contains(&self.report_step()) => return None,
             ClockRole::Gate | ClockRole::Command => {},
         }
         let mut timing = TIMING.get()?.lock().unwrap_or_else(PoisonError::into_inner);
@@ -256,6 +267,26 @@ mod tests {
         assert!(report().ends_with("active=Validation"));
         drop(step);
         set_role(ClockRole::Observer);
+    }
+
+    #[test]
+    fn the_gate_reports_identity_files_as_validation() {
+        let start = Reading::now();
+        let after = |micros| Reading {
+            wall: start.wall + Duration::from_micros(micros),
+            ..start
+        };
+        let mut timing = GateTiming {
+            active:  GateStep::Validation,
+            started: start,
+            since:   start,
+            elapsed: BTreeMap::new(),
+        };
+        timing.switch(GateStep::IdentityFiles, after(3));
+        let report = timing.report(after(8));
+        assert!(report.contains(" Validation=8 "));
+        assert!(!report.contains("IdentityFiles"));
+        assert!(report.ends_with("active=Validation"));
     }
 
     #[test]

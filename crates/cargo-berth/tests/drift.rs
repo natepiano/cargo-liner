@@ -77,6 +77,7 @@ mod recorded_history;
 #[path = "support/stale_session_index.rs"]
 mod stale_session_index;
 
+use std::error::Error;
 use std::fmt::Write as _;
 
 // Shared fixture operations and recorded histories for drift.
@@ -182,6 +183,14 @@ const TRACING_GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ]; then
     printf '%s\n' "$2" >> "$CARGO_BERTH_TEST_GIT_TRACE"
 fi
+exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
+"#;
+
+// Fail only the attribution log. The phase comparison also reads Git history.
+const FAILED_ATTRIBUTION: &str = r#"#!/bin/sh
+case " $* " in
+    *" log "*"%ct%x00%s"*) echo log >> "$CARGO_BERTH_TEST_GIT_TRACE"; echo "history unavailable" >&2; exit 128 ;;
+esac
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
 
@@ -1417,6 +1426,15 @@ fn drift_with_git_wrapper(
     arguments: &[&str],
     wrapper: &str,
 ) -> TracedDrift {
+    drift_with_git_environment(repository_root, arguments, wrapper, &[])
+}
+
+fn drift_with_git_environment(
+    repository_root: &Path,
+    arguments: &[&str],
+    wrapper: &str,
+    environment: &[(&str, &str)],
+) -> TracedDrift {
     let directory = fixture_tempdir("drift-wrapper-");
     let wrapper_path = directory.path().join(GIT_BINARY);
     let trace_path = directory.path().join("trace");
@@ -1430,7 +1448,11 @@ fn drift_with_git_wrapper(
     let mut command_arguments = vec!["drift"];
     command_arguments.extend_from_slice(arguments);
     command_arguments.push("--json");
-    let output = berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
+    let mut command = berth_command(env!("CARGO_BIN_EXE_cargo-berth"));
+    for &(name, value) in environment {
+        command.env(name, value);
+    }
+    let output = command
         .args(command_arguments)
         .current_dir(repository_root)
         .env("PATH", wrapped_path)
@@ -5285,20 +5307,14 @@ fn holder_merge_first_drift_keeps_the_collision_for_an_uncommitted_edit_after_th
 #[test]
 fn holder_merge_first_drift_keeps_the_collision_when_the_history_read_fails() {
     let fixture = merged_unrecorded_file();
-    // Fail only the attribution log. The phase comparison also reads Git history.
-    let wrapper = r#"#!/bin/sh
-case " $* " in
-    *" log "*"%ct%x00%s"*) echo log >> "$CARGO_BERTH_TEST_GIT_TRACE"; echo "history unavailable" >&2; exit 128 ;;
-esac
-exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
-"#;
-    let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], wrapper);
+    let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], FAILED_ATTRIBUTION);
     assert_eq!(failed.commands(), ["log"]);
     assert_holder_collision(&fixture, &failed.output, FREE_PATH, "own.txt");
 }
 
 #[test]
-fn holder_merge_first_drift_keeps_known_receipt_when_the_new_log_fails() {
+fn holder_merge_first_drift_keeps_known_receipt_when_the_new_log_fails()
+-> Result<(), Box<dyn Error>> {
     let fixture = HolderMerge::new();
     commit_path_without_hooks(&fixture.holder, HELD_PATH, "known work\n");
     assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
@@ -5312,9 +5328,27 @@ case " $* " in
 esac
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
+    #[cfg(not(debug_assertions))]
     let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], wrapper);
+    #[cfg(debug_assertions)]
+    let failed = {
+        let failed =
+            drift_with_git_environment(&fixture.lane, &["--full"], wrapper, &slow_logs::LIMITS);
+        let line = slow_logs::last_call(&fixture.lane)?;
+        let mut modes = line["git_logs"]
+            .as_array()
+            .ok_or("missing logs")?
+            .iter()
+            .filter(|log| log["kind"] == "HolderIncursions")
+            .filter_map(|log| log["history"].as_str())
+            .collect::<Vec<_>>();
+        modes.sort_unstable();
+        assert_eq!(modes, ["AllParents", "Simplified"]);
+        failed
+    };
     assert_eq!(failed.commands(), ["full"]);
     assert_holder_collision(&fixture, &failed.output, FREE_PATH, "own.txt");
+    Ok(())
 }
 
 fn assert_first_drift_collision(fixture: &HolderMerge) {
@@ -8461,4 +8495,189 @@ fn a_released_siblings_checkpoint_raises_no_incursion_against_the_reservation_th
         [entering_commit.as_str()],
         "the incursion names the staying reservation's own commit alone: {entered:#}"
     );
+}
+
+#[cfg(debug_assertions)]
+mod slow_logs {
+    use serde_json::Value;
+
+    use super::*;
+
+    pub(super) const LIMITS: [(&str, &str); 2] = [
+        ("CARGO_BERTH_SLOW_CALL_MS", "0"),
+        ("CARGO_BERTH_SLOW_LOG_MS", "0"),
+    ];
+
+    fn measured_log(root: &Path, reservation: &str, kind: &str) -> Result<Value, Box<dyn Error>> {
+        let output = drift_with_git_environment(
+            root,
+            &["--full", "--reservation", reservation],
+            TRACING_GIT_WRAPPER,
+            &LIMITS,
+        )
+        .output;
+        log_entry(root, kind, "Requested", &output)
+    }
+
+    pub(super) fn last_call(root: &Path) -> Result<Value, Box<dyn Error>> {
+        let common = git_stdout(root, &["rev-parse", "--git-common-dir"]);
+        let path = root
+            .join(common.trim())
+            .join("cargo-berth/slow-calls.jsonl");
+        let text = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(
+            text.lines().last().ok_or("missing call")?,
+        )?)
+    }
+
+    fn log_entry(
+        root: &Path,
+        kind: &str,
+        reason: &str,
+        output: &Output,
+    ) -> Result<Value, Box<dyn Error>> {
+        let line = last_call(root)?;
+        let logs = line["git_logs"].as_array().ok_or("missing logs")?;
+        let mut matching = logs.iter().filter(|log| log["kind"] == kind);
+        let entry = matching.next();
+        if kind == "ReservationRemoval" {
+            assert!(matching.next().is_none(), "{line}");
+        }
+        assert!(entry.is_some(), "{line} {output:?}");
+        let entry = entry.ok_or("missing log")?;
+        assert_eq!(entry["reason"], reason);
+        let total = line["git_ms"].as_u64().ok_or("Git time")?;
+        assert!(entry["ms"].as_u64().ok_or("log time")? <= total);
+        for field in ["checkout", "question"] {
+            let mark = entry[field].as_str().ok_or("missing mark")?;
+            assert_eq!(mark.len(), 12);
+            assert!(mark.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
+        Ok(entry.clone())
+    }
+
+    #[test]
+    fn a_failed_holder_log_has_no_commit_count() -> Result<(), Box<dyn Error>> {
+        let fixture = CommittedIncursionFixture::new();
+        let failed = drift_with_git_environment(
+            &fixture.subject_root,
+            &["--full", "--reservation", &fixture.subject_id],
+            FAILED_ATTRIBUTION,
+            &LIMITS,
+        );
+        let entry = log_entry(
+            &fixture.subject_root,
+            "HolderIncursions",
+            "Requested",
+            &failed.output,
+        )?;
+        assert_eq!(entry["history"], "Simplified");
+        assert_eq!(entry.get("commits"), Some(&Value::Null));
+        Ok(())
+    }
+
+    #[test]
+    fn records_unit_writes_after_a_target_advance() -> Result<(), Box<dyn Error>> {
+        let repo = IntegrationRepository::new(BERTH_EXECUTABLE);
+        let lane = repo.lane("measured-lane", "integration");
+        let claim = json(&repo.claim(&lane, "file:own.txt", SECOND_RUN, None));
+        let id = claim["payload"]["data"]["reservation_id"]
+            .as_str()
+            .ok_or("claim")?;
+        commit_entering_path(&repo.integration, "received.txt", "work\n");
+        repo.git_without_hooks(&lane, &["merge", "--ff-only", "integration"]);
+        let log = measured_log(&lane, id, "UnitWrites")?;
+        assert_eq!(log["paths"], 1);
+        assert_eq!(log["commits"], 1);
+        assert_eq!(log["history"], "Simplified");
+        Ok(())
+    }
+
+    #[test]
+    fn records_the_log_for_a_holder_incursion() -> Result<(), Box<dyn Error>> {
+        let fixture = CommittedIncursionFixture::new();
+        let log = measured_log(
+            &fixture.subject_root,
+            &fixture.subject_id,
+            "HolderIncursions",
+        )?;
+        assert_eq!(log["paths"], 1);
+        assert_eq!(log["commits"], 1);
+        assert_eq!(log["history"], "Simplified");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cheap_removal_records_changed_files() -> Result<(), Box<dyn Error>> {
+        let work = DriftAddedFiles::new(&["design.md"]);
+        work.restore("design.md");
+        let cheap = drift_with_git_environment(
+            work.root(),
+            &["--reservation", &work.reservation_id],
+            TRACING_GIT_WRAPPER,
+            &LIMITS,
+        );
+        let log = log_entry(
+            work.root(),
+            "ReservationRemoval",
+            "ChangedFiles",
+            &cheap.output,
+        )?;
+        assert_eq!(log["paths"], 1);
+        assert_eq!(log["history"], "AllParents");
+        Ok(())
+    }
+
+    #[test]
+    fn recording_a_removal_log_preserves_the_drift_answer() -> Result<(), Box<dyn Error>> {
+        let work = DriftAddedFiles::new(&["design.md"]);
+        let root = work.root();
+        // Both checks keep the file because the two commits changed it and restored it.
+        commit_path_without_hooks(root, "design.md", "committed work\n");
+        commit_path_without_hooks(root, "design.md", "original\n");
+        let run = |limits: &[(&str, &str)]| {
+            let mut command = berth_command(BERTH_EXECUTABLE);
+            for (name, _) in LIMITS {
+                command.env_remove(name);
+            }
+            for &(name, value) in limits {
+                command.env(name, value);
+            }
+            command
+                .current_dir(root)
+                .args([
+                    "drift",
+                    "--full",
+                    "--reservation",
+                    &work.reservation_id,
+                    "--json",
+                ])
+                .env_remove(BYPASS_ENVIRONMENT)
+                .env_remove(RUN_ENVIRONMENT)
+                .output()
+        };
+        let measured = run(&LIMITS)?;
+        assert_success(&measured);
+        log_entry(root, "ReservationRemoval", "Requested", &measured)?;
+        let record = root.join(".git/cargo-berth/slow-calls.jsonl");
+        let before = fs::read(&record)?;
+        let plain = run(&[])?;
+        assert_eq!(fs::read(record)?, before);
+        assert_eq!(plain.status.code(), measured.status.code());
+        assert_eq!(plain.stdout, measured.stdout);
+        assert_eq!(work.removals().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn records_one_removal_log_for_two_restored_files() -> Result<(), Box<dyn Error>> {
+        let work = DriftAddedFiles::new(&["design.md", "other.md"]);
+        work.restore("design.md");
+        work.restore("other.md");
+        let log = measured_log(work.root(), &work.reservation_id, "ReservationRemoval")?;
+        assert_eq!(log["paths"], 2);
+        assert_eq!(log["history"], "AllParents");
+        assert_eq!(log.get("commits"), Some(&Value::Null));
+        Ok(())
+    }
 }
