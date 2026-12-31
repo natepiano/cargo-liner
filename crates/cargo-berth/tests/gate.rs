@@ -6864,6 +6864,20 @@ prepared_subject_cases! {
 }
 
 #[test]
+fn prepared_gate_compares_the_next_subject_at_both_targets_with_saved_state() {
+    let fixture = prepared_gate_scoped_comparison_fixture();
+    let journal = fixture.repository.path().join(JOURNAL_PATH);
+    // An engine refresh requires a checkpoint even for this small journal.
+    fs::write(journal.with_file_name("engine-version"), "previous")
+        .expect("the ledger should accept the previous engine version");
+    assert_prepared_subject_pass(&fixture);
+
+    assert!(journal.with_file_name("reservations.json").is_file());
+    assert!(journal.with_file_name("replay-checkpoint.json").is_file());
+    assert_prepared_subject_pass(&fixture);
+}
+
+#[test]
 fn prepared_gate_advances_each_subject_at_actual_and_proposed_targets() {
     let fixture = prepared_subject_history(HISTORY_PREPARED_SUBJECT_PASS_5);
     assert_eq!(
