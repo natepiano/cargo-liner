@@ -1,5 +1,4 @@
 mod command;
-mod handle;
 mod pause_state;
 mod project_availability;
 mod request;
@@ -36,7 +35,6 @@ use command::RunAttempt;
 use command::RunCommandsConfig;
 use command::publish_status;
 use command::run_commands_for_project;
-pub use handle::StartupLintRequestTime;
 pub(crate) use pause_state::LintPause;
 use pause_state::PauseState;
 pub(crate) use pause_state::ProjectPause;
@@ -45,6 +43,7 @@ pub use request::project_is_eligible;
 pub use run_origin::LintRunOrigin;
 pub use supervisor::RuntimeHandle;
 pub use supervisor::SpawnResult;
+pub use supervisor::StartupLintRequestTime;
 pub use supervisor::spawn;
 
 use super::cached_status::CachedLintStatus;
