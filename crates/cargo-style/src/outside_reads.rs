@@ -585,7 +585,6 @@ mod search;
 mod tests {
     use std::env;
     use std::error::Error;
-    use std::ffi::OsStr;
     use std::fs;
     use std::fs::File;
     use std::fs::Metadata;
@@ -597,6 +596,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::fs::symlink;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::process::ExitCode;
     use std::process::Output;
@@ -616,6 +616,7 @@ mod tests {
     use super::SAVES;
     use super::WRITERS;
     use crate::finding_source::FindingSource;
+    use crate::sites::Catalog;
     use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
 
@@ -888,123 +889,174 @@ mod tests {
         Ok(())
     }
 
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ObservationCase {
-        GitDirectory,
-        StateDirectory,
+    enum Fixture {
+        Git,
+        State,
+        History,
+        Objects,
         RemoteOwner,
     }
 
-    #[test]
-    fn unchanged_next_skips_observation_reads_and_writes() -> Result<(), Box<dyn Error>> {
-        observations(ObservationCase::StateDirectory)
-    }
-
-    #[test]
-    fn next_observes_changes_with_git_dir() -> Result<(), Box<dyn Error>> {
-        observations(ObservationCase::GitDirectory)
-    }
-
-    #[test]
-    fn next_observes_remote_owner_change() -> Result<(), Box<dyn Error>> {
-        observations(ObservationCase::RemoteOwner)
-    }
-
-    fn observations(case: ObservationCase) -> Result<(), Box<dyn Error>> {
+    fn observations<const N: usize>(
+        fixture: Fixture,
+        run: impl FnOnce(&Path, &str, &dyn Fn() -> ExitCode) -> TestResult,
+        check: impl FnOnce([&[u8]; N]) -> TestResult,
+    ) -> TestResult {
+        let thread = std::thread::current();
+        let marker = format!("checked {}", thread.name().ok_or("missing test name")?);
         if let Some(unit) = env::var_os("CARGO_STYLE_TEST_OBSERVATION_ROOT") {
             let state = env::var_os(STATE_DIRECTORY).ok_or("missing fixture state")?;
-            if let Some(objects) = env::var_os("GIT_OBJECT_DIRECTORY") {
-                assert_eq!(case, ObservationCase::StateDirectory);
-                check_history(Some(Path::new(&objects)))?;
-                writeln!(io::stderr().lock(), "checked alternate objects")?;
-            } else {
-                check_observations(case, &unit, Path::new(&state))?;
-                writeln!(io::stderr().lock(), "checked {case:?}")?;
-            }
+            READ_START.set(Some(later()));
+            let id = unit.to_str().ok_or("invalid fixture unit")?;
+            let repo = ["--repo", "repo", "--ledger", "ledger.sqlite"];
+            let args = ["--unit", id, "--state", "state.json"];
+            let request = || crate::next::run(repo.into_iter().chain(args).map(Into::into));
+            run(Path::new(&state), id, &request)?;
+            writeln!(io::stderr().lock(), "{marker}")?;
             return Ok(());
         }
-        match case {
-            ObservationCase::RemoteOwner => check_remote_owner_change(),
-            ObservationCase::GitDirectory | ObservationCase::StateDirectory => {
-                check_directories(case)
-            },
-        }
-    }
-
-    fn check_observations(
-        case: ObservationCase,
-        unit: &OsStr,
-        state: &Path,
-    ) -> Result<(), Box<dyn Error>> {
-        if case == ObservationCase::GitDirectory {
-            check_stamps(&state.with_file_name("inputs"))?;
-            let _ = LOADS.take();
-        }
-        READ_START.set(Some(later()));
-        let request = || {
-            crate::next::run(
-                [
-                    "--repo".into(),
-                    "repo".into(),
-                    "--ledger".into(),
-                    "ledger.sqlite".into(),
-                    "--unit".into(),
-                    unit.to_owned(),
-                    "--state".into(),
-                    "state.json".into(),
-                ]
-                .into_iter(),
-            )
-        };
-        let database = state.join("repo/selection.sqlite");
-        if case == ObservationCase::RemoteOwner {
-            return check_owner(&database, &request);
-        }
-        assert_eq!(request(), ExitCode::SUCCESS);
-        let first = LOADS.take();
-        for kind in [
-            "decision",
-            "registry",
-            "production",
-            "folder",
-            "global_rule",
-            "local_rule",
-            "committed_workspace",
-        ] {
-            assert!(first.iter().any(|name| name == kind), "{first:?}");
-        }
-        let saves = SAVES.get();
-        assert!(WRITERS.take() > 0);
-        let _ = GIT_COMMANDS.take();
-        let held = HELD_CHECKS.get();
-        assert_eq!(request(), ExitCode::SUCCESS);
-        assert!(HELD_CHECKS.get() > held);
-        assert_eq!(LOADS.take(), [] as [std::string::String; 0]);
-        assert_eq!(SAVES.get(), saves);
-        assert_eq!(WRITERS.take(), 0);
-        let commands = GIT_COMMANDS.take();
-        assert!(!state.join("other/selection.sqlite").exists());
-        check_damaged_decision(&Connection::open(&database)?, &request)?;
-        if case == ObservationCase::StateDirectory {
-            assert!(
-                !commands.contains(&"diff") && !commands.contains(&"log"),
-                "{commands:?}"
-            );
-            check_resume(&database, unit, &request)?;
-            check_history(None)?;
-            check_observation_commits(&database, &request)?;
-            check_missing_proposals(&database, &request)?;
-        }
-        check_changes(&database, &request)
-    }
-
-    fn check_directories(case: ObservationCase) -> Result<(), Box<dyn Error>> {
-        const FIXTURE_NAME: &str = "decision-in-former-store";
         let directory = test_process::private_directory("style-next-count-");
-        let root = directory.path();
-        let mut child = fixture_child(root, "next/decision-stores", FIXTURE_NAME)?;
+        let mut child = match fixture {
+            Fixture::RemoteOwner => remote_child(directory.path())?,
+            _ => decision_child(directory.path(), fixture)?,
+        };
+        let output = successful(&mut child)?;
+        // The harness also succeeds when --exact selects zero tests.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.lines().any(|line| line == marker),
+            "missing {marker}"
+        );
+        let replies: Vec<_> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| line.starts_with(b"{"))
+            .collect();
+        let replies = replies.try_into().map_err(|_| "unexpected reply count")?;
+        check(replies)
+    }
+
+    fn fixture_writer(path: &Path) -> rusqlite::Result<Connection> {
+        let connection = Connection::open(path)?;
+        connection.execute_batch("PRAGMA synchronous=OFF")?;
+        Ok(connection)
+    }
+
+    fn fresh_selection(store: &Connection, request: &dyn Fn() -> ExitCode) -> TestResult {
+        // Keep the schema and the WAL connection. Clear every table, including optional caches.
+        let clear: String = store.query_row(
+            r#"SELECT group_concat(printf('DELETE FROM "%w";', name), '')
+               FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"#,
+            [],
+            |row| row.get(0),
+        )?;
+        store.execute_batch(&format!(
+            "BEGIN; {clear} COMMIT; PRAGMA wal_checkpoint(TRUNCATE);"
+        ))?;
+        assert_eq!(request(), ExitCode::SUCCESS);
+        Ok(())
+    }
+
+    const FIXTURE_NAME: &str = "decision-in-former-store";
+
+    // The recorded Git index and loose objects use standard base64.
+    fn git_bytes(value: &str) -> TestResult<Vec<u8>> {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bytes = Vec::new();
+        let mut bits = 0;
+        let mut buffer = 0_u16;
+        for byte in value.trim_end_matches('=').bytes() {
+            let digit = ALPHABET
+                .iter()
+                .position(|&b| b == byte)
+                .ok_or("invalid Git bytes")?;
+            buffer = (buffer << 6) | u16::try_from(digit)?;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push((buffer >> bits).to_le_bytes()[0]);
+            }
+        }
+        Ok(bytes)
+    }
+
+    // Each nextest process copies the same recorded inputs into its private directory.
+    fn restore_inputs(root: &Path, fixed: &Path, fixture: Fixture) -> TestResult {
+        #[derive(serde::Deserialize)]
+        struct Snapshot {
+            files: std::collections::BTreeMap<String, (String, Value)>,
+        }
+        let snapshot = fixed.join("decision-stores.json.gz");
+        let output = successful(Command::new("gzip").arg("-dc").arg(snapshot))?;
+        let snapshot: Snapshot = serde_json::from_slice(&output.stdout)?;
+        let repo = root.join(FIXTURE_NAME).join("repo");
+        let objects = repo.join(".git/objects");
+        let location = root.to_str().ok_or("invalid fixture root")?;
+        for (relative, (kind, value)) in snapshot.files {
+            let path = root.join(&relative);
+            if Path::new(&relative).starts_with("decision-for-other-production")
+                || (matches!(fixture, Fixture::Objects | Fixture::History)
+                    && !path.starts_with(&repo))
+            {
+                continue;
+            }
+            if !Path::new(&relative)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err("invalid fixture path".into());
+            }
+            let Some(value) = value.as_str() else {
+                return Err(format!("invalid {kind} entry at {relative}").into());
+            };
+            let mut value = value.replace("@FIXTURE@", location);
+            if relative == "staff.json" && cfg!(target_os = "macos") {
+                value = value.replace(r#""machine": "natedev""#, r#""machine": "mac""#);
+            }
+            match kind.as_str() {
+                "directory" => fs::create_dir_all(&path)?,
+                "text" => fs::write(&path, value)?,
+                "bytes" => fs::write(&path, git_bytes(&value)?)?,
+                "sql" => {
+                    let ledger = fixture_writer(&path)?;
+                    ledger.execute_batch("PRAGMA foreign_keys=OFF")?;
+                    ledger.execute_batch(&value)?;
+                },
+                _ => return Err(format!("unsupported fixture kind {kind:?} at {relative}").into()),
+            }
+            if (fixture == Fixture::Git
+                || fixture == Fixture::Objects && path.starts_with(&objects))
+                && let Ok(tail) = path.strip_prefix(&repo)
+            {
+                let copy = root.join("other").join(tail);
+                if kind == "directory" {
+                    fs::create_dir_all(copy)?;
+                } else {
+                    let _ = fs::copy(path, copy)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decision_child(root: &Path, fixture: Fixture) -> TestResult<Command> {
+        let fixed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixed/next");
+        restore_inputs(root, &fixed, fixture)?;
+        let config = root.join("home/.claude/config");
+        let build = root.join("build");
+        fs::create_dir_all(&config)?;
+        fs::create_dir(root.join("temp"))?;
+        fs::create_dir(&build)?;
+        let roots = format!("roots.build={}\n", build.display());
+        fs::write(config.join("build_folders.conf"), roots)?;
         let folder = root.join(FIXTURE_NAME);
-        Connection::open(folder.join("ledger.sqlite"))?.execute_batch(
+        let data = serde_json::from_slice(&fs::read(fixed.join("decision-stores.json"))?)?;
+        let mut child = fixture_child(root, FIXTURE_NAME, &data)?;
+        if !matches!(fixture, Fixture::History | Fixture::Objects) {
+            fixture_writer(&folder.join("ledger.sqlite"))?.execute_batch(
                 r#"INSERT INTO judgments (rule,rule_blob,input_scope,input_fingerprint,path,"commit",
                      verdict,verdict_detail,ticket,worker,recorded_at)
                    SELECT rule,rule_blob,'file','prior',path,(SELECT tip FROM sync),
@@ -1014,59 +1066,48 @@ mod tests {
                    SELECT 'closed',rule,path,line,text,kind,before,after,rule_blob,ticket,
                         'waived',proposal,created_at,updated_at,anchor_commit FROM held_findings"#,
             )?;
+        }
         let _ = child.env("STAFF_FILE", root.join("staff.json"));
         let repo = folder.join("repo");
-        if case == ObservationCase::GitDirectory {
-            // Keep all local branches, including refs/heads/style/main.
-            let other = root.join("other");
-            let _ = successful(Command::new("cp").arg("-R").arg(repo).arg(&other))?;
-            return check_replies(child.env("GIT_DIR", other.join(".git")), case);
+        if fixture == Fixture::Git {
+            let _ = child.env("GIT_DIR", root.join("other/.git"));
+        } else {
+            let state = repo.join("state");
+            fs::create_dir_all(state.join("repo"))?;
+            let _ = child.env(STATE_DIRECTORY, state);
+            if fixture == Fixture::Objects {
+                let _ = child.env("GIT_OBJECT_DIRECTORY", root.join("other/.git/objects"));
+            }
         }
-        let state = repo.join("state");
-        fs::create_dir_all(state.join("repo"))?;
-        let objects = root.join("objects");
-        let _ = successful(
-            Command::new("cp")
-                .arg("-R")
-                .arg(repo.join(".git/objects"))
-                .arg(&objects),
-        )?;
-        check_replies(child.env(STATE_DIRECTORY, state), case)?;
-        let _ = checked_child(
-            child.env("GIT_OBJECT_DIRECTORY", objects),
-            "checked alternate objects",
-        )?;
-        Ok(())
+        Ok(child)
     }
 
-    fn check_remote_owner_change() -> Result<(), Box<dyn Error>> {
-        let remote = test_process::private_directory("style-owner-");
-        let root = remote.path();
+    fn remote_child(root: &Path) -> TestResult<Command> {
         let case = "legacy-decision-from-natedev";
-        let mut child = fixture_child(root, "next/remote-staff", case)?;
+        let fixture = successful(&mut crate::fixed::command(root, "next/remote-staff")?)?;
+        let data = serde_json::from_slice(&fixture.stdout)?;
+        let mut child = fixture_child(root, case, &data)?;
         let folder = root.join(case);
         let paths = super::search::path()?;
-        let path =
-            env::join_paths(std::iter::once(folder.join("bin")).chain(env::split_paths(&paths)))?;
-        check_replies(
-            child
-                .env_remove("STAFF_FILE")
-                .env_remove("STAFF_CONFIG")
-                .env("PATH", path)
-                .env("HOME", folder.join("home"))
-                .env("CONF_DIR", folder.join("config")),
-            ObservationCase::RemoteOwner,
-        )
+        let bins = std::iter::once(folder.join("bin"));
+        let path = env::join_paths(bins.chain(env::split_paths(&paths)))?;
+        let _ = child
+            .env_remove("STAFF_FILE")
+            .env_remove("STAFF_CONFIG")
+            .env("PATH", path)
+            .env("HOME", folder.join("home"))
+            .env("CONF_DIR", folder.join("config"));
+        Ok(child)
     }
 
-    fn fixture_child(root: &Path, group: &str, name: &str) -> Result<Command, Box<dyn Error>> {
-        let fixture = successful(&mut crate::fixed::command(root, group)?)?;
-        let cases: Vec<Value> = serde_json::from_slice(&fixture.stdout)?;
+    fn fixture_child(root: &Path, name: &str, data: &Value) -> TestResult<Command> {
+        let cases = data.as_array().ok_or("missing fixture cases")?;
         let case = cases
             .iter()
             .find(|case| case["name"] == name)
             .ok_or("missing decision case")?;
         let folder = root.join(name);
+        let unit = case["unit"].as_str().ok_or("missing unit")?;
         let mut child = Command::new(env::current_exe()?);
         let _ = child
             .env_remove("GIT_DIR")
@@ -1074,10 +1115,7 @@ mod tests {
             .args(["--quiet", "--exact"])
             .arg(std::thread::current().name().ok_or("missing test name")?)
             .current_dir(&folder)
-            .env(
-                "CARGO_STYLE_TEST_OBSERVATION_ROOT",
-                case["unit"].as_str().ok_or("missing unit")?,
-            )
+            .env("CARGO_STYLE_TEST_OBSERVATION_ROOT", unit)
             .env(STATE_DIRECTORY, root.join("store"))
             .env("PATH", super::search::path()?)
             .env("HOME", root.join("home"))
@@ -1102,90 +1140,29 @@ mod tests {
         Ok(output)
     }
 
-    // The test harness also reports success when --exact selects zero tests.
-    fn checked_child(child: &mut Command, marker: &str) -> io::Result<Output> {
-        let output = successful(child)?;
-        assert!(
-            output
-                .stderr
-                .split(|byte| *byte == b'\n')
-                .any(|line| line == marker.as_bytes()),
-            "missing {marker}"
-        );
-        Ok(output)
+    #[test]
+    fn next_observes_remote_owner_change() -> TestResult {
+        observations::<3>(
+            Fixture::RemoteOwner,
+            |state, _, request| check_owner(&state.join("repo/selection.sqlite"), request),
+            |[cold, warm, repaired]| {
+                let starts = |reply: &[u8]| -> TestResult<bool> {
+                    let reply: Value = serde_json::from_slice(reply)?;
+                    Ok(reply["effects"]
+                        .as_array()
+                        .ok_or("missing effects")?
+                        .iter()
+                        .any(|effect| effect["kind"] == "start"))
+                };
+                assert!(starts(cold)?);
+                assert!(!starts(warm)?);
+                assert_eq!(warm, repaired);
+                Ok(())
+            },
+        )
     }
 
-    fn check_replies(child: &mut Command, case: ObservationCase) -> Result<(), Box<dyn Error>> {
-        let output = checked_child(child, &format!("checked {case:?}"))?;
-        let replies: Vec<_> = output
-            .stdout
-            .split(|byte| *byte == b'\n')
-            .filter(|line| line.starts_with(b"{"))
-            .collect();
-        let [cold, warm, repaired, changes @ ..] = replies.as_slice() else {
-            return Err("expected the initial, warm and repaired replies".into());
-        };
-        if case == ObservationCase::RemoteOwner {
-            let starts = |reply: &[u8]| -> Result<bool, Box<dyn Error>> {
-                let reply: Value = serde_json::from_slice(reply)?;
-                Ok(reply["effects"]
-                    .as_array()
-                    .ok_or("missing effects")?
-                    .iter()
-                    .any(|effect| effect["kind"] == "start"))
-            };
-            assert!(starts(cold)?);
-            assert!(!starts(warm)?);
-            assert_eq!(warm, repaired);
-            return Ok(());
-        }
-        assert_eq!(cold, warm);
-        assert_eq!(cold, repaired);
-        let changes = if case == ObservationCase::GitDirectory {
-            changes
-        } else {
-            let [
-                resumed,
-                selected,
-                second,
-                late,
-                fresh,
-                interrupted,
-                recovered,
-                empty,
-                first_missing,
-                second_missing,
-                rest @ ..,
-            ] = changes
-            else {
-                return Err("missing observation commit replies".into());
-            };
-            let resume: Value = serde_json::from_slice(resumed)?;
-            let selection: Value = serde_json::from_slice(warm)?;
-            assert_eq!(selection["status"], "selected");
-            assert_eq!(resume["status"], "resume");
-            assert_eq!(resume["ticket"], selection["ticket"]["id"]);
-            assert_eq!(selected, warm);
-            assert_eq!(second, fresh);
-            assert_eq!(late, fresh);
-            assert_eq!(interrupted, empty);
-            assert_eq!(recovered, empty);
-            for reply in [first_missing, second_missing] {
-                let selection: Value = serde_json::from_slice(reply)?;
-                assert!(selection["status"].is_string());
-            }
-            rest
-        };
-        for pair in changes.chunks(2) {
-            let [stored, fresh] = pair else {
-                return Err("missing fresh reply".into());
-            };
-            assert_eq!(stored, fresh);
-        }
-        Ok(())
-    }
-
-    fn check_owner(database: &Path, request: &impl Fn() -> ExitCode) -> Result<(), Box<dyn Error>> {
+    fn check_owner(database: &Path, request: &dyn Fn() -> ExitCode) -> TestResult {
         assert_eq!(request(), ExitCode::SUCCESS);
         let decision = env::current_dir()?.join("registered-proposals/decision.md");
         let row: Vec<u8> = Connection::open(database)?.query_row(
@@ -1214,15 +1191,33 @@ mod tests {
         Ok(())
     }
 
-    fn check_history(alternate: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    #[test]
+    fn next_checks_history_changes() -> TestResult {
+        observations::<0>(Fixture::History, |_, _, _| check_history(None), |_| Ok(()))
+    }
+
+    #[test]
+    fn next_checks_alternate_objects() -> TestResult {
+        observations::<0>(
+            Fixture::Objects,
+            |_, _, _| {
+                let objects =
+                    env::var_os("GIT_OBJECT_DIRECTORY").ok_or("missing alternate objects")?;
+                check_history(Some(Path::new(&objects)))
+            },
+            |_| Ok(()),
+        )
+    }
+
+    fn check_history(alternate: Option<&Path>) -> TestResult {
         let repo = Path::new("repo");
-        let git = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+        let git = |args: &[&str]| -> TestResult<String> {
             let output = successful(test_process::git_command().arg("-C").arg(repo).args(args))?;
             Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         };
         let tip = git(&["rev-parse", "HEAD"])?;
         let tree = git(&["show", "-s", "--format=%T", "HEAD"])?;
-        let check = |expected: usize| -> Result<(), Box<dyn Error>> {
+        let check = |expected: usize| -> TestResult {
             let mut source = FindingSource::open(repo)?;
             assert_eq!(source.tree_id(&tip)?, tree);
             let ranges = |source: &FindingSource<'_>| {
@@ -1277,10 +1272,76 @@ mod tests {
         Ok(())
     }
 
-    fn check_damaged_decision(
-        database: &Connection,
-        request: &impl Fn() -> ExitCode,
-    ) -> Result<(), Box<dyn Error>> {
+    fn same_replies([fresh, first, second]: [&[u8]; 3]) {
+        assert_eq!(first, fresh);
+        assert_eq!(second, fresh);
+    }
+
+    #[test]
+    fn next_reuses_and_repairs_observations_with_git_dir() -> TestResult {
+        observations(
+            Fixture::Git,
+            |state, _, request| {
+                check_stamps(&state.with_file_name("inputs"))?;
+                let _ = LOADS.take();
+                check_reuse(state, request, Fixture::Git)
+            },
+            |replies| {
+                same_replies(replies);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn next_reuses_and_repairs_observations_with_local_state() -> TestResult {
+        observations(
+            Fixture::State,
+            |state, _, request| check_reuse(state, request, Fixture::State),
+            |replies| {
+                same_replies(replies);
+                Ok(())
+            },
+        )
+    }
+
+    fn check_reuse(state: &Path, request: &dyn Fn() -> ExitCode, fixture: Fixture) -> TestResult {
+        assert_eq!(request(), ExitCode::SUCCESS);
+        let first = LOADS.take();
+        for kind in [
+            "decision",
+            "registry",
+            "production",
+            "folder",
+            "global_rule",
+            "local_rule",
+            "committed_workspace",
+        ] {
+            assert!(first.iter().any(|name| name == kind), "{first:?}");
+        }
+        let saves = SAVES.get();
+        assert!(WRITERS.take() > 0);
+        let _ = GIT_COMMANDS.take();
+        let held = HELD_CHECKS.get();
+        assert_eq!(request(), ExitCode::SUCCESS);
+        assert!(HELD_CHECKS.get() > held);
+        assert_eq!(LOADS.take(), [] as [std::string::String; 0]);
+        assert_eq!(SAVES.get(), saves);
+        assert_eq!(WRITERS.take(), 0);
+        let commands = GIT_COMMANDS.take();
+        assert!(!state.join("other/selection.sqlite").exists());
+        let store = fixture_writer(&state.join("repo/selection.sqlite"))?;
+        check_damaged_decision(&store, request)?;
+        if fixture == Fixture::State {
+            assert!(
+                !commands.contains(&"diff") && !commands.contains(&"log"),
+                "{commands:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_damaged_decision(database: &Connection, request: &dyn Fn() -> ExitCode) -> TestResult {
         let row = || {
             database.query_row(
                 "SELECT value, digest FROM observed_input
@@ -1307,182 +1368,235 @@ mod tests {
         Ok(())
     }
 
-    fn check_resume(
-        database: &Path,
-        unit: &OsStr,
-        request: &impl Fn() -> ExitCode,
-    ) -> Result<(), Box<dyn Error>> {
-        let archive = env::current_dir()?.join("former-proposals/archive");
-        let stamp: Vec<u8> = Connection::open(database)?.query_row(
-            "SELECT stamp FROM observed_input WHERE kind='folder' AND path=?1",
-            [archive.as_os_str().as_encoded_bytes()],
-            |row| row.get(0),
-        )?;
-        assert_eq!(stamp, b"absent");
-        let ledger = Path::new("ledger.sqlite");
-        let saved = Path::new("unassigned.sqlite");
-        let _ = fs::copy(ledger, saved)?;
-        let assigned = Connection::open(ledger)?;
-        let _ = assigned.execute(
-            r"INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
-                    state,branch,checkpoint,created_at,updated_at,base,proposal,finding_ids)
-               SELECT '1',?1,'proposal','names','','crates/alpha',json_array(path),'[]',
-                    json_array(rule),json_object(rule,rule_blob),'assigned','refs/heads/style-unit',
-                    '','2026-12-27','2026-12-27',(SELECT tip FROM sync),proposal,json_array(finding_id)
-               FROM held_findings WHERE state='filed'",
-            [unit.to_str().ok_or("invalid fixture unit")?],
-        )?;
-        assigned.execute_batch(
-            "INSERT INTO ticket_reservations SELECT id,json_object('base',base,
+    fn open_store(state: &Path) -> TestResult<Connection> {
+        fs::create_dir_all(state.join("repo"))?;
+        let store = fixture_writer(&state.join("repo/selection.sqlite"))?;
+        store.execute_batch("PRAGMA journal_mode=WAL")?;
+        Ok(store)
+    }
+
+    #[test]
+    fn next_resumes_without_observation_writes() -> TestResult {
+        observations::<3>(
+            Fixture::State,
+            |state, unit, request| {
+                let store = open_store(state)?;
+                assert_eq!(request(), ExitCode::SUCCESS);
+                let archive = env::current_dir()?.join("former-proposals/archive");
+                let stamp: Vec<u8> = store.query_row(
+                    "SELECT stamp FROM observed_input WHERE kind='folder' AND path=?1",
+                    [archive.as_os_str().as_encoded_bytes()],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(stamp, b"absent");
+                let ledger = Path::new("ledger.sqlite");
+                let saved = Path::new("unassigned.sqlite");
+                let _ = fs::copy(ledger, saved)?;
+                let assigned = fixture_writer(ledger)?;
+                let _ = assigned.execute(
+                    r"INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
+                            state,branch,checkpoint,created_at,updated_at,base,proposal,finding_ids)
+                       SELECT '1',?1,'proposal','names','','crates/alpha',json_array(path),'[]',
+                            json_array(rule),json_object(rule,rule_blob),'assigned','refs/heads/style-unit',
+                            '','2026-12-27','2026-12-27',(SELECT tip FROM sync),proposal,json_array(finding_id)
+                       FROM held_findings WHERE state='filed'",
+                    [unit],
+                )?;
+                assigned.execute_batch(
+                    "INSERT INTO ticket_reservations SELECT id,json_object('base',base,
              'paths',json_array(json_array(json_extract(files,'$[0]'),'source')),
              'roots',json_array()) FROM tickets WHERE id='1';",
-        )?;
-        drop(assigned);
-        let _ = WRITERS.take();
-        assert_eq!(request(), ExitCode::SUCCESS);
-        assert_eq!(WRITERS.take(), 0);
-        fs::rename(saved, ledger)?;
-        assert_eq!(request(), ExitCode::SUCCESS);
-        assert_eq!(WRITERS.take(), 0);
-        Ok(())
+                )?;
+                drop(assigned);
+                let _ = WRITERS.take();
+                assert_eq!(request(), ExitCode::SUCCESS);
+                assert_eq!(WRITERS.take(), 0);
+                fs::rename(saved, ledger)?;
+                assert_eq!(request(), ExitCode::SUCCESS);
+                assert_eq!(WRITERS.take(), 0);
+                Ok(())
+            },
+            |[warm, resumed, selected]| {
+                let resume: Value = serde_json::from_slice(resumed)?;
+                let selection: Value = serde_json::from_slice(warm)?;
+                assert_eq!(selection["status"], "selected");
+                assert_eq!(resume["status"], "resume");
+                assert_eq!(resume["ticket"], selection["ticket"]["id"]);
+                assert_eq!(selected, warm);
+                Ok(())
+            },
+        )
     }
 
-    fn check_observation_commits(
-        database: &Path,
-        request: &impl Fn() -> ExitCode,
-    ) -> Result<(), Box<dyn Error>> {
-        let repo = env::current_dir()?.join("repo");
-        let names = repo.join("docs/style/names.md");
-        let text = fs::read_to_string(&names)?;
-        let unit = env::var("CARGO_STYLE_TEST_OBSERVATION_ROOT")?;
-        let digest = || {
-            Connection::open(database)?.query_row(
-                "SELECT digest FROM observed_input WHERE kind='local_rule' AND path=?1",
-                [names.as_os_str().as_encoded_bytes()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-        };
-        let original = digest()?;
-        fs::write(&names, format!("{text}\nEarlier rule\n"))?;
-        fs::File::open(&names)?.set_modified(SystemTime::UNIX_EPOCH)?;
-        let mut source = FindingSource::open(&repo)?;
-        source.start_observations(&unit);
-        let _ = crate::sites::Catalog::observed(&repo, &mut source.observations.borrow_mut())?;
-        let staged = source
-            .observations
-            .borrow()
-            .changed
-            .iter()
-            .find(|(key, _)| key.path == names.as_os_str().as_encoded_bytes())
-            .ok_or("missing earlier rule")?
-            .1
-            .digest
-            .clone();
-        assert_ne!(staged, original);
-        let current = source.read_ledger(Path::new("ledger.sqlite"), |_, connection| {
-            let _ = crate::ledger_read::LedgerRevision::read(connection)?;
-            fs::write(&names, &text)?;
-            fs::File::open(&names)?
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))?;
-            assert_eq!(request(), ExitCode::SUCCESS);
-            Ok::<_, Box<dyn Error>>(digest()?)
-        })?;
-        assert_ne!(current, staged);
-        assert_eq!(digest()?, staged);
-        let _ = LOADS.take();
-        assert_eq!(request(), ExitCode::SUCCESS);
-        assert!(LOADS.take().iter().any(|kind| kind == "local_rule"));
-        assert_eq!(digest()?, current);
-        fs::remove_file(database)?;
-        assert_eq!(request(), ExitCode::SUCCESS);
-        // Abort the second update. The first update must also disappear.
-        let store = Connection::open(database)?;
-        let count = store.execute("UPDATE observed_input SET program_version='old'", [])?;
-        assert!(count > 1);
-        store.execute_batch(
-            "CREATE TRIGGER interrupt_save AFTER UPDATE ON observed_input
+    fn rule_digest(store: &Connection, names: &Path) -> rusqlite::Result<Vec<u8>> {
+        store.query_row(
+            "SELECT digest FROM observed_input WHERE kind='local_rule' AND path=?1",
+            [names.as_os_str().as_encoded_bytes()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+    }
+
+    #[test]
+    fn next_repairs_late_observation_saves() -> TestResult {
+        observations::<4>(
+            Fixture::State,
+            |state, unit, request| {
+                let store = open_store(state)?;
+                assert_eq!(request(), ExitCode::SUCCESS);
+                let repo = env::current_dir()?.join("repo");
+                let names = repo.join("docs/style/names.md");
+                let digest = || rule_digest(&store, &names);
+                let text = fs::read_to_string(&names)?;
+                let original = digest()?;
+                fs::write(&names, format!("{text}\nEarlier rule\n"))?;
+                File::open(&names)?.set_modified(SystemTime::UNIX_EPOCH)?;
+                let mut source = FindingSource::open(&repo)?;
+                source.start_observations(unit);
+                let _ =
+                    crate::sites::Catalog::observed(&repo, &mut source.observations.borrow_mut())?;
+                let staged = source
+                    .observations
+                    .borrow()
+                    .changed
+                    .iter()
+                    .find(|(key, _)| key.path == names.as_os_str().as_encoded_bytes())
+                    .ok_or("missing earlier rule")?
+                    .1
+                    .digest
+                    .clone();
+                assert_ne!(staged, original);
+                let current = source.read_ledger(Path::new("ledger.sqlite"), |_, connection| {
+                    let _ = crate::ledger_read::LedgerRevision::read(connection)?;
+                    fs::write(&names, &text)?;
+                    File::open(&names)?
+                        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))?;
+                    assert_eq!(request(), ExitCode::SUCCESS);
+                    Ok::<_, Box<dyn Error>>(digest()?)
+                })?;
+                assert_ne!(current, staged);
+                assert_eq!(digest()?, staged);
+                let _ = LOADS.take();
+                assert_eq!(request(), ExitCode::SUCCESS);
+                assert!(LOADS.take().iter().any(|kind| kind == "local_rule"));
+                assert_eq!(digest()?, current);
+                fresh_selection(&store, request)
+            },
+            |[_, first, second, fresh]| {
+                same_replies([fresh, first, second]);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn next_recovers_from_interrupted_observation_saves() -> TestResult {
+        observations(
+            Fixture::State,
+            |state, _, request| {
+                let store = open_store(state)?;
+                assert_eq!(request(), ExitCode::SUCCESS);
+                let names = env::current_dir()?.join("repo/docs/style/names.md");
+                let digest = || rule_digest(&store, &names);
+                let current = digest()?;
+                // Abort the second update. The first update must also disappear.
+                let count = store.execute("UPDATE observed_input SET program_version='old'", [])?;
+                assert!(count > 1);
+                store.execute_batch(
+                    "CREATE TRIGGER interrupt_save AFTER UPDATE ON observed_input
              WHEN (SELECT count(*) FROM observed_input WHERE program_version != 'old') = 2
              BEGIN SELECT RAISE(ABORT, 'interrupted save'); END;",
-        )?;
-        let check_versions = |version: &str| -> Result<(), Box<dyn Error>> {
-            let (rows, matching): (i64, i64) = store.query_row(
-                "SELECT count(*), sum(program_version=?1) FROM observed_input",
-                [version],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            assert_eq!(rows, i64::try_from(count)?);
-            assert_eq!(matching, rows);
-            Ok(())
-        };
-        let saves = SAVES.get();
-        let _ = super::SAVE_ERROR.take();
-        assert_eq!(request(), ExitCode::SUCCESS);
-        assert_eq!(SAVES.get(), saves + 1);
-        assert_eq!(
-            super::SAVE_ERROR.take().as_deref(),
-            Some("interrupted save")
-        );
-        check_versions("old")?;
-        store.execute_batch("DROP TRIGGER interrupt_save")?;
-        let _ = LOADS.take();
-        assert_eq!(request(), ExitCode::SUCCESS);
-        assert!(LOADS.take().iter().any(|kind| kind == "local_rule"));
-        assert_eq!(digest()?, current);
-        check_versions(env!("CARGO_STYLE_PROGRAM_VERSION"))?;
-        drop(store);
-        fs::remove_file(database)?;
-        assert_eq!(request(), ExitCode::SUCCESS);
-        Ok(())
+                )?;
+                let check_versions = |version: &str| -> TestResult {
+                    let (rows, matching): (i64, i64) = store.query_row(
+                        "SELECT count(*), sum(program_version=?1) FROM observed_input",
+                        [version],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    assert_eq!(rows, i64::try_from(count)?);
+                    assert_eq!(matching, rows);
+                    Ok(())
+                };
+                let saves = SAVES.get();
+                let _ = super::SAVE_ERROR.take();
+                assert_eq!(request(), ExitCode::SUCCESS);
+                assert_eq!(SAVES.get(), saves + 1);
+                assert_eq!(
+                    super::SAVE_ERROR.take().as_deref(),
+                    Some("interrupted save")
+                );
+                check_versions("old")?;
+                store.execute_batch("DROP TRIGGER interrupt_save")?;
+                let _ = LOADS.take();
+                assert_eq!(request(), ExitCode::SUCCESS);
+                assert!(LOADS.take().iter().any(|kind| kind == "local_rule"));
+                assert_eq!(digest()?, current);
+                check_versions(env!("CARGO_STYLE_PROGRAM_VERSION"))?;
+                Ok(())
+            },
+            |replies| {
+                same_replies(replies);
+                Ok(())
+            },
+        )
     }
 
-    fn check_missing_proposals(
-        database: &Path,
-        request: &impl Fn() -> ExitCode,
-    ) -> Result<(), Box<dyn Error>> {
-        let original = fs::read("state.json")?;
-        let mut state: Value = serde_json::from_slice(&original)?;
-        let fields = state.as_object_mut().ok_or("expected state object")?;
-        let _ = fields.remove("proposals_folder");
-        let _ = fields.remove("proposals");
-        fs::write("state.json", serde_json::to_vec(&state)?)?;
-        let ledger = Path::new("ledger.sqlite");
-        let saved = Path::new("filed.sqlite");
-        let _ = fs::copy(ledger, saved)?;
-        let stamp = |path: &Path| {
-            Connection::open(database)?.query_row(
-                "SELECT (SELECT stamp FROM observed_input WHERE kind='decision' AND path=?1)",
-                [path.as_os_str().as_encoded_bytes()],
-                |row| row.get::<_, Option<Vec<u8>>>(0),
-            )
-        };
-        let first = env::current_dir()?.join("missing-one.md");
-        let second = first.with_file_name("missing-two.md");
-        for path in [&first, &second] {
-            assert_eq!(
-                Connection::open(ledger)?.execute(
-                    "UPDATE held_findings SET proposal=?1 WHERE state='filed'",
-                    [path.to_str().ok_or("invalid proposal path")?],
-                )?,
-                1
-            );
-            let held = HELD_CHECKS.get();
-            assert_eq!(request(), ExitCode::SUCCESS);
-            assert!(HELD_CHECKS.get() > held);
-            assert_eq!(stamp(path)?.as_deref(), Some(b"absent".as_slice()));
-        }
-        assert_eq!(stamp(&first)?, None);
-        fs::rename(saved, ledger)?;
-        fs::write("state.json", original)?;
-        Ok(())
+    #[test]
+    fn next_tracks_missing_proposals() -> TestResult {
+        observations::<3>(
+            Fixture::State,
+            |state, _, request| {
+                let store = open_store(state)?;
+                assert_eq!(request(), ExitCode::SUCCESS);
+                let mut state: Value = serde_json::from_slice(&fs::read("state.json")?)?;
+                let fields = state.as_object_mut().ok_or("expected state object")?;
+                let _ = fields.remove("proposals_folder");
+                let _ = fields.remove("proposals");
+                fs::write("state.json", serde_json::to_vec(&state)?)?;
+                let ledger = Path::new("ledger.sqlite");
+                let stamp = |path: &Path| {
+                    store.query_row(
+                        "SELECT (SELECT stamp FROM observed_input WHERE kind='decision' AND path=?1)",
+                        [path.as_os_str().as_encoded_bytes()],
+                        |row| row.get::<_, Option<Vec<u8>>>(0),
+                    )
+                };
+                let first = env::current_dir()?.join("missing-one.md");
+                let second = first.with_file_name("missing-two.md");
+                for path in [&first, &second] {
+                    assert_eq!(
+                        fixture_writer(ledger)?.execute(
+                            "UPDATE held_findings SET proposal=?1 WHERE state='filed'",
+                            [path.to_str().ok_or("invalid proposal path")?],
+                        )?,
+                        1
+                    );
+                    let held = HELD_CHECKS.get();
+                    assert_eq!(request(), ExitCode::SUCCESS);
+                    assert!(HELD_CHECKS.get() > held);
+                    assert_eq!(stamp(path)?.as_deref(), Some(b"absent".as_slice()));
+                }
+                assert_eq!(stamp(&first)?, None);
+                Ok(())
+            },
+            |[_, first, second]| {
+                for reply in [first, second] {
+                    let selection: Value = serde_json::from_slice(reply)?;
+                    assert!(selection["status"].is_string());
+                }
+                Ok(())
+            },
+        )
     }
 
-    fn check_changes(
-        database: &Path,
-        request: &impl Fn() -> ExitCode,
-    ) -> Result<(), Box<dyn Error>> {
-        let directory = env::current_dir()?;
-        let positive = |path: &Path| -> Result<(), Box<dyn Error>> {
-            let stamp: Vec<u8> = Connection::open(database)?.query_row(
+    struct Changes<'a> {
+        store:   Connection,
+        request: &'a dyn Fn() -> ExitCode,
+        time:    SystemTime,
+    }
+
+    impl Changes<'_> {
+        fn positive(&self, path: &Path) -> TestResult {
+            let stamp: Vec<u8> = self.store.query_row(
                 "SELECT stamp FROM observed_input WHERE path=?1",
                 [path.as_os_str().as_encoded_bytes()],
                 |row| row.get(0),
@@ -1493,62 +1607,169 @@ mod tests {
                 path.canonicalize()?.as_os_str().as_encoded_bytes()
             );
             Ok(())
-        };
-        let mut time = SystemTime::UNIX_EPOCH;
-        let mut compare = |changed: &Path| -> Result<(), Box<dyn Error>> {
-            time += Duration::from_secs(10);
-            fs::File::open(changed)?.set_modified(time)?;
-            assert_eq!(request(), ExitCode::SUCCESS);
-            fs::remove_file(database)?;
-            assert_eq!(request(), ExitCode::SUCCESS);
+        }
+
+        fn select(&self) {
+            assert_eq!((self.request)(), ExitCode::SUCCESS);
+        }
+
+        fn changed(&mut self, path: &Path) -> TestResult {
+            self.time += Duration::from_secs(10);
+            File::open(path)?.set_modified(self.time)?;
+            self.select();
             Ok(())
-        };
-        check_rule_changes(&directory, database, request, &positive, &mut compare)?;
-        check_workspace_changes(&directory, &positive, &mut compare)?;
-        check_decision_changes(&directory, &positive, &mut compare)
+        }
+
+        fn fresh(&self) -> TestResult { fresh_selection(&self.store, self.request) }
+
+        fn compare(&mut self, path: &Path) -> TestResult {
+            self.changed(path)?;
+            self.fresh()
+        }
+
+        fn unchanged_twice(&self) {
+            let _ = WRITERS.take();
+            for _ in 0..2 {
+                self.select();
+                assert_eq!(WRITERS.take(), 0);
+            }
+        }
     }
 
-    fn check_rule_changes(
-        directory: &Path,
-        database: &Path,
-        request: &impl Fn() -> ExitCode,
-        positive: &impl Fn(&Path) -> Result<(), Box<dyn Error>>,
-        compare: &mut impl FnMut(&Path) -> Result<(), Box<dyn Error>>,
-    ) -> Result<(), Box<dyn Error>> {
-        let docs = directory.join("repo/docs");
-        let rules = docs.join("style");
-        let names = rules.join("names.md");
-        positive(&names)?;
-        fs::write(
-            &names,
-            fs::read_to_string(&names)?.replace("fixture", "updated"),
-        )?;
-        compare(&names)?;
-        positive(&rules)?;
-        fs::write(rules.join("extra.md"), "---\ntier: E\n---\n# Extra rule\n")?;
-        compare(&rules)?;
-        positive(&docs)?;
-        let member = docs.join("alpha/style");
-        fs::create_dir_all(&member)?;
-        fs::write(
-            member.join("member.md"),
-            "---\ntier: E\n---\n# Member rule\n",
-        )?;
-        compare(&docs)?;
-        let _ = WRITERS.take();
-        assert_eq!(request(), ExitCode::SUCCESS);
-        assert_eq!(WRITERS.take(), 0);
-        assert_eq!(request(), ExitCode::SUCCESS);
-        let link = member.join("linked.md");
-        let extra = rules.join("extra.md");
-        positive(&member)?;
-        positive(&extra)?;
-        symlink(&extra, &link)?;
-        compare(&member)?;
+    fn changes<const N: usize>(
+        fixture: Fixture,
+        check: impl FnOnce([&[u8]; N]),
+        run: impl FnOnce(&Path, &mut Changes<'_>) -> TestResult,
+    ) -> TestResult {
+        observations(
+            fixture,
+            |state, _, request| {
+                let mut changes = Changes {
+                    store: open_store(state)?,
+                    request,
+                    time: SystemTime::UNIX_EPOCH,
+                };
+                run(&env::current_dir()?, &mut changes)
+            },
+            |replies| {
+                check(replies);
+                Ok(())
+            },
+        )
+    }
+
+    fn one_change([_, stored, fresh]: [&[u8]; 3]) {
+        assert_eq!(stored, fresh);
+    }
+
+    fn two_changes([_, first, fresh_first, second, fresh_second]: [&[u8]; 5]) {
+        assert_eq!(first, fresh_first);
+        assert_eq!(second, fresh_second);
+    }
+
+    fn supply_proposals() -> TestResult {
+        let mut state: Value = serde_json::from_slice(&fs::read("state.json")?)?;
+        state["proposals"] = serde_json::json!({});
+        fs::write("state.json", serde_json::to_vec(&state)?)?;
+        Ok(())
+    }
+
+    fn add_member(member: &Path) -> TestResult {
+        fs::create_dir_all(member)?;
+        let rule = "---\ntier: E\n---\n# Member rule\n";
+        fs::write(member.join("member.md"), rule)?;
+        Ok(())
+    }
+
+    const EXTRA: &str = "---\ntier: E\n---\n# Extra rule\n";
+    const REDIRECT_RULE: &str = "---\ntier: E\n---\n# Redirect\n";
+
+    fn edit_rule(names: &Path) -> io::Result<()> {
+        let original = fs::read_to_string(names)?;
+        assert!(original.contains("fixture"));
+        fs::write(names, original.replace("fixture", "updated"))
+    }
+
+    #[test]
+    fn next_observes_rule_edits_and_additions() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            let rules = directory.join("repo/docs/style");
+            scan.select();
+            let names = rules.join("names.md");
+            scan.positive(&names)?;
+            edit_rule(&names)?;
+            scan.compare(&names)?;
+            scan.positive(&rules)?;
+            fs::write(rules.join("extra.md"), EXTRA)?;
+            scan.compare(&rules)
+        })
+    }
+
+    fn member_inputs(docs: &Path) -> TestResult {
+        edit_rule(&docs.join("style/names.md"))?;
+        fs::write(docs.join("style/extra.md"), EXTRA)?;
+        Ok(())
+    }
+
+    #[test]
+    fn next_reuses_a_new_member_rule_without_writes() -> TestResult {
+        changes::<5>(
+            Fixture::State,
+            |[_, stored, fresh, first, second]| {
+                assert_eq!(stored, fresh);
+                same_replies([fresh, first, second]);
+            },
+            |directory, scan| {
+                let docs = directory.join("repo/docs");
+                member_inputs(&docs)?;
+                scan.select();
+                scan.positive(&docs)?;
+                add_member(&docs.join("alpha/style"))?;
+                scan.compare(&docs)?;
+                scan.unchanged_twice();
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn next_reuses_a_new_member_rule_with_git_dir() -> TestResult {
+        changes(Fixture::Git, same_replies, |directory, scan| {
+            let docs = directory.join("repo/docs");
+            member_inputs(&docs)?;
+            add_member(&docs.join("alpha/style"))?;
+            scan.select();
+            scan.unchanged_twice();
+            Ok(())
+        })
+    }
+
+    fn catalog(directory: &Path) -> TestResult<Catalog> {
         let repo = directory.join("repo");
         let unit = env::var("CARGO_STYLE_TEST_OBSERVATION_ROOT")?;
-        let catalog = || crate::sites::Catalog::observed(&repo, &mut open_inputs(&repo, &unit));
-        let shared = catalog()?;
+        let mut inputs = open_inputs(&repo, &unit);
+        Ok(crate::sites::Catalog::observed(&repo, &mut inputs)?)
+    }
+
+    fn redirect_rule(directory: &Path, scan: &mut Changes<'_>, supplied: bool) -> TestResult {
+        let docs = directory.join("repo/docs");
+        let rules = docs.join("style");
+        let member = docs.join("alpha/style");
+        let link = member.join("linked.md");
+        let extra = rules.join("extra.md");
+        member_inputs(&docs)?;
+        add_member(&member)?;
+        if supplied {
+            symlink(&extra, &link)?;
+        }
+        scan.select();
+        scan.positive(&member)?;
+        scan.positive(&extra)?;
+        if !supplied {
+            symlink(&extra, &link)?;
+            scan.compare(&member)?;
+        }
+        let shared = catalog(directory)?;
         let scopes: Vec<_> = shared
             .discoveries("local:docs/style/extra.md")
             .map(|rule| rule.catalog_entry()["directory"].clone())
@@ -1557,154 +1778,252 @@ mod tests {
             scopes,
             [serde_json::Value::Null, serde_json::json!("crates/alpha")]
         );
-        positive(&extra)?;
+        scan.positive(&extra)?;
         let target = docs.join("redirect.md");
-        fs::write(&target, "---\ntier: E\n---\n# Redirect\n")?;
+        fs::write(&target, REDIRECT_RULE)?;
         fs::remove_file(&link)?;
         symlink(&target, &link)?;
-        // Use the same rule changes with supplied proposals and with files.
-        let original = if env::var_os("GIT_DIR").is_none() {
-            let original = fs::read("state.json")?;
-            let mut state: Value = serde_json::from_slice(&original)?;
-            state["proposals"] = serde_json::json!({});
-            fs::write("state.json", serde_json::to_vec(&state)?)?;
-            Some(original)
-        } else {
-            None
-        };
-        compare(&member)?;
-        assert_eq!(
-            catalog()?.rule("local:docs/redirect.md")?.catalog_entry()["directory"],
-            "crates/alpha"
-        );
-        positive(&extra)?;
+        let original = fs::read("state.json")?;
+        if supplied {
+            supply_proposals()?;
+        }
+        scan.compare(&member)?;
+        let catalog = catalog(directory)?;
+        let redirected = catalog.rule("local:docs/redirect.md")?.catalog_entry();
+        assert_eq!(redirected["directory"], "crates/alpha");
+        scan.positive(&extra)?;
+        if supplied {
+            fs::remove_file(&extra)?;
+            fs::write("state.json", original)?;
+            scan.compare(&rules)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn next_observes_rule_links_and_redirects_with_git_dir() -> TestResult {
+        changes(Fixture::Git, two_changes, |directory, scan| {
+            redirect_rule(directory, scan, false)
+        })
+    }
+
+    #[test]
+    fn next_observes_rule_redirects_with_supplied_proposals() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            redirect_rule(directory, scan, true)
+        })
+    }
+
+    fn remove_rule(directory: &Path, scan: &mut Changes<'_>) -> TestResult {
+        let docs = directory.join("repo/docs");
+        let rules = docs.join("style");
+        let member = docs.join("alpha/style");
+        let extra = rules.join("extra.md");
+        member_inputs(&docs)?;
+        add_member(&member)?;
+        let target = docs.join("redirect.md");
+        fs::write(&target, REDIRECT_RULE)?;
+        symlink(target, member.join("linked.md"))?;
+        scan.select();
+        scan.positive(&extra)?;
         fs::remove_file(&extra)?;
-        fs::File::open(&rules)?.set_modified(SystemTime::UNIX_EPOCH)?;
-        assert_eq!(request(), ExitCode::SUCCESS);
-        let remaining: bool = Connection::open(database)?.query_row(
+        File::open(&rules)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        scan.select();
+        let remaining: bool = scan.store.query_row(
             "SELECT EXISTS(SELECT 1 FROM observed_input WHERE path=?1)",
             [extra.as_os_str().as_encoded_bytes()],
             |row| row.get(0),
         )?;
         assert!(!remaining);
-        assert!(catalog()?.rule("local:docs/style/extra.md").is_err());
-        fs::remove_file(database)?;
-        assert_eq!(request(), ExitCode::SUCCESS);
-        if let Some(original) = original {
-            fs::write(&extra, "---\ntier: E\n---\n# Extra rule\n")?;
-            compare(&rules)?;
-            positive(&extra)?;
-            fs::remove_file(&extra)?;
-            fs::write("state.json", original)?;
-        }
-        Ok(())
+        let remaining_rules = catalog(directory)?;
+        assert!(remaining_rules.rule("local:docs/style/extra.md").is_err());
+        scan.fresh()
     }
 
-    fn check_workspace_changes(
-        directory: &Path,
-        positive: &impl Fn(&Path) -> Result<(), Box<dyn Error>>,
-        compare: &mut impl FnMut(&Path) -> Result<(), Box<dyn Error>>,
-    ) -> Result<(), Box<dyn Error>> {
-        let repo = directory.join("repo");
-        let docs = repo.join("docs");
-        let unit = env::var("CARGO_STYLE_TEST_OBSERVATION_ROOT")?;
-        let catalog = || crate::sites::Catalog::observed(&repo, &mut open_inputs(&repo, &unit));
-        let workspace = repo.join("Cargo.toml");
-        positive(&workspace)?;
-        positive(&docs)?;
-        let beta = repo.join("crates/beta");
-        fs::create_dir(&beta)?;
-        fs::write(
-            beta.join("Cargo.toml"),
-            "[package]\nname='beta'\nversion='1.0.0'\n",
-        )?;
-        fs::write(
-            &workspace,
-            "[workspace]\nmembers=['crates/alpha','crates/beta']\n",
-        )?;
-        fs::File::open(repo.join("crates"))?.set_modified(SystemTime::UNIX_EPOCH)?;
-        fs::File::open(&workspace)?.set_modified(SystemTime::UNIX_EPOCH)?;
-        let beta_rules = docs.join("beta/style");
-        fs::create_dir_all(&beta_rules)?;
-        fs::write(beta_rules.join("beta.md"), "---\ntier: E\n---\n# Beta\n")?;
-        compare(&docs)?;
-        assert_eq!(
-            catalog()?
-                .rule("local:docs/beta/style/beta.md")?
-                .catalog_entry()["directory"],
-            "crates/beta"
-        );
-        let manifest = directory.join("repo/crates/alpha/Cargo.toml");
-        positive(&manifest)?;
-        fs::write(
-            &manifest,
-            fs::read_to_string(&manifest)? + "\n# New manifest\n",
-        )?;
-        compare(&manifest)
+    #[test]
+    fn next_observes_rule_removal_with_git_dir() -> TestResult {
+        changes(Fixture::Git, one_change, remove_rule)
     }
 
-    fn check_decision_changes(
-        directory: &Path,
-        positive: &impl Fn(&Path) -> Result<(), Box<dyn Error>>,
-        compare: &mut impl FnMut(&Path) -> Result<(), Box<dyn Error>>,
-    ) -> Result<(), Box<dyn Error>> {
-        let folder = directory.join("former-proposals");
-        let decision = folder.join("decision.md");
-        let text = fs::read_to_string(&decision)?;
-        positive(&decision)?;
-        fs::write(&decision, text.replace("status: open", "status: shut"))?;
-        compare(&decision)?;
-        positive(&decision)?;
-        let replacement = directory.join("replacement");
-        fs::write(&replacement, &text)?;
-        fs::rename(&replacement, &decision)?;
-        compare(&folder)?;
-        positive(&folder)?;
-        let added = folder.join("added.md");
-        fs::write(&added, "ordinary text")?;
-        compare(&folder)?;
-        positive(&added)?;
-        fs::write(&added, &text)?;
-        compare(&added)?;
-        positive(&added)?;
-        let nested = folder.join("archive/2026/12");
-        fs::create_dir_all(&nested)?;
-        let moved = nested.join("moved.md");
-        fs::rename(&added, &moved)?;
-        fs::File::open(&nested)?.set_modified(SystemTime::UNIX_EPOCH)?;
-        compare(&folder)?;
-        positive(&moved)?;
-        fs::remove_file(&moved)?;
-        compare(&nested)?;
-        positive(&folder)?;
-        let target = directory.join("target");
-        fs::write(&target, "before")?;
-        symlink(&target, &added)?;
-        compare(&folder)?;
-        positive(&added)?;
-        fs::write(&target, "after!")?;
-        compare(&target)?;
-        positive(&added)?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
-        compare(&folder)?;
+    #[test]
+    fn next_observes_rule_removal_and_restoration_with_supplied_proposals() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            supply_proposals()?;
+            remove_rule(directory, scan)?;
+            let rules = directory.join("repo/docs/style");
+            let extra = rules.join("extra.md");
+            fs::write(&extra, EXTRA)?;
+            scan.compare(&rules)?;
+            scan.positive(&extra)
+        })
+    }
+
+    #[test]
+    fn next_observes_workspace_changes() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            let repo = directory.join("repo");
+            let docs = repo.join("docs");
+            edit_rule(&docs.join("style/names.md"))?;
+            add_member(&docs.join("alpha/style"))?;
+            scan.select();
+            let workspace = repo.join("Cargo.toml");
+            scan.positive(&workspace)?;
+            scan.positive(&docs)?;
+            let beta = repo.join("crates/beta");
+            fs::create_dir(&beta)?;
+            let package = "[package]\nname='beta'\nversion='1.0.0'\n";
+            fs::write(beta.join("Cargo.toml"), package)?;
+            let members = "[workspace]\nmembers=['crates/alpha','crates/beta']\n";
+            fs::write(&workspace, members)?;
+            File::open(repo.join("crates"))?.set_modified(SystemTime::UNIX_EPOCH)?;
+            File::open(&workspace)?.set_modified(SystemTime::UNIX_EPOCH)?;
+            let beta_rules = docs.join("beta/style");
+            fs::create_dir_all(&beta_rules)?;
+            fs::write(beta_rules.join("beta.md"), "---\ntier: E\n---\n# Beta\n")?;
+            scan.compare(&docs)?;
+            let catalog = catalog(directory)?;
+            let rule = catalog.rule("local:docs/beta/style/beta.md")?;
+            assert_eq!(rule.catalog_entry()["directory"], "crates/beta");
+            let manifest = directory.join("repo/crates/alpha/Cargo.toml");
+            scan.positive(&manifest)?;
+            let edited = fs::read_to_string(&manifest)? + "\n# New manifest\n";
+            fs::write(&manifest, &edited)?;
+            scan.changed(&manifest)?;
+            let value: Vec<u8> = scan.store.query_row(
+                "SELECT value FROM observed_input WHERE kind='manifest' AND path=?1",
+                [manifest.as_os_str().as_encoded_bytes()],
+                |row| row.get(0),
+            )?;
+            let saved: Vec<u8> = serde_json::from_slice(&value)?;
+            assert_eq!(saved, edited.as_bytes());
+            scan.fresh()
+        })
+    }
+
+    fn decision_inputs(directory: &Path) -> TestResult<PathBuf> {
+        // The decision still names the original rule blob.
+        edit_rule(&directory.join("repo/docs/style/names.md"))?;
+        Ok(directory.join("former-proposals"))
+    }
+
+    #[test]
+    fn next_observes_decision_edits_and_replacements() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            let folder = decision_inputs(directory)?;
+            let decision = folder.join("decision.md");
+            let text = fs::read_to_string(&decision)?;
+            assert!(text.contains("status: open"));
+            scan.select();
+            scan.positive(&decision)?;
+            fs::write(&decision, text.replace("status: open", "status: shut"))?;
+            scan.compare(&decision)?;
+            scan.positive(&decision)?;
+            let replacement = directory.join("replacement");
+            fs::write(&replacement, &text)?;
+            fs::rename(&replacement, &decision)?;
+            scan.compare(&folder)
+        })
+    }
+
+    #[test]
+    fn next_observes_decision_creation() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            let folder = decision_inputs(directory)?;
+            let text = fs::read(folder.join("decision.md"))?;
+            let added = folder.join("added.md");
+            scan.select();
+            scan.positive(&folder)?;
+            fs::write(&added, "ordinary text")?;
+            scan.compare(&folder)?;
+            scan.positive(&added)?;
+            fs::write(&added, text)?;
+            scan.compare(&added)
+        })
+    }
+
+    #[test]
+    fn next_observes_decision_archives() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            let folder = decision_inputs(directory)?;
+            let added = folder.join("added.md");
+            let _ = fs::copy(folder.join("decision.md"), &added)?;
+            scan.select();
+            scan.positive(&added)?;
+            let nested = folder.join("archive/2026/12");
+            fs::create_dir_all(&nested)?;
+            let moved = nested.join("moved.md");
+            fs::rename(&added, &moved)?;
+            File::open(&nested)?.set_modified(SystemTime::UNIX_EPOCH)?;
+            scan.compare(&folder)?;
+            scan.positive(&moved)?;
+            fs::remove_file(&moved)?;
+            scan.compare(&nested)
+        })
+    }
+
+    #[test]
+    fn next_observes_decision_links_and_target_edits() -> TestResult {
+        changes(Fixture::State, two_changes, |directory, scan| {
+            let folder = decision_inputs(directory)?;
+            let added = folder.join("added.md");
+            let target = directory.join("target");
+            scan.select();
+            scan.positive(&folder)?;
+            fs::write(&target, "before")?;
+            symlink(&target, &added)?;
+            scan.compare(&folder)?;
+            scan.positive(&added)?;
+            fs::write(&target, "after!")?;
+            scan.compare(&target)
+        })
+    }
+
+    #[test]
+    fn next_observes_decision_link_permissions() -> TestResult {
+        changes(Fixture::State, one_change, |directory, scan| {
+            let folder = decision_inputs(directory)?;
+            let added = folder.join("added.md");
+            let target = directory.join("target");
+            fs::write(&target, "after!")?;
+            symlink(&target, &added)?;
+            scan.select();
+            scan.positive(&added)?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
+            let error = File::open(&target)
+                .err()
+                .ok_or("target is still readable")?;
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            scan.compare(&folder)
+        })
+    }
+
+    fn registration_changes(directory: &Path, scan: &mut Changes<'_>) -> TestResult {
+        let folder = decision_inputs(directory)?;
+        scan.select();
         let registry = directory.join("showrunners/review-folders");
         let registration = fs::read_dir(registry)?
             .next()
             .ok_or("missing owner")??
             .path()
             .join("proposal.json");
-        positive(&registration)?;
+        scan.positive(&registration)?;
         fs::write(&registration, "[]")?;
-        compare(&registration)?;
-        let production = directory
-            .parent()
-            .ok_or("no fixture root")?
-            .join("production.md");
-        positive(&production)?;
-        fs::write(
-            &production,
-            format!("- **Proposals:** `{}`", folder.display()),
-        )?;
-        compare(&production)
+        scan.compare(&registration)?;
+        let root = directory.parent().ok_or("no fixture root")?;
+        let production = root.join("production.md");
+        scan.positive(&production)?;
+        let proposals = format!("- **Proposals:** `{}`", folder.display());
+        fs::write(&production, proposals)?;
+        scan.compare(&production)
+    }
+
+    #[test]
+    fn next_observes_registration_and_production_changes_with_git_dir() -> TestResult {
+        changes(Fixture::Git, two_changes, registration_changes)
+    }
+
+    #[test]
+    fn next_observes_registration_and_production_changes_with_local_state() -> TestResult {
+        changes(Fixture::State, two_changes, registration_changes)
     }
 }
