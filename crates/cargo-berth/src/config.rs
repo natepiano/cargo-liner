@@ -7,6 +7,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Write;
+use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -40,28 +41,35 @@ pub(crate) enum Enrollment<T> {
     },
 }
 
-/// The files one worktree consults for its configuration.
-///
-/// The configuration file is per-worktree and ignored through the common Git
-/// `info/exclude` unless already tracked. A linked worktree reads
-/// its own limits and gate mode first, but only the main worktree's `trunk`,
-/// `approver`, and `default_answer` keys define the repository trunk and overlap policy
-/// when the main configuration exists.
+/// The configuration files in the order that berth checks them.
+/// The first file that exists supplies every setting.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ConfigurationLookup<'a> {
-    /// Only the worktree's own file counts: a main worktree, or a linked worktree of a
-    /// bare repository, which has no main worktree to read from.
+    /// Read only the local file in the main worktree or a worktree of a bare repository.
     Own {
-        /// The worktree whose file is read.
+        /// The root of the worktree that runs the command.
         repository_root: &'a Path,
     },
-    /// The worktree's own file first, then the main worktree's.
-    OwnThenMain {
-        /// The linked worktree whose file is read first.
+    /// Read the linked file only if the main file is missing.
+    MainThenOwn {
+        /// The root of the linked worktree that runs the command.
         repository_root:      &'a Path,
-        /// The main worktree whose file answers when the linked worktree has none.
+        /// The root where berth checks for the main file and `init` creates it.
         main_repository_root: &'a Path,
     },
+}
+
+impl ConfigurationLookup<'_> {
+    /// Return the root for `init` and the optional fallback root.
+    const fn roots(&self) -> (&Path, Option<&Path>) {
+        match *self {
+            Self::Own { repository_root } => (repository_root, None),
+            Self::MainThenOwn {
+                repository_root,
+                main_repository_root,
+            } => (main_repository_root, Some(repository_root)),
+        }
+    }
 }
 
 /// Per-repository policy read by future reservation and gate verbs.
@@ -191,26 +199,18 @@ impl BerthConfig {
         Ok(())
     }
 
-    /// Initialize the main worktree's configuration, carrying over linked policy when absent.
+    /// Create the main file only if it is missing. Use the linked settings when available.
     pub(crate) fn initialize(
         lookup: &ConfigurationLookup<'_>,
     ) -> Result<InitializationState, ConfigError> {
-        let repository_root = match *lookup {
-            ConfigurationLookup::Own { repository_root } => repository_root,
-            ConfigurationLookup::OwnThenMain {
-                main_repository_root,
-                ..
-            } => main_repository_root,
-        };
+        let (repository_root, fallback) = lookup.roots();
         let configuration_path = Self::path(repository_root);
         if let ConfigurationFilePresence::Present(_) = Self::read_file(&configuration_path)? {
             return Ok(InitializationState::Existing);
         }
-        let configuration = match *lookup {
-            ConfigurationLookup::Own { .. } => Self::default(),
-            ConfigurationLookup::OwnThenMain {
-                repository_root, ..
-            } => match Self::read_file(&Self::path(repository_root))? {
+        let configuration = match fallback {
+            None => Self::default(),
+            Some(root) => match Self::read_file(&Self::path(root))? {
                 ConfigurationFilePresence::Missing => Self::default(),
                 ConfigurationFilePresence::Present(configuration) => configuration,
             },
@@ -244,54 +244,20 @@ impl BerthConfig {
         Ok(InitializationState::Created)
     }
 
-    /// Read and validate this worktree's configuration.
-    ///
-    /// A linked worktree's own file supplies its limits, but whenever the main worktree's
-    /// file exists it alone supplies `trunk`, `gate_mode`, `approver`, and `default_answer`:
-    /// the gate hook is installed once for the repository, so every worktree must judge against
-    /// the same trunk under the same policy the hook enforces, and answer overlaps the same way.
-    ///
-    /// When no file answers, the reported path is the one `cargo-berth init` should
-    /// create: a linked worktree names the main worktree's file, because a file written
-    /// there serves every worktree while one written in the linked worktree serves only
-    /// itself.
+    /// Read all settings from the main file. Try the linked file only if the main file is missing.
+    /// If neither file exists, report the path where `init` creates the configuration.
     pub(crate) fn read(lookup: &ConfigurationLookup<'_>) -> Result<Enrollment<Self>, ConfigError> {
-        let repository_root = match *lookup {
-            ConfigurationLookup::Own { repository_root }
-            | ConfigurationLookup::OwnThenMain {
-                repository_root, ..
-            } => repository_root,
-        };
-        let own_path = Self::path(repository_root);
-        if let ConfigurationFilePresence::Present(mut configuration) = Self::read_file(&own_path)? {
-            if let ConfigurationLookup::OwnThenMain {
-                main_repository_root,
-                ..
-            } = *lookup
-                && let ConfigurationFilePresence::Present(main) =
-                    Self::read_file(&Self::path(main_repository_root))?
-            {
-                configuration.trunk = main.trunk;
-                configuration.gate_mode = main.gate_mode;
-                configuration.approver = main.approver;
-                configuration.default_answer = main.default_answer;
-                configuration.trunk_path = Some(Self::path(main_repository_root));
+        let (root, fallback) = lookup.roots();
+        for candidate in iter::once(root).chain(fallback) {
+            let path = Self::path(candidate);
+            if let ConfigurationFilePresence::Present(mut configuration) = Self::read_file(&path)? {
+                configuration.trunk_path = Some(path);
                 return Ok(Enrollment::Enrolled(configuration));
             }
-            configuration.trunk_path = Some(own_path);
-            return Ok(Enrollment::Enrolled(configuration));
         }
-        match *lookup {
-            ConfigurationLookup::Own { .. } => Ok(Enrollment::Unconfigured {
-                expected_configuration_path: own_path,
-            }),
-            ConfigurationLookup::OwnThenMain {
-                main_repository_root,
-                ..
-            } => Self::read(&ConfigurationLookup::Own {
-                repository_root: main_repository_root,
-            }),
-        }
+        Ok(Enrollment::Unconfigured {
+            expected_configuration_path: Self::path(root),
+        })
     }
 
     /// The local branch selected as repository trunk.
@@ -772,30 +738,37 @@ mod tests {
     }
 
     #[test]
-    fn linked_policy_keeps_its_limits_but_reads_main_trunk_and_gate_mode()
+    fn the_main_file_supplies_every_setting_even_when_the_linked_file_is_invalid()
     -> Result<(), Box<dyn std::error::Error>> {
         let main = tempdir()?;
         let linked = tempdir()?;
-        write_configuration(main.path(), "main")?;
-        let main_path = BerthConfig::path(main.path());
-        fs::write(&main_path, "trunk = \"main\"\ngate_mode = \"enforce\"\n")?;
-        let path = BerthConfig::path(linked.path());
-        fs::create_dir_all(path.parent().ok_or("configuration parent missing")?)?;
-        fs::write(
-            path,
-            "trunk = \"other\"\nmaximum_reservations = 17\ngate_mode = \"observe\"\n",
-        )?;
-        let Enrollment::Enrolled(configuration) =
-            BerthConfig::read(&ConfigurationLookup::OwnThenMain {
-                repository_root:      linked.path(),
-                main_repository_root: main.path(),
-            })?
-        else {
-            return Err("linked policy was unconfigured".into());
+        let lookup = ConfigurationLookup::MainThenOwn {
+            repository_root:      linked.path(),
+            main_repository_root: main.path(),
         };
-        assert_eq!(configuration.trunk, "main");
-        assert_eq!(configuration.gate_mode, GateMode::Enforce);
-        assert_eq!(configuration.maximum_reservations, 17);
+        let main_path = BerthConfig::path(main.path());
+        let linked_path = BerthConfig::path(linked.path());
+        let policy = BerthConfig {
+            trunk_path:             Some(main_path.clone()),
+            trunk:                  "release".to_owned(),
+            maximum_reservations:   23,
+            maximum_ordering_edges: 41,
+            gate_mode:              GateMode::Enforce,
+            approver:               Some(ApproverWorktree(PathBuf::from("/work/main"))),
+            default_answer:         Some(DefaultAnswer::FirstReady),
+        };
+        write_configuration(main.path(), &policy.trunk)?;
+        fs::write(main_path, policy.to_toml())?;
+        write_configuration(linked.path(), "develop")?;
+        fs::write(
+            &linked_path,
+            "trunk = \"develop\"\nmaximum_reservations = 17\nmaximum_ordering_edges = 29\n",
+        )?;
+
+        let expected = Enrollment::Enrolled(policy);
+        assert_eq!(BerthConfig::read(&lookup)?, expected);
+        fs::write(linked_path, "invalid")?;
+        assert_eq!(BerthConfig::read(&lookup)?, expected);
         Ok(())
     }
 
@@ -814,7 +787,7 @@ mod tests {
             "approver = \"/work/linked-approver\"\n",
         )?;
         let Enrollment::Enrolled(configuration) =
-            BerthConfig::read(&ConfigurationLookup::OwnThenMain {
+            BerthConfig::read(&ConfigurationLookup::MainThenOwn {
                 repository_root:      linked.path(),
                 main_repository_root: main.path(),
             })?
@@ -911,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn initialization_carries_linked_policy_and_preserves_the_linked_file()
+    fn read_and_initialize_use_all_linked_settings_when_the_main_file_is_missing()
     -> Result<(), Box<dyn std::error::Error>> {
         let main = tempdir()?;
         let linked = tempdir()?;
@@ -928,11 +901,20 @@ mod tests {
         let linked_contents = format!("# Linked policy\n{}", berth_config.to_toml());
         fs::write(BerthConfig::path(linked.path()), &linked_contents)?;
 
+        let lookup = ConfigurationLookup::MainThenOwn {
+            repository_root:      linked.path(),
+            main_repository_root: main.path(),
+        };
         assert_eq!(
-            BerthConfig::initialize(&ConfigurationLookup::OwnThenMain {
-                repository_root:      linked.path(),
-                main_repository_root: main.path(),
-            })?,
+            BerthConfig::read(&lookup)?,
+            Enrollment::Enrolled(BerthConfig {
+                trunk_path: Some(BerthConfig::path(linked.path())),
+                ..berth_config.clone()
+            })
+        );
+
+        assert_eq!(
+            BerthConfig::initialize(&lookup)?,
             InitializationState::Created
         );
         assert_eq!(
@@ -952,7 +934,7 @@ mod tests {
         let main = tempdir()?;
         let linked = tempdir()?;
         assert_eq!(
-            BerthConfig::initialize(&ConfigurationLookup::OwnThenMain {
+            BerthConfig::initialize(&ConfigurationLookup::MainThenOwn {
                 repository_root:      linked.path(),
                 main_repository_root: main.path(),
             })?,
@@ -981,7 +963,7 @@ mod tests {
         )?;
 
         assert!(matches!(
-            BerthConfig::initialize(&ConfigurationLookup::OwnThenMain {
+            BerthConfig::initialize(&ConfigurationLookup::MainThenOwn {
                 repository_root:      linked.path(),
                 main_repository_root: main.path(),
             }),
@@ -1006,7 +988,7 @@ mod tests {
         fs::write(BerthConfig::path(linked.path()), "unknown = 1\n")?;
 
         assert_eq!(
-            BerthConfig::initialize(&ConfigurationLookup::OwnThenMain {
+            BerthConfig::initialize(&ConfigurationLookup::MainThenOwn {
                 repository_root:      linked.path(),
                 main_repository_root: main.path(),
             })?,
@@ -1023,7 +1005,7 @@ mod tests {
         let linked = tempdir()?;
         write_configuration(main.path(), "release")?;
 
-        let enrollment = BerthConfig::read(&ConfigurationLookup::OwnThenMain {
+        let enrollment = BerthConfig::read(&ConfigurationLookup::MainThenOwn {
             repository_root:      linked.path(),
             main_repository_root: main.path(),
         })?;
@@ -1094,7 +1076,7 @@ mod tests {
         for root in [linked.path(), main.path()] {
             write_configuration(root, "bad branch")?;
             let Enrollment::Enrolled(config) =
-                BerthConfig::read(&ConfigurationLookup::OwnThenMain {
+                BerthConfig::read(&ConfigurationLookup::MainThenOwn {
                     repository_root:      linked.path(),
                     main_repository_root: main.path(),
                 })?
@@ -1113,22 +1095,21 @@ mod tests {
     }
 
     #[test]
-    fn a_linked_worktree_with_its_own_file_uses_the_main_worktree_trunk()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn a_valid_linked_file_cannot_hide_a_broken_main_file() -> Result<(), Box<dyn std::error::Error>>
+    {
         let main = tempdir()?;
         let linked = tempdir()?;
         write_configuration(main.path(), "release")?;
         write_configuration(linked.path(), "develop")?;
+        let main_path = BerthConfig::path(main.path());
+        fs::write(&main_path, "invalid")?;
 
-        let enrollment = BerthConfig::read(&ConfigurationLookup::OwnThenMain {
+        let result = BerthConfig::read(&ConfigurationLookup::MainThenOwn {
             repository_root:      linked.path(),
             main_repository_root: main.path(),
-        })?;
+        });
 
-        assert!(matches!(
-            enrollment,
-            Enrollment::Enrolled(configuration) if configuration.trunk == "release"
-        ));
+        assert!(matches!(result, Err(ConfigError::FileSyntax(path, _)) if path == main_path));
         Ok(())
     }
 
@@ -1138,7 +1119,7 @@ mod tests {
         let main = tempdir()?;
         let linked = tempdir()?;
 
-        let enrollment = BerthConfig::read(&ConfigurationLookup::OwnThenMain {
+        let enrollment = BerthConfig::read(&ConfigurationLookup::MainThenOwn {
             repository_root:      linked.path(),
             main_repository_root: main.path(),
         })?;

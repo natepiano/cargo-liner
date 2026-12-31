@@ -30,11 +30,13 @@ $ cargo berth release <reservation-id>     # records the integrated disposition
 available: a `reference-transaction` trunk gate and a non-blocking `post-commit`
 drift warning.
 
-`init` writes the configuration at the main worktree root from whichever
-worktree runs it, and linked worktrees read it when they have no configuration
-of their own. An existing main configuration is kept. When it is missing and
-the linked worktree running `init` has its own valid configuration, those
-settings seed the main file.
+Every worktree uses all settings from the main worktree's configuration file.
+A linked worktree reads its own file only if the main file is missing.
+An invalid or unreadable main file is an error. The linked file does not replace it.
+
+From any worktree, `init` creates the main file if it is missing.
+It uses the linked worktree's settings if that worktree has a valid file.
+It keeps an existing main file.
 
 Every `init` adds `/.claude/config/berth.toml` once to the common Git
 `info/exclude`, creating its directory when needed. The configuration stays at

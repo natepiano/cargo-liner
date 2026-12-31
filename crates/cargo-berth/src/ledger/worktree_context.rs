@@ -431,18 +431,15 @@ impl WorktreeContext {
     /// Return whether this is the main or a linked worktree.
     pub(crate) const fn worktree_kind(&self) -> WorktreeKind { self.worktree_kind }
 
-    /// Return the files this worktree consults for its configuration.
-    ///
-    /// A linked worktree's common git directory is the main worktree's `.git`, so the
-    /// main worktree root is its parent. A bare repository's common directory carries
-    /// no such name and has no main worktree, so only the linked worktree's own file
-    /// counts.
+    /// Check the main file first. Use the linked file only if the main file is missing.
+    /// The parent of the common `.git` directory is the main worktree root.
+    /// A bare repository has no main worktree, so each worktree uses only its own file.
     pub(crate) fn configuration_lookup(&self) -> ConfigurationLookup<'_> {
         if self.worktree_kind == WorktreeKind::Linked
             && self.common_git_directory.file_name() == Some(GIT_DIRECTORY_NAME.as_ref())
             && let Some(main_repository_root) = self.common_git_directory.parent()
         {
-            return ConfigurationLookup::OwnThenMain {
+            return ConfigurationLookup::MainThenOwn {
                 repository_root: &self.repository_root,
                 main_repository_root,
             };
