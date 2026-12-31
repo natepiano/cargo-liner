@@ -442,6 +442,25 @@ pub(super) const RETENTION_REF_CONFIG: &[(&str, &str)] = &[("core.hooksPath", "/
 /// All remote reads in one pass share this limit.
 pub(super) const REMOTE_READ_DEADLINE: Duration = Duration::from_secs(5);
 
+// saved logs
+pub(super) const HISTORY_LOG_DIRECTORY: &str = "cargo-berth/history-logs";
+pub(super) const LOG_ANSWER_VERSION: u32 = 1;
+pub(super) const LOG_PATHSPEC_ENVIRONMENT: [&str; 4] = [
+    "GIT_GLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+];
+pub(super) const MAXIMUM_LOG_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAXIMUM_SAVED_LOGS: usize = 16;
+pub(super) const SUBMODULE_FILE: &str = ".gitmodules";
+pub(super) const UNCERTAIN_LOG_ENVIRONMENT: [&str; 4] = [
+    "GIT_DIFF_OPTS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_NOTES_DISPLAY_REF",
+    "GIT_NOTES_REF",
+];
+
 // saved merges
 /// The version of the way in which cargo-berth makes the paths from the output of the merge. Raise
 /// it when `BranchMergeSession::paths` can give other paths for the same output.
@@ -468,12 +487,14 @@ pub(crate) const OLD_SAVED_MERGES_FILE: &str = "merge-answers.json";
 pub(crate) const SAVED_MERGES_FILE: &str = "merge-answers-v2.json";
 /// The first bytes of a script. A script can start any Git, so its own identity is not enough.
 pub(super) const SCRIPT_START: [u8; 2] = *b"#!";
-/// Settings of a merge that no file or configuration shows.
-pub(super) const UNCERTAIN_ENVIRONMENT: [&str; 3] = [
-    GIT_ATTR_SOURCE_ENVIRONMENT,
-    GIT_ATTR_NOSYSTEM_ENVIRONMENT,
-    "GIT_GRAFT_FILE",
-];
+/// These variables prevent reuse of saved merges and path logs.
+pub(super) const UNCERTAIN_ATTRIBUTE_ENVIRONMENT: [&str; 2] =
+    [GIT_ATTR_SOURCE_ENVIRONMENT, GIT_ATTR_NOSYSTEM_ENVIRONMENT];
+/// Saved merges also check the graft file. Path logs check it in `check_history_settings`.
+pub(super) const UNCERTAIN_ENVIRONMENT: [&str; 3] = {
+    let [source, no_system] = UNCERTAIN_ATTRIBUTE_ENVIRONMENT;
+    [source, no_system, "GIT_GRAFT_FILE"]
+};
 /// Configuration sections that cannot change a merge. Each new branch writes a `branch` section.
 pub(super) const UNRELATED_SECTIONS: [&str; 4] = [
     GIT_BRANCH_CONFIGURATION_SECTION,

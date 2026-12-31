@@ -21,7 +21,9 @@ Command startup can still save a replay checkpoint or the session index, as it c
 
 ## What it is
 
-`cargo-berth hook post-tool-use` runs drift after each completed foreground Bash call.
+`cargo-berth hook post-tool-use` runs after each completed foreground Bash call.
+The hook normally runs drift.
+It skips drift if it reuses a quiet answer for the same reader or cannot acquire a required ledger lock in time.
 Reconciliation creates a missing worktree identity before drift observes the files.
 `RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
 
@@ -145,10 +147,13 @@ Otherwise, it starts `git merge-tree` or uses an existing merge process for that
 ### Files that leave a reservation
 
 `UnchangedDriftFiles::find` in `drift/unchanged_files.rs` adds no Git call when no drift-added file lost its changes.
-For each reservation with such files, it reads the branch of `HEAD` and the index one time and starts one `git log` for all the files.
-A file that a commit changed and a later commit changed back stays in the reservation, so each full comparison starts this `git log` again.
-A file that a merge brought into the branch has the same cost: it stays in the reservation and costs one `git log` in each full comparison.
-When a rewrite of the branch moved the start of the work, a second `git log` compares with the commit of the claim.
+Drift checks that `HEAD` is on the branch of the claim.
+It excludes files that an answer protects and checks the remaining files against the index.
+If eligible files remain, drift requests one path log for them.
+A file stays in the reservation if a commit changed it and a later commit restored it.
+A file that a merge brought into the branch also stays.
+If the phase start differs from the claim commit, drift requests a second log for any remaining candidates.
+Each request starts `git log` only if drift has no usable saved reply.
 `a_full_check_removes_every_restored_file_with_one_record_and_one_log` in `tests/drift.rs` counts the calls.
 
 ### Attribution of committed changes
@@ -161,8 +166,9 @@ This can start a history read during full drift after a commit.
 It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
 For new holders alone, drift skips the attribution read when each phase is linear and starts at the local target without an upstream or cover.
 With a usable phase start, drift reads the commit ranges and path logs in parallel.
-It runs one simplified `git log` for files with known holders.
-It runs one `git log --full-history` for files with new holders to retain commits that a merge rejected.
+It requests one simplified log for files with known holders.
+For new holders, it requests the full history to retain commits that a merge rejected.
+Without a usable saved reply, Git runs `git log` or `git log --full-history` for the corresponding request.
 Only a call with both kinds needs both logs.
 They share the anchors, ranges, target membership, covers and holder chains.
 If the log for new holders fails or times out, drift keeps their blockers and continues.
@@ -178,6 +184,40 @@ The claim time check uses this history without another Git call.
 Before full drift widens a reservation to a committed file, it checks if `HEAD` came by a fast-forward to the claim branch of a holder.
 This check reads the reflog and the file of each claim branch in process.
 It starts no Git process, except one `git rev-list --first-parent` for each interval that needs Git.
+
+### Saved path logs
+
+An open incursion still invalidates the drift fingerprint.
+Each full drift comparison checks the incursion again.
+The hook can still reuse a quiet answer for the same reader.
+The rule that limits repeated notices for each reader stays the same.
+
+`query_log` can reuse the output of `UnitWrites`, `HolderIncursions` and `ReservationRemoval`.
+It checks the Git program and configuration before it reads a saved reply.
+It also reads the index and the tree of `HEAD` to check for `.gitmodules`.
+A copy in either place or in the working directory prevents reuse and publication.
+The same rule applies to a diff order file, an uncertain include or another setting that berth cannot verify.
+Replacement refs, shallow history, grafts, object directory overrides and namespaces also prevent both operations.
+
+Each named commit must still resolve.
+For a removal, berth substitutes the full commit ID of the branch when it can prepare a saved reply.
+If the branch or a named commit fails to resolve, berth gives Git the original arguments and saves nothing.
+Git always gets the original argument order.
+The file name covers the format version, Git program, settings and each argument with its length.
+This includes the full commit IDs, history mode and literal paths.
+A missing older object cannot change the contents of a commit.
+
+The common Git directory stores replies in `cargo-berth/history-logs/`.
+Only a complete, successful log that takes at least 500 ms and returns at most 4 MiB qualifies.
+Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
+The settings must still match after Git finishes.
+Each save replaces one file atomically.
+Berth removes the oldest replies to keep at most 16 files after each save.
+Concurrent writers can briefly exceed this limit.
+The next save removes any excess files.
+Each read checks the SHA-256 digest on the first line against the remaining bytes.
+A missing or damaged file sends the query to Git.
+A saved reply starts no log process and adds no `git_logs` entry.
 
 ### Saved merges
 
@@ -230,15 +270,19 @@ A command can create another `SavedMerges` value after an upstream update.
 
 The merge has no merge base argument, so the key has none. The two commits decide the merge base.
 
-The normal merge runs, and its answer is not saved, when an input has no cheap and certain value:
+Berth neither reuses nor saves a merge answer when any of these conditions applies.
 
-- the repository needs Git for its reads (`read::open` gives `GitRequired`), is shallow or has grafts;
-- the configuration has a merge driver, `core.attributesFile`, `attr.tree` or `merge.renormalize = true`, which starts filter programs;
-- the environment has `GIT_ATTR_SOURCE`, `GIT_ATTR_NOSYSTEM` or `GIT_GRAFT_FILE`;
-- the index has a submodule or a sparse folder;
-- the Git program is a script (`#!`), which can start any Git;
-- the program is `/usr/bin/git` on macOS, which starts the Git of the selected developer tools;
-- an attribute file is not readable, or a setting changed during the merge.
+- The repository needs Git for its reads (`read::open` gives `GitRequired`), has shallow history or uses grafts.
+- An include section uses a spelling that gix does not expand, or an `includeIf` condition starts with `hasconfig:`.
+- The configuration specifies a merge driver, `core.attributesFile`, `attr.tree` or `merge.renormalize = true`.
+  Renormalization starts filter programs.
+- The environment sets `GIT_ATTR_SOURCE`, `GIT_ATTR_NOSYSTEM` or `GIT_GRAFT_FILE`.
+- The index has a submodule or a sparse folder.
+- The Git program is a script (`#!`) that can start any Git.
+- The program is `/usr/bin/git` on macOS. It starts the Git of the selected developer tools.
+- Berth cannot read an attribute file.
+
+Before publication, berth discards new answers if the settings differ from the initial settings or the second read fails.
 
 One input is not in the key: an untracked `.gitattributes` in a folder that the index does not have.
 A search for it must read each folder of the worktree in each command, so this case stays a known limit.

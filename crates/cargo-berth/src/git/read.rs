@@ -1516,17 +1516,9 @@ fn comparison_commits<'repo>(
     })
 }
 
-/// Compare the merge base with the holder. A squash can give both tips the same tree.
-pub(super) fn scope_paths(
-    root: &Path,
-    target: &GitObjectId,
-    head: &GitObjectId,
-    shared_history: &Mutex<SharedHistory>,
-) -> Result<Vec<ReservationScopePath>, ScopeFallback> {
-    let Ok(RepositoryRead::InProcess(repository)) = open(root) else {
-        return Err(ScopeFallback::RepositorySettings);
-    };
-    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
+/// Require a complete history with the default object store and diff order.
+pub(super) fn check_history_settings(repository: &Repository) -> Result<(), ScopeFallback> {
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(repository) else {
         return Err(ScopeFallback::RepositorySettings);
     };
     if repository
@@ -1562,6 +1554,20 @@ pub(super) fn scope_paths(
     {
         return Err(ScopeFallback::DiffOrder);
     }
+    Ok(())
+}
+
+/// Compare the merge base with the holder. A squash can give both tips the same tree.
+pub(super) fn scope_paths(
+    root: &Path,
+    target: &GitObjectId,
+    head: &GitObjectId,
+    shared_history: &Mutex<SharedHistory>,
+) -> Result<Vec<ReservationScopePath>, ScopeFallback> {
+    let Ok(RepositoryRead::InProcess(repository)) = open(root) else {
+        return Err(ScopeFallback::RepositorySettings);
+    };
+    check_history_settings(&repository)?;
     let ComparisonCommits { base, holder, .. } =
         comparison_commits(root, &repository, target, head, shared_history)
             .map_err(|(reason, _)| reason)?;
