@@ -294,9 +294,13 @@
     "board_reads": 1,
     "effects": [
       {
+        "kind": "ticket_drop",
+        "reason": "a decision lost its approval",
+        "ticket": "7"
+      },
+      {
         "finding_ids": [
-          "2fa0f17c1be2e13d",
-          "759b4cb4ed773f6b"
+          "2fa0f17c1be2e13d"
         ],
         "kind": "follow_declarations",
         "outcomes": [
@@ -333,28 +337,6 @@
               },
               "status": "unchanged"
             }
-          },
-          {
-            "anchor": {
-              "commit": "91efa392133b95c4a0e20c49d8909c9f92578141",
-              "line": 1,
-              "path": "crates/alpha/src/lib.rs",
-              "status": "anchored"
-            },
-            "approvals": [
-              {
-                "answer": "unanswered",
-                "path": "@FIXTURE@/rename-awaiting-approval/proposals/decision.md"
-              }
-            ],
-            "declaration": {
-              "status": "rename_awaiting_approval"
-            },
-            "finding_id": "759b4cb4ed773f6b",
-            "site_evidence": {
-              "reason": "existing declaration proof refused this transition",
-              "status": "needs_judgment"
-            }
           }
         ],
         "tip": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99"
@@ -363,11 +345,6 @@
         "issue": "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
         "kind": "refresh",
         "parent": "fixture parent"
-      },
-      {
-        "kind": "ticket_drop",
-        "reason": "files busy",
-        "ticket": "7"
       },
       {
         "kind": "advance_ticket_counter",

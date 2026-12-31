@@ -15,7 +15,6 @@ use toml::value::Offset;
 use toml::value::Time;
 
 use super::checkpoint::OpenTicketFootprints;
-use super::constants::CLOSED_DECISION;
 use super::constants::NEWER_JUDGMENTS;
 use super::decision_work::DecisionBatch;
 use super::decision_work::DecisionLoop;
@@ -620,13 +619,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 continue;
             }
             if ticket.kind == TicketKind::Proposal {
-                let decisions = self.decision_selection();
-                if ticket
-                    .issues()
-                    .iter()
-                    .any(|issue| decisions.decision_closed(issue))
-                {
-                    self.drop_ticket(ticket, CLOSED_DECISION.to_owned());
+                if let Some(reason) = self.decision_selection().queued_drop_reason(ticket) {
+                    self.drop_ticket(ticket, reason.to_owned());
                 }
             } else if let Some(&Some(time)) = created.get(&ticket.id)
                 && matches!(self.cell_judgments(ticket, time)?, CellJudgments::AllNewer)

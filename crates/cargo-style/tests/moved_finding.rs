@@ -592,3 +592,131 @@ fn next_reports_four_rename_waits_after_the_first_merge() -> TestResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn next_withholds_a_queued_ticket_when_its_open_proposal_loses_approval() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-approval-");
+    let root = fixture.path();
+    restore(root, "next/queued-proposal-drops-extras")?;
+    let directory = root.join("queued-proposal-drops-extras");
+    let unit = "519c25c8-ef68-5f96-9d3b-e397387e64cd";
+    let select = || {
+        let state = tempfile::tempdir_in(root)?;
+        next(root, &directory, unit, state.path())
+    };
+    let assigns_seven = |reply: &Value| {
+        reply["effects"].as_array().is_some_and(|effects| {
+            effects
+                .iter()
+                .any(|effect| effect["kind"] == "ticket_assign" && effect["ticket"] == "7")
+        })
+    };
+    let approved = select()?;
+    assert_eq!(approved["ticket"]["id"], "7", "{approved}");
+    assert!(assigns_seven(&approved), "{approved}");
+
+    let proposal = directory.join("proposals/decision.md");
+    let saved = fs::read_to_string(&proposal)?;
+    let pending = saved.replacen(&format!("\nunit: {unit}\n"), "\n", 1);
+    assert_ne!(pending, saved);
+    fs::write(proposal, pending)?;
+    let unapproved = select()?;
+    assert_ne!(unapproved["ticket"]["id"], "7", "{unapproved}");
+    assert!(!assigns_seven(&unapproved), "{unapproved}");
+    Ok(())
+}
+
+#[test]
+fn next_drops_the_whole_ticket_when_either_decision_loses_approval() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-two-decisions-");
+    let root = fixture.path();
+    restore(root, "next/phase-proposal")?;
+    let directory = root.join("phase-proposal-cells");
+    let unit = "519c25c8-ef68-5f96-9d3b-e397387e64cd";
+    let first = directory.join("proposals/decision.md");
+    let second = directory.join("proposals/listed.md");
+    let primary = ["5978a30219723fc3", "2d5dac7ebcffe03f", "1ea79f21fc74ffee"];
+    for (proposal, findings) in [
+        (second.as_path(), &["cee9c572f3be1526"][..]),
+        (first.as_path(), primary.as_slice()),
+    ] {
+        if proposal == first.as_path() {
+            // Make both decisions require a direct read outside the store scan.
+            let path = directory.join("state.json");
+            let mut inputs: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            inputs["proposals_folder"] = json!("");
+            fs::write(path, serde_json::to_vec(&inputs)?)?;
+        }
+        let saved = fs::read_to_string(proposal)?;
+        let pending = saved.replacen(&format!("\nunit: {unit}\n"), "\n", 1);
+        assert_ne!(pending, saved);
+        fs::write(proposal, pending)?;
+        let state = tempfile::tempdir_in(root)?;
+        let reply = next(root, &directory, unit, state.path())?;
+        fs::write(proposal, saved)?;
+        let effects = reply["effects"].as_array().ok_or("missing effects")?;
+        assert_eq!(reply["effects"][0]["kind"], "ticket_drop", "{reply}");
+        assert_eq!(reply["effects"][0]["ticket"], "7");
+        assert_ne!(reply["ticket"]["id"], "7");
+        let holds = |ticket: &Value| {
+            ticket["finding_ids"].as_array().is_some_and(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .any(|id| findings.contains(&id))
+            })
+        };
+        assert!(!holds(&reply["ticket"]), "{reply}");
+        assert!(
+            effects.iter().all(|effect| match effect["kind"].as_str() {
+                Some("ticket_assign") => effect["ticket"] != "7",
+                Some("ticket_add") => !holds(&effect["row"]),
+                Some("start") => effect["issue"] != json!(proposal),
+                Some("waive" | "follow_declarations" | "close") => false,
+                _ => true,
+            }),
+            "{reply}"
+        );
+        if proposal == first.as_path() {
+            let reads = reply["decisions_read"].as_array().ok_or("missing reads")?;
+            for path in [&first, &second] {
+                assert!(
+                    reads
+                        .iter()
+                        .any(|read| read["path"] == json!(path) && read["source"] == "direct"),
+                    "{reply}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn next_reports_a_queued_rename_awaiting_approval_when_its_decision_is_absent() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-awaiting-approval-");
+    let root = fixture.path();
+    restore(root, "next/follow-unapproved-rename")?;
+    let directory = root.join("rename-awaiting-approval");
+    let decision = directory.join("proposals/decision.md");
+    fs::rename(&decision, root.join("decision.md"))?;
+    let state = tempfile::tempdir_in(root)?;
+    let unit = "519c25c8-ef68-5f96-9d3b-e397387e64cd";
+    let reply = next(root, &directory, unit, state.path())?;
+    let follow = &reply["effects"][0];
+    assert_eq!(follow["kind"], "follow_declarations", "{reply}");
+    assert_eq!(
+        follow["finding_ids"],
+        json!(["2fa0f17c1be2e13d", "759b4cb4ed773f6b"])
+    );
+    assert_eq!(
+        follow["outcomes"][1],
+        json!({
+            "finding_id": "759b4cb4ed773f6b",
+            "anchor": {"status":"anchored","commit":"91efa392133b95c4a0e20c49d8909c9f92578141","path":PATH,"line":1},
+            "approvals": [{"answer":"unanswered","path":decision}],
+            "declaration": {"status":"rename_awaiting_approval"},
+            "site_evidence": {"status":"needs_judgment","reason":"existing declaration proof refused this transition"}
+        })
+    );
+    Ok(())
+}

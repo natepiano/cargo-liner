@@ -48,6 +48,8 @@ use crate::ledger_read::tickets::TicketState;
 use crate::next::checkpoint::CheckpointWait;
 use crate::next::checkpoint::OpenTicketFootprints;
 use crate::next::constants::BUILT_IN;
+use crate::next::constants::CLOSED_DECISION;
+use crate::next::constants::LOST_APPROVAL;
 use crate::next::constants::NOTHING_LEFT;
 use crate::next::decisions::ApprovedDecision;
 use crate::next::decisions::DecisionFiles;
@@ -748,8 +750,25 @@ impl DecisionSelection<'_, '_> {
         Ok(priorities)
     }
 
+    pub(in crate::next) fn queued_drop_reason(
+        &mut self,
+        ticket: &StoredTicket,
+    ) -> Option<&'static str> {
+        let issues = ticket.issues();
+        if issues.iter().any(|issue| self.decision_closed(issue)) {
+            return Some(CLOSED_DECISION);
+        }
+        // The caller needs every decision file of the queued ticket in the reply.
+        issues.iter().fold(None, |reason, issue| {
+            match self.decisions.files.document(issue) {
+                Some(doc) if doc.open_decision() && !doc.approved() => Some(LOST_APPROVAL),
+                _ => reason,
+            }
+        })
+    }
+
     /// A saved file can say closed after the decision moves to the List.
-    pub(in crate::next) fn decision_closed(&self, issue: &Path) -> bool {
+    fn decision_closed(&self, issue: &Path) -> bool {
         let proposals = &self.state.queue.proposals;
         self.decisions.closed.contains(issue)
             || matches!(proposals, ProposalSource::Supplied(_))
