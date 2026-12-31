@@ -30,10 +30,10 @@ const RULE: &str = "local:docs/style/structure.md";
 const OLD: &str = r#"{"command":"cells"}"#;
 
 struct Fixture {
-    root:    TempDir,
     ledger:  Connection,
     store:   Connection,
     initial: Value,
+    root:    TempDir,
 }
 
 fn queue(root: &Path, state: &str) -> TestResult<Vec<u8>> {
@@ -129,13 +129,25 @@ impl Fixture {
         }
         let ledger = Connection::open(case.join("ledger.sqlite"))?;
         ledger.execute_batch("PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY; BEGIN")?;
-        ledger.execute_batch(include_str!("../src/ticket/extension/ledger.sql"))?;
+        // Each generated trigger occupies one line. Only judgments and sync change in this ledger.
+        let schema = include_str!("../src/ticket/extension/ledger.sql")
+            .split_inclusive('\n')
+            .filter(|line| {
+                let Some(trigger) = line.strip_prefix("CREATE TRIGGER IF NOT EXISTS ") else {
+                    return true;
+                };
+                trigger.starts_with("ledger_revision_judgments_insert ")
+                    || trigger.starts_with("ledger_revision_sync_insert ")
+                    || trigger.starts_with("ledger_revision_sync_update ")
+            })
+            .collect::<String>();
+        ledger.execute_batch(&schema)?;
         ledger.execute_batch(
             "CREATE TABLE schema_version(version INTEGER NOT NULL);
              INSERT INTO schema_version VALUES(54);",
         )?;
         let _ = ledger.execute(
-            "INSERT INTO sync(id,tip,style_branch) VALUES(1,?1,'main')",
+            "INSERT INTO sync(id,tip,style_branch) VALUES(1,?1,'refs/heads/main')",
             [commit],
         )?;
         ledger.execute_batch("COMMIT")?;
@@ -155,29 +167,36 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         let ledger = Connection::open(root.path().join("ordering/ledger.sqlite"))?;
-        ledger.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ledger_revision(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
-             INSERT OR REPLACE INTO ledger_revision VALUES(1,1);",
-        )?;
+        // Use the four recorded structure sites in listed_sites. The answer changes no source file.
+        ledger.execute_batch("PRAGMA synchronous=OFF; DELETE FROM refill_candidates;")?;
         Self::prepare(root, ledger)
     }
 
     fn prepare(root: TempDir, ledger: Connection) -> TestResult<Self> {
-        let initial = serde_json::from_slice(&queue(root.path(), "state")?)?;
-        let store = Connection::open(root.path().join("state/repo").join(FACT_DATABASE_NAME))?;
+        // Keep the WAL open and skip disk syncs only on the fixture connection.
+        let directory = root.path().join("state/repo");
+        fs::create_dir_all(&directory)?;
+        let store = Connection::open(directory.join(FACT_DATABASE_NAME))?;
         store.execute_batch(
-            "CREATE TABLE writes(rule TEXT);
+            "PRAGMA synchronous=OFF;
+             PRAGMA journal_mode=WAL;
+             CREATE TABLE writes(rule TEXT);",
+        )?;
+        let initial = serde_json::from_slice(&queue(root.path(), "state")?)?;
+        store.execute_batch(
+            "BEGIN;
              CREATE TRIGGER added AFTER INSERT ON cell_summaries BEGIN
                INSERT INTO writes VALUES(json_extract(NEW.request,'$.rule')); END;
              CREATE TRIGGER changed AFTER UPDATE ON cell_summaries BEGIN
-               INSERT INTO writes VALUES(json_extract(NEW.request,'$.rule')); END;",
+               INSERT INTO writes VALUES(json_extract(NEW.request,'$.rule')); END;
+             COMMIT;",
         )?;
         assert!(rows(&store)?.len() > 1);
         Ok(Self {
-            root,
             ledger,
             store,
             initial,
+            root,
         })
     }
 
@@ -271,18 +290,13 @@ fn assembled_cells_match_a_clean_calculation() -> TestResult<()> {
     }
     fixture.answer()?;
     let root = fixture.root.path();
+    // The clean reader checks that the queue creates the store on first use.
     let (reply, clean_reply) = thread::scope(|scope| {
-        let clean = scope.spawn(|| queue(root, "clean").map_err(|error| error.to_string()));
-        (fixture.run(), clean.join())
+        let reader = scope.spawn(|| queue(root, "clean").map_err(|error| error.to_string()));
+        (fixture.run(), reader.join())
     });
     assert_eq!(reply?, clean_reply.map_err(|_| "clean reader failed")??);
-    let clean = Connection::open(
-        fixture
-            .root
-            .path()
-            .join("clean/repo")
-            .join(FACT_DATABASE_NAME),
-    )?;
+    let clean = Connection::open(root.join("clean/repo").join(FACT_DATABASE_NAME))?;
     let after = rows(&fixture.store)?;
     assert!(before.iter().zip(&after).any(|(a, b)| a.cells != b.cells));
     assert_eq!(after, rows(&clean)?);
