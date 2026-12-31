@@ -864,12 +864,8 @@ fn section_title_with_count(title: &str, width: usize) -> String {
     if title.width() <= width {
         return title.to_string();
     }
-    let total = count
-        .trim_end_matches(')')
-        .rsplit(" of ")
-        .next()
-        .unwrap_or(count);
-    let compact = format!("{word} ({total})");
+    let total = count.rsplit(" of ").next().unwrap_or(count);
+    let compact = format!("{word} ({total}");
     if compact.width() <= width {
         return compact;
     }
@@ -2538,6 +2534,21 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn section_title_with_count_keeps_the_suffix_when_shortened() {
+        let word = "Pull Requests";
+        for (title, compact) in [
+            ("Pull Requests (1000)", "Pull Requests (1000)"),
+            ("Pull Requests (1 of 1000)", "Pull Requests (1000)"),
+            ("Pull Requests (1000) +", "Pull Requests (1000) +"),
+            ("Pull Requests (1 of 1000) +", "Pull Requests (1000) +"),
+        ] {
+            assert_eq!(section_title_with_count(title, title.width()), title);
+            assert_eq!(section_title_with_count(title, 23), compact);
+            assert_eq!(section_title_with_count(title, word.width()), word);
+        }
     }
 
     #[test]
