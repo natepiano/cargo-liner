@@ -3226,10 +3226,10 @@ mod tests {
 
         use super::*;
         use crate::channel;
+        use crate::http::RepositoryDescription;
         use crate::project::AbsolutePath;
         use crate::project::GithubRunCount;
         use crate::project::ProjectPrData;
-        use crate::project::RepositoryDescription;
         use crate::tui::project_list::ExpandTarget;
         use crate::tui::startup_services::WatcherHandle;
         use crate::watcher::WatcherMsg;

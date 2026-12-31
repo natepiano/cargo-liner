@@ -14,6 +14,7 @@ mod support;
 
 pub(crate) use client::HttpClient;
 pub(crate) use client::RepoMetadataAvailability;
+pub(crate) use client::RepositoryDescription;
 pub(crate) use client::ServiceKind;
 pub(crate) use client::ServiceRecovery;
 pub(crate) use client::ServiceSignal;
