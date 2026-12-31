@@ -1,5 +1,6 @@
 mod ci;
 mod labels;
+mod vendored_package;
 
 use std::path::Path;
 
