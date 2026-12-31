@@ -10,6 +10,7 @@ pub(super) use records::append_history_under;
 #[cfg(test)]
 pub(super) use records::history_path_under;
 pub use records::read_history;
+pub(super) use records::read_history_file;
 #[cfg(test)]
 pub(super) use records::read_history_under;
 pub use usage::CacheUsage;

@@ -1,4 +1,7 @@
+use std::fs::File;
 use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
@@ -8,7 +11,6 @@ use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
 use crate::constants::LINTS_HISTORY_JSONL;
 use crate::lint::cache_size_index;
-use crate::lint::history_file;
 use crate::lint::latest_lint_record;
 use crate::lint::latest_lint_record::LatestLintRecord;
 use crate::lint::paths;
@@ -71,16 +73,27 @@ pub(in crate::lint) fn append_history_under(
     }
 }
 
+pub(in crate::lint) fn read_history_file(path: &Path) -> Vec<LintRun> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    reader
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<LintRun>(&line).ok())
+        .collect()
+}
+
 pub fn read_history(project_root: &Path) -> Vec<LintRun> {
     read_history_under(&paths::cache_root(), project_root)
 }
 
 pub(in crate::lint) fn read_history_under(cache_root: &Path, project_root: &Path) -> Vec<LintRun> {
-    let mut runs: Vec<LintRun> =
-        history_file::read_history_file(&history_path_under(cache_root, project_root))
-            .into_iter()
-            .filter(|run| !matches!(run.status, LintRunStatus::Running))
-            .collect();
+    let mut runs: Vec<LintRun> = read_history_file(&history_path_under(cache_root, project_root))
+        .into_iter()
+        .filter(|run| !matches!(run.status, LintRunStatus::Running))
+        .collect();
     if let LatestLintRecord::Readable(latest_run) =
         latest_lint_record::read_latest_file(&paths::latest_path_under(cache_root, project_root))
         && !matches!(latest_run.status, LintRunStatus::Running)
