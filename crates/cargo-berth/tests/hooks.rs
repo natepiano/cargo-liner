@@ -800,6 +800,36 @@ fn a_second_coordination_run_is_refused_the_incumbents_paths() -> TestResult {
 }
 
 #[test]
+fn linked_claim_and_first_edit_use_the_main_reservation_limit() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let main_file = root.join(CONFIGURATION_PATH);
+    let low_limit = format!("trunk = \"{TRUNK_BRANCH}\"\nmaximum_reservations = 1\n");
+    fs::write(&main_file, &low_limit)?;
+    let (_directory, linked) = add_worktree(&repository, "linked")?;
+    fs::write(
+        main_file,
+        format!("trunk = \"{TRUNK_BRANCH}\"\nmaximum_reservations = 4\n"),
+    )?;
+    assert_eq!(
+        fs::read_to_string(linked.join(CONFIGURATION_PATH))?,
+        low_limit
+    );
+
+    claim_path(root, "first.rs", "first")?;
+    claim_path(root, "second.rs", "second")?;
+    assert_eq!(journal_events(root, "claim").len(), 2);
+
+    // A claim before the edit would give the edit a reservation to widen, without a limit check.
+    let edit = run_pre_tool_use(&linked, &edit_payload(&linked, "third.rs", Some("third")))?;
+    require_success(&edit, "first edit in the linked worktree")?;
+    assert_only_new_claim(root, 2, "third.rs");
+    claim_path(&linked, "fourth.rs", "fourth")?;
+    assert_only_new_claim(root, 3, "fourth.rs");
+    Ok(())
+}
+
+#[test]
 fn a_rejected_request_states_the_engine_message() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     fs::write(
