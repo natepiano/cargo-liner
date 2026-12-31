@@ -196,13 +196,26 @@ The rule that limits repeated notices for each reader stays the same.
 It checks the Git program and configuration before it reads a saved reply.
 It also reads the index and the tree of `HEAD` to check for `.gitmodules`.
 A copy in either place or in the working directory prevents reuse and publication.
-The same rule applies to a diff order file, an uncertain include or another setting that berth cannot verify.
+A diff order file or a setting that berth cannot verify also prevents both operations.
+Berth requires the exact section names `include` and `includeIf` for includes.
+It accepts only `gitdir:`, `gitdir/i:` and `onbranch:` conditions.
+In a linked worktree, either form of `gitdir` prevents reuse and publication.
+Git checks the private directory of the worktree. gix checks the common directory.
+In the main checkout, either form adds one input to the key for logs and merges.
+This excludes answers that older versions could save from a linked worktree.
+Other eligible configurations keep their saved merge keys.
 Replacement refs, shallow history, grafts, object directory overrides and namespaces also prevent both operations.
 
 Each named commit must still resolve.
-For a removal, berth substitutes the full commit ID of the branch when it can prepare a saved reply.
+When berth can prepare a saved reply, it resolves the target, each exclusion and both ends of a removal range.
+It uses the full commit IDs to calculate the file name and to run Git.
+The removal check supplies a branch name for the end of its range.
+A changed commit ID or relevant Git setting selects the corresponding key.
+Berth can reuse a valid reply for that key.
 If the branch or a named commit fails to resolve, berth gives Git the original arguments and saves nothing.
+Berth also skips the cache for multiple positive revisions, a two-dot range or an option with a separate value.
 Git always gets the original argument order.
+Berth sorts each group of consecutive exclusions only for the file name and the timing record.
 The file name covers the format version, Git program, settings and each argument with its length.
 This includes the full commit IDs, history mode and literal paths.
 A missing older object cannot change the contents of a commit.
@@ -212,10 +225,13 @@ Only a complete, successful log that takes at least 500 ms and returns at most 4
 Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
 The settings must still match after Git finishes.
 Each save replaces one file atomically.
-Berth removes the oldest replies to keep at most 16 files after each save.
+Berth removes the oldest replies to keep at most 16 replies after each save.
 Concurrent writers can briefly exceed this limit.
 The next save removes any excess files.
-Each read checks the SHA-256 digest on the first line against the remaining bytes.
+Each save also attempts to remove temporary files named `<64 hex digits>.<uuid>.tmp` whose last modification was more than one hour ago.
+A writer can still publish a younger file.
+The first line holds only the SHA-256 digest of the reply.
+Each read checks that digest against the remaining bytes.
 A missing or damaged file sends the query to Git.
 A saved reply starts no log process and adds no `git_logs` entry.
 
@@ -273,7 +289,10 @@ The merge has no merge base argument, so the key has none. The two commits decid
 Berth neither reuses nor saves a merge answer when any of these conditions applies.
 
 - The repository needs Git for its reads (`read::open` gives `GitRequired`), has shallow history or uses grafts.
-- An include section uses a spelling that gix does not expand, or an `includeIf` condition starts with `hasconfig:`.
+- An include section uses a spelling other than `include` or `includeIf`.
+- An `includeIf` condition is missing or has a prefix other than `gitdir:`, `gitdir/i:` or `onbranch:`.
+  Berth rejects `hasconfig:` because Git can read remote URLs from later files.
+- A linked worktree has a `gitdir:` or `gitdir/i:` condition.
 - The configuration specifies a merge driver, `core.attributesFile`, `attr.tree` or `merge.renormalize = true`.
   Renormalization starts filter programs.
 - The environment sets `GIT_ATTR_SOURCE`, `GIT_ATTR_NOSYSTEM` or `GIT_GRAFT_FILE`.

@@ -14,6 +14,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 
+use gix::Repository;
 use gix::bstr::BString;
 use gix::bstr::ByteSlice as _;
 use gix::config::File;
@@ -72,7 +73,7 @@ impl MergeSettings {
         let mut setting_inputs = SettingInputs::default();
         setting_inputs.answer_form(answer_form);
         let program = setting_inputs.git_program()?;
-        setting_inputs.configuration(repository.config_snapshot().plumbing())?;
+        setting_inputs.repository_configuration(&repository)?;
         for directory in installation_directories(&program) {
             let file = directory.join("etc/gitattributes");
             setting_inputs.attributes(&file, &file)?;
@@ -108,7 +109,7 @@ impl MergeSettings {
 }
 
 /// A path log uses Git and its configuration without the merge drivers or their attributes.
-pub(super) fn log_settings(configuration: &File) -> Result<[u8; 32], UncertainSetting> {
+pub(super) fn log_settings(repository: &Repository) -> Result<[u8; 32], UncertainSetting> {
     if UNCERTAIN_LOG_ENVIRONMENT
         .iter()
         .chain(&UNCERTAIN_ATTRIBUTE_ENVIRONMENT)
@@ -118,7 +119,7 @@ pub(super) fn log_settings(configuration: &File) -> Result<[u8; 32], UncertainSe
     }
     let mut inputs = SettingInputs::default();
     inputs.git_program()?;
-    inputs.configuration(configuration)?;
+    inputs.repository_configuration(repository)?;
     for name in LOG_PATHSPEC_ENVIRONMENT {
         if let Some(value) = env::var_os(name) {
             inputs.add(name, value.as_bytes());
@@ -195,8 +196,24 @@ impl SettingInputs {
         Ok(program)
     }
 
-    /// Add each section that can change a merge, also one that this module does not know.
-    fn configuration(&mut self, configuration: &File) -> Result<(), UncertainSetting> {
+    fn repository_configuration(
+        &mut self,
+        repository: &Repository,
+    ) -> Result<(), UncertainSetting> {
+        self.configuration(
+            repository.config_snapshot().plumbing(),
+            repository.git_dir(),
+            repository.common_dir(),
+        )
+    }
+
+    /// Add each section that can change a merge or a path log.
+    fn configuration(
+        &mut self,
+        configuration: &File,
+        git_dir: &Path,
+        common_dir: &Path,
+    ) -> Result<(), UncertainSetting> {
         // `core.attributesFile` and `attr.tree` name content that can change alone, and
         // `merge.renormalize` starts the filter programs of the user.
         if configuration.string(GIT_ATTRIBUTES_FILE_KEY).is_some()
@@ -208,19 +225,29 @@ impl SettingInputs {
         {
             return Err(UncertainSetting);
         }
+        let mut uses_git_dir = false;
         for section in configuration.sections() {
             let header = section.header();
             let spelling = header.name().to_str().map_err(|_| UncertainSetting)?;
             let name = spelling.to_ascii_lowercase();
             // gix checks the exact spelling. Git can also find remote URLs in later files.
-            if (name == "include" && spelling != "include")
-                || (name == "includeif"
-                    && (spelling != "includeIf"
-                        || header
-                            .subsection_name()
-                            .is_some_and(|condition| condition.starts_with(b"hasconfig:"))))
-            {
+            if name == "include" && spelling != "include" {
                 return Err(UncertainSetting);
+            }
+            if name == "includeif" {
+                if spelling != "includeIf" {
+                    return Err(UncertainSetting);
+                }
+                let condition = header.subsection_name().ok_or(UncertainSetting)?;
+                if condition.starts_with(b"gitdir:") || condition.starts_with(b"gitdir/i:") {
+                    // Git uses the private directory. gix uses the common directory.
+                    if git_dir != common_dir {
+                        return Err(UncertainSetting);
+                    }
+                    uses_git_dir = true;
+                } else if !condition.starts_with(b"onbranch:") {
+                    return Err(UncertainSetting);
+                }
             }
             // A merge driver is a program of the user, and its answer can depend on anything.
             if name == "merge" && header.subsection_name().is_some() {
@@ -229,6 +256,10 @@ impl SettingInputs {
             if !UNRELATED_SECTIONS.contains(&name.as_str()) {
                 self.add(name, section.to_bstring());
             }
+        }
+        if uses_git_dir {
+            // Older versions could save a linked worktree answer with the same sections.
+            self.add("includeIf gitdir", "main checkout");
         }
         Ok(())
     }
@@ -267,6 +298,8 @@ fn user_attributes() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::AnswerForm;
     use super::MergeSettings;
     use super::SettingInputs;
@@ -277,10 +310,18 @@ mod tests {
 
     #[test]
     fn an_include_spelling_that_gix_skips_prevents_saving() -> FixtureResult {
-        for section in ["Include", "includeif \"gitdir:/repo/\""] {
+        for section in [
+            "Include",
+            "includeif \"gitdir:/repo/\"",
+            "includeIf \"unknown:main\"",
+        ] {
             let config = format!("[{section}]\npath = settings\n").parse()?;
             assert_eq!(
-                SettingInputs::default().configuration(&config),
+                SettingInputs::default().configuration(
+                    &config,
+                    Path::new("/repo"),
+                    Path::new("/repo")
+                ),
                 Err(UncertainSetting)
             );
         }
@@ -293,7 +334,7 @@ mod tests {
             "[includeIf \"hasconfig:remote.*.url:https://example.org/**\"]\npath = settings\n"
                 .parse()?;
         assert_eq!(
-            SettingInputs::default().configuration(&config),
+            SettingInputs::default().configuration(&config, Path::new("/repo"), Path::new("/repo")),
             Err(UncertainSetting)
         );
         Ok(())

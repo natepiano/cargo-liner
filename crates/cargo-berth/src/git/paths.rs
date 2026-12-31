@@ -1729,6 +1729,9 @@ pub(crate) const INCURSION_ATTRIBUTION_RECORD_MARKER: &str = "cargo-berth-incurs
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
     use std::path::Path;
     use std::time::Duration;
 
@@ -1745,6 +1748,7 @@ mod tests {
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
     use super::timing;
+    use super::timing::GitWork;
     use super::timing::LogContext;
     use super::timing::LogKind;
     use super::timing::LogReason;
@@ -1752,8 +1756,10 @@ mod tests {
     use super::timing::SlowLog;
     use super::unlanded_commit_paths_fit;
     use crate::git;
+    use crate::git::RepositorySnapshot;
     use crate::git::ScopedPatchComparison;
     use crate::git::constants::HISTORY_LOG_DIRECTORY;
+    use crate::git::constants::SAVED_MERGES_FILE;
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
@@ -1768,6 +1774,154 @@ mod tests {
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
+
+    fn run_then_reuse_log(root: &Path, arguments: &[String]) -> FixtureResult<String> {
+        let context = LogContext {
+            kind:    LogKind::UnitWrites,
+            reason:  LogReason::Requested,
+            history: PathLogHistory::Simplified,
+        };
+        let read = || -> FixtureResult<String> {
+            timing::LAST_EXIT.set((Duration::MAX, GitWork::Lifetime));
+            let reply = super::query_log(root, arguments, 1, context, None, None, Duration::ZERO)?
+                .success()?;
+            Ok(String::from_utf8(reply.output.stdout)?)
+        };
+        let first = read()?;
+        assert_ne!(timing::LAST_EXIT.get().0, Duration::MAX);
+        assert_eq!(read()?, first);
+        assert_eq!(timing::LAST_EXIT.get().0, Duration::MAX);
+        Ok(first)
+    }
+
+    #[test]
+    fn a_new_branch_tip_changes_the_saved_log() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("a_new_branch_tip_changes_the_saved_log", || {
+            let fixture = PatchEquivalenceFixture::new()?;
+            let args = [
+                "log",
+                "-1",
+                "--format=%H",
+                "refs/heads/main",
+                "--",
+                PRIMARY_PATH,
+            ]
+            .map(str::to_owned);
+            let read = || run_then_reuse_log(fixture.root(), &args);
+            assert_eq!(read()?, format!("{}\n", fixture.phase_start_head));
+            fixture.write(PRIMARY_PATH, "change")?;
+            let tip = fixture.commit("change")?;
+            assert_eq!(read()?, format!("{tip}\n"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_new_excluded_tip_changes_the_saved_log() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("a_new_excluded_tip_changes_the_saved_log", || {
+            let fixture = PatchEquivalenceFixture::new()?;
+            fixture.git(&["branch", "excluded"])?;
+            fixture.write(PRIMARY_PATH, "change")?;
+            let tip = fixture.commit("change")?;
+            let trailing = [
+                "log",
+                "--format=%H",
+                "refs/heads/main",
+                "^refs/heads/excluded",
+                "--",
+                PRIMARY_PATH,
+            ]
+            .map(str::to_owned);
+            let mut leading = trailing.clone();
+            leading.swap(2, 3);
+            for args in [&trailing, &leading] {
+                assert_eq!(
+                    run_then_reuse_log(fixture.root(), args)?,
+                    format!("{tip}\n")
+                );
+            }
+            fixture.git(&["update-ref", "refs/heads/excluded", &tip.to_string()])?;
+            for args in [&trailing, &leading] {
+                assert_eq!(run_then_reuse_log(fixture.root(), args)?, "");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_new_abbreviation_length_changes_the_saved_log() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("a_new_abbreviation_length_changes_the_saved_log", || {
+            let fixture = PatchEquivalenceFixture::new()?;
+            let args =
+                ["log", "--format=%h", "refs/heads/main", "--", PRIMARY_PATH].map(str::to_owned);
+            let read = || run_then_reuse_log(fixture.root(), &args);
+            let id = fixture.phase_start_head.to_string();
+            fixture.git(&["config", "core.abbrev", "12"])?;
+            assert_eq!(read()?, format!("{}\n", &id[..12]));
+            fixture.git(&["config", "core.abbrev", "20"])?;
+            assert_eq!(read()?, format!("{}\n", &id[..20]));
+            Ok(())
+        })
+    }
+
+    fn check_gitdir_saves(checkout: &str, condition: &str) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let ledger = root.join(".git/cargo-berth");
+        fs::create_dir_all(&ledger)?;
+        fixture.write(PRIMARY_PATH, "change")?;
+        let head = fixture.commit("change")?;
+        fixture.git(&["worktree", "add", "--detach", "side"])?;
+        fs::write(root.join(".git/extra"), "[core]\nabbrev = 12\n")?;
+        let mut config = OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))?;
+        writeln!(
+            config,
+            "\n[includeIf \"{condition}**/worktrees/side\"]\npath = extra"
+        )?;
+        let directory = root.join(checkout);
+        let args = ["log", "--format=%h", "HEAD", "--", PRIMARY_PATH].map(str::to_owned);
+        let context = LogContext {
+            kind:    LogKind::UnitWrites,
+            reason:  LogReason::Requested,
+            history: PathLogHistory::Simplified,
+        };
+        super::query_log(&directory, &args, 1, context, None, None, Duration::ZERO)?.success()?;
+        let (paths, starts) = RepositorySnapshot::discover(root)?.unmerged_branch_paths(
+            &directory,
+            &fixture.phase_start_head,
+            &head,
+        )?;
+        assert_eq!(paths, vec![PRIMARY_PATH.parse::<ReservationScopePath>()?]);
+        assert_eq!(starts, 1);
+        let logs = root.join(".git").join(HISTORY_LOG_DIRECTORY);
+        let merges = ledger.join(SAVED_MERGES_FILE);
+        if checkout == "side" {
+            assert!(!logs.try_exists()?);
+            assert!(!merges.try_exists()?);
+        } else {
+            assert_eq!(fs::read_dir(logs)?.count(), 1);
+            assert!(merges.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_checkout_skips_both_saves_for_gitdir() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("linked_checkout_skips_both_saves_for_gitdir", || {
+            check_gitdir_saves("side", "gitdir:")?;
+            check_gitdir_saves("side", "gitdir/i:")
+        })
+    }
+
+    #[test]
+    fn main_checkout_saves_both_answers_for_gitdir() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("main_checkout_saves_both_answers_for_gitdir", || {
+            check_gitdir_saves(".", "gitdir:")?;
+            check_gitdir_saves(".", "gitdir/i:")
+        })
+    }
 
     #[test]
     fn fast_and_failed_logs_leave_no_file() -> FixtureResult {
@@ -1793,11 +1947,33 @@ mod tests {
                 )
             };
             let mut arguments = super::path_log_arguments(target, &[], &paths, context.history);
+            assert!(SavedLog::prepare(root, &arguments).is_some());
+            let mut branches = arguments.clone();
+            branches.insert(1, "--branches=topic*".to_owned());
+            assert!(SavedLog::prepare(root, &branches).is_none());
+            let removal = [
+                super::GIT_LOG_COMMAND,
+                super::GIT_NO_COMMIT_FORMAT_ARG,
+                super::GIT_FULL_HISTORY_ARG,
+                super::GIT_MERGE_DIFF_PER_PARENT_ARG,
+                super::GIT_NAME_ONLY_ARG,
+                super::GIT_NUL_TERMINATED_ARG,
+                super::GIT_NO_RENAMES_ARG,
+                super::GIT_IGNORE_NO_SUBMODULES_ARG,
+                super::GIT_ROOT_ARG,
+                super::GIT_NO_FOLLOW_ARG,
+                super::GIT_NO_SHOW_SIGNATURE_ARG,
+                &format!("{target}...refs/heads/main"),
+                super::GIT_PATHSPEC_SEPARATOR,
+                &format!("{}{PRIMARY_PATH}", super::GIT_LITERAL_TOP_PATHSPEC_PREFIX),
+            ]
+            .map(str::to_owned);
+            assert!(SavedLog::prepare(root, &removal).is_some());
             let directory = root.join(".git").join(HISTORY_LOG_DIRECTORY);
             read(&arguments, Duration::MAX)?.success()?;
             assert!(!directory.try_exists()?);
             // Keep the commit and settings unchanged. Only Git rejects the option.
-            arguments.insert(1, "--invalid-log-option".to_owned());
+            arguments.insert(1, "--diff-merges=invalid".to_owned());
             assert!(SavedLog::prepare(root, &arguments).is_some());
             assert!(!read(&arguments, Duration::ZERO)?.output.status.success());
             assert!(!directory.try_exists()?);
