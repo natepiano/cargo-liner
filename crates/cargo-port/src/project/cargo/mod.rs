@@ -1,11 +1,13 @@
 #[cfg(test)]
 mod constants;
 mod crates_io_release;
+mod dispatch_generations;
 mod manifest_fingerprint;
 mod member_group;
 mod package;
 mod parse;
 mod project_type;
+mod publish_status;
 mod rust_info;
 mod rust_project;
 mod workspace;
@@ -21,6 +23,7 @@ use cargo_metadata::TargetKind;
 pub(crate) use crates_io_release::CratesIoRelease;
 pub(crate) use crates_io_release::CratesIoReleaseState;
 pub(crate) use crates_io_release::CratesIoVersion;
+pub(crate) use dispatch_generations::DispatchFreshness;
 #[cfg(test)]
 pub(crate) use manifest_fingerprint::FINGERPRINT_CAPTURES;
 #[cfg(test)]
@@ -34,6 +37,9 @@ pub(crate) use parse::ManifestTargets;
 pub(crate) use parse::from_cargo_toml;
 pub(crate) use parse::manifest_targets;
 pub(crate) use project_type::ProjectType;
+#[cfg(test)]
+pub(crate) use publish_status::PublishPolicy;
+pub(crate) use publish_status::PublishStatus;
 pub(crate) use rust_info::RustInfo;
 pub(crate) use rust_info::VendoredPackage;
 pub(crate) use rust_project::RustProject;
@@ -41,14 +47,12 @@ use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use workspace::Workspace;
 pub(crate) use workspace_metadata::PackageRecord;
-pub(crate) use workspace_metadata::PublishPolicy;
 #[cfg(test)]
 pub(crate) use workspace_metadata::TargetRecord;
-pub(crate) use workspace_metadata::WorkspaceMetadata;
 pub(crate) use workspace_metadata_store::CheckoutMetadataCoverage;
-pub(crate) use workspace_metadata_store::DispatchFreshness;
 pub(crate) use workspace_metadata_store::PackageMetadataLookup;
 pub(crate) use workspace_metadata_store::TargetSizeUpdate;
+pub(crate) use workspace_metadata_store::WorkspaceMetadata;
 pub(crate) use workspace_metadata_store::WorkspaceMetadataStore;
 
 /// A group of examples in a subdirectory, or root-level examples (empty category).
@@ -57,14 +61,6 @@ pub(crate) struct ExampleGroup {
     /// Subdirectory name, or empty for root-level examples.
     pub category: String,
     pub names:    Vec<String>,
-}
-
-/// Whether Cargo metadata says the package can be published.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PublishStatus {
-    #[default]
-    Publishable,
-    NotPublishable,
 }
 
 /// `LibraryTargetKind` retains procedural-macro precedence across all Cargo targets.
@@ -231,11 +227,7 @@ impl From<&PackageRecord> for Cargo {
         });
         benches.sort();
 
-        let publish_status = if matches!(package_record.publish, PublishPolicy::Never) {
-            PublishStatus::NotPublishable
-        } else {
-            PublishStatus::Publishable
-        };
+        let publish_status = PublishStatus::from(&package_record.publish);
 
         Self {
             library_target_kind,
