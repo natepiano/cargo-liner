@@ -1,7 +1,6 @@
 #[cfg(test)]
 use std::sync::Condvar;
 use std::time::Duration;
-#[cfg(test)]
 use std::time::SystemTime;
 
 use tui_pane::PERF_LOG_TARGET;
@@ -48,7 +47,6 @@ use super::STOP_POLL;
 use super::Sender;
 use super::StdReceiver;
 use super::StdSender;
-use super::handle::StartupLintRequestTime;
 use super::latest_lint_record;
 use super::mpsc;
 use super::paths;
@@ -214,6 +212,12 @@ impl WorkerStart {
             }),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum StartupLintRequestTime {
+    AtRequest,
+    SourceChangedAt(SystemTime),
 }
 
 /// A trigger stamped with the wall-clock time of the change it asks to lint.
