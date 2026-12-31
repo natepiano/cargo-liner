@@ -6869,7 +6869,7 @@ fn prepared_gate_compares_the_next_subject_at_both_targets_with_saved_state() {
     let journal = fixture.repository.path().join(JOURNAL_PATH);
     // An engine refresh requires a checkpoint even for this small journal.
     fs::write(journal.with_file_name("engine-version"), "previous")
-        .expect("the ledger should accept the previous engine version");
+        .expect("engine version should write");
     assert_prepared_subject_pass(&fixture);
 
     assert!(journal.with_file_name("reservations.json").is_file());
