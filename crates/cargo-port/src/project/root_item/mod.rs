@@ -18,8 +18,6 @@ use super::cargo::VendoredPackage;
 use super::git;
 use super::git::CheckoutGitDirectory;
 use super::git::CheckoutInfo;
-use super::git::LiveWorktreeSelection;
-use super::git::WorktreeGroup;
 use super::git::WorktreeHealth;
 use super::nodes::ProjectFields;
 use super::nodes::ProjectInfo;
@@ -27,6 +25,8 @@ use super::nodes::Submodule;
 use super::non_rust::NonRustProject;
 use super::paths::AbsolutePath;
 use super::status::Visibility;
+use super::worktree_group::LiveWorktreeSelection;
+use super::worktree_group::WorktreeGroup;
 use crate::lint::LintRuns;
 use crate::lint::LintStatus;
 

@@ -10,7 +10,6 @@ mod refresh_scope;
 mod repo;
 mod repository_root;
 mod support;
-mod worktree_group;
 mod worktree_status;
 
 pub(crate) use bisect_progress::BisectProgress;
@@ -65,7 +64,7 @@ pub(crate) use repository_root::GitRepositoryRoot;
 pub(crate) use repository_root::git_repo_root;
 pub(crate) use support::AheadBehind;
 #[cfg(test)]
-pub(crate) use support::GIT_COMMAND_METADATA_STORE;
+pub(crate) use support::GIT_COMMAND_CHECK;
 #[cfg(test)]
 pub(crate) use support::GIT_COMMANDS;
 pub(super) use support::GitAnswer;
@@ -73,12 +72,6 @@ pub(crate) use support::HeadBranch;
 pub(crate) use support::TrackedRef;
 pub(super) use support::git_answer_logged;
 pub(super) use support::git_output_logged;
-pub(crate) use worktree_group::LiveWorktreeSelection;
-pub(crate) use worktree_group::WorktreeEntryLookup;
-pub(crate) use worktree_group::WorktreeGroup;
-pub(crate) use worktree_group::WorktreeMemberLookup;
-pub(crate) use worktree_group::WorktreeMemberVendoredLookup;
-pub(crate) use worktree_group::WorktreeVendoredLookup;
 pub(crate) use worktree_status::PrimaryWorktreeIdentity;
 pub(crate) use worktree_status::WorktreeHealth;
 pub(crate) use worktree_status::WorktreeStatus;
