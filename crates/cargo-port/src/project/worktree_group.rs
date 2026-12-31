@@ -1,15 +1,15 @@
 use std::path::Path;
 
-use super::worktree_status::WorktreeHealth;
+use super::ProjectFields;
+use super::cargo::Package;
+use super::cargo::RustProject;
+use super::cargo::VendoredPackage;
+use super::cargo::Workspace;
+use super::git::WorktreeHealth;
+use super::paths::AbsolutePath;
+use super::paths::DisplayPath;
+use super::status::Visibility;
 use crate::lint::LintStatus;
-use crate::project::ProjectFields;
-use crate::project::cargo::Package;
-use crate::project::cargo::RustProject;
-use crate::project::cargo::VendoredPackage;
-use crate::project::cargo::Workspace;
-use crate::project::paths::AbsolutePath;
-use crate::project::paths::DisplayPath;
-use crate::project::status::Visibility;
 
 pub(crate) enum LiveWorktreeSelection<'a> {
     NoneLive,

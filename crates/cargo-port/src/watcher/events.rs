@@ -830,9 +830,15 @@ mod tests {
             metadata_store: Arc::new(Mutex::new(crate::project::WorkspaceMetadataStore::new())),
             metadata_limit: Arc::new(tokio::sync::Semaphore::new(1)),
         };
-        crate::project::GIT_COMMAND_METADATA_STORE.with(|store| {
-            *store.borrow_mut() = Arc::downgrade(&dispatch.metadata_store);
-        });
+        let store = Arc::downgrade(&dispatch.metadata_store);
+        crate::project::GIT_COMMAND_CHECK.set(Some(Box::new(move |op| {
+            if let Some(store) = store.upgrade() {
+                assert!(
+                    store.try_lock().is_ok(),
+                    "Git command {op} must start without the shared metadata store lock"
+                );
+            }
+        })));
         dispatch
     }
 

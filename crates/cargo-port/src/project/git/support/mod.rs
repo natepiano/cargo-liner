@@ -109,23 +109,22 @@ fn git_command(repo_root: &Path) -> Command {
 }
 
 #[cfg(test)]
+type GitCommandCheck = Box<dyn Fn(&str)>;
+
+#[cfg(test)]
 thread_local! {
     pub(crate) static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static GIT_COMMAND_METADATA_STORE: std::cell::RefCell<
-        std::sync::Weak<std::sync::Mutex<crate::project::WorkspaceMetadataStore>>
-    > = const { std::cell::RefCell::new(std::sync::Weak::new()) };
+    pub(crate) static GIT_COMMAND_CHECK: std::cell::RefCell<Option<GitCommandCheck>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn run(repo_root: &Path, op: &str, args: &[&str]) -> Result<Output, GitReadError> {
     #[cfg(test)]
     {
         GIT_COMMANDS.with(|commands| commands.set(commands.get() + 1));
-        GIT_COMMAND_METADATA_STORE.with(|store| {
-            if let Some(store) = store.borrow().upgrade() {
-                assert!(
-                    store.try_lock().is_ok(),
-                    "Git command {op} must start without the shared metadata store lock"
-                );
+        GIT_COMMAND_CHECK.with_borrow(|check| {
+            if let Some(check) = check {
+                check(op);
             }
         });
     }

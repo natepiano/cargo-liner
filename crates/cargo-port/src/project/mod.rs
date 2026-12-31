@@ -10,6 +10,7 @@ mod paths;
 mod pull_requests;
 mod root_item;
 mod status;
+mod worktree_group;
 
 // `cargo` re-exports Cargo parsing results and Rust project model types.
 pub(crate) use cargo::Cargo;
@@ -74,7 +75,7 @@ pub(crate) use git::CommonGitDirectory;
 pub(crate) use git::Comparison;
 pub(crate) use git::FirstCommit;
 #[cfg(test)]
-pub(crate) use git::GIT_COMMAND_METADATA_STORE;
+pub(crate) use git::GIT_COMMAND_CHECK;
 #[cfg(test)]
 pub(crate) use git::GIT_COMMANDS;
 pub(crate) use git::GitEventRefresh;
@@ -85,7 +86,6 @@ pub(crate) use git::GitRepositoryRoot;
 pub(crate) use git::GitStatus;
 pub(crate) use git::HeadBranch;
 pub(crate) use git::HeadState;
-pub(crate) use git::LiveWorktreeSelection;
 pub(crate) use git::LocalGitState;
 pub(crate) use git::OwnerRepo;
 pub(crate) use git::PrimaryRemoteUrl;
@@ -107,13 +107,8 @@ pub(crate) use git::ResolvedBranch;
 pub(crate) use git::TrackedRef;
 #[cfg(test)]
 pub(crate) use git::WorkflowPresence;
-pub(crate) use git::WorktreeEntryLookup;
-pub(crate) use git::WorktreeGroup;
 pub(crate) use git::WorktreeHealth;
-pub(crate) use git::WorktreeMemberLookup;
-pub(crate) use git::WorktreeMemberVendoredLookup;
 pub(crate) use git::WorktreeStatus;
-pub(crate) use git::WorktreeVendoredLookup;
 pub(crate) use git::get_first_commit;
 pub(crate) use git::git_repo_root;
 pub(crate) use git::parse_owner_repo;
@@ -157,3 +152,9 @@ pub(crate) use status::LangEntry;
 pub(crate) use status::LanguageStats;
 pub(crate) use status::TestCounts;
 pub(crate) use status::Visibility;
+pub(crate) use worktree_group::LiveWorktreeSelection;
+pub(crate) use worktree_group::WorktreeEntryLookup;
+pub(crate) use worktree_group::WorktreeGroup;
+pub(crate) use worktree_group::WorktreeMemberLookup;
+pub(crate) use worktree_group::WorktreeMemberVendoredLookup;
+pub(crate) use worktree_group::WorktreeVendoredLookup;
