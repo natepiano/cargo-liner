@@ -18,6 +18,7 @@ mod reader_compat_hooks;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
+use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
@@ -459,7 +460,7 @@ fn linked_claim(
     )?;
     let admin = root.join(".git/worktrees").join(name);
     // Install 27 needs a fractional modification time to read a linked identity.
-    fs::File::open(admin.join("commondir"))?
+    File::open(admin.join("commondir"))?
         .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(123))?;
     let first = run_reader(
         Path::new(BUILT_EXECUTABLE),

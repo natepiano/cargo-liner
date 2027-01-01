@@ -982,7 +982,9 @@ With an entry marker, the two marker reads each add a failed Git open, registrat
 With a matching Git marker, each read adds only the Git open.
 The old writer opened the Git marker twice and checked the registration and entry directory once for cleanup.
 A locked publication checks the Git marker and entry identity metadata before it stages the run.
-Migration also reads the Git marker and entry marker and verifies both copies.
+A locked publication syncs the selected entry before it removes a Git marker and syncs the Git directory.
+It adds no journal replay. The first locked check lists no old directory and creates no compatibility link.
+Only the complete pass reads and verifies both copies during migration.
 The ordinary creation path uses 19 before publication costs.
 The complete pass lists each resolved entry to check the owners of its files.
 These counts exclude Git discovery, the journal and the lock.
@@ -1002,7 +1004,7 @@ A `commondir` file with more than one hard link requires a search for another re
 Each lookup lists the Git registrations and checks the other `commondir` files.
 Even a backup hard link increases these scans from three to four per held edit.
 The table excludes those scans.
-Locked migration reads live reservations when a Git marker remains. It checks the entry path once after Git removal.
+The complete pass checks the entry path once after Git removal.
 The complete pass lists the registrations, entries and compatibility links once.
 If it finds an old folder, it reads the Git identities before it moves any files.
 The measurements above predate these changes.

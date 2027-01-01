@@ -116,6 +116,7 @@ use std::error::Error;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io::Result as IoResult;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -5409,6 +5410,13 @@ fn lost_identity_requires_a_readable_matching_mark() {
 
 #[test]
 fn first_check_moves_the_install_27_directory() -> Result<(), Box<dyn Error>> {
+    first_check_before_repair(|_| Ok(()))?;
+    first_check_before_repair(|path| fs::write(path, "damaged"))
+}
+
+fn first_check_before_repair(
+    prepare_git: impl FnOnce(&Path) -> IoResult<()>,
+) -> Result<(), Box<dyn Error>> {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir()?;
@@ -5426,6 +5434,7 @@ fn first_check_moves_the_install_27_directory() -> Result<(), Box<dyn Error>> {
     let old = root.join(".git/cargo-berth/worktrees/lane");
     fs::create_dir_all(old.parent().ok_or("missing parent")?)?;
     fs::rename(entry, &old)?;
+    prepare_git(&files.legacy_marker)?;
 
     let check = run_berth(&lane, &["check", "file:first.txt", "--json"]);
     assert_success(&check);
@@ -5433,15 +5442,22 @@ fn first_check_moves_the_install_27_directory() -> Result<(), Box<dyn Error>> {
     let acquisition = &answer["payload"]["data"]["acquisition"];
     assert_eq!(acquisition["marker_publication"]["status"], "published");
     assert_eq!(files.entry_id()?, id);
+    assert!(old.symlink_metadata()?.is_dir());
+    assert!(!files.legacy_marker.try_exists()?);
+    let run = acquisition["coordination_run_id"]
+        .as_str()
+        .ok_or("missing run")?;
+    let marker = files.marker()?;
+    assert_eq!(fs::read_to_string(&marker)?.trim(), run);
+    fs::write(
+        old.join(marker.file_name().ok_or("missing marker")?),
+        FIRST_RUN,
+    )?;
+    complete_pass(root);
     assert_eq!(fs::read_to_string(baseline)?, "saved");
     assert_eq!(fs::canonicalize(old)?, entry.canonicalize()?);
-    assert!(!files.legacy_marker.try_exists()?);
-    assert_eq!(
-        fs::read_to_string(files.marker()?)?.trim(),
-        acquisition["coordination_run_id"]
-            .as_str()
-            .ok_or("missing run")?
-    );
+    assert_eq!(files.entry_id()?, id);
+    assert_eq!(fs::read_to_string(marker)?.trim(), run);
     Ok(())
 }
 

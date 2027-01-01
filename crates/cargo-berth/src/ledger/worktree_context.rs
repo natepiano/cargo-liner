@@ -511,7 +511,7 @@ impl WorktreeContext {
             .join(COORDINATION_RUN_MARKER_FILE_NAME)
     }
 
-    pub(super) fn entry_marker(&self, worktree_id: WorktreeId) -> Result<PathBuf, LedgerError> {
+    fn entry_marker(&self, worktree_id: WorktreeId) -> Result<PathBuf, LedgerError> {
         Ok(CheckoutEntry::for_context(self)?.run_marker(worktree_id))
     }
 
@@ -602,29 +602,35 @@ impl WorktreeContext {
         let directory = self.administrative_directory();
         let registration = Registration::read(directory, self.worktree_kind())?;
         let entry = CheckoutEntry::registered(self.common_git_directory(), registration)?;
+        let checkout = ResolvedCheckout {
+            context: self,
+            id: worktree_id,
+            registration,
+        };
         let git = self.git_marker();
-        if !git
+        let has_git_marker = !git
             .symlink_metadata()
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-            || !entry.identity_path().is_file()
-        {
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+        if has_git_marker || !entry.identity_path().is_file() {
             if !should_publish()? {
                 return Ok(MarkerRestore::Changed);
             }
-            ResolvedCheckout {
-                context: self,
-                id: worktree_id,
-                registration,
-            }
-            .prepare_publication(&entry)?;
+            checkout.prepare_publication(&entry)?;
         }
-        self.update_marker(&entry, worktree_id, coordination_run_id, || {
+        let result = self.update_marker(&entry, worktree_id, coordination_run_id, || {
             Ok(if should_publish()? {
                 MarkerUpdate::Replace
             } else {
                 MarkerUpdate::Stop(MarkerRestore::Changed)
             })
-        })
+        })?;
+        if has_git_marker && result == MarkerRestore::Published {
+            let folder = registration
+                .open_checked(directory)
+                .map_err(LedgerError::io_at("verify the Git directory", directory))?;
+            checkout.remove_git_marker(&folder)?;
+        }
+        Ok(result)
     }
 
     pub(super) fn copy_marker(

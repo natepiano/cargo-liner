@@ -186,9 +186,8 @@ pub(crate) mod sync_tests {
     use std::path::PathBuf;
 
     use crate::ids::CoordinationRunId;
-    use crate::ledger::CheckoutEntry;
+    use crate::ledger;
     use crate::ledger::WorktreeContext;
-    use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
     use crate::ledger::constants::LOCK_FILE_NAME;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -209,7 +208,7 @@ pub(crate) mod sync_tests {
             fail_at: Option<SyncStep>,
         },
         Marker {
-            path:    PathBuf,
+            context: Box<WorktreeContext>,
             lock:    File,
             outcome: MarkerSync,
         },
@@ -278,13 +277,9 @@ pub(crate) mod sync_tests {
             .read(true)
             .write(true)
             .open(context.ledger_directory().join(LOCK_FILE_NAME))?;
-        let path = CheckoutEntry::for_context(context)
-            .map_err(io::Error::other)?
-            .directory()
-            .to_owned();
         let (output, steps) = observe_syncs(
             SyncTarget::Marker {
-                path,
+                context: Box::new(context.clone()),
                 lock,
                 outcome,
             },
@@ -313,16 +308,12 @@ pub(crate) mod sync_tests {
                     }
                 },
                 SyncTarget::Marker {
-                    path: marker,
+                    context,
                     lock,
                     outcome,
-                } if path.parent() == Some(marker.as_path())
-                    && path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with(COORDINATION_RUN_MARKER_ENTRY_PREFIX)
-                        }) =>
+                } if ledger::read_worktree_identity(context)
+                    .and_then(|id| context.test_entry_marker(id))
+                    .is_ok_and(|marker| marker == path) =>
                 {
                     probe.steps.push(step);
                     assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));

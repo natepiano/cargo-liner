@@ -385,36 +385,41 @@ Run `ps -C cargo-berth -o pid,args` until no old process remains.
 Then run `cargo-berth board --json` for the first complete pass.
 
 Claims, enrollment, covers and locked checks publish in the entry under the ledger lock.
-The first such command moves the old marker of its checkout before it publishes a run.
-A complete pass moves active markers with identities and syncs each shared parent directory once per batch.
+The first locked check leaves the install 27 directory in place.
+The next complete pass sorts its files and creates the compatibility link.
+The sort keeps existing entry files. The pass syncs each shared parent directory once per batch.
 The first pass sweeps an ended or damaged Git marker. The next pass removes its Git identity.
-A first locked publication sorts the old install 27 directory before it creates the link.
-If that repair fails, the command still publishes in the entry. The next complete pass retries the link.
 
-| Git marker | Entry marker | Complete pass | Locked publication |
+| Git marker | Entry marker | Complete pass | Locked selection of N |
 |---|---|---|---|
-| Absent | Absent or present | Keep an active entry marker. | Write the selected run in the entry. |
-| Active O | Absent or inactive | Copy O to the entry and remove the Git marker. | Move O first. Then publish the selection. |
-| Active O | O | Sync and verify O before Git removal. | Finish the move before publication. |
-| Active O | Different active B | Keep both. Git supplies O to a plain claim. | After selection, move O first. Then publish the selection. |
-| Ended O | Active B | Sweep O and keep B. | Remove O without copying it over B. Then publish the selection. |
+| Absent | Any | Keep an active entry marker. | Publish N in the entry. |
+| Active O | Absent or inactive | Copy O to the entry and remove Git O. | Publish N, then remove Git O. |
+| Active O | O | Sync and verify O before removal. | Publish N, then remove Git O. |
+| Active O | Different active B | Keep both. Git supplies O. | Publish N directly, even when N is B. Then remove Git O. |
+| Ended O or damaged text | Active B or absent | Sweep the Git marker and keep B if present. | Publish N, then remove the Git marker. |
 
-The move of an active Git run uses this order.
+A locked publication uses this order.
 
-1. Verify the checkout registration and identity.
-2. Write the old Git run to the entry if necessary.
-3. Sync the file and the entry directory.
-4. Read the entry marker again and compare the run.
-5. Open the Git directory and verify its registration.
-6. Read the Git marker through that open directory and compare its contents.
-7. Remove the Git marker through the same directory.
-8. Sync the open directory before you publish another run.
-9. Check the entry path once. If it disappeared, restore the run with a hard link that cannot replace another file.
+1. Prepare the entry identity if necessary.
+2. Write N to a temporary file and sync it.
+3. Rename the file to the entry marker and sync the entry directory.
+4. If Git has a marker, open the Git directory and verify its registration.
+5. Remove the Git marker through that directory.
+6. Sync the open Git directory.
 
-A failure before removal leaves Git in control. The next pass checks both copies again.
-A stop after removal leaves the old run in the synced entry.
-A failed Git directory sync stops publication. If Git reappears after a crash, the next pass repeats the move.
-A failure after the final rename can leave the selected run visible even if the directory sync fails.
+Before the rename, the previous entry remains. After the rename, the entry names N.
+Until removal, Git takes priority. Damaged Git text prevents selection.
+After removal, readers see N even if the Git directory sync fails.
+A crash before that sync can restore the Git marker.
+An error reports incomplete publication. A stop can leave no response.
+Retry the selection after you verify the reservation. A repeated claim with no new scope can skip publication.
+
+Only the complete pass copies an active Git run.
+It verifies the identity and registration before the copy.
+It syncs the entry file and directory, then reads the entry again.
+It verifies the registration and Git contents through the open directory before removal.
+After removal and sync, it checks the entry once.
+If install 27 removed the entry, the pass restores the run with a hard link that cannot replace another file.
 
 Retirement reads the entry first, then Git. It attempts a rename only if the marker names the released run.
 A write between the read and rename can put another run's marker in the retirement file.
@@ -918,50 +923,115 @@ Install 27 follows the links for fractional marks.
 **Stop if an active checkout has a whole-second mark and no Git identity.**
 Install 27 assigns a new ID in that case. The reservation keeps the previous holder.
 
-1. Stop new commands and hooks. Repeat `ps -C cargo-berth -o pid,args` until no process remains.
-2. Check read access before the first complete pass. Stop on any error or unreadable path.
+Use one Bash shell on natedev with Python 3, GNU stat and jq.
+Stop on any error, unreadable path or unexplained difference.
+A `STOP` row with `conflict` set to true permits only the selection in step 5.
+
+1. Stop commands and hooks. Repeat `ps -C cargo-berth -o pid,args` until no process remains.
+2. Check access with the first three commands. Run the complete pass only if `find` prints nothing.
 
 ```bash
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 ledger="$common/cargo-berth"
 find "$ledger" \( ! -readable -o \( -type d ! -executable \) \) -print
+cargo-berth board --json
 ```
 
-3. Run `cargo-berth board --json`. Repair any entry failures. Repeat the board command after the sweep if a Git identity remains.
-4. Run these commands in each active checkout. Compare both marker paths with the journal for each active reservation.
+3. Repair any entry failures. Run the board again if a Git identity remains after a sweep.
+4. Define and run this read-only check. It reads each claim actor and applies later holder changes in journal order.
 
 ```bash
-admin=$(git rev-parse --absolute-git-dir)
-entry="$ledger/main-worktree"
-if [[ "$admin" != "$common" ]]; then
-  link="$ledger/worktrees/${admin##*/}"
-  readlink "$link"
-  entry=$(realpath -e "$link")
-  TZ=UTC stat -c 'mtime %Y %y birth %W %w inode %i' "$admin/commondir"
-fi
-if [[ -e "$admin/cargo-berth-worktree-id" ]]; then cat "$admin/cargo-berth-worktree-id"; else echo 'No Git identity'; fi
-jq . "$entry/identity.json"
-id=$(jq -er .id "$entry/identity.json")
-git_marker="$admin/cargo-berth-run-id"
-marker="$entry/run-$id"
-for file in "$git_marker" "$marker"; do
-  if [[ -L "$file" ]]; then echo "Stop. Unexpected link $file"; elif [[ -e "$file" ]]; then printf '%s ' "$file"; cat "$file"; else echo "$file absent"; fi
-done
-read -r -p 'Active reservation ID: ' reservation
-cargo-berth board --reservation "$reservation" --json
-jq -c --arg r "$reservation" 'select(.reservation_id == $r) | {op,actor}' "$ledger/journal.ndjson"
+check_holders() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR LC_ALL=C python3 - "$common" <<'CHECK'
+import json, os, stat, subprocess, sys
+from pathlib import Path
+
+common = Path(sys.argv[1]).resolve(strict=True)
+ledger = common / "cargo-berth"
+active = {}
+with (ledger / "journal.ndjson").open() as journal:
+    for line in journal:
+        e = json.loads(line)
+        op = e["op"]
+        if op == "claim":
+            active[e["reservation_id"]] = [e["actor"]["run"], e["actor"]["worktree"], e["worktree_root"]]
+        elif op in ("checkpoint", "release", "integrate_absent_holder"):
+            active.pop(e["reservation_id"], None)
+        elif op in ("rebind_worktree", "relocate_worktree") and e["reservation_id"] in active:
+            row = active[e["reservation_id"]]
+            if op == "rebind_worktree":
+                row[1:] = [e["current_worktree_id"], e["current_worktree_root"]]
+            else:
+                row[2] = e["current_root"]
+
+def optional(path):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        sys.exit(f"STOP invalid file {path}")
+    return path.read_text().strip()
+
+def command(*args):
+    return subprocess.check_output(args, text=True).rstrip("\n")
+
+status = 0
+for reservation, (run, holder, root) in sorted(active.items()):
+    if command("git", "-C", root, "rev-parse", "--show-toplevel") != root:
+        sys.exit(f"STOP wrong checkout {root}")
+    admin = Path(command("git", "-C", root, "rev-parse", "--absolute-git-dir"))
+    git_id = optional(admin / "cargo-berth-worktree-id")
+    if admin == common:
+        entry, mark = ledger / "main-worktree", "Main"
+    else:
+        if admin.parent != common / "worktrees":
+            sys.exit(f"STOP wrong repository {root}")
+        reg = admin / "commondir"
+        meta = reg.lstat()
+        if not stat.S_ISREG(meta.st_mode):
+            sys.exit(f"STOP invalid registration {reg}")
+        sec, ns = divmod(meta.st_mtime_ns, 10**9)
+        mark = ({"Linked": {"seconds": sec, "nanoseconds": ns}} if ns else
+                {"LinkedWholeSecond": {"seconds": sec, "inode": meta.st_ino}})
+        birth = command("stat", "-c", "%W %w", reg)
+        seconds, stamp = birth.split(" ", 1)
+        fraction = stamp.split(".")[1].split()[0]
+        entry = ledger / "checkouts" / f"{seconds}-{fraction}-{meta.st_ino}"
+        link = ledger / "worktrees" / admin.name
+        if os.readlink(link) != "../checkouts/" + entry.name or link.resolve(strict=True) != entry:
+            sys.exit(f"STOP wrong link {link}")
+    if not stat.S_ISDIR(entry.lstat().st_mode):
+        sys.exit(f"STOP invalid entry {entry}")
+    record = optional(entry / "identity.json")
+    if not record:
+        sys.exit(f"STOP missing identity {entry}")
+    identity = json.loads(record)
+    match = identity == {"id": holder, "mark": mark} and git_id in (None, holder)
+    if "LinkedWholeSecond" in mark and git_id is None:
+        match = False
+    git = optional(admin / "cargo-berth-run-id")
+    saved = optional(entry / ("run-" + holder))
+    runs = {r for r, h, path in active.values() if h == holder and path == root}
+    conflict = match and git != saved and git in runs and saved in runs
+    ok = match and git is None and saved in runs
+    if not ok:
+        status = max(status, 2 if conflict else 3)
+    print(json.dumps(dict(reservation=reservation, run=run, holder=holder, checkout=root,
+          git=git, entry=saved, identity_match=match, conflict=conflict, result="OK" if ok else "STOP")))
+sys.exit(status)
+CHECK
+}
+check_holders
 ```
 
-Compare the board holder and entry ID with the journal worktree ID. Check each active run against its journal actor.
-For a linked checkout, compare the modification seconds and nine fractional digits with `mark.Linked.seconds` and `nanoseconds`.
-For `LinkedWholeSecond`, compare the integer seconds and inode. Check for `$admin/cargo-berth-worktree-id` before you continue.
-The link must resolve to `$ledger/checkouts/<birth seconds>-<nine birth fractional digits>-<inode>`.
-Stop if any value disagrees or if you cannot identify the active run.
-
-5. If two runs remain active, ask the holder which run to select.
-   Use a new file that the holder needs and that no reservation covers. This claim widens the reservation.
-   Stop if the selection remains uncertain or if no such file exists.
-   Use the verified reservation for that run in a shell without a session.
+5. Continue to step 6 if every row shows `OK`. For `STOP`, use selection only when `conflict` is true.
+   Stop if any failed row has `conflict` set to false.
+   Both markers must name different active runs in the same checkout.
+   Resolve one checkout at a time. Repeat step 4 after each selection.
+   Ask the holder to identify the intended row and a new, uncovered file that the work needs.
+   Stop if either answer remains uncertain. The claim widens that reservation.
+   Run this command in the checkout from the selected row. Repeat the check after selection.
 
 ```bash
 read -r -p 'Selected reservation ID: ' reservation
@@ -969,24 +1039,27 @@ read -r -p 'Selected run ID: ' run
 read -r -p 'New relative file path: ' path
 (
   set -euo pipefail
-  result=$(env -u CARGO_BERTH_SESSION_ID cargo-berth claim --run "$run" --reservation "$reservation" "file:$path" --json)
+  result=$(env -u CARGO_BERTH_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u CARGO_BERTH_RUN \
+    cargo-berth claim --run "$run" --reservation "$reservation" "file:$path" --json)
   jq -e --arg r "$reservation" --arg run "$run" '
     .payload.data.acquisition | .reservation_id == $r and .coordination_run_id == $run
     and .marker_publication.status == "published"' <<<"$result"
-  test ! -e "$git_marker"
-  test ! -L "$git_marker"
-  test "$(cat "$marker")" = "$run"
+  { check_holders || test "$?" -eq 2; } | jq -se --arg r "$reservation" --arg run "$run" '
+    any(.[]; .reservation == $r and .git == null and .entry == $run and .result == "OK")'
 )
 ```
 
-6. Stop on any failure. Verify the selected entry run and Git marker absence in every active checkout.
-7. Save the ledger and Git registrations. Run `tar -C "$common" -czf "$(mktemp "$HOME/berth.XXXXXXXX.tar.gz")" cargo-berth worktrees` for linked checkouts.
-   Omit `worktrees` if the directory does not exist.
-8. Restore install 27 on natedev with this Bash command.
+6. Save the verified report and backup before replacement. This block stops before replacement if any row shows `STOP`.
 
 ```bash
+backup=$(mktemp -d "$HOME/berth.XXXXXXXX") || exit 1
+printf 'Backup directory %s\n' "$backup"
 (
   set -euo pipefail
+  check_holders | tee "$backup/before"
+  paths=(cargo-berth)
+  if [[ -d "$common/worktrees" ]]; then paths+=(worktrees); fi
+  tar -C "$common" -czf "$backup/ledger.tar.gz" "${paths[@]}"
   rev=9fd44be0915fc95dd133a2353ad7f2b8823737db
   saved=/session/worktree-29/unit/way_back/cargo-berth.${rev:0:9}
   live="$HOME/.cargo/bin/cargo-berth"
@@ -1003,9 +1076,17 @@ read -r -p 'New relative file path: ' path
 )
 ```
 
-9. Repeat `ps -C cargo-berth -o pid,args` until no previous process remains.
-10. Run `cargo-berth board --json` in each active checkout before you resume work.
-    Compare the reservation IDs, checkout IDs, run IDs and lifecycle states with the saved records.
+7. Repeat `ps -C cargo-berth -o pid,args` until no previous process remains.
+   Run the first complete pass with install 27. Resume work only if the comparison succeeds without differences.
+
+```bash
+(
+  set -euo pipefail
+  "$HOME/.cargo/bin/cargo-berth" board --json
+  check_holders | tee "$backup/after"
+  diff -u "$backup/before" "$backup/after"
+)
+```
 
 Install 27 restores the Git file. On return, the new program uses that Git identity.
 If the identity changed, recover the original reservation with `cargo-berth resolve <id> --recovered` in the checkout that contains the work.

@@ -292,7 +292,7 @@ mod tests {
             .expect("marker run should parse");
         fs::write(
             context
-                .entry_marker(administrative_worktree)
+                .test_entry_marker(administrative_worktree)
                 .expect("find the run marker"),
             format!("{marker_run}\n"),
         )
@@ -346,7 +346,7 @@ mod tests {
         );
         fs::remove_file(
             context
-                .entry_marker(administrative_worktree)
+                .test_entry_marker(administrative_worktree)
                 .expect("find the run marker"),
         )
         .expect("coordination marker should remove");
@@ -385,7 +385,7 @@ mod tests {
             .expect("marker run should parse");
         fs::write(
             context
-                .entry_marker(administrative_worktree)
+                .test_entry_marker(administrative_worktree)
                 .expect("find the run marker"),
             format!("{marker_run}\n"),
         )
@@ -414,7 +414,7 @@ mod tests {
 
         fs::remove_file(
             context
-                .entry_marker(administrative_worktree)
+                .test_entry_marker(administrative_worktree)
                 .expect("find the run marker"),
         )
         .expect("coordination marker should remove");
