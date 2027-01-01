@@ -36,12 +36,14 @@ A symbolic link at the entry path prevents migration and cleanup.
 The locked pass reads each owner from the filename or `identity.json`.
 A readable regular file at the destination takes priority.
 An unreadable Git identity stops linked migration only while an old folder or archive exists.
-During sorting, the pass can remove old folders whose identity does not need to move.
+During sorting, the pass can move `identity.json` to the archive if a hold remains for an absent checkout.
+It can then remove the old folder.
 The pass publishes or syncs up to 32 checkout identities in parallel.
-The pass waits for the parallel identity operations before it removes old folders whose identity waits for the move.
+For a checkout with a Git identity, the pass waits for the parallel operations before it removes the old identity folder.
 It replaces or removes stale links at `worktrees/<name>` and keeps the relative link for install 27.
-It syncs the shared directories once per batch before it verifies each entry and link.
+A pass with pending migrations syncs each required shared directory once.
 The pass then moves run markers for up to 32 checkouts in parallel.
+Each worker verifies the entry and the link before it moves an active marker.
 It skips deferred checkouts and entries that name another active run.
 It reuses a matching marker copy. Otherwise, it copies the active Git marker into the entry.
 It syncs and reads the copy before it verifies the source again through the open Git directory.

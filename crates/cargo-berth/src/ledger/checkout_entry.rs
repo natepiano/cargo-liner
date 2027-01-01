@@ -134,7 +134,7 @@ impl Migration<'_> {
         let probe = sync_tests::current();
         let worker = || {
             #[cfg(test)]
-            let _restore = sync_tests::install(probe.clone());
+            let _restore = sync_tests::install_worker(probe.clone());
             while let Some(job) = next() {
                 run(job);
             }
@@ -428,10 +428,10 @@ impl ResolvedCheckout<'_> {
         run: CoordinationRunId,
     ) -> Result<(), LedgerError> {
         let git = self.context.git_marker();
+        #[cfg(test)]
+        sync_tests::removal(&git).map_err(LedgerError::io_at("remove the Git run marker", &git))?;
         unix_fs::unlinkat(folder, COORDINATION_RUN_MARKER_FILE_NAME, AtFlags::empty())
             .map_err(|error| LedgerError::io("remove the Git run marker", &git, error.into()))?;
-        #[cfg(test)]
-        sync_tests::removed(&git);
         publication::sync_open_directory(folder, &git).map_err(LedgerError::io_at(
             "sync the Git directory",
             self.context.administrative_directory(),
@@ -462,7 +462,7 @@ impl ResolvedCheckout<'_> {
             && unix_fs::unlinkat(&folder, WORKTREE_ID_FILE_NAME, AtFlags::empty()).is_ok()
         {
             #[cfg(test)]
-            sync_tests::removed(&directory.join(WORKTREE_ID_FILE_NAME));
+            assert!(sync_tests::removal(&directory.join(WORKTREE_ID_FILE_NAME)).is_ok());
             drop(entry.baseline_path(directory, self.id));
         }
     }
@@ -1393,6 +1393,7 @@ mod tests {
     use std::fs::File;
     use std::io;
     use std::io::ErrorKind;
+    use std::mem;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::sync::Condvar;
@@ -1400,9 +1401,12 @@ mod tests {
     use std::sync::PoisonError;
     use std::sync::mpsc;
     use std::time::Duration;
+    use std::time::Instant;
     use std::time::UNIX_EPOCH;
 
     use super::CheckoutEntry;
+    use super::Migration;
+    use super::MigrationStep;
     use super::Registration;
     use super::ResolvedCheckout;
     use super::WorktreeContext;
@@ -1417,6 +1421,7 @@ mod tests {
     use crate::ledger::MarkerObservation;
     use crate::ledger::MarkerRestore;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
+    use crate::ledger::constants::CONCURRENT_CHECKOUT_MIGRATIONS;
     use crate::ledger::constants::REPO_INSTANCE_ID_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::publication::sync_tests;
@@ -1638,6 +1643,58 @@ mod tests {
     }
 
     #[test]
+    fn migration_workers_reach_the_limit_and_finish_every_job() -> Result<(), Box<dyn Error>> {
+        assert_eq!(CONCURRENT_CHECKOUT_MIGRATIONS, 32);
+        with_migrations(|checkouts| {
+            let mut jobs = (0..=CONCURRENT_CHECKOUT_MIGRATIONS)
+                .map(|_| {
+                    let checkout = ResolvedCheckout {
+                        id: WorktreeId::new(),
+                        ..checkouts[0]
+                    };
+                    Migration {
+                        checkout,
+                        entry: checkout.registration.checkout(checkout.context),
+                        step: MigrationStep::Publish,
+                    }
+                })
+                .collect::<Vec<_>>();
+            // Hold the first jobs until the full group works at the same time.
+            let arrivals = Mutex::new(0);
+            let ready = Condvar::new();
+            let (finished, results) = mpsc::channel();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let workers = sync_tests::count_workers(|| {
+                Migration::run(jobs.iter_mut().collect(), |job| {
+                    let mut arrived = arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+                    *arrived += 1;
+                    ready.notify_all();
+                    let (arrived, timeout) = ready
+                        .wait_timeout_while(
+                            arrived,
+                            deadline.saturating_duration_since(Instant::now()),
+                            |count| *count < CONCURRENT_CHECKOUT_MIGRATIONS,
+                        )
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(arrived);
+                    if !timeout.timed_out() {
+                        assert!(finished.send(job.checkout.id).is_ok());
+                    }
+                    Ok(())
+                });
+            });
+            assert_eq!(workers, CONCURRENT_CHECKOUT_MIGRATIONS);
+            let completed = results.try_iter().collect::<Vec<_>>();
+            assert_eq!(completed.len(), jobs.len());
+            for job in jobs {
+                assert!(matches!(job.step, MigrationStep::Publish));
+                assert!(completed.contains(&job.checkout.id));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn identity_and_marker_syncs_overlap() -> Result<(), Box<dyn Error>> {
         with_migrations(|checkouts| {
             let arrivals = Mutex::new([0, 0]);
@@ -1807,28 +1864,117 @@ mod tests {
     }
 
     #[test]
-    fn migration_failures_follow_checkout_order() -> Result<(), Box<dyn Error>> {
+    fn marker_error_or_panic_affects_only_one_checkout() -> Result<(), Box<dyn Error>> {
         with_migrations(|checkouts| {
-            let identities = checkouts
+            let mut first = checkouts[0];
+            let mut other = checkouts[1];
+            let mut run = fs::read_to_string(first.context.git_marker())?;
+            let mut other_run = fs::read_to_string(other.context.git_marker())?;
+            // Each pass retries the previous failure while the other checkout fails.
+            for (step, in_git, inject_panic) in [
+                (SyncStep::File, false, false),
+                (SyncStep::Directory, false, false),
+                (SyncStep::Removal, true, false),
+                (SyncStep::Directory, true, false),
+                (SyncStep::Directory, true, true),
+            ] {
+                let entry = first.registration.checkout(first.context);
+                let marker = entry.run_marker(first.id);
+                let git = first.context.git_marker();
+                let directory = first.context.administrative_directory();
+                let git_id = directory.join(WORKTREE_ID_FILE_NAME);
+                if !git_id.try_exists()? {
+                    fs::write(&git_id, first.id.to_string())?;
+                    first.context.move_marker_to_git(first.id)?;
+                }
+                let target = if in_git { git.clone() } else { marker.clone() };
+                let repairs = sync_tests::observe_migration(
+                    move |path, observed| {
+                        if path == target && observed == step {
+                            assert!(!inject_panic, "injected marker panic");
+                            return Err(io::Error::other("injected marker error"));
+                        }
+                        Ok(())
+                    },
+                    || migrate(checkouts),
+                )?;
+                assert_eq!(repairs.failures.len(), 1);
+                let (failure, message) = &repairs.failures[0];
+                if inject_panic {
+                    assert!(message.contains("panicked"));
+                } else {
+                    assert!(message.contains("injected marker error"));
+                }
+                if inject_panic || (!in_git && step == SyncStep::Directory) {
+                    assert_eq!(failure, &entry.0);
+                } else if step == SyncStep::File {
+                    assert_eq!(failure.parent(), Some(entry.0.as_path()));
+                } else if step == SyncStep::Removal {
+                    assert_eq!(failure, &git);
+                } else {
+                    assert_eq!(failure, directory);
+                }
+                assert_eq!(fs::read_to_string(&git_id)?, first.id.to_string());
+                if in_git && step == SyncStep::Directory {
+                    assert!(!git.try_exists()?);
+                } else {
+                    assert_eq!(fs::read_to_string(&git)?.trim(), run);
+                }
+                if step == SyncStep::File {
+                    assert!(!marker.try_exists()?);
+                } else {
+                    assert_eq!(fs::read_to_string(&marker)?.trim(), run);
+                }
+                assert_migrated(other, &other_run)?;
+                mem::swap(&mut first, &mut other);
+                mem::swap(&mut run, &mut other_run);
+            }
+            assert_repairs(&migrate(checkouts)?, None);
+            assert_migrated(other, &other_run)
+        })
+    }
+
+    fn assert_migrated(checkout: ResolvedCheckout<'_>, run: &str) -> Result<(), Box<dyn Error>> {
+        let context = checkout.context;
+        let git_id = context
+            .administrative_directory()
+            .join(WORKTREE_ID_FILE_NAME);
+        assert!(!git_id.try_exists()?);
+        assert!(!context.git_marker().try_exists()?);
+        assert_eq!(identity::read_worktree_identity(context)?, checkout.id);
+        let marker = context.test_entry_marker(checkout.id)?;
+        assert_eq!(fs::read_to_string(marker)?.trim(), run);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_failures_follow_checkout_order() -> Result<(), Box<dyn Error>> {
+        check_failure_order(SyncStep::File)?;
+        check_failure_order(SyncStep::Removal)
+    }
+
+    fn check_failure_order(failure: SyncStep) -> Result<(), Box<dyn Error>> {
+        with_migrations(|checkouts| {
+            let (targets, expected): (Vec<_>, Vec<_>) = checkouts
                 .iter()
                 .map(|checkout| {
-                    checkout
-                        .registration
-                        .checkout(checkout.context)
-                        .identity_path()
+                    if failure == SyncStep::Removal {
+                        let git = checkout.context.git_marker();
+                        return (git.clone(), git);
+                    }
+                    let entry = checkout.registration.checkout(checkout.context);
+                    let identity = entry.identity_path();
+                    let temporary = identity.with_extension("tmp");
+                    (identity, temporary)
                 })
-                .collect::<Vec<_>>();
-            let expected = identities
-                .iter()
-                .map(|path| path.with_extension("tmp"))
-                .collect::<Vec<_>>();
+                .unzip();
             let (started, first) = mpsc::channel();
             let (finished, second) = mpsc::channel();
             let first = Mutex::new(first);
             let second = Mutex::new(second);
             let repairs = sync_tests::observe_migration(
                 move |path, step| {
-                    if step == SyncStep::File && path == identities[0] {
+                    if step == failure && path == targets[0] {
                         started.send(()).map_err(io::Error::other)?;
                         if second
                             .lock()
@@ -1838,7 +1984,7 @@ mod tests {
                         {
                             return Ok(());
                         }
-                    } else if step == SyncStep::File && path == identities[1] {
+                    } else if step == failure && path == targets[1] {
                         // Both workers must hold a job before the second worker can finish.
                         if first
                             .lock()
@@ -1852,7 +1998,7 @@ mod tests {
                     } else {
                         return Ok(());
                     }
-                    Err(io::Error::other("injected identity sync error"))
+                    Err(io::Error::other("injected migration error"))
                 },
                 || migrate(checkouts),
             )?;
