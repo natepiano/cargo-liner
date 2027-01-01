@@ -1,4 +1,7 @@
-"""Check open runs in temporary Git worktrees."""
+"""Run from the repository root.
+
+python3 -B crates/cargo-berth/scripts/test_check_holders.py
+"""
 
 from __future__ import annotations
 
@@ -91,6 +94,10 @@ def fixture(base: Path, case: str) -> Path:
         _ = (admin / "cargo-berth-run-id").write_text("two" if case.startswith("two") else "one")
     if case.startswith("install 27"):
         _ = (admin / "cargo-berth-worktree-id").write_text("id")
+        if case == "install 27 empty Git identity":
+            _ = (admin / "cargo-berth-worktree-id").write_text("")
+        if case == "install 27 denied marker":
+            link.mkdir()
         if case == "install 27 other entries":
             (ledger / "checkouts").mkdir()
         if case == "install 27 folder":
@@ -112,8 +119,18 @@ def fixture(base: Path, case: str) -> Path:
         _ = (link / "identity.json").write_text(json.dumps(identity))
         _ = (admin / "cargo-berth-run-id").write_text("one")
         return common
+    if case == "entry is a file":
+        entry.parent.mkdir(parents=True)
+        entry.touch()
+        return common
     entry.mkdir(parents=True)
     target = "wrong" if case == "wrong link" else entry.name
+    if case in ("damaged old entry", "damaged current entry"):
+        damaged = entry.parent / f"1-000000001-{meta.st_ino}"
+        damaged.mkdir()
+        if case == "damaged current entry":
+            entry, damaged = damaged, entry
+        _ = (damaged / "identity.json").write_text("{}")
     if case == "mixed layouts":
         link.mkdir()
         _ = (link / "run-id").write_text("two")
@@ -123,6 +140,12 @@ def fixture(base: Path, case: str) -> Path:
             {"LinkedWholeSecond": {"seconds": sec, "inode": meta.st_ino}})
     identity = {"id": "id", "mark": mark}
     _ = (entry / "identity.json").write_text(json.dumps(identity))
+    if case == "empty identity object":
+        _ = (entry / "identity.json").write_text("{}")
+    if case == "damaged identity":
+        _ = (entry / "identity.json").write_text("{")
+    if case == "unreadable identity":
+        _ = (entry / "identity.json").write_bytes(b"\xff")
     marker = entry / "run-id"
     if not case.startswith("reused path") and case not in ("missing marker", "whole second", "Git retry"):
         _ = marker.write_text("one")
@@ -137,6 +160,8 @@ class HolderTests(unittest.TestCase):
     def test_open_runs(self) -> None:
         cases = [
             ("healthy", 0, [True], 1, (0, 0, 0, 0)),
+            ("damaged old entry", 0, [True], 1, (0, 0, 0, 0)),
+            ("damaged current entry", 3, [False], 1, (0, 0, 0, 1)),
             ("main", 0, [True], 1, (0, 0, 0, 0)),
             ("moved", 0, [True], 1, (0, 0, 0, 0)),
             ("ended", 0, [True], 1, (0, 0, 0, 0)),
@@ -153,11 +178,18 @@ class HolderTests(unittest.TestCase):
             ("failed discovery", 3, [False], 1, (0, 0, 0, 1)),
             ("install 27 Git", 3, [True], 1, (0, 0, 0, 0)),
             ("install 27 folder", 3, [True], 1, (0, 0, 0, 0)),
+            ("install 27 denied marker", 3, [False], 1, (0, 0, 0, 1)),
+            ("install 27 empty Git identity", 3, [False], 1, (0, 0, 0, 1)),
+            ("install 27 removed Git identity", 3, [False], 1, (1, 0, 0, 0)),
+            ("empty identity object", 3, [False], 1, (0, 0, 0, 1)),
             ("install 27 missing marker", 3, [False], 1, (1, 0, 0, 0)),
             ("two runs", 0, [True, False, False], 2, (0, 1, 0, 0)),
             ("two runs with conflict", 2, [True, True, True], 2, (0, 0, 0, 0)),
             ("absent then healthy", 3, [False, True], 2, (0, 0, 1, 0)),
             ("wrong link", 3, [True], 1, (0, 0, 0, 0)),
+            ("damaged identity", 3, [False], 1, (0, 0, 0, 1)),
+            ("unreadable identity", 3, [False], 1, (0, 0, 0, 1)),
+            ("entry is a file", 3, [False], 1, (0, 0, 0, 1)),
             ("unreadable marker", 3, [False], 1, (0, 0, 0, 1)),
             ("missing marker", 3, [False], 1, (1, 0, 0, 0)),
         ]
@@ -167,6 +199,15 @@ class HolderTests(unittest.TestCase):
                 common = fixture(Path(folder).resolve(), case)
                 out, err = StringIO(), StringIO()
                 optional = check_holders.optional
+                lstat = Path.lstat
+
+                def metadata(path: Path) -> os.stat_result:
+                    if case == "install 27 denied marker" and path.name == "run-id":
+                        raise PermissionError(str(path))
+                    result = lstat(path)
+                    if case == "install 27 removed Git identity" and path.name == "cargo-berth-worktree-id":
+                        path.unlink()
+                    return result
 
                 def publish(path: Path) -> str | None:
                     if case == "Git retry" and path.name == "run-id":
@@ -177,7 +218,8 @@ class HolderTests(unittest.TestCase):
                     return value
 
                 discover = patch.object(check_holders, "git_directory", wraps=check_holders.git_directory)
-                with discover as calls, patch.object(check_holders, "optional", publish):
+                with discover as calls, patch.object(check_holders, "optional", publish), \
+                        patch.object(Path, "lstat", metadata):
                     with redirect_stdout(out), redirect_stderr(err):
                         status = check_holders.main(common)
                     self.assertEqual(calls.call_count, 1)
@@ -199,7 +241,9 @@ class HolderTests(unittest.TestCase):
                         saved = row["reservation"] == "b"
                     self.assertEqual(row["entry"], "one" if saved else None)
                     match = (not case.startswith(("install 27", "old folder identity"))
-                             and case not in ("whole second", "failed discovery"))
+                             and case not in ("whole second", "failed discovery", "damaged identity",
+                                              "unreadable identity", "empty identity object",
+                                              "damaged current entry", "entry is a file"))
                     if case.startswith("reused path") or case == "absent then healthy":
                         match = row["reservation"] == "b"
                     self.assertEqual(row["identity_match"], match)

@@ -100,15 +100,27 @@ def git_directory(common: Path, root: str) -> Path:
     return admin
 
 
+class IdentityMismatch(ValueError):
+    """The available records do not identify a unique entry for the holder."""
+
+
 def matches(entry: Path, holder: str, mark: object) -> bool:
     if not stat.S_ISDIR(entry.lstat().st_mode):
         raise ValueError(f"invalid entry {entry}")
     record = optional(entry / "identity.json")
-    return record is not None and json.loads(record) == {"id": holder, "mark": mark}
+    if record is None:
+        return False
+    identity = cast(object, json.loads(record))
+    if not isinstance(identity, dict) or "mark" not in identity:
+        raise ValueError(f"invalid identity {entry}")
+    saved_id = cast(dict[str, object], identity).get("id")
+    if not isinstance(saved_id, str) or not saved_id:
+        raise ValueError(f"invalid identity {entry}")
+    return identity == {"id": holder, "mark": mark}
 
 
 def linked_entry(ledger: Path, admin: Path, holder: str,
-                 legacy: Path | None) -> tuple[Path | None, bool]:
+                 legacy: Path | None) -> tuple[Path | None, bool, Exception | None]:
     reg = admin / "commondir"
     meta = reg.lstat()
     if not stat.S_ISREG(meta.st_mode):
@@ -121,14 +133,25 @@ def linked_entry(ledger: Path, admin: Path, holder: str,
         entries = [p for p in (ledger / "checkouts").iterdir() if p.name.endswith(suffix)]
     except FileNotFoundError:
         entries = []
-    candidates = [p for p in entries if matches(p, holder, mark)]
+    candidates: list[Path] = []
+    damage: Exception | None = None
+    for entry in entries:
+        try:
+            if matches(entry, holder, mark):
+                candidates.append(entry)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RuntimeError, OverflowError) as error:
+            damage = error
+    if not candidates and damage is not None:
+        raise damage
     if (not candidates and legacy is not None and ns
             and all(optional(p / "identity.json") is None for p in entries)
             and matches(legacy, holder, mark)):
-        return None, False
+        return None, False, None
     if len(candidates) != 1:
-        raise ValueError(f"{len(candidates)} matching entries for {reg}")
-    return candidates[0], ns == 0
+        raise IdentityMismatch(f"{len(candidates)} matching entries for {reg}")
+    return candidates[0], ns == 0, damage
 
 
 class Checkout(TypedDict):
@@ -152,13 +175,13 @@ def inspect_entry(common: Path, admin: Path, holder: str, row: Observation, faul
                   read_marker: Callable[[Path], str | None], use_legacy: bool) -> bool | None:
     ledger = common / "cargo-berth"
     if "/" in holder:
-        raise ValueError("invalid holder ID")
+        raise IdentityMismatch("invalid holder ID")
     marker = "run-" + holder
     whole = False
     if admin == common:
         entry = ledger / "main-worktree"
         if not matches(entry, holder, "Main"):
-            raise ValueError(f"wrong identity {entry}")
+            raise IdentityMismatch(f"wrong identity {entry}")
     else:
         link = ledger / "worktrees" / admin.name
         try:
@@ -172,39 +195,56 @@ def inspect_entry(common: Path, admin: Path, holder: str, row: Observation, faul
                 row["legacy"] = old
                 row["entry"] = old
         legacy = link if use_legacy and stat.S_ISDIR(mode) else None
-        entry, whole = linked_entry(ledger, admin, holder, legacy)
+        entry, whole, damage = linked_entry(ledger, admin, holder, legacy)
         if entry is None:
             return None
-        if not stat.S_ISDIR(mode) and (
-                not stat.S_ISLNK(mode) or os.readlink(link) != "../checkouts/" + entry.name
-                or link.resolve(strict=True) != entry):
-            faults.append(f"wrong link {link}")
+        try:
+            confirmed = (stat.S_ISLNK(mode) and os.readlink(link) == "../checkouts/" + entry.name
+                         and link.resolve(strict=True) == entry)
+        except FileNotFoundError:
+            if damage is not None:
+                raise damage
+            raise
+        if not confirmed:
+            if damage is not None:
+                raise damage
+            if not stat.S_ISDIR(mode):
+                faults.append(f"wrong link {link}")
     saved = read_marker(entry / marker)
     if saved is not None:
         row["entry"] = saved
     return whole
 
 
-def checkout_identity(common: Path, admin: Path, holder: str, row: Observation,
-                      faults: list[str], read_marker: Callable[[Path], str | None]) -> str | None:
+def checkout_identity(common: Path, admin: Path, holder: str, row: Observation, faults: list[str],
+                      read_marker: Callable[[Path], str | None]) -> tuple[str | None, bool]:
+    readable = True
     try:
         git_id = optional(admin / "cargo-berth-worktree-id")
+        if git_id == "":
+            raise ValueError("empty Git identity")
+    except FileNotFoundError:
+        git_id = None
     except (OSError, ValueError) as error:
         faults.append(str(error))
         git_id = ""
+        readable = False
     try:
         whole = inspect_entry(common, admin, holder, row, faults, read_marker, git_id is None)
         if whole is None:
             # Only the old folder identifies this holder.
-            return holder
+            return holder, readable
         if git_id not in (None, holder) or (whole and git_id is None):
             faults.append("wrong or missing Git identity")
         else:
             row["identity_match"] = True
-        return holder if git_id is None else git_id
+        return (holder if git_id is None else git_id), readable
+    except (FileNotFoundError, IdentityMismatch) as error:
+        faults.append(str(error))
+        return git_id, readable
     except (OSError, ValueError, RuntimeError, OverflowError) as error:
         faults.append(str(error))
-        return git_id
+        return git_id, False
 
 
 def observe(common: Path, checkout: Checkout, holder: str,
@@ -227,18 +267,20 @@ def observe(common: Path, checkout: Checkout, holder: str,
             faults.append(str(error))
             try:
                 _ = path.lstat()
-            except OSError:
+            except FileNotFoundError:
                 return None
+            except (OSError, ValueError):
+                pass
             readable = False
             return None
 
     git_path = admin / "cargo-berth-run-id"
     row["git"] = read_marker(git_path)
-    owns_git = checkout_identity(common, admin, holder, row, faults, read_marker) == holder
+    owner, identity_readable = checkout_identity(common, admin, holder, row, faults, read_marker)
     if row["git"] is None and row["entry"] is None:
         row["git"] = read_marker(git_path)
     git, saved = row["git"], row["entry"]
-    sources = (git if owns_git else None, saved, row.get("legacy"))
+    sources = (git if owner == holder else None, saved, row.get("legacy"))
     marked = {run for run in runs if run in sources}
     if faults:
         row["reason"] = ", ".join(faults)
@@ -251,7 +293,7 @@ def observe(common: Path, checkout: Checkout, holder: str,
         row["reason"] = "no marker for an open run"
     else:
         row["result"] = "OK"
-    return row, marked, readable
+    return row, marked, readable and identity_readable
 
 
 def main(common: Path) -> int:

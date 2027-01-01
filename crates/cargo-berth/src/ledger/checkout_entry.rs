@@ -101,6 +101,7 @@ impl CheckoutRepairs {
 #[derive(Default)]
 struct CheckoutOwners {
     git:               HashMap<WorktreeId, Registration>,
+    legacy_git:        HashMap<PathBuf, WorktreeId>,
     duplicates:        HashSet<WorktreeId>,
     deferred:          HashSet<WorktreeId>,
     unknown_git_owner: bool,
@@ -601,7 +602,6 @@ impl CheckoutEntry {
         );
         let legacy = ledger.join(LINKED);
         let blocked = repairs.exclude_blocked(&legacy, &mut registrations, &mut wrong_links);
-        let unregistered = &mut repairs.unregistered;
         // A missing owner could still need any file in an old directory.
         let mut legacy_failed = owners.unknown_git_owner && !old.is_empty();
         let failure = |path: &Path, error: Error| (path.to_owned(), error.to_string());
@@ -619,7 +619,7 @@ impl CheckoutEntry {
                 &ledger,
                 &mut owners,
                 &held,
-                unregistered,
+                &mut repairs,
                 &mut identities,
                 blocked.contains(&source.0),
             ) {
@@ -627,6 +627,7 @@ impl CheckoutEntry {
                 repairs.failures.push(error);
             }
         }
+        let unregistered = &mut repairs.unregistered;
         let mut pending = Vec::new();
         for checkout in checkouts {
             let directory = checkout.context.administrative_directory();
@@ -785,6 +786,12 @@ impl CheckoutEntry {
                             repairs.blocked.insert(directory.clone());
                         }
                     }
+                    if has_old
+                        && *registration != Registration::Main
+                        && let Ok(path) = link_path(ledger, directory)
+                    {
+                        owners.legacy_git.insert(path, id);
+                    }
                     owners.git.insert(id, *registration);
                     return Ok(RecordedIdentity::Present(id));
                 }
@@ -925,12 +932,42 @@ impl CheckoutEntry {
         publication::sync_existing(&self.0, &self.identity_path()).map_err(io::Error::other)
     }
 
+    fn source_owner(
+        &self,
+        file: &DirEntry,
+        owners: &CheckoutOwners,
+    ) -> Result<WorktreeId, RepairFailure> {
+        let failure = |error: Error| {
+            let message = format!(
+                "Cannot read {}. {error}. Compare this folder with the open reservations on the board. \
+                 Remove the folder only when no reservation needs it.",
+                file.path().display()
+            );
+            (self.0.clone(), message)
+        };
+        // Removing a directory at identity.json could destroy unrelated files.
+        if !file.file_type().map_err(failure)?.is_file() {
+            return Err(failure(Error::other(
+                "identity.json must be a regular file",
+            )));
+        }
+        match self.read() {
+            Ok(owner) => Ok(owner.id),
+            Err(error) => owners
+                .legacy_git
+                .get(&self.0)
+                .copied()
+                .filter(|id| !owners.duplicates.contains(id))
+                .ok_or_else(|| failure(error)),
+        }
+    }
+
     fn sort_files(
         &self,
         ledger: &Path,
         owners: &mut CheckoutOwners,
         held: &impl Fn(WorktreeId) -> bool,
-        unregistered: &mut HashSet<WorktreeId>,
+        repairs: &mut CheckoutRepairs,
         identities: &mut HashMap<WorktreeId, Vec<PathBuf>>,
         blocked: bool,
     ) -> Result<(), RepairFailure> {
@@ -938,25 +975,18 @@ impl CheckoutEntry {
         let files = fs::read_dir(&self.0)
             .and_then(Iterator::collect::<IoResult<Vec<_>>>)
             .map_err(failure)?;
-        // Check the record before moving any file from this directory.
-        let saved = if let Some(file) = files.iter().find(|file| file.file_name() == IDENTITY) {
-            let read = || -> IoResult<CheckoutIdentity> {
-                if !file.file_type()?.is_file() {
-                    return Err(Error::other("identity.json must be a regular file"));
-                }
-                Ok(serde_json::from_slice(&fs::read(file.path())?)?)
-            };
-            let owner = read().map_err(|error| {
-                let message = format!(
-                    "Cannot read {}. {error}. Compare this folder with the open reservations on the board. \
-                     Remove the folder only when no reservation needs it.",
-                    file.path().display()
-                );
-                (self.0.clone(), message)
-            })?;
-            Some(owner.id)
-        } else {
-            None
+        // A damaged record can hide another checkout's only marker or baseline.
+        let saved = files
+            .iter()
+            .find(|file| file.file_name() == IDENTITY)
+            .map(|file| self.source_owner(file, owners))
+            .transpose();
+        let (saved, blocked) = match saved {
+            Ok(id) => (id, blocked),
+            Err(error) => {
+                repairs.failures.push(error);
+                (None, true)
+            },
         };
         let mut keep = blocked;
         let mut record = None;
@@ -985,7 +1015,7 @@ impl CheckoutEntry {
                 }
                 Self(owner.entry(ledger))
             } else if held(id) {
-                unregistered.insert(id);
+                repairs.unregistered.insert(id);
                 Self(ledger.join(CHECKOUTS).join(id.to_string()))
             } else {
                 fs::remove_file(file.path()).map_err(failure)?;
@@ -1055,17 +1085,16 @@ impl CheckoutEntry {
         sync(&ledger)?;
         sync(common)?;
         for checkout in pending {
-            let can_migrate = !legacy_failed || checkout.registration == Registration::Main;
+            // A deferred folder can hold another active run that needs the entry marker.
+            let can_migrate = (!legacy_failed || checkout.registration == Registration::Main)
+                && !deferred.contains(&checkout.id);
             let entry = checkout.registration.checkout(checkout.context);
             if let Err(error) = checkout.migrate_marker(&entry, active, can_migrate) {
                 failures.push(entry.migration_failure(&error));
                 continue;
             }
             // Keep the old identity while Git still selects a different active run.
-            if can_migrate
-                && !deferred.contains(&checkout.id)
-                && missing(&checkout.context.git_marker())
-            {
+            if can_migrate && missing(&checkout.context.git_marker()) {
                 checkout.remove_git_identity();
             }
         }
