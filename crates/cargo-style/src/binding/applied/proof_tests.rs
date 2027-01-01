@@ -17,6 +17,7 @@ use crate::binding::comment_plan::CommentPlan;
 use crate::binding::pairs::RenamePairs;
 use crate::binding::patterns::PatternKind;
 use crate::binding::scan::BindingScan;
+use crate::binding::scope_tests;
 use crate::rename_admission::BindingRename;
 use crate::rename_admission::OwnedRename;
 
@@ -312,6 +313,98 @@ fn unexplained_edits_prevent_a_binding_proof() -> TestResult<()> {
     }
     Ok(())
 }
+#[test]
+fn local_renames_require_known_macro_origins() -> TestResult<()> {
+    let json = "use serde_json::json; fn other() { json!(1); }";
+    for (case, header, call, admitted) in [
+        ("json_outside_scope", json, "format", true),
+        ("direct_import", "use x::format;", "format", false),
+        ("alias", "use x::y as format;", "format", false),
+        ("glob", "use x::*;", "format", false),
+        (
+            "macro_rules",
+            "macro_rules! other { () => {} }",
+            "format",
+            false,
+        ),
+        ("json_in_scope", json, "json", false),
+        ("std_alias", "use x as std;", "std::format", false),
+        ("core_alias", "use x as core;", "core::assert_eq", false),
+        (
+            "std_path_import",
+            "use std::time::Duration;",
+            "std::format",
+            true,
+        ),
+        (
+            "extern_crate_alias",
+            "extern crate provider as std;",
+            "std::format",
+            false,
+        ),
+        (
+            "item_position_import",
+            r#"use std::include as load; load!("imports.rs");"#,
+            "format",
+            false,
+        ),
+        ("provider_path", json, "provider::format", false),
+        (
+            "extern_crate_std",
+            "extern crate std;",
+            "std::format",
+            false,
+        ),
+        ("local_module", "mod core;", "core::assert_eq", false),
+        (
+            "file_include",
+            "use std::vec; fn other() { vec![1]; }\ninclude!(\"imports.rs\");",
+            "format",
+            false,
+        ),
+    ] {
+        let source = format!("{header}\nfn f() {{\n let old = 1;\n {call}!(\"{{}}\", old);\n}}\n");
+        let line = header.lines().count() + 2;
+        let result = scope_tests::admission(&source, &source, "old", "fresh", line)?;
+        let (status, proof) = if admitted {
+            ("admitted", "applied")
+        } else {
+            ("unproved", "refused")
+        };
+        assert_eq!(result["status"], status, "{case}: {result}");
+        compare(&source, &source.replace("old", "fresh"), line, proof)?;
+    }
+    let number_path =
+        "fn f() {\n let old = 1;\n 0..provider::std::format!(\"{}\", old).len();\n}\n";
+    let result = scope_tests::admission(number_path, number_path, "old", "fresh", 2)?;
+    assert_eq!(result["status"], "unproved", "number_path: {result}");
+    compare(
+        number_path,
+        &number_path.replace("old", "fresh"),
+        2,
+        "refused",
+    )?;
+
+    let nested_line =
+        "fn f() {\n let old = 1;\n format!(\"{}\",\n provider::format!(\"{}\", old));\n}\n";
+    let result = scope_tests::admission(nested_line, nested_line, "old", "fresh", 2)?;
+    assert_eq!(result["status"], "unproved", "nested_line: {result}");
+    assert_eq!(result["line"], 3, "nested_line: {result}");
+
+    let nested_other_name =
+        "fn f() {\n let old = 1;\n format!(\"{}\",\n provider::vec![old]);\n}\n";
+    let result = scope_tests::admission(nested_other_name, nested_other_name, "old", "fresh", 2)?;
+    assert_eq!(result["status"], "unproved", "nested_other_name: {result}");
+    assert_eq!(result["line"], 3, "nested_other_name: {result}");
+
+    let range_include = format!(
+        "{json}\nfn f(include: i32) {{\n let old = 0..3;\n assert_eq!(old, 0..include);\n}}\n"
+    );
+    let result = scope_tests::admission(&range_include, &range_include, "old", "fresh", 3)?;
+    assert_eq!(result["status"], "unproved", "range_include: {result}");
+    Ok(())
+}
+
 #[test]
 fn macro_visibility_depends_on_the_call() -> TestResult<()> {
     for (source, expected) in [

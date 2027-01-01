@@ -10,6 +10,7 @@ use super::scan::BindingScan;
 use crate::enclosing_items::EnclosingItem;
 use crate::enclosing_items::OwnerBody;
 use crate::enclosing_items::OwnerHeader;
+use crate::module_sites;
 use crate::rename_admission::OuterBinding;
 use crate::rename_admission::PolicyInput;
 use crate::rename_admission::PolicyLoad;
@@ -181,42 +182,117 @@ impl BindingScan {
                 return None;
             }
             let name = scan::plain(self.lead(bang));
-            let mut start = bang.saturating_sub(1);
-            while start >= 2 && self.word(start - 1) == "::" {
-                start -= 2;
+            if uncertain.range(bang..finish).next().is_some()
+                || !standard.iter().any(|allowed| allowed == name)
+            {
+                return Some((bang, name));
             }
-            let words: Vec<_> = self.words[start..finish]
+            let words: Vec<_> = self.words[bang.saturating_sub(1)..finish]
                 .iter()
                 .map(|word| scan::plain(word))
                 .collect();
-            (!standard.iter().any(|allowed| allowed == name)
-                || macro_refusal(&words, name, uncertain))
-            .then_some((bang, name))
+            macro_refusal(&words, name).then_some((bang, name))
         })
     }
 
-    pub(super) fn uncertain_macro_origins(&self) -> bool {
+    pub(super) fn uncertain_macro_origins(&self) -> BTreeSet<usize> {
+        if self.macros.is_empty() {
+            return BTreeSet::new();
+        }
+        let all = || self.macros.iter().map(|&(bang, _)| bang).collect();
         if self
             .words
             .iter()
             .any(|word| matches!(scan::plain(word), "macro_rules" | "macro_use" | "macro"))
             || self.has_glob()
         {
-            return true;
+            return all();
         }
-        let called: BTreeSet<_> = self
-            .words
-            .windows(2)
-            .filter(|pair| scan::plain(&pair[1]) == "!")
-            .map(|pair| scan::plain(&pair[0]))
+        let bindings = self.macro_path_bindings();
+        let functions: BTreeSet<_> = self
+            .named_items
+            .iter()
+            .filter(|item| self.word(item.start) == "fn")
+            .map(|item| item.end - 1)
             .collect();
-        self.words.iter().enumerate().any(|(i, word)| {
-            word == "use"
-                && self.words[i..]
+        let mut uncertain = BTreeSet::new();
+        for &(bang, _) in &self.macros {
+            if uncertain.contains(&bang) {
+                continue;
+            }
+            let name = bang.saturating_sub(1);
+            let mut root = name;
+            while root >= 2
+                && self.lead(root) == "::"
+                && matches!(
+                    self.tokens[root - 2].kind,
+                    TokenKind::Identifier | TokenKind::Literal
+                )
+            {
+                root -= 2;
+            }
+            let qualifier = scan::plain(self.word(root));
+            if root == name && self.lead(root) == "::"
+                || root != name && (root + 2 != name || !matches!(qualifier, "std" | "core"))
+            {
+                uncertain.insert(bang);
+            }
+            if !self.words[root..=name]
+                .iter()
+                .any(|word| bindings.contains(scan::plain(word)))
+            {
+                continue;
+            }
+            // An imported macro can introduce another macro in its enclosing function or file.
+            let mut parents =
+                std::iter::successors(self.parents.get(&bang), |parent| self.parents.get(*parent));
+            let Some(&start) = parents.find(|&parent| functions.contains(&self.ends[parent]))
+            else {
+                return all();
+            };
+            let end = self.ends[&start];
+            let first = self.macros.partition_point(|&(call, _)| call < start);
+            uncertain.extend(
+                self.macros[first..]
                     .iter()
-                    .take_while(|word| *word != ";")
-                    .any(|word| called.contains(scan::plain(word)))
-        })
+                    .map(|&(call, _)| call)
+                    .take_while(|&call| call < end),
+            );
+        }
+        uncertain
+    }
+
+    fn macro_path_bindings(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::from(["include".to_owned()]);
+        let mut uses = BTreeSet::new();
+        for (index, word) in self.words.iter().enumerate() {
+            if word == "use" {
+                uses.insert(index);
+            }
+            if word == "mod" && matches!(self.word(index + 2), ";" | "{") {
+                names.insert(scan::plain(self.word(index + 1)).to_owned());
+            }
+            if word == "extern" && self.word(index + 1) == "crate" {
+                let binding = if self.word(index + 3) == "as" {
+                    index + 4
+                } else {
+                    index + 2
+                };
+                names.insert(scan::plain(self.word(binding)).to_owned());
+            }
+        }
+        for (index, prefix) in module_sites::use_trees(&self.words, &uses).prefixes {
+            let binding = match self.word(index + 1) {
+                "as" => self.word(index + 2),
+                "," | "}" | ";" if self.word(index) == "self" => {
+                    prefix.last().map_or("self", String::as_str)
+                },
+                "," | "}" | ";" => self.word(index),
+                _ => continue,
+            };
+            names.insert(scan::plain(binding).to_owned());
+        }
+        names
     }
 
     fn refuse_at(&self, reason: RefusalCause, token: usize) -> Presence {
@@ -231,7 +307,7 @@ impl BindingScan {
     }
 }
 
-fn macro_refusal(words: &[&str], name: &str, uncertain: bool) -> bool {
+fn macro_refusal(words: &[&str], name: &str) -> bool {
     for (index, &word) in words.iter().enumerate() {
         let following = words.get(index + 1).copied().unwrap_or("");
         // A number token can absorb both dots and the upper bound in 0..include.
@@ -267,20 +343,7 @@ fn macro_refusal(words: &[&str], name: &str, uncertain: bool) -> bool {
         if !matches!(words.get(index + 2), Some(&("(" | "[" | "{"))) {
             continue;
         }
-        let mut start = index;
-        while start >= 2 && words[start - 1] == "::" && word_syntax::identifier(words[start - 2]) {
-            start -= 2;
-        }
-        if start > 0 && words[start - 1] == "::" {
-            start -= 1;
-        }
-        if uncertain
-            || !STANDARD_EXPRESSION_MACROS.contains(&word)
-            || !matches!(
-                &words[start..index],
-                [] | ["std" | "core", "::"] | ["::", "std" | "core", "::"]
-            )
-        {
+        if !STANDARD_EXPRESSION_MACROS.contains(&word) {
             return true;
         }
     }

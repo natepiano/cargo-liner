@@ -22,13 +22,19 @@ use crate::test_process;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
-fn admission(source: &str, current: &str, old: &str, new: &str, line: usize) -> TestResult<Value> {
+pub(super) fn admission(
+    source: &str,
+    current: &str,
+    old: &str,
+    new: &str,
+    line: usize,
+) -> TestResult<Value> {
     let directory = test_process::private_directory("rename-scope-");
     let path = directory.path().join("policy.toml");
     std::fs::write(
         &path,
         r#"inert_attributes = ["allow"]
-std_macros = ["println", "assert_eq", "vec"]
+std_macros = ["println", "assert_eq", "vec", "format"]
 "#,
     )?;
     let policy = PolicyInput::from(path);
@@ -268,6 +274,35 @@ fn enclosing_scope_distinguishes_operators_and_bindings() -> TestResult<()> {
         let result = local(source, line)?;
         assert_eq!(result["status"], expected, "{source}: {result}");
     }
+    Ok(())
+}
+
+#[test]
+fn gql_check_run() -> TestResult<()> {
+    let source = r#"pub(crate) fn build_ci_run(gh_run: &GhRun, check_runs: Vec<GqlCheckRun>, repo_url: &str) -> CiRun {
+    let conclusion = ci::run_conclusion(&ci_jobs);
+
+    CiRun {
+        url: format!("{repo_url}/actions/runs/{}", gh_run.id),
+        ci_status: conclusion,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn indexes_check_runs_by_database_id() -> anyhow::Result<()> {
+        let jobs = decode_check_runs(&json!({
+            "run_1": {"databaseId": 43, "checkSuite": null}
+        }));
+        Ok(())
+    }
+}
+"#;
+    let result = admission(source, source, "conclusion", "run_status", 2)?;
+    assert_eq!(result["status"], "admitted", "{result}");
     Ok(())
 }
 
