@@ -1062,6 +1062,8 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   Outside reconciliation, only claim and drift decisions that repeat because a file decision changed count.
   Each independent sequence starts with `First`. The first entry always says `First`, even if capacity recovery starts it.
   Count entries for passes. Count entries with a reason other than `First` for repeats.
+  The gate has no timer for its decisions. A `reference-transaction` call can show an empty list after one or more passes.
+  You cannot use `scope_comparisons` to count gate passes because the gate skips these comparisons.
   A line without `passes` comes from an older program.
 - `remote_reads` lists each attempted branch read once. The recorder omits an empty list.
   The `result` is `Updated` or `Failed`. A successful read can confirm a merge without a change to the target.
@@ -1129,7 +1131,7 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 | `LostRace` | The journal or session file changed during preparation. |
 | `MissingHistory` | The decision requested history that the ledger had yet to load. |
 | `NewCover` | A new branch cover needs a check. |
-| `RemoteRead` | A confirmation pass follows a batch with at least one successful remote read. |
+| `RemoteRead` | A confirmation pass follows a batch with at least one successful remote read. A release that reads a remote itself decides again without an entry. |
 | `RewriteChanged` | The reservation lost its outstanding state or its proof revision no longer matches the rewrite. |
 | `Incursion` | The Bash hook checks which incursions remain open. |
 | `ReleaseCheckpoint` | A release saved a checkpoint and checks the reservation again. |
