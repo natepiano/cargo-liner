@@ -290,6 +290,12 @@ impl Alert {
         !files.is_empty()
     }
 
+    /// Only the board reports failed checkout repairs.
+    pub(crate) fn outside_board(mut alerts: Vec<Self>) -> Vec<Self> {
+        alerts.retain(|alert| !matches!(alert, Self::CheckoutRepairFailed { .. }));
+        alerts
+    }
+
     /// These alerts address the caller that can change the files.
     pub(crate) const fn for_caller(&self) -> bool {
         matches!(

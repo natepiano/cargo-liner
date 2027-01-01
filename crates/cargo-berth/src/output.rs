@@ -5845,11 +5845,7 @@ impl OutputEnvelope {
     /// `Alert::for_caller` keeps `Alert::HolderUnread` and `Alert::UncoveredWork` for this request.
     pub(crate) fn with_alerts(mut self, alerts: Vec<Alert>) -> Self {
         self.payload.alerts.retain(Alert::for_caller);
-        self.payload.alerts.extend(
-            alerts
-                .into_iter()
-                .filter(|a| !matches!(a, Alert::CheckoutRepairFailed { .. })),
-        );
+        self.payload.alerts.extend(Alert::outside_board(alerts));
         if let OutputFacts::Check(CheckPayload::Clear { acquisition, .. })
         | OutputFacts::Claim(ClaimPayload::Acquired { acquisition, .. }) = &self.payload.facts
         {

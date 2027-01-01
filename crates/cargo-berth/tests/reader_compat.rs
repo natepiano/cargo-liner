@@ -148,15 +148,23 @@ fn board_keeps_the_active_git_marker_with_a_damaged_entry() -> TestResult {
     let git_marker = root.join(".git/cargo-berth-run-id");
     let original = fs::read(&git_marker)?;
     let files = fixtures::checkout_files(&root.join(".git"))?;
-    assert!(files.legacy_identity.is_file());
-    let entry = root.join(".git/cargo-berth/main-worktree");
-    if entry.is_dir() {
-        fs::remove_dir_all(&entry)?;
-    }
-    fs::write(&entry, "damaged")?;
+    let id = include_str!("fixtures/reader_compat/worktree-id").trim();
+    assert_eq!(files.entry_id()?, id);
+    assert!(!files.legacy_identity.try_exists()?);
+    assert_eq!(
+        original,
+        include_bytes!("fixtures/reader_compat/run-id").as_slice()
+    );
+    // Renewal migrated the identity. Restore the Git file to simulate a rollback.
+    fs::write(&files.legacy_identity, id)?;
+    let entry = files.identity.parent().ok_or("missing checkout entry")?;
+    fs::remove_dir_all(entry)?;
+    fs::write(entry, "damaged")?;
 
     let board = run_reader(Path::new(BUILT_EXECUTABLE), root, &["board", "--json"])?;
     require_readable(&board, "read the board with a damaged checkout entry")?;
+    assert_eq!(fs::read_to_string(&files.legacy_identity)?, id);
+    assert_eq!(fs::read_to_string(entry)?, "damaged");
     assert_eq!(fs::read(git_marker)?, original);
     Ok(())
 }

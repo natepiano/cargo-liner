@@ -365,7 +365,7 @@ pub(super) fn evaluate_updates<StandAside>(
                 Ok(Ok(GateResult {
                     target,
                     decision,
-                    alerts: report.alerts,
+                    alerts: Alert::outside_board(report.alerts),
                 }))
             },
             LedgerReconciliationOutcome::Rejected(GatePreparationRejection::NoGatedUpdate(

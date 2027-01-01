@@ -3329,7 +3329,16 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
     assert_eq!(envelope["message"], expected);
     let terminal = run_berth(root, &["release", id]);
     assert_eq!(terminal.status.code(), Some(USAGE_ERROR_EXIT_CODE));
-    assert_eq!(terminal.stdout, format!("{expected}\n").as_bytes());
+    let path = history.holder.display();
+    let recovery = format!(
+        "The holder of open reservation {id} has no checkout. The old checkout was {old} at {path}. \
+         A copy or restore can leave the new checkout without its own identity. Verify the work. \
+         Run `cargo-berth resolve {id} --recovered` in checkout {replacement} at {path}."
+    );
+    assert_eq!(
+        terminal.stdout,
+        format!("{expected}\n{recovery}\n").as_bytes()
+    );
 }
 
 #[test]

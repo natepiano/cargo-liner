@@ -76,18 +76,24 @@ fn registrations(common: &Path) -> io::Result<HashMap<PathBuf, Registration>> {
     let mut registrations = HashMap::from([(common.to_owned(), Registration::Main)]);
     for item in children(&common.join(LINKED))? {
         let item = item?;
-        if item.file_type()?.is_file() {
-            continue;
-        }
         let directory = item.path();
         let path = directory.join("commondir");
-        match Registration::linked(&path) {
+        match item.file_type().and_then(|kind| {
+            if kind.is_file() {
+                Ok(None)
+            } else {
+                Registration::linked(&path).map(Some)
+            }
+        }) {
+            Ok(Some(registration)) => {
+                registrations.insert(directory, registration);
+            },
+            Ok(None) => {},
             Err(error)
-                if error.kind() == ErrorKind::NotFound && missing(&path) && directory.is_dir() => {
-            },
-            result => {
-                registrations.insert(directory, result?);
-            },
+                if error.kind() == ErrorKind::NotFound
+                    && missing(&path)
+                    && (directory.is_dir() || missing(&directory)) => {},
+            Err(error) => return Err(error),
         }
     }
     Ok(registrations)
@@ -328,12 +334,10 @@ impl CheckoutEntry {
         let unregistered = &mut repairs.unregistered;
         let legacy = ledger.join(LINKED);
         let mut legacy_failed = false;
-        let mut fail = |path: &Path, error: io::Error| {
-            repairs.failures.push((path.to_owned(), error.to_string()));
-        };
+        let failure = |path: &Path, error: io::Error| (path.to_owned(), error.to_string());
         for link in wrong_links {
             if let Err(error) = fs::remove_file(&link) {
-                fail(&link, error);
+                repairs.failures.push(failure(&link, error));
             }
         }
         let mut identities = HashMap::new();
@@ -342,7 +346,7 @@ impl CheckoutEntry {
                 source.sort_files(&ledger, &owners, &held, unregistered, &mut identities)
             {
                 legacy_failed |= source.0.starts_with(&legacy);
-                fail(&source.0, error);
+                repairs.failures.push(failure(&source.0, error));
             }
         }
         let mut pending = Vec::new();
@@ -356,12 +360,13 @@ impl CheckoutEntry {
                 continue;
             }
             if let Err(error) = entry.sort_current(&ledger, checkout.id, &held, unregistered) {
-                fail(&entry.0, error);
+                repairs.failures.push(failure(&entry.0, error));
                 continue;
             }
             if checkout.needs_migration() {
-                if entry.migrate(checkout, &held, unregistered).is_ok() {
-                    pending.push(checkout);
+                match entry.migrate(checkout, &held, unregistered) {
+                    Ok(()) => pending.push(checkout),
+                    Err(error) => repairs.failures.push(entry.migration_failure(&error)),
                 }
             } else if directory.join(LEGACY_BASELINE).is_file()
                 && matches!(
@@ -381,7 +386,7 @@ impl CheckoutEntry {
                 let entry = Self(owner.entry(&ledger));
                 if let Err(error) = entry.sync_owner(id, *owner) {
                     legacy_failed |= has_legacy;
-                    fail(&entry.0, error);
+                    repairs.failures.push(failure(&entry.0, error));
                     continue;
                 }
             } else if !pending.iter().any(|checkout| checkout.id == id) {
@@ -391,7 +396,7 @@ impl CheckoutEntry {
             for source in sources {
                 if let Err(error) = fs::remove_dir_all(&source) {
                     legacy_failed |= source.starts_with(&legacy);
-                    fail(&source, error);
+                    repairs.failures.push(failure(&source, error));
                 }
             }
         }
@@ -403,16 +408,11 @@ impl CheckoutEntry {
                 && link_path(&ledger, &directory).is_ok_and(|link| missing(&link))
                 && let Err(error) = registration.install_link(&ledger, &directory)
             {
-                fail(&directory, error);
+                repairs.failures.push(failure(&directory, error));
             }
         }
-        let linked = pending.iter().any(|c| c.registration != Registration::Main);
-        if !pending.is_empty() && Self::sync_shared(common, linked).is_ok() {
-            for checkout in pending {
-                if !legacy_failed || checkout.registration == Registration::Main {
-                    checkout.remove_git_identity();
-                }
-            }
+        if let Err(error) = Self::finish_migrations(common, pending, legacy_failed) {
+            repairs.failures.push(error);
         }
         Ok(repairs)
     }
@@ -566,14 +566,38 @@ impl CheckoutEntry {
         fs::remove_file(source)
     }
 
-    fn sync_shared(common: &Path, linked: bool) -> io::Result<()> {
-        let ledger = common.join(LEDGER_DIRECTORY_NAME);
-        if linked {
-            publication::sync_parent(&ledger.join(CHECKOUTS))?;
-            publication::sync_parent(&ledger.join(LINKED))?;
+    fn finish_migrations(
+        common: &Path,
+        pending: Vec<ResolvedCheckout<'_>>,
+        legacy_failed: bool,
+    ) -> Result<(), RepairFailure> {
+        if pending.is_empty() {
+            return Ok(());
         }
-        publication::sync_parent(&ledger)?;
-        publication::sync_parent(common)
+        let sync = |path: &Path| {
+            publication::sync_parent(path).map_err(|error| (path.to_owned(), error.to_string()))
+        };
+        let ledger = common.join(LEDGER_DIRECTORY_NAME);
+        if pending.iter().any(|c| c.registration != Registration::Main) {
+            sync(&ledger.join(CHECKOUTS))?;
+            sync(&ledger.join(LINKED))?;
+        }
+        sync(&ledger)?;
+        sync(common)?;
+        for checkout in pending {
+            if !legacy_failed || checkout.registration == Registration::Main {
+                checkout.remove_git_identity();
+            }
+        }
+        Ok(())
+    }
+
+    fn migration_failure(&self, error: &LedgerError) -> RepairFailure {
+        let path = match error {
+            LedgerError::Io(io) => io.path().unwrap_or(&self.0),
+            _ => &self.0,
+        };
+        (path.to_owned(), error.to_string())
     }
 
     fn migrate(
@@ -735,6 +759,19 @@ mod tests {
         );
     }
 
+    fn assert_repairs(
+        result: Result<super::CheckoutRepairs, super::RepairFailure>,
+        failed: Option<&std::path::Path>,
+    ) {
+        let repairs = result.expect("list all checkout entries");
+        assert!(repairs.unregistered.is_empty());
+        assert_eq!(repairs.failures.len(), usize::from(failed.is_some()));
+        if let Some(path) = failed {
+            assert_eq!(repairs.failures[0].0, path);
+            assert!(!repairs.failures[0].1.is_empty());
+        }
+    }
+
     #[test]
     fn shared_sync_failure_keeps_every_git_identity_until_retry() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
@@ -767,8 +804,8 @@ mod tests {
             )?;
             registrations.push((context, id, mark));
         }
-        let repair = || {
-            assert!(
+        let repair = |failed| {
+            assert_repairs(
                 CheckoutEntry::repair_all(
                     &common,
                     registrations
@@ -779,12 +816,13 @@ mod tests {
                             registration: *mark,
                         }),
                     |_| false,
-                )
-                .is_ok_and(|repairs| repairs.unregistered.is_empty() && repairs.failures.is_empty())
+                ),
+                failed,
             );
         };
         let parent = common.parent().ok_or("missing parent")?;
-        let ((), steps) = sync_tests::record(parent, Some(SyncStep::Directory), repair);
+        let ((), steps) =
+            sync_tests::record(parent, Some(SyncStep::Directory), || repair(Some(&common)));
         assert_eq!(steps, [SyncStep::Directory]);
         for (context, id, mark) in &registrations {
             assert_eq!(
@@ -802,7 +840,9 @@ mod tests {
             assert_eq!(saved.mark, mark.mark());
         }
         let ((), steps) =
-            sync_tests::record(&common.join(super::LEDGER_DIRECTORY_NAME), None, repair);
+            sync_tests::record(&common.join(super::LEDGER_DIRECTORY_NAME), None, || {
+                repair(None)
+            });
         assert_eq!(steps, [SyncStep::Directory, SyncStep::Directory]);
         for (context, id, _) in &registrations {
             assert!(
@@ -832,8 +872,8 @@ mod tests {
         assert!(!git.try_exists()?);
         fs::write(&git, id.to_string())?;
         let original = fs::File::open(entry.identity_path())?;
-        let repair = || {
-            assert!(
+        let repair = |failed| {
+            assert_repairs(
                 CheckoutEntry::repair_all(
                     context.common_git_directory(),
                     std::iter::once(super::ResolvedCheckout {
@@ -842,24 +882,28 @@ mod tests {
                         registration: Registration::Main,
                     }),
                     |_| false,
-                )
-                .is_ok_and(|repairs| repairs.unregistered.is_empty() && repairs.failures.is_empty())
+                ),
+                failed,
             );
         };
-        let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::File), repair);
+        let identity = entry.identity_path();
+        let ((), steps) =
+            sync_tests::record(&entry.0, Some(SyncStep::File), || repair(Some(&identity)));
         assert_eq!(steps, [SyncStep::File]);
         assert_eq!(fs::read_to_string(&git)?.trim(), id.to_string());
-        let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::Directory), repair);
+        let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::Directory), || {
+            repair(Some(&entry.0))
+        });
         assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
         assert_eq!(fs::read_to_string(&git)?.trim(), id.to_string());
         let saved = entry.read()?;
         assert_eq!(saved.id, id);
         assert_eq!(saved.mark, Registration::Main.mark());
-        let ((), steps) = sync_tests::record(&entry.0, None, repair);
+        let ((), steps) = sync_tests::record(&entry.0, None, || repair(None));
         assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
         assert!(!git.try_exists()?);
 
-        let ((), steps) = sync_tests::record(&entry.0, None, repair);
+        let ((), steps) = sync_tests::record(&entry.0, None, || repair(None));
         assert_eq!(steps, Vec::<SyncStep>::new());
 
         assert_eq!(
@@ -876,7 +920,7 @@ mod tests {
         fs::write(&git, id.to_string())?;
         fs::remove_file(entry.identity_path())?;
         fs::write(entry.identity_path().with_extension("tmp"), "unfinished")?;
-        repair();
+        repair(None);
         assert!(!entry.baseline(old).try_exists()?);
         assert!(!entry.run_marker(old).try_exists()?);
         assert_eq!(fs::read_to_string(entry.run_marker(id))?, "marker");
@@ -888,11 +932,11 @@ mod tests {
         fs::remove_file(entry.baseline(id))?;
         fs::create_dir(entry.baseline(id))?;
         fs::write(&legacy, "newer")?;
-        let ((), steps) = sync_tests::record(&entry.0, None, repair);
+        let ((), steps) = sync_tests::record(&entry.0, None, || repair(None));
         assert_eq!(steps, Vec::<SyncStep>::new());
         assert_eq!(fs::read_to_string(&legacy)?, "newer");
         fs::remove_dir(entry.baseline(id))?;
-        repair();
+        repair(None);
         assert!(!legacy.try_exists()?);
         assert_eq!(fs::read_to_string(entry.baseline(id))?, "newer");
 
