@@ -47,7 +47,9 @@ Install 27 cannot recover whole-second identities without the Git file.
 A copy keeps the main identity. A linked checkout without a matching entry or Git identity receives a new ID.
 A rename or a move on the same disk keeps the entry.
 The pass removes stale links and saves each open holder without a registration under `checkouts/<identity>/`.
-Verify the work in the replacement checkout. Run `cargo-berth resolve <id> --recovered` there.
+Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+If it does, run `cargo-berth resolve <id> --recovered` there.
+If it does not, restore the old checkout.
 The pass also moves idle Bash baselines. The hook uses the old baseline if the move fails.
 
 The sweep removes links for absent registrations.

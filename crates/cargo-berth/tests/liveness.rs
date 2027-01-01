@@ -4594,22 +4594,40 @@ fn assert_archived(root: &Path, owner: &str) {
     );
 }
 
-fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
+#[derive(Clone, Copy)]
+enum LaneWork {
+    Empty,
+    Committed,
+    Uncommitted,
+}
+
+impl LaneWork {
+    fn claim(self, checkout: &Path) -> Option<String> {
+        let scope = match self {
+            Self::Empty => return None,
+            Self::Committed => "file:lane",
+            Self::Uncommitted => "file:README.md",
+        };
+        let claim = run_berth(checkout, &["claim", scope, "--run", FIRST_RUN, "--json"]);
+        assert_success(&claim);
+        if matches!(self, Self::Uncommitted) {
+            fs::write(checkout.join("README.md"), "unfinished").expect("edit the tracked file");
+        } else {
+            commit_file(checkout, "lane", "work", "keep the lane open");
+        }
+        Some(reservation_id(&claim))
+    }
+}
+
+fn check_name_reuse(remove: impl Fn(&Path, &Path), work: LaneWork) {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir().expect("create a parent");
     let checkout = parent.path().join("lane");
 
     GIT.add_worktree_without_hooks(root, &checkout, "first-lane", "HEAD");
-    let reservation = reserve.then(|| {
-        let claim = run_berth(
-            &checkout,
-            &["claim", "file:lane", "--run", FIRST_RUN, "--json"],
-        );
-        assert_success(&claim);
-        commit_file(&checkout, "lane", "work", "keep the lane open");
-        reservation_id(&claim)
-    });
+    let reservation = work.claim(&checkout);
+    let reserve = reservation.is_some();
     complete_pass(&checkout);
     let original_files =
         fixtures::checkout_files(&linked_worktree_administrative_directory(&checkout))
@@ -4620,6 +4638,12 @@ fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
     let link = root.join(".git/cargo-berth/worktrees/lane");
     let target = fs::read_link(&link).expect("read the old link");
     remove(root, &checkout);
+    let replacement_path = parent.path().join("replacement/lane");
+    if matches!(work, LaneWork::Uncommitted) {
+        let id = reservation.expect("find the claim");
+        check_uncommitted_recovery(root, &replacement_path, &id);
+        return;
+    }
     let board = run_berth(root, &["board", "--json"]);
     assert_success(&board);
     assert!(
@@ -4643,7 +4667,7 @@ fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
             Some("active" | "outstanding")
         ));
     }
-    let checkout = parent.path().join("replacement/lane");
+    let checkout = replacement_path;
     GIT.add_worktree_without_hooks(root, &checkout, "second-lane", "HEAD");
     assert!(!link.is_symlink());
     symlink(&target, &link).expect("model reuse before link cleanup");
@@ -4688,6 +4712,30 @@ fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
     }
 }
 
+fn check_uncommitted_recovery(root: &Path, checkout: &Path, id: &str) {
+    GIT.add_worktree_without_hooks(root, checkout, "second-lane", "HEAD");
+    let board = run_berth(checkout, &["board", "--json"]);
+    assert_success(&board);
+    let current = entry_id(&linked_worktree_administrative_directory(checkout));
+    let path = checkout.canonicalize().expect("read the new path");
+    let expected = format!(
+        "Verify that checkout {current} at {} contains the work of this reservation, also the work without a commit. If it does, run `cargo-berth resolve {id} --recovered` there. If it does not, restore the old checkout.",
+        path.display()
+    );
+    let response = json_output(&board);
+    let alerts = &response["payload"]["data"]["alerts"]["entries"];
+    assert!(
+        alerts.as_array().expect("read alerts").iter().any(|alert| {
+            alert["kind"] == "holder_without_checkout"
+                && alert["reservation_id"] == id
+                && alert["recovery"]
+                    .as_str()
+                    .is_some_and(|text| text.ends_with(&expected))
+        }),
+        "{alerts}"
+    );
+}
+
 fn remove_lane(root: &Path, checkout: &Path) {
     git(
         root,
@@ -4705,16 +4753,19 @@ fn prune_lane(root: &Path, checkout: &Path) {
 }
 
 #[test]
-fn removed_lane_keeps_open_work() { check_name_reuse(remove_lane, true); }
+fn removed_lane_keeps_open_work() { check_name_reuse(remove_lane, LaneWork::Committed); }
 
 #[test]
-fn removed_lane_without_work_expires() { check_name_reuse(remove_lane, false); }
+fn removed_lane_without_work_expires() { check_name_reuse(remove_lane, LaneWork::Empty); }
 
 #[test]
-fn pruned_lane_keeps_open_work() { check_name_reuse(prune_lane, true); }
+fn pruned_lane_keeps_open_work() {
+    check_name_reuse(prune_lane, LaneWork::Committed);
+    check_name_reuse(prune_lane, LaneWork::Uncommitted);
+}
 
 #[test]
-fn pruned_lane_without_work_expires() { check_name_reuse(prune_lane, false); }
+fn pruned_lane_without_work_expires() { check_name_reuse(prune_lane, LaneWork::Empty); }
 
 /// Keep the original inodes allocated. Git still uses the same absolute paths after the swap.
 fn restore_copy(source: &Path, parent: &Path) {
@@ -4838,7 +4889,7 @@ fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
     assert_ne!(current, owner);
     let work = work.canonicalize().expect("read the new path");
     assert!(text.starts_with(&format!(
-        "cargo-berth refused this edit.\n\nThe holder of open reservation {id} has no checkout. The old checkout was {owner} at {}. A copy or restore can leave the new checkout without its own identity. Verify the work. Run `cargo-berth resolve {id} --recovered` in checkout {current} at {}.\n\n",
+        "cargo-berth refused this edit.\n\nThe holder of open reservation {id} has no checkout. The old checkout was {owner} at {}. A copy or restore can leave the new checkout without its own identity. Verify that checkout {current} at {} contains the work of this reservation, also the work without a commit. If it does, run `cargo-berth resolve {id} --recovered` there. If it does not, restore the old checkout.\n\n",
         old_root.display(), work.display()
     )), "{text}");
     assert!(text.contains(&format!(
@@ -4860,7 +4911,10 @@ fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
                 alert["kind"] == "holder_without_checkout"
                     && alert["reservation_id"] == id
                     && alert["recovery"].as_str().is_some_and(|message| {
-                        message.contains(&format!("in checkout {current} at {}.", work.display()))
+                        message.contains(&format!(
+                            "Verify that checkout {current} at {} contains the work",
+                            work.display()
+                        ))
                     })
             })
     );

@@ -11,7 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The ledger now stores each checkout's identity, run marker and Bash baseline together (List 7478).
   Renaming a Git folder keeps the run. A held check leaves a matching marker in place.
-  After a copy, use `cargo-berth resolve <id> --recovered` for each open reservation of a linked checkout.
+  After a copy, check each open reservation of a linked checkout.
+  Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+  If it does, run `cargo-berth resolve <id> --recovered` there.
+  If it does not, restore the old checkout.
 
 - Slow calls record pass times, reasons and remote read results (List 7534).
   They show target changes when both commits use the same known proof ref.

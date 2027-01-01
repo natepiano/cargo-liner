@@ -896,12 +896,16 @@ The recovery message names the qualifying checkout. Removal alone gives no such 
 3. Verify the branch and the commits in Git.
 
 On Hana, the producer and the showrunner decide after the Git proof. In other repositories, the showrunner decides.
-After a copy to another disk, run this command for each open reservation of a linked checkout.
-Use the checkout that contains the verified work.
+After a copy to another disk, check each open reservation of a linked checkout.
+Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+If it does not, restore the old checkout.
+If it does, run this command there.
 
 ```sh
 cargo-berth resolve <id> --recovered
 ```
+
+After an amend or a rebase, the board cannot name the restored checkout, so run the same command there for the reservation.
 
 After a copy, cargo-berth automatically releases a missing holder’s reservation if the last observation showed no work.
 
