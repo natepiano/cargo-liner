@@ -608,7 +608,9 @@ The board lists each checkout repair failure in `payload.data.alerts.entries[]` 
 The string `path` identifies the file or folder. The string `failure` describes the error.
 A refusal omits this alert. The repair does not change the command decision or exit code.
 
-The alert `holder_without_checkout` identifies an open reservation without a registered checkout.
+The `holder_without_checkout` alert requires an open reservation with a missing holder and a possible replacement.
+A registered checkout must match the recorded branch, path, or Git registration name (`worktrees/<name>`).
+The recovery message names that checkout. Removal alone gives no such alert.
 In `payload.alerts[]`, `data.reservation_id` identifies the reservation.
 The string `data.recovery` names the old checkout and gives the command `cargo-berth resolve <id> --recovered`.
 Board alerts put `reservation_id` and `recovery` beside `kind`.

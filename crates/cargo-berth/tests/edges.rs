@@ -2808,6 +2808,25 @@ fn same_target_edge_refuses_integration_before_the_predecessor() {
     );
 
     repo.git(repo.root(), &["worktree", "remove", "same-target-a"]);
+    let removed = repo.run(&successor, &["integrate", &successor_id, "--json"]);
+    assert_eq!(removed.status.code(), denied.status.code());
+    assert!(
+        json(&removed)["payload"]["alerts"]
+            .as_array()
+            .expect("read alerts")
+            .iter()
+            .all(|alert| alert["kind"] != "holder_without_checkout")
+    );
+    let replacement = repo.recorded_lane("same-target-a");
+    repo.git_without_hooks(
+        repo.root(),
+        &[
+            "worktree",
+            "add",
+            replacement.to_str().expect("read the path"),
+            "same-target-a",
+        ],
+    );
     let refused = repo.run(&successor, &["integrate", &successor_id]);
     assert_eq!(refused.status.code(), denied.status.code());
     let text = String::from_utf8_lossy(&refused.stdout);

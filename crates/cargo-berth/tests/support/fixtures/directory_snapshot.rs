@@ -8,6 +8,7 @@
 //! snapshot is restored at the root it was captured from, unless
 //! `DirectorySnapshot::replace_text` first rewrites each recorded path.
 
+use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
 use std::fs::Permissions;
@@ -155,26 +156,26 @@ impl DirectorySnapshot {
         changed
     }
 
-    /// Replace everything under `root` with the captured entries.
+    /// Restore the captured entries under `root`. Keep unchanged files in place.
     ///
     /// # Panics
     ///
     /// Panics when the current contents of `root` cannot be removed or a captured
     /// entry cannot be written.
     pub fn restore(&self, root: &Path) {
-        for entry in fs::read_dir(root).expect("snapshot root should read") {
-            let entry = entry.expect("snapshot root entry should read");
-            if entry
-                .file_type()
-                .expect("snapshot root entry type should read")
-                .is_dir()
-            {
-                fs::remove_dir_all(entry.path())
-            } else {
-                fs::remove_file(entry.path())
-            }
-            .expect("previous snapshot contents should remove");
-        }
+        let saved = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let path = match entry {
+                    SnapshotEntry::Directory(path)
+                    | SnapshotEntry::Link { path, .. }
+                    | SnapshotEntry::File { path, .. } => path,
+                };
+                (root.join(path), entry)
+            })
+            .collect();
+        remove_changes(root, &saved).expect("remove changes since the snapshot");
         let mut registrations = Vec::new();
         for entry in &self.entries {
             match entry {
@@ -182,7 +183,7 @@ impl DirectorySnapshot {
                     symlink(target, root.join(path)).expect("restore the link");
                 },
                 SnapshotEntry::Directory(path) => {
-                    fs::create_dir(root.join(path)).expect("snapshot directory should restore");
+                    fs::create_dir_all(root.join(path)).expect("snapshot directory should restore");
                 },
                 SnapshotEntry::File {
                     path,
@@ -191,6 +192,12 @@ impl DirectorySnapshot {
                     registration,
                 } => {
                     let absolute = root.join(path);
+                    if let RegistrationTime::Preserve(_, previous) = registration {
+                        registrations.push((absolute.clone(), *previous));
+                    }
+                    if absolute.is_file() {
+                        continue;
+                    }
                     if permissions.mode() & 0o111 != 0
                         && contents.starts_with(b"#!/bin/sh\n# cargo-berth managed hook:")
                     {
@@ -198,8 +205,7 @@ impl DirectorySnapshot {
                             .link(&absolute);
                     } else {
                         fs::write(&absolute, contents).expect("snapshot file should restore");
-                        if let RegistrationTime::Preserve(time, previous) = registration {
-                            registrations.push((absolute.clone(), *previous));
+                        if let RegistrationTime::Preserve(time, _) = registration {
                             File::open(&absolute)
                                 .and_then(|file| file.set_modified(*time))
                                 .expect("restore the birth mark");
@@ -212,6 +218,30 @@ impl DirectorySnapshot {
         }
         restore_checkout_entries(root, registrations).expect("restore the checkout entries");
     }
+}
+
+/// Keep unchanged files. A new commondir inode would identify a different checkout.
+fn remove_changes(root: &Path, saved: &HashMap<PathBuf, &SnapshotEntry>) -> std::io::Result<()> {
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        let path = item.path();
+        let kind = item.file_type()?;
+        match saved.get(&path) {
+            Some(SnapshotEntry::Directory(_)) if kind.is_dir() => remove_changes(&path, saved)?,
+            Some(SnapshotEntry::File {
+                contents,
+                permissions,
+                registration,
+                ..
+            }) if kind.is_file()
+                && item.metadata()?.permissions() == *permissions
+                && !matches!(registration, RegistrationTime::Preserve(time, _) if item.metadata()?.modified()? != *time)
+                && fs::read(&path).is_ok_and(|bytes| bytes == *contents) => {},
+            _ if kind.is_dir() => fs::remove_dir_all(path)?,
+            _ => fs::remove_file(path)?,
+        }
+    }
+    Ok(())
 }
 
 /// Stage the old directories first. A restored file can reuse another registration's inode.
