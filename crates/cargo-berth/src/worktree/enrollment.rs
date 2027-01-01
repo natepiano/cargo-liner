@@ -34,6 +34,7 @@ use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::ClaimAppend;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
@@ -889,7 +890,7 @@ fn enroll_candidate(
     let reservation_id = ReservationId::new();
     let run = CoordinationRunId::new();
     let outcome = ledger
-        .transact(candidate.worktree_id, run, |state| {
+        .transact_claim(&candidate.context, candidate.worktree_id, run, |state| {
             if matches!(
                 reservation_history(state.coordination_events(), candidate.worktree_id),
                 ReservationHistory::AlreadyReserved
@@ -940,13 +941,17 @@ fn enroll_candidate(
         })?;
     match outcome {
         LedgerTransactionOutcome::Rejected(reason) => reason.into_outcome(root),
-        LedgerTransactionOutcome::Appended { .. } => {
-            candidate
-                .context
-                .publish_coordination_run_marker(candidate.worktree_id, run)
-                .map_err(|error| {
-                    git_failure(format!("publish coordination run marker: {error}"))
-                })?;
+        LedgerTransactionOutcome::Appended {
+            event: ClaimAppend::Answer { .. },
+            ..
+        } => Err(git_failure("Enrollment requires a claim.".to_owned())),
+        LedgerTransactionOutcome::Appended {
+            event: ClaimAppend::Claim { publication, .. },
+            ..
+        } => {
+            publication.map_err(|error| {
+                git_failure(format!("publish coordination run marker: {error}"))
+            })?;
             Ok(EnrollmentOutcome::Enrolled(EnrolledWorktree {
                 reservation_id,
                 worktree_root: root.to_path_buf(),
@@ -1041,6 +1046,7 @@ mod tests {
     use crate::ledger::IntegrationTarget;
     use crate::ledger::Ledger;
     use crate::ledger::WorktreeContext;
+    use crate::ledger::publication::sync_tests;
 
     /// The repositories of these tests have no hooks, so Git does not start `executable`.
     const GIT: GitDriver = GitDriver {
@@ -1048,6 +1054,32 @@ mod tests {
         optional_locks:      OptionalLocks::Taken,
         cleared_environment: &[],
     };
+
+    #[test]
+    fn enrollment_publishes_before_unlock() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let parent = directory.path().canonicalize()?;
+        let root = parent.join("main");
+        let linked = parent.join("linked");
+        fs::create_dir(&root)?;
+        fixtures::build_scratch_repository(&root, GIT);
+        GIT.add_worktree_without_hooks(&root, &linked, "linked", "main");
+        fs::write(linked.join("README.md"), "linked work\n")?;
+        GIT.run(&linked, ["commit", "--quiet", "-am", "linked work"]);
+        Ledger::initialize(&root)?;
+        let repository = RepositorySnapshot::discover(&root)?;
+        let trunk = IntegrationTarget::from_branch_argument("main")?;
+        let context = WorktreeContext::discover(&linked)?;
+        let report = sync_tests::require_locked_marker(&context, || {
+            super::enroll_worktrees(
+                &repository,
+                &trunk,
+                BerthConfig::default().maximum_reservations,
+            )
+        })??;
+        assert_eq!(report.enrolled.len(), 1, "{report:?}");
+        Ok(())
+    }
 
     #[test]
     fn init_names_the_entry_that_an_unfinished_removal_left()

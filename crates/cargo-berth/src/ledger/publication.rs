@@ -101,9 +101,14 @@ pub(crate) fn publish_bytes_via(record_path: &Path, temporary_path: &Path, bytes
 #[cfg(test)]
 pub(crate) mod sync_tests {
     use std::cell::RefCell;
+    use std::fs::File;
+    use std::fs::TryLockError;
     use std::io;
     use std::path::Path;
     use std::path::PathBuf;
+
+    use crate::ledger::WorktreeContext;
+    use crate::ledger::constants::LOCK_FILE_NAME;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum SyncStep {
@@ -111,10 +116,20 @@ pub(crate) mod sync_tests {
         Directory,
     }
 
+    enum SyncTarget {
+        Directory {
+            path:    PathBuf,
+            fail_at: Option<SyncStep>,
+        },
+        Marker {
+            path: PathBuf,
+            lock: File,
+        },
+    }
+
     struct SyncProbe {
-        directory: PathBuf,
-        fail_at:   Option<SyncStep>,
-        steps:     Vec<SyncStep>,
+        target: SyncTarget,
+        steps:  Vec<SyncStep>,
     }
 
     thread_local! {
@@ -132,26 +147,60 @@ pub(crate) mod sync_tests {
         fail_at: Option<SyncStep>,
         action: impl FnOnce() -> Output,
     ) -> (Output, Vec<SyncStep>) {
+        observe_syncs(
+            SyncTarget::Directory {
+                path: directory.to_path_buf(),
+                fail_at,
+            },
+            action,
+        )
+    }
+
+    fn observe_syncs<T>(target: SyncTarget, action: impl FnOnce() -> T) -> (T, Vec<SyncStep>) {
         let _restore = RestoreProbe(PROBE.replace(Some(SyncProbe {
-            directory: directory.to_path_buf(),
-            fail_at,
+            target,
             steps: Vec::new(),
         })));
         let output = action();
-        let steps = PROBE.take().map_or_else(Vec::new, |probe| probe.steps);
+        let steps = PROBE.take().map_or_default(|probe| probe.steps);
         (output, steps)
+    }
+
+    /// A separate descriptor must fail to take the lock during the marker file sync.
+    pub(crate) fn require_locked_marker<T>(
+        context: &WorktreeContext,
+        action: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(context.ledger_directory().join(LOCK_FILE_NAME))?;
+        let path = context.git_marker();
+        let (output, steps) = observe_syncs(SyncTarget::Marker { path, lock }, action);
+        assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
+        Ok(output)
     }
 
     pub(super) fn observe(path: &Path, step: SyncStep) -> io::Result<()> {
         PROBE.with_borrow_mut(|probe| {
-            if let Some(probe) = probe
-                .as_mut()
-                .filter(|probe| path.parent() == Some(probe.directory.as_path()))
-            {
-                probe.steps.push(step);
-                if probe.fail_at == Some(step) {
-                    return Err(io::Error::other(format!("injected {step:?} sync failure")));
-                }
+            let Some(probe) = probe else {
+                return Ok(());
+            };
+            match &probe.target {
+                SyncTarget::Directory {
+                    path: directory,
+                    fail_at,
+                } if path.parent() == Some(directory.as_path()) => {
+                    probe.steps.push(step);
+                    if *fail_at == Some(step) {
+                        return Err(io::Error::other(format!("injected {step:?} sync failure")));
+                    }
+                },
+                SyncTarget::Marker { path: marker, lock } if path == marker => {
+                    probe.steps.push(step);
+                    assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+                },
+                _ => {},
             }
             Ok(())
         })

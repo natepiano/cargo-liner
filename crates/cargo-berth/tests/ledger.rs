@@ -46,6 +46,7 @@ use crate::fixtures::IntegrationRepository;
 use crate::fixtures::MAIN_COORDINATION_RUN_ID;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::RUN_MARKER_FILE_NAME;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::assert_success;
@@ -99,7 +100,6 @@ const PROJECTION_SIZE_ADDITIONAL_RENEWALS: usize = 9;
 const RECORDED_INCIDENT_COORDINATION_RUN_ID: &str = "01a03f60-2e87-7b93-b933-e3dc5e9211d9";
 const RECORDED_INCIDENT_WORKTREE_ID: &str = "01a03f1f-6d9c-7383-8389-a6fd541e79d5";
 const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-const RUN_MARKER_FILE_NAME: &str = "cargo-berth-run-id";
 const UNKNOWN_RESERVATION_ID: &str = "01a03f08-e197-7a83-9b7c-bc7c555d0c01";
 const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 

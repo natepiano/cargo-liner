@@ -11,13 +11,13 @@ use std::path::Path;
 
 use uuid::Uuid;
 
-use super::authorization::EditAuthorization;
 use super::authorization::ResolvedEditAuthorization;
 use super::checkout_entry::BirthMark;
 use super::checkout_entry::CheckoutEntry;
 use super::constants::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
 use super::journal::JournalReplay;
+use super::worktree_context::MarkerObservation;
 use super::worktree_context::WorktreeContext;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
@@ -116,16 +116,32 @@ pub(crate) fn worktree_identity(
 pub(crate) fn resolve_identity(
     worktree_context: &WorktreeContext,
 ) -> Result<ResolvedEditAuthorization, LedgerError> {
-    let worktree_identity = worktree_identity(
-        worktree_context.administrative_directory(),
-        worktree_context.worktree_kind(),
-    )?;
-    let edit_authorization =
-        EditAuthorization::resolve_for_worktree(worktree_context, worktree_identity.id);
-    Ok(ResolvedEditAuthorization::for_edit_authorization(
-        worktree_identity.id,
-        edit_authorization,
+    let id = checkout_id(worktree_context)?;
+    Ok(ResolvedEditAuthorization::resolve_for_worktree(
+        worktree_context,
+        id,
+        || worktree_context.observe_marker(id),
     ))
+}
+
+/// Keep the marker that the check saw when it identified the caller.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckIdentity {
+    pub(crate) caller: ResolvedEditAuthorization,
+    pub(crate) marker: MarkerObservation,
+}
+
+impl CheckIdentity {
+    pub(crate) fn read(context: &WorktreeContext) -> Result<Self, LedgerError> {
+        let id = checkout_id(context)?;
+        let marker = context.observe_marker(id);
+        let caller = ResolvedEditAuthorization::resolve_for_worktree(context, id, || marker);
+        Ok(Self { caller, marker })
+    }
+}
+
+fn checkout_id(context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
+    Ok(worktree_identity(context.administrative_directory(), context.worktree_kind())?.id)
 }
 
 /// Create the worktree's identity on first use and read it on every later one.

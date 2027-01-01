@@ -30,7 +30,7 @@ use crate::gate_timing::GateStep;
 use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::WorktreeId;
-use crate::ledger;
+use crate::ledger::CheckIdentity;
 use crate::ledger::EmptyReservationScopeSet;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
@@ -493,7 +493,7 @@ struct CheckInputs {
     path_case:          PathCase,
     acquisition_scopes: ReservationScopeSet,
     scopes:             ReservationScopeSet,
-    caller_identity:    ResolvedEditAuthorization,
+    identity:           CheckIdentity,
 }
 
 impl CheckInputs {
@@ -528,8 +528,7 @@ impl CheckInputs {
         let acquisition_scopes = declared_scopes.clone().into_exact_file_antichain(path_case);
         let scopes = declared_scopes.into_minimal_antichain(path_case);
         let reservations = reservations.map_err(CheckDecisionError::ReservationReplay)?;
-        let caller_identity =
-            ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
+        let identity = CheckIdentity::read(worktree_context).map_err(CheckDecisionError::Ledger)?;
         Ok(Self {
             configuration,
             reservations,
@@ -537,7 +536,7 @@ impl CheckInputs {
             path_case,
             acquisition_scopes,
             scopes,
-            caller_identity,
+            identity,
         })
     }
 
@@ -572,13 +571,13 @@ impl CheckInputs {
                 .map_err(|_| OrdinaryCheck::NotEligible)?,
             &self.scopes,
             selection,
-            self.caller_identity,
+            self.identity,
             self.path_case,
             context,
         )
         .ok_or(OrdinaryCheck::NotEligible)?;
         // The ordinary check reports identity errors in its usual order.
-        validate_caller(&self.reservations, self.caller_identity, context, recovery)
+        validate_caller(&self.reservations, self.identity.caller, context, recovery)
             .map_err(|_| OrdinaryCheck::NotEligible)?;
         let (acquisition, scopes) = held.already_published();
         Ok(AcceptedFiles {
@@ -600,9 +599,10 @@ impl CheckInputs {
             path_case,
             acquisition_scopes,
             scopes,
-            caller_identity,
+            identity,
             ..
         } = self;
+        let caller_identity = identity.caller;
         let worktree_context = repository.context();
         let edit_hook = matches!(reservation_selection, CheckReservationSelection::EditHook);
         let edit_authorization = if edit_hook {
@@ -645,7 +645,7 @@ impl CheckInputs {
                 &repository_trunk,
                 acquisition_scopes,
                 reservation_selection,
-                resolved_edit_authorization,
+                identity,
                 path_case,
             )
         } else {
@@ -754,6 +754,7 @@ mod cost_tests {
     use serde_json::Value;
     use tempfile::TempDir;
 
+    use super::CheckAcquisitionDecision;
     use super::CheckInputs;
     use super::CheckRequest;
     use super::CheckReservationSelection;
@@ -762,6 +763,7 @@ mod cost_tests {
     use super::check_repository_observation;
     use super::execute_after_read;
     use super::execute_at;
+    use crate::cli::BINARY_NAME;
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
@@ -781,20 +783,26 @@ mod cost_tests {
     use crate::ledger;
     use crate::ledger::AnswerSubject;
     use crate::ledger::ClaimSource;
+    use crate::ledger::CoordinationRunMarkerRemoval;
+    use crate::ledger::EditAuthorization;
+    use crate::ledger::ExistingCoordinationRun;
     use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalOperation;
+    use crate::ledger::JournalRelease;
     use crate::ledger::Ledger;
     use crate::ledger::LedgerTransactionOutcome;
     use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
     use crate::ledger::TransactionValidation;
+    use crate::ledger::WorktreeContext;
     use crate::ledger::publication::sync_tests;
     use crate::ledger::publication::sync_tests::SyncStep;
     use crate::output::OutputEnvelope;
     use crate::reconcile;
     use crate::reconcile::RecoveredBypassReporting;
     use crate::reservation::MergeExtent;
+    use crate::reservation::ReleaseDisposition;
     use crate::reservation::ReservationRunStatus;
     use crate::scope::DeclaredReservationScopeSet;
     use crate::scope::PathCase;
@@ -806,6 +814,149 @@ mod cost_tests {
     const TEST_COMPACTION_THRESHOLD_BYTES: u64 = 1;
     const HELD_PATH: &str = "held.rs";
     const UNRESERVED_PATH: &str = "new.rs";
+
+    #[test]
+    fn held_publication_preserves_a_newer_run() -> Result<(), Box<dyn Error>> {
+        held_publication_after(MarkerChange::SameRun)?;
+        held_publication_after(MarkerChange::Replacement(CoordinationRunId::new()))
+    }
+
+    #[test]
+    fn held_publication_does_not_restore_a_released_run() -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::held_publication_does_not_restore_a_released_run",
+            || {
+                held_publication_after(MarkerChange::Release)?;
+                held_publication_after(MarkerChange::SessionlessReleaseAfterRead)
+            },
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    enum MarkerChange {
+        SameRun,
+        Replacement(CoordinationRunId),
+        Release,
+        SessionlessReleaseAfterRead,
+    }
+
+    fn release_held_run(
+        ledger: &Ledger,
+        context: &WorktreeContext,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        reservation_id: ReservationId,
+    ) -> Result<(), Box<dyn Error>> {
+        let outcome = ledger.transact(worktree, run, |_| {
+            TransactionValidation::<()>::Append(Box::new(JournalOperation::Release {
+                reservation_id,
+                release: JournalRelease::new(ReleaseDisposition::Integrated, None),
+            }))
+        })?;
+        assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));
+        let removed = context.remove_coordination_run_marker(worktree, run)?;
+        assert_eq!(removed, CoordinationRunMarkerRemoval::Removed);
+        Ok(())
+    }
+
+    fn held_publication_after(change: MarkerChange) -> Result<(), Box<dyn Error>> {
+        let directory = initialized_check_repository()?;
+        let root = directory.path();
+        let session = "held-publication".parse::<HarnessSessionId>()?;
+        let mapped = CheckReservationSelection::SessionMappingOrNew;
+        let first = session::with_test_harness_session(Some(session.clone()), || {
+            check_with_selection(root, HELD_PATH, mapped)
+        })?;
+        assert_eq!(first.exit_code(), BerthExit::Clear, "{first:?}");
+        let repository = RepositorySnapshot::discover(root)?;
+        let context = repository.context();
+        let ledger = Ledger::for_command_check(context);
+        let events = ledger.journal_events_for_test()?;
+        let (actor, reservation_id) = events
+            .iter()
+            .find_map(|event| match &event.operation {
+                JournalOperation::Claim { reservation_id, .. } => {
+                    Some((&event.actor, *reservation_id))
+                },
+                _ => None,
+            })
+            .ok_or("missing claim")?;
+        let worktree = actor.worktree;
+        let run = actor.run;
+        let release = || release_held_run(&ledger, context, worktree, run, reservation_id);
+        let (session, selection) = match change {
+            MarkerChange::SessionlessReleaseAfterRead => {
+                (None, CheckReservationSelection::Explicit(reservation_id))
+            },
+            MarkerChange::SameRun => {
+                context.move_marker_to_entry(worktree)?;
+                (Some(session), mapped)
+            },
+            MarkerChange::Replacement(_) | MarkerChange::Release => (Some(session), mapped),
+        };
+        session::with_test_harness_session(session, || {
+            let scopes = DeclaredReservationScopeSet::parse(
+                vec![PathBuf::from(HELD_PATH)],
+                ScopeKind::File,
+            )?;
+            let recovery = RecoveryCommandLine::try_from(
+                [BINARY_NAME, "check", HELD_PATH]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<_>>(),
+            )?;
+            let inputs = CheckInputs::read(&ledger, context, scopes)
+                .map_err(|error| format!("{:?}", error.into_output(context)))?;
+            if matches!(change, MarkerChange::SessionlessReleaseAfterRead) {
+                assert!(matches!(
+                    inputs.identity.caller.edit_authorization(),
+                    EditAuthorization::Marker { .. }
+                ));
+                release()?;
+            }
+            let decision = inputs
+                .decide(&repository, selection, &recovery)
+                .map_err(|error| format!("{:?}", error.into_output(context)))?;
+            let CheckAcquisitionDecision::HeldBySelectedReservation(held) = decision.acquisition
+            else {
+                return Err("expected a held reservation".into());
+            };
+            match change {
+                MarkerChange::SameRun => {
+                    let parallel = check_with_selection(root, HELD_PATH, mapped)?;
+                    assert_eq!(parallel.exit_code(), BerthExit::Clear, "{parallel:?}");
+                    let envelope = serde_json::to_value(parallel)?;
+                    let acquisition = &envelope["payload"]["data"]["acquisition"];
+                    assert_eq!(acquisition["marker_publication"]["status"], "published");
+                },
+                MarkerChange::Replacement(next) => {
+                    context.publish_coordination_run_marker(worktree, next)?;
+                },
+                MarkerChange::Release => release()?,
+                MarkerChange::SessionlessReleaseAfterRead => {},
+            }
+            let (acquisition, _) = held.publish(context);
+            let answer = serde_json::to_value(acquisition)?;
+            assert_eq!(answer["kind"], "already_held");
+            assert_eq!(answer["coordination_run_id"], run.to_string());
+            let marker = context.existing_coordination_run(worktree)?;
+            if matches!(change, MarkerChange::SameRun) {
+                assert_eq!(answer["marker_publication"]["status"], "published");
+                return Ok(());
+            }
+            assert!(match (change, marker) {
+                (MarkerChange::Replacement(next), ExistingCoordinationRun::Present(id)) =>
+                    id == next,
+                (
+                    MarkerChange::Release | MarkerChange::SessionlessReleaseAfterRead,
+                    ExistingCoordinationRun::Absent,
+                ) => true,
+                _ => false,
+            });
+            assert_eq!(answer["marker_publication"]["status"], "unavailable");
+            Ok(())
+        })
+    }
 
     #[test]
     fn held_check_reports_marker_publication_after_both_syncs() -> Result<(), Box<dyn Error>> {
@@ -936,7 +1087,7 @@ mod cost_tests {
         let removed = repository
             .context()
             .remove_coordination_run_marker(actor.worktree, actor.run)?;
-        assert_eq!(removed, ledger::CoordinationRunMarkerRemoval::Removed);
+        assert_eq!(removed, CoordinationRunMarkerRemoval::Removed);
         for (path, harness_session_id, expected) in [
             (UNRESERVED_PATH, Some(harness_session_id), "left_unmapped"),
             ("another.rs", None, "published"),
@@ -1192,14 +1343,14 @@ mod cost_tests {
                     ReferenceTransactionPhase::Prepared,
                     &format!("{previous} {proposed} refs/heads/main\n"),
                 )?;
-                let before = ledger::WorktreeContext::registered_path_reads();
+                let before = WorktreeContext::registered_path_reads();
                 let results = gate::evaluate_reference_transaction(
                     root,
                     IssuingCheckout::Reported(root),
                     &transaction,
                     &"refs/heads/main".parse()?,
                 )?;
-                let reads = ledger::WorktreeContext::registered_path_reads() - before;
+                let reads = WorktreeContext::registered_path_reads() - before;
                 assert_eq!(results.len(), 1);
                 assert!(matches!(
                     results[0].decision,
@@ -1263,7 +1414,7 @@ mod cost_tests {
                 reservation_selection: selection,
             };
             let recovery = RecoveryCommandLine::try_from(
-                ["cargo-berth", "check", "--accept-held", UNRESERVED_PATH]
+                [BINARY_NAME, "check", "--accept-held", UNRESERVED_PATH]
                     .into_iter()
                     .map(Into::into)
                     .collect::<Vec<_>>(),
@@ -1788,7 +1939,7 @@ mod cost_tests {
                 crate::answer::ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps },
             ],
         };
-        let context = ledger::WorktreeContext::discover(fixture.root())?;
+        let context = WorktreeContext::discover(fixture.root())?;
         let identity = ledger::resolve_identity(&context)?;
         let run = CoordinationRunId::new();
         let conflicts = || {
@@ -2073,7 +2224,7 @@ mod cost_tests {
         reservation_selection: CheckReservationSelection,
     ) -> Result<OutputEnvelope, Box<dyn Error>> {
         let recovery = RecoveryCommandLine::try_from(
-            ["cargo-berth", "check", "--path", file]
+            [BINARY_NAME, "check", "--path", file]
                 .into_iter()
                 .map(Into::into)
                 .collect::<Vec<_>>(),

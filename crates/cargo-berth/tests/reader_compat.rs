@@ -31,6 +31,7 @@ use tempfile::TempDir;
 
 use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::EXECUTABLE_ENVIRONMENT;
+use crate::fixtures::FixtureCommand;
 use crate::fixtures::berth_command;
 use crate::fixtures::git_command;
 use crate::fixtures::journal_events;
@@ -393,6 +394,91 @@ fn rollback_keeps_the_linked_run_for_a_plain_claim() -> TestResult {
     assert_eq!(claim["scopes"][0]["path"], "next.txt");
     assert_eq!(claim["actor"]["run"], run);
     Ok(())
+}
+
+#[test]
+fn rollback_recovers_the_binding_after_registration_rename() -> TestResult {
+    with_migrated_claim(|claim, markers| {
+        let renamed = claim.admin.with_file_name("renamed");
+        fs::rename(&claim.admin, &renamed)?;
+        fs::write(
+            claim.linked.join(".git"),
+            format!("gitdir: {}\n", renamed.display()),
+        )?;
+        assert!(markers.entry.try_exists()?);
+        Ok(renamed.join(markers.git.file_name().ok_or("missing marker name")?))
+    })
+}
+
+#[test]
+fn rollback_recovers_the_binding_after_entry_read_failure() -> TestResult {
+    with_migrated_claim(|claim, markers| {
+        fs::rename(&claim.entry, claim.entry.with_file_name("saved"))?;
+        fs::write(&claim.entry, "damaged")?;
+        Ok(markers.git)
+    })
+}
+
+fn with_migrated_claim(
+    damage: impl FnOnce(&LinkedClaim, RollbackMarkers) -> TestResult<PathBuf>,
+) -> TestResult {
+    let repository = fixture_repository()?;
+    let parent = tempfile::tempdir()?;
+    let claim = linked_claim(
+        repository.path(),
+        parent.path(),
+        "linked",
+        "work",
+        "held.txt",
+    )?;
+    let markers = RollbackMarkers::migrate(&claim.admin, &claim.entry)?;
+    let marker = damage(&claim, markers)?;
+    claim.recover_binding(repository.path(), &marker)
+}
+
+impl LinkedClaim {
+    fn recover_binding(&self, root: &Path, marker: &Path) -> TestResult {
+        let reader = Path::new(BUILT_EXECUTABLE);
+        let run = self.original["actor"]["run"]
+            .as_str()
+            .ok_or("missing run")?;
+        let id = self.original["reservation_id"]
+            .as_str()
+            .ok_or("missing reservation")?;
+        let lost = run_reader(reader, &self.linked, &["check", "file:held.txt", "--json"])?;
+        let refusal: Value = serde_json::from_slice(&lost.stdout)?;
+        assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+        assert_eq!(refusal["blocked_by"], serde_json::json!([id]));
+        assert!(!marker.try_exists()?);
+
+        let restored = reader_command(reader, &self.linked)
+            .args(["check", "--reservation", id, "file:held.txt", "--json"])
+            .env("CARGO_BERTH_RUN", run)
+            .output()?;
+        require_readable(&restored, "restore the original run marker")?;
+        let answer: Value = serde_json::from_slice(&restored.stdout)?;
+        let acquisition = &answer["payload"]["data"]["acquisition"];
+        assert_eq!(acquisition["kind"], "already_held");
+        assert_eq!(acquisition["reservation_id"], id);
+        assert_eq!(acquisition["coordination_run_id"], run);
+        assert_eq!(acquisition["marker_publication"]["status"], "published");
+        assert_eq!(fs::read_to_string(marker)?.trim(), run);
+
+        let next = run_reader(
+            reader,
+            &self.linked,
+            &["claim", "--path", "file:next.txt", "--json"],
+        )?;
+        require_readable(&next, "continue the restored run")?;
+        let claim = journal_events(root, "claim").pop().ok_or("missing claim")?;
+        assert_eq!(claim["scopes"][0]["path"], "next.txt");
+        assert_eq!(
+            claim["actor"]["worktree"],
+            self.original["actor"]["worktree"]
+        );
+        assert_eq!(claim["actor"]["run"], run);
+        Ok(())
+    }
 }
 
 #[test]
@@ -951,16 +1037,22 @@ fn fixture_repository() -> TestResult<TempDir> {
 }
 
 fn run_reader(executable: &Path, repository: &Path, arguments: &[&str]) -> TestResult<Output> {
-    Ok(berth_command(executable)
+    Ok(reader_command(executable, repository)
         .args(arguments)
+        .output()?)
+}
+
+fn reader_command(executable: &Path, repository: &Path) -> FixtureCommand {
+    let mut command = berth_command(executable);
+    command
         .current_dir(repository)
         .env_remove("CARGO_BERTH_RUN")
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env_remove("CARGO_BERTH_BYPASS")
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .output()?)
+        .env_remove("GIT_WORK_TREE");
+    command
 }
 
 fn assert_command(arguments: &[&str], expected: &str) -> TestResult {

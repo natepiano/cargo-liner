@@ -382,12 +382,75 @@ If both files are absent, the reader checks Git again in case publication moved 
 
 cargo-berth writes the Git marker first. It then tries to remove the entry marker.
 If removal fails, the Git marker still takes priority.
-Retirement checks both paths.
+Retirement reads the entry first, then Git. It attempts a rename only if the marker names the released run.
+A publisher can replace the file between the read and the rename.
+Retirement checks the renamed file again to avoid deleting another run's marker.
+
+A new cover can reuse a run with an active reservation in this checkout.
+If Git names a known run without active work here, the cover checks the entry for an active run.
+If the entry is missing, the cover checks Git again in case a publisher moved the marker.
+Only a Git marker lets a cover reuse a run without retained history.
+After 24 hours, compaction can remove the last record of an ended run and make it look unused.
+An unreadable marker stops the cover claim. Reconciliation creates no run in this case.
+If the search ends without an error or a usable run, reconciliation creates a run and publishes its marker.
 
 A sweep keeps the marker of an active run when cargo-berth can verify the checkout identity.
 Without an identity, the sweep removes the Git marker and does not touch the entry.
-Known limit: a plain claim can start a second run if cargo-berth cannot read the only marker of the active run in the checkout entry.
-The original reservation stays active. The new Git marker takes priority after publication.
+
+Plain claims and enrollment publish the marker before they release the ledger lock.
+A held check takes no ledger lock.
+An edit hook must answer while another command holds the lock.
+A wait can cause the hook to time out and stop a valid edit.
+
+The check saves the marker when it identifies the caller.
+It skips publication if the session index reports a different selection.
+Otherwise, it reads the marker again just before the write.
+It writes if both reads agree on the location, run and read result.
+It also writes if the second read names the selected run.
+This lets two checks of the same run both report `published`.
+If the check skips the write, it keeps the held answer and reports `unavailable` for the marker.
+
+Start command 1 before command 2 in each case.
+Session `s` selects run A. Its only active reservation `R` declares `held.txt`.
+Use `CARGO_BERTH_SESSION_ID=s` for the check and release of A.
+Session `t` selects active run B. Its reservation declares `other.txt`.
+
+| Command 1 | Command 2 | Order | Result |
+|---|---|---|---|
+| `cargo-berth check file:held.txt --json` | `cargo-berth release R --abandon --why finished --json` | Release finishes after session publication and before the second read. Both reads find no marker. | The check restores released A. |
+| Same check | Same release | Release finishes after session publication and before the second read. Both reads find active B. | Release preserves B. The check replaces B with released A. |
+| Same check | Same release | Release finishes after the last read of A and before the rename. | Release removes A. The rename restores A. |
+| Same check | `CARGO_BERTH_SESSION_ID=t cargo-berth check file:other.txt --json` | The second check publishes B after the first check's last read and before its rename. | The first check replaces B with A. |
+| `cargo-berth board --json` | `cargo-berth check --reservation RB file:held.txt --json` | The board selects cover C. The held check publishes B. The board commits C and publishes C. | C replaces B. B stays active. |
+| `cargo-berth claim file:shared.rs --reservation RB --after RH --overlap-why "existing ordering" --json` | `cargo-berth board --json` | The repeated claim finishes reconciliation. New checkout work requires a cover. The board selects C. The claim adds no scopes or ordering records and publishes B. The board commits C and publishes C. | C replaces B. B stays active. |
+
+For both cover cases, start without either marker. Active reservation `RB` in run B protects a different target from the cover.
+Run the check or claim for B without a session and with `CARGO_BERTH_RUN=B`.
+For the check, `RB` declares `held.txt`. For the claim, repeat the original arguments.
+The check and the repeated claim each publish B without changing the journal or session index.
+
+The held check can report `clear`, `already_held` and `published`.
+A later check that uses released A reports `invalid_input` and `stale_marker_run` with exit code 5.
+An active replacement can select the wrong run without warning.
+Run `cargo-berth board --json` before another edit.
+Verify the active reservation and restore its marker as described below. Never reuse a released reservation.
+
+If the only run marker is missing or unreadable, an open reservation alone cannot identify the caller.
+Without a session mapping or an explicit run, the caller stays unidentified.
+cargo-berth never guesses the run from the ledger.
+A plain claim can start a second run while the original reservation stays active.
+
+Before rollback, check that you can read each checkout entry folder.
+Keep the Git administrative folder name until you restore the marker.
+A rename can hide the entry under its old name.
+The same command restores the marker after a rename or an entry read failure
+if the checkout still has its original Git worktree ID.
+
+1. Verify the original run and active reservation ID.
+2. Choose a file that the reservation itself declares. A file that only drift added can cause a `Widen` record.
+3. Use a shell without a conflicting session mapping in that checkout.
+4. Run `CARGO_BERTH_RUN=<run> cargo-berth check --reservation <id> file:<path> --json`.
+5. Verify `already_held`, the original reservation ID and run, and `published` for the marker.
 
 `CARGO_BERTH_RUN` therefore outranks the marker, but not a valid session
 mapping. A successful command can still report that its mapping was not
