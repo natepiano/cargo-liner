@@ -34,10 +34,11 @@ The Git marker sweep checks the registration through the same directory descript
 A symbolic link at the entry path prevents migration and cleanup.
 
 The locked pass reads each owner from the filename or `identity.json`.
-A readable regular file at the destination takes priority. An unreadable Git identity stops the move.
+A readable regular file at the destination takes priority.
+An unreadable Git identity stops linked migration only while an old folder or archive exists.
 It replaces or removes stale links at `worktrees/<name>` and keeps the relative link for install 27.
 It syncs the shared directories once per batch before it verifies each entry and link.
-It copies the active Git marker into the entry unless the entry names another active run.
+During migration, the pass copies the active Git marker into the entry unless the entry names another active run.
 It syncs and reads the copy before it verifies the source again through the open Git directory.
 It removes the Git marker and syncs that directory before it removes the Git identity.
 The board reports conflicting active runs and regular files at link paths as `checkout_repair_failed`.
@@ -56,11 +57,14 @@ A cover that finds no marker uses a hard link to preserve a concurrent restore.
 
 Use the same installation order on Linux and macOS.
 
-1. Save the rows and counts from `scripts/check_holders.py` for each repository.
-2. Replace the program by one rename.
-3. Immediately record the IDs from `pgrep -x cargo-berth`. Wait for those processes to end.
-4. Run `cargo-berth board --json` in each repository.
-5. Run the same script again. A larger `no marker` count indicates a loss.
+1. Save the installed program with its revision in the filename.
+2. Save the rows and counts from `scripts/check_holders.py` for each repository.
+3. Replace the program by one rename.
+4. Immediately record the IDs from `pgrep -x cargo-berth`.
+5. Wait for those processes to end.
+6. Run `cargo-berth board --json` in each repository.
+7. Stop until you understand each `checkout_repair_failed` alert.
+8. Run the same script again. A larger `no marker` count indicates a loss.
 
 Agent hooks can start the first pass earlier. In Hana the hooks make that pass.
 The Hana showrunner checks for lost markers.
@@ -74,16 +78,24 @@ Its reservations stay open.
 Install 27 cannot recover whole-second identities without the Git file.
 
 If two registrations use one ID, the pass keeps both registrations and all old files for that ID.
+A locked claim can still move its marker from Git to the entry.
 Identify the copy from the paths in `checkout_repair_failed`.
 Remove the copy’s Git marker and Git Bash baseline.
 Remove only the identity files that the alert identifies for removal in the copy.
 Keep unreadable records and records with other IDs.
 Run `cargo-berth board --json` there and verify the ID.
-An unreadable marker stays in place.
+The sweep keeps an unreadable marker.
+A locked `claim --run N` or the first edit of a mapped session can replace an unreadable marker file and report `published`.
 Restore access or restore that marker from a verified backup.
-An invalid or unreadable `identity.json` keeps the whole unregistered folder.
-Compare it with open reservations before removal.
-Without that file, the pass can remove unidentified files with the folder.
+For a damaged install 27 record, the pass uses the matching registration's unique Git ID.
+Without a registration or Git ID, the pass keeps the damaged folder.
+Until repair, the pass keeps each file owner's Git ID and active Git marker.
+Repair the folder before another claim or locked edit to prevent marker loss.
+The board reports `checkout_repair_failed` for the damaged folder.
+That folder alone cannot identify the holder for a `holder_without_checkout` alert.
+A separate valid archive can identify the holder.
+Compare the damaged folder with open reservations before removal.
+Without `identity.json`, the pass can remove unidentified files with the folder.
 
 If the whole repair pass fails, the board shows `checkout_repair_failed` and omits `holder_without_checkout`.
 Repair that failure first.

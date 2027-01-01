@@ -389,14 +389,73 @@ Its reservations stay open.
 
 ### Install the new program
 
-Use the same order on Linux and macOS.
+Use Bash on Linux and macOS.
+Stop if a command fails, except for the first open run check in step 2.
+Set `live` and `new` to the absolute paths of the installed and new programs.
+Use the revision of the installed program. The example uses install 27.
 
-1. Run the open run check below for each repository. Save the rows and the last line.
-2. Replace the program with one rename in the directory that contains the installed program.
-3. Immediately save the process IDs from `pgrep -x cargo-berth`.
-   Wait until each saved process ends. Later processes need no wait.
-4. Run `cargo-berth board --json` in each repository for the first complete pass.
-5. Repeat the same check. Compare the two counts for `no marker` and the rows for each open run.
+1. Save the installed program before replacement. Use a new backup path.
+
+   ```bash
+   live="$HOME/.cargo/bin/cargo-berth"
+   new=/absolute/path/to/new/cargo-berth
+   rev=9fd44be0915fc95dd133a2353ad7f2b8823737db
+   saved="$live.$rev"
+   if [[ -e "$saved" || -L "$saved" ]]; then
+     printf 'Stop the installation. The backup path already exists: %s\n' "$saved" >&2
+     false
+   else
+     cp -p "$live" "$saved"
+   fi
+   ```
+
+   Continue only if the backup succeeds.
+
+2. Run the open run check below for each repository.
+   Before installation, an install 27 Git marker can give a `STOP` row and exit code 3.
+   This result alone does not stop the installation.
+   Stop if the final count line is missing or if `not readable` exceeds zero.
+3. Save the rows and the last line.
+4. Copy the new program to a temporary file in the same directory.
+5. Replace the installed program with one rename.
+6. Immediately save the process IDs.
+7. Wait for those processes to end. Ignore later processes.
+
+   ```bash
+   (
+     set -e
+     tmp=$(mktemp "$live.XXXXXXXX")
+     cp -p "$new" "$tmp"
+     mv -f "$tmp" "$live"
+     pids=$(pgrep -x cargo-berth) || [ "$?" -eq 1 ]
+     while [ -n "$pids" ]; do
+       remaining=
+       for pid in $pids; do
+         if ps -o pid= -p "$pid" >/dev/null; then
+           remaining="$remaining $pid"
+         fi
+       done
+       pids=$remaining
+       if [ -n "$pids" ]; then sleep 0.2; fi
+     done
+   )
+   ```
+
+8. Run the first complete pass in each repository.
+
+   ```bash
+   if board=$("$live" board --json); then
+     printf '%s\n' "$board" | jq '.payload.data.alerts.entries[] | select(.kind == "checkout_repair_failed")'
+   else
+     printf '%s\n' "$board" >&2
+     false
+   fi
+   ```
+
+9. Stop the installation for every `checkout_repair_failed` alert.
+   Nobody can continue until the installation team understands each alert.
+10. Repeat the open run check.
+11. Compare the two counts for `no marker` and the rows for each open run.
 
 Agent hooks can start the first pass before the old processes end.
 In Hana the hooks make the first pass. The Hana showrunner runs the check.
@@ -455,7 +514,10 @@ If the pass removes an ended or malformed Git marker, the next pass removes the 
 
 Both programs must recover the same checkout ID for this table to apply.
 See the whole-second warning in “Return to install 27”.
-The first five rows assume a matching link or the main checkout.
+The first six rows assume a matching link or the main checkout.
+The complete pass column assumes that migration can proceed.
+The first five rows apply only to readable files and absent markers.
+The sixth row also applies when only the entry marker is unreadable.
 The last row applies whenever the link still fails.
 
 | Git marker | Entry marker | Complete pass | Locked selection of N |
@@ -465,6 +527,7 @@ The last row applies whenever the link still fails.
 | Active O | O | Sync and verify O before removal. | Publish N, then remove Git O. |
 | Active O | Different active B | Keep both and report `checkout_repair_failed`. Git selects O. | Publish N, then remove Git O. |
 | Ended O or invalid text | Active B or absent | Sweep Git O and keep B if present. | Publish N, then remove the Git marker. |
+| Unreadable file | Any (or reverse the two columns) | Keep the unreadable marker and report `checkout_repair_failed`. | A claim with `--run N` or the first mapped edit publishes N and reports `published`. |
 | Any, including absent | Any, with no working link | Keep the active Git marker until the link works. | Publish N in the entry, then publish N in Git. |
 
 A regular file at the link path also gives `checkout_repair_failed`.
@@ -532,7 +595,10 @@ It keeps another active local run’s marker and the new cover record.
 If the cover finds no marker, a held check can create one before the hard link.
 The cover then keeps the marker from the held check.
 
-If a run marker is unreadable, the sweep leaves it in place.
+The sweep leaves an unreadable run marker in place.
+A locked `claim --run N` or the first edit of a mapped session replaces an unreadable entry file.
+With a working link, it removes an unreadable Git marker after publication.
+The command reports `published` when it succeeds.
 The board shows `checkout_repair_failed` with the path.
 Other checkouts can continue.
 Restore access or restore the marker from a verified backup.
@@ -963,12 +1029,24 @@ Only creation needs the ledger lock for identity lookup.
 If the registration changes during the wait, run the command again.
 
 A complete pass checks the real install 27 directories and entries without registrations.
-A failed Git identity read stops migration before the pass changes these folders.
+A failed Git identity read stops linked migration only while an old folder or archive exists.
+In that case, the pass leaves these folders unchanged.
 The filename or `identity.json` identifies the owner.
 The pass moves files to the entry of the Git owner. A readable regular file at the destination takes priority.
 Without a Git owner, the pass saves files for open reservations under `checkouts/<identity>/`.
 It removes files of other known owners.
-If an unregistered folder has an unreadable or invalid identity record, the pass keeps the whole folder.
+For a damaged or unreadable `identity.json` in `worktrees/<name>`, the pass uses the matching registration's unique Git ID.
+It sorts markers and Bash files by the ID in each filename.
+It removes the damaged record only after it saves and syncs the new identity.
+Without a registration or Git ID, the pass keeps the whole damaged folder.
+It also keeps the folder if `identity.json` is not a regular file.
+Until repair, the pass keeps each file owner's Git ID and active Git marker.
+Repair the folder before another claim or locked edit.
+Either action can publish a marker in the entry and cause the next repair to discard the folder’s marker.
+Other checkouts migrate in the same pass unless a Git identity read fails.
+The board reports `checkout_repair_failed` for the damaged folder.
+That folder alone cannot identify the holder for a `holder_without_checkout` alert.
+A separate valid archive can identify the holder.
 Compare the folder in `checkout_repair_failed` with the open reservations on the board.
 Remove the folder only when no reservation needs it.
 Without `identity.json`, the pass still uses filenames.
@@ -999,7 +1077,8 @@ An open holder at the same root shows `unknown` because the owner check still re
 A complete pass also moves an idle `cargo-berth-bash.json` to `<entry>/bash-<identity>.json`.
 If the rename fails, the hook uses the old file while it exists.
 
-If two registrations use one ID, the pass skips both and keeps old files for that ID.
+If two registrations use one ID, the pass keeps both Git identities and markers.
+A locked claim can still move its marker from Git to the entry.
 The `checkout_repair_failed` alert lists the identity files.
 Identify the copy before you change any file.
 In the copy’s Git directory only, remove `cargo-berth-run-id` and `cargo-berth-bash.json` if present.

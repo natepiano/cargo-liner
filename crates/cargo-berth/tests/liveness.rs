@@ -5862,6 +5862,127 @@ fn install_27_directory(root: &Path, lane: &Path, owner: &str) -> PathBuf {
 }
 
 #[test]
+fn a_damaged_install_27_identity_keeps_the_open_run() -> Result<(), Box<dyn Error>> {
+    for invalid_mark in [false, true] {
+        let repository = initialized_repository();
+        let root = repository.path();
+        let parent = tempdir()?;
+        let (lane, owner, _) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+        let (other, second, _) = claimed_lane(root, parent.path(), "other", 456, SECOND_RUN);
+        let files = fixtures::checkout_files(&linked_worktree_administrative_directory(&lane))?;
+        let peer = fixtures::checkout_files(&linked_worktree_administrative_directory(&other))?;
+        let identity = fs::read(&files.identity)?;
+        let source = install_27_directory(root, &lane, &owner);
+        let damaged = if invalid_mark {
+            serde_json::json!({"id": owner, "mark": "Invalid"}).to_string()
+        } else {
+            String::from("damaged")
+        };
+        fs::write(source.join("identity.json"), damaged)?;
+        assert!(!files.legacy_marker.try_exists()?);
+        let peer_source = install_27_directory(root, &other, &second);
+        fs::write(&peer.legacy_marker, SECOND_RUN)?;
+
+        complete_pass(root);
+        assert!(source.is_symlink());
+        assert_eq!(
+            source.join("identity.json").canonicalize()?,
+            files.identity.canonicalize()?
+        );
+        assert_eq!(fs::read(&files.identity)?, identity);
+        assert!(!files.legacy_identity.try_exists()?);
+        assert_eq!(fs::read_to_string(files.marker()?)?.trim(), FIRST_RUN);
+        assert_eq!(fs::read_to_string(files.baseline()?)?, owner);
+        assert!(peer_source.is_symlink());
+        assert!(!peer.legacy_identity.try_exists()?);
+        assert!(!peer.legacy_marker.try_exists()?);
+        assert_eq!(fs::read_to_string(peer.marker()?)?.trim(), SECOND_RUN);
+
+        let claim = run_berth(&lane, &["claim", "file:plain", "--json"]);
+        assert_success(&claim);
+        assert_eq!(
+            claim_actor(&read_journal(root), &reservation_id(&claim))["run"],
+            FIRST_RUN
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_absent_checkout_defers_only_its_file_owners() -> Result<(), Box<dyn Error>> {
+    for shared in [false, true] {
+        let repository = initialized_repository();
+        let root = repository.path();
+        let parent = tempdir()?;
+        let (lane, owner, _) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+        let files = fixtures::checkout_files(&linked_worktree_administrative_directory(&lane))?;
+        let source = install_27_directory(root, &lane, &owner);
+        let absent = source.with_file_name("absent");
+        fs::create_dir(&absent)?;
+        let record = absent.join("identity.json");
+        fs::write(&record, "damaged")?;
+        let marker = format!("run-{owner}");
+        if shared {
+            fs::rename(source.join(&marker), absent.join(&marker))?;
+        } else {
+            fs::write(&files.legacy_marker, FIRST_RUN)?;
+        }
+
+        repair_board(root, &absent);
+        assert!(!absent.is_symlink());
+        assert_eq!(fs::read_to_string(record)?, "damaged");
+        assert!(source.is_symlink());
+        assert_eq!(files.entry_id()?, owner);
+        assert_eq!(fs::read_to_string(files.baseline()?)?, owner);
+        if shared {
+            assert_eq!(fs::read_to_string(files.legacy_identity)?.trim(), owner);
+            assert_eq!(fs::read_to_string(absent.join(marker))?.trim(), FIRST_RUN);
+        } else {
+            assert!(!files.legacy_identity.try_exists()?);
+            assert!(!files.legacy_marker.try_exists()?);
+            assert_eq!(fs::read_to_string(files.marker()?)?.trim(), FIRST_RUN);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deferred_checkout_keeps_both_active_runs_after_repair() -> Result<(), Box<dyn Error>> {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir()?;
+    let (lane, owner, _) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+    let files = fixtures::checkout_files(&linked_worktree_administrative_directory(&lane))?;
+    let marker = files.marker()?;
+    let original = fs::read(&marker)?;
+    fs::remove_file(&marker)?;
+    let second = run_berth(&lane, &["claim", "file:second", "--json"]);
+    assert_success(&second);
+    let answer = json_output(&second);
+    let run = answer["payload"]["data"]["coordination_run_id"]
+        .as_str()
+        .ok_or("missing run")?;
+    assert_ne!(run, FIRST_RUN);
+    fs::write(&files.legacy_identity, &owner)?;
+    fs::rename(&marker, &files.legacy_marker)?;
+    let absent = root.join(".git/cargo-berth/worktrees/absent");
+    fs::create_dir(&absent)?;
+    let record = absent.join("identity.json");
+    fs::write(&record, "damaged")?;
+    fs::write(absent.join(format!("run-{owner}")), original)?;
+
+    repair_board(root, &absent);
+    assert_eq!(fs::read_to_string(&files.legacy_marker)?.trim(), run);
+    assert!(!marker.try_exists()?);
+
+    fs::copy(&files.identity, record)?;
+    repair_board(root, &files.legacy_marker);
+    assert_eq!(fs::read_to_string(marker)?.trim(), FIRST_RUN);
+    assert_eq!(fs::read_to_string(files.legacy_marker)?.trim(), run);
+    Ok(())
+}
+
+#[test]
 fn a_duplicate_keeps_the_git_owner_of_an_exchanged_directory() -> Result<(), Box<dyn Error>> {
     with_checkout_pair(|root, original, copy, owner, _| {
         complete_pass(root);
@@ -5908,21 +6029,11 @@ fn exchanged_legacy_directories_follow_the_git_identities() {
     fs::rename(temporary, &second).expect("move the first directory");
     let admin = linked_worktree_administrative_directory(&lanes[0].0);
     rename_registration(&lanes[0].0, &admin.with_file_name("renamed"));
-    without_access(&second.join("identity.json"), || {
-        repair_board(root, &second);
-        for (lane, owner, _) in &lanes {
-            let files = fixtures::checkout_files(&linked_worktree_administrative_directory(lane))
-                .expect("find the entry");
-            assert_eq!(
-                fs::read_to_string(files.legacy_identity)
-                    .expect("keep Git ownership")
-                    .trim(),
-                owner
-            );
-        }
-        assert!(second.join(format!("run-{}", lanes[0].1)).is_file());
-        assert!(second.join(format!("bash-{}.json", lanes[0].1)).is_file());
-    });
+    fs::set_permissions(
+        second.join("identity.json"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .expect("deny access to the exchanged record");
     complete_pass(root);
     for ((lane, owner, _), run) in lanes.into_iter().zip([FIRST_RUN, SECOND_RUN]) {
         let files = fixtures::checkout_files(&linked_worktree_administrative_directory(&lane))
