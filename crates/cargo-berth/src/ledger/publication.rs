@@ -204,12 +204,17 @@ pub(crate) fn publish_bytes_via(record_path: &Path, temporary_path: &Path, bytes
 
 #[cfg(test)]
 pub(crate) mod sync_tests {
+    use std::cell::Cell;
     use std::cell::RefCell;
     use std::fs::File;
     use std::fs::TryLockError;
     use std::io;
     use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::PoisonError;
+    use std::sync::mpsc::Sender;
 
     use crate::ids::CoordinationRunId;
     use crate::ledger;
@@ -220,6 +225,7 @@ pub(crate) mod sync_tests {
     pub(crate) enum SyncStep {
         File,
         Directory,
+        Removal,
     }
 
     #[derive(Clone, Copy, Eq, PartialEq)]
@@ -234,10 +240,13 @@ pub(crate) mod sync_tests {
         GitRemoval,
     }
 
+    type MigrationObserver = dyn Fn(&Path, SyncStep) -> io::Result<()> + Send + Sync;
+
     enum SyncTarget {
+        Migration(Arc<MigrationObserver>),
         Interleave {
             step:   MarkerStep,
-            action: Option<Box<dyn FnOnce()>>,
+            action: Option<Box<dyn FnOnce() + Send>>,
         },
         Directory {
             path:    PathBuf,
@@ -259,14 +268,39 @@ pub(crate) mod sync_tests {
         steps:  Vec<SyncStep>,
     }
 
+    #[derive(Clone, Default)]
+    pub(in crate::ledger) struct SyncObservation(Option<Arc<Mutex<SyncProbe>>>);
+
     thread_local! {
-        static PROBE: RefCell<Option<SyncProbe>> = const { RefCell::new(None) };
+        static PROBE: RefCell<SyncObservation> = const { RefCell::new(SyncObservation(None)) };
+        static WORKER_DONE: Cell<Option<Sender<()>>> = const { Cell::new(None) };
     }
 
-    struct RestoreProbe(Option<SyncProbe>);
+    pub(in crate::ledger) struct RestoreProbe(SyncObservation);
+
+    pub(in crate::ledger) fn current() -> SyncObservation { PROBE.with_borrow(Clone::clone) }
+
+    pub(in crate::ledger) fn install(probe: SyncObservation) -> RestoreProbe {
+        RestoreProbe(PROBE.replace(probe))
+    }
+
+    pub(in crate::ledger) fn observe_migration<T>(
+        observer: impl Fn(&Path, SyncStep) -> io::Result<()> + Send + Sync + 'static,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        observe_syncs(SyncTarget::Migration(Arc::new(observer)), action).0
+    }
+
+    pub(in crate::ledger) fn notify_after_worker(done: Sender<()>) { WORKER_DONE.set(Some(done)); }
 
     impl Drop for RestoreProbe {
-        fn drop(&mut self) { PROBE.replace(self.0.take()); }
+        fn drop(&mut self) {
+            PROBE.replace(std::mem::take(&mut self.0));
+            // The worker releases its probe after it stores the result of its last job.
+            if let Some(done) = WORKER_DONE.take() {
+                let _ = done.send(());
+            }
+        }
     }
 
     pub(crate) fn record<Output>(
@@ -284,12 +318,14 @@ pub(crate) mod sync_tests {
     }
 
     fn observe_syncs<T>(target: SyncTarget, action: impl FnOnce() -> T) -> (T, Vec<SyncStep>) {
-        let _restore = RestoreProbe(PROBE.replace(Some(SyncProbe {
+        let probe = SyncProbe {
             target,
             steps: Vec::new(),
-        })));
+        };
+        let _restore = install(SyncObservation(Some(Arc::new(Mutex::new(probe)))));
         let output = action();
-        let steps = PROBE.take().map_or_default(|probe| {
+        let steps = PROBE.take().0.map_or_default(|shared| {
+            let mut probe = shared.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(!matches!(
                 probe.target,
                 SyncTarget::Interleave {
@@ -297,14 +333,14 @@ pub(crate) mod sync_tests {
                     ..
                 }
             ));
-            probe.steps
+            std::mem::take(&mut probe.steps)
         });
         (output, steps)
     }
 
     pub(crate) fn at_marker_step<T>(
         step: MarkerStep,
-        action: impl FnOnce() + 'static,
+        action: impl FnOnce() + Send + 'static,
         publish: impl FnOnce() -> T,
     ) -> T {
         let target = SyncTarget::Interleave {
@@ -315,11 +351,12 @@ pub(crate) mod sync_tests {
     }
 
     pub(in crate::ledger) fn marker_step(step: MarkerStep) {
-        let action = PROBE.with_borrow_mut(|probe| {
+        let action = current().0.and_then(|shared| {
+            let mut probe = shared.lock().unwrap_or_else(PoisonError::into_inner);
             let SyncTarget::Interleave {
                 step: expected,
                 action,
-            } = &mut probe.as_mut()?.target
+            } = &mut probe.target
             else {
                 return None;
             };
@@ -369,17 +406,34 @@ pub(crate) mod sync_tests {
         Ok(output)
     }
 
+    pub(in crate::ledger) fn removed(path: &Path) {
+        assert!(observe(path, SyncStep::Removal).is_ok());
+    }
+
     pub(super) fn observe(path: &Path, step: SyncStep) -> io::Result<()> {
-        PROBE.with_borrow_mut(|probe| {
-            let Some(probe) = probe else {
-                return Ok(());
-            };
-            match &probe.target {
+        let SyncObservation(Some(shared)) = current() else {
+            return Ok(());
+        };
+        let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let SyncTarget::Migration(observer) = &guard.target {
+            let observe = Arc::clone(observer);
+            drop(guard);
+            return observe(path, step);
+        }
+        if step == SyncStep::Removal {
+            return Ok(());
+        }
+        guard.record(path, step)
+    }
+
+    impl SyncProbe {
+        fn record(&mut self, path: &Path, step: SyncStep) -> io::Result<()> {
+            match &self.target {
                 SyncTarget::Directory {
                     path: directory,
                     fail_at,
                 } if path.parent() == Some(directory.as_path()) => {
-                    probe.steps.push(step);
+                    self.steps.push(step);
                     if *fail_at == Some(step) {
                         return Err(io::Error::other(format!("injected {step:?} sync failure")));
                     }
@@ -392,7 +446,7 @@ pub(crate) mod sync_tests {
                     .and_then(|id| context.test_entry_marker(id))
                     .is_ok_and(|marker| marker == path) =>
                 {
-                    probe.steps.push(step);
+                    self.steps.push(step);
                     assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
                     if *outcome == MarkerSync::Fail {
                         return Err(io::Error::other("injected marker sync failure"));
@@ -401,13 +455,13 @@ pub(crate) mod sync_tests {
                 SyncTarget::ConcurrentMarker { path: marker, run }
                     if path == marker && step == SyncStep::File =>
                 {
-                    probe.steps.push(step);
+                    self.steps.push(step);
                     std::fs::write(marker, run.to_string())?;
                 },
                 _ => {},
             }
             Ok(())
-        })
+        }
     }
 }
 

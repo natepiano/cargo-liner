@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The board reports unreadable markers and duplicate checkout IDs without stopping other checkouts.
   The pass uses a unique Git ID to recover the run from a damaged install 27 record.
   The repair pass keeps unregistered folders with damaged identity records.
+  The first pass migrates up to 32 checkouts in parallel to reduce the time it holds the ledger lock (List 7478).
   After a copy, check each open reservation of a linked checkout.
   Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
   If it does, run `cargo-berth resolve <id> --recovered` there.
