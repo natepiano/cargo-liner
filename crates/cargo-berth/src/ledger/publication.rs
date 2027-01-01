@@ -222,6 +222,7 @@ pub(crate) mod sync_tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::PoisonError;
+    use std::sync::mpsc;
     use std::sync::mpsc::Sender;
 
     use crate::ids::CoordinationRunId;
@@ -252,6 +253,7 @@ pub(crate) mod sync_tests {
 
     enum SyncTarget {
         Migration(Arc<MigrationObserver>),
+        WorkerStarts(Sender<()>),
         Interleave {
             step:   MarkerStep,
             action: Option<Box<dyn FnOnce() + Send>>,
@@ -288,8 +290,20 @@ pub(crate) mod sync_tests {
 
     pub(in crate::ledger) fn current() -> SyncObservation { PROBE.with_borrow(Clone::clone) }
 
-    pub(in crate::ledger) fn install(probe: SyncObservation) -> RestoreProbe {
+    pub(in crate::ledger) fn install_worker(probe: SyncObservation) -> RestoreProbe {
+        if let Some(shared) = &probe.0
+            && let SyncTarget::WorkerStarts(started) =
+                &shared.lock().unwrap_or_else(PoisonError::into_inner).target
+        {
+            assert!(started.send(()).is_ok());
+        }
         RestoreProbe(PROBE.replace(probe))
+    }
+
+    pub(in crate::ledger) fn count_workers(action: impl FnOnce()) -> usize {
+        let (started, workers) = mpsc::channel();
+        observe_syncs(SyncTarget::WorkerStarts(started), action);
+        workers.try_iter().count()
     }
 
     pub(in crate::ledger) fn observe_migration<T>(
@@ -330,7 +344,8 @@ pub(crate) mod sync_tests {
             target,
             steps: Vec::new(),
         };
-        let _restore = install(SyncObservation(Some(Arc::new(Mutex::new(probe)))));
+        let probe = SyncObservation(Some(Arc::new(Mutex::new(probe))));
+        let _restore = RestoreProbe(PROBE.replace(probe));
         let output = action();
         let steps = PROBE.take().0.map_or_default(|shared| {
             let mut probe = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -416,8 +431,8 @@ pub(crate) mod sync_tests {
         Ok(output)
     }
 
-    pub(in crate::ledger) fn removed(path: &Path) {
-        assert!(observe(path, SyncStep::Removal).is_ok());
+    pub(in crate::ledger) fn removal(path: &Path) -> io::Result<()> {
+        observe(path, SyncStep::Removal)
     }
 
     pub(super) fn observe(path: &Path, step: SyncStep) -> io::Result<()> {

@@ -443,19 +443,34 @@ Use the revision of the installed program. The example uses install 27.
 
 8. Run the first complete pass in each repository.
 
-   During sorting, the pass can remove old folders whose identity does not need to move.
+   During sorting, the pass can move `identity.json` to the archive if a hold remains for an absent checkout.
+   It can then remove the old folder.
    The first pass publishes or syncs checkout identities in parallel.
-   The pass waits for the parallel identity operations before it removes old folders whose identity waits for the move.
+   For a checkout with a Git identity, the pass waits for the parallel operations before it removes the old identity folder.
    It then restores links.
-   It syncs the shared folders once.
+   A pass with pending migrations syncs each required shared folder once.
    It then moves run markers and removes Git identities in parallel.
    It reuses a matching marker copy and skips deferred checkouts.
    Up to 32 checkouts can share disk sync time while the pass holds the ledger lock.
 
-   The serial pass took 25.7 s for 165 checkouts and 60 run markers on a disk with 50 ms per sync.
-   The limit for the first pass is 5 s. A new measurement will follow.
+   We estimate that the same disk ran about 11 times faster during the parallel pass.
+   We based this estimate on the median time that a claim held the ledger lock.
+   The median fell from 195.695 ms to 17.715 ms.
+   Both passes processed the same 165 checkouts and 60 run markers.
+   The serial pass took 25.7 s at 50 ms per sync.
+   On Jan 1, 2027, the parallel pass took 0.37 s.
+   At the slower disk speed, we estimate 1.5 to 1.7 s for the parallel pass.
+   The goal for the first pass is 5 s. The code does not stop the pass at 5 s.
+
    The Git gate stops after 10 s. If it stops during the `prepared` phase, the agent's Git command fails.
-   The agent loses no work. Retry the Git command after the pass finishes.
+   The agent loses no work. If the gate runs the pass, the pass stops with the gate.
+   After a gate timeout, use these steps.
+
+   1. If another process runs the pass, wait for it to finish.
+   2. Run `cargo-berth board --json` in either case.
+   3. Check the board for `checkout_repair_failed` alerts.
+   4. Look at the branch. If the gate stopped after the `committed` phase started, Git already moved it. Do not repeat the command.
+   5. In other cases, retry the Git command only if the board command succeeds and shows no such alerts.
 
    ```bash
    if board=$("$live" board --json); then
@@ -523,7 +538,7 @@ For a linked checkout, install 27 reads the entry through `worktrees/<name>`.
 A locked command tries to create a missing link.
 It leaves a real install 27 directory in place.
 The next complete pass sorts the files, keeps existing entry files and installs the link.
-It syncs the shared directories once per batch.
+A pass with pending migrations syncs each required shared directory once.
 If the pass removes an ended or malformed Git marker, the next pass removes the Git identity.
 
 Both programs must recover the same checkout ID for this table to apply.
