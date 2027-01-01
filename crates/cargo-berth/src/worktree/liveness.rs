@@ -196,7 +196,7 @@ impl WorktreeMarkerSweepContext {
             RegisteredWorktreeIdentity::Missing(saved) => {
                 if matches!(RegisteredWorktreeIdentity::observe(&self.context), RegisteredWorktreeIdentity::Missing(now) if now == saved)
                 {
-                    return self.context.sweep_unidentified_git_marker();
+                    return self.context.sweep_unidentified_git_marker(saved);
                 }
                 return Ok(());
             },
@@ -216,7 +216,7 @@ impl WorktreeMarkerSweepContext {
             return Ok(());
         }
         self.context
-            .sweep_checkout_markers(&entry, worktree_id, |run| is_active(worktree_id, run))
+            .sweep_checkout_markers(mark, worktree_id, |run| is_active(worktree_id, run))
     }
 }
 

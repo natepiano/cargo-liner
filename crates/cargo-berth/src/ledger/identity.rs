@@ -134,7 +134,7 @@ impl IdentityLookup {
             Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {},
             Err(error) => return Err(error),
         }
-        let observed = entry.observe(kind, registration.mark());
+        let observed = entry.observe(registration.mark());
         if let RecordedIdentity::Present(id) = RecordedIdentity::after_not_found(directory)? {
             return Self::from_git(directory, kind, registration, id);
         }
@@ -438,7 +438,7 @@ mod tests {
             },
         ];
         assert!(
-            super::CheckoutEntry::repair_all(&common, checkouts.into_iter(), |_| false).is_empty()
+            super::CheckoutEntry::repair_all(&common, checkouts.into_iter(), |_| false)?.is_empty()
         );
         assert_eq!(super::read_worktree_identity(&owner)?, first);
         assert_eq!(super::read_worktree_identity(&other)?, second);

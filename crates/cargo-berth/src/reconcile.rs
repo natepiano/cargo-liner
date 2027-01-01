@@ -1908,6 +1908,7 @@ struct ReconciliationAction {
     uncovered_paths:               UncoveredPaths,
     unread_holders:                UnreadHolders,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
+    unregistered:                  HashSet<WorktreeId>,
     repository_root:               PathBuf,
     object_reader:                 OperationObjectReader,
     retention_repairs:             Vec<ReservationRetentionRefRepair>,
@@ -5225,6 +5226,7 @@ fn build_plan_from_observations(
             uncovered_paths: UncoveredPaths::default(),
             unread_holders: UnreadHolders::new(),
             marker_contexts: worktree_registry.marker_sweep_contexts(common_git_directory),
+            unregistered: HashSet::new(),
             repository_root: worktree_context.repository_root().to_path_buf(),
             object_reader: reconciliation_evidence_context.repository.object_reader(),
             retention_transaction: git::PreparedRetentionRefTransaction::empty(),
@@ -9303,6 +9305,7 @@ fn reservation_alerts(
     reservations: &RetainedReservationSet,
     repository_snapshot: &RepositorySnapshot,
     confirmed_lost_evidence: &[ReservationId],
+    unregistered: &HashSet<WorktreeId>,
 ) -> Result<Vec<Alert>, ReconcileError> {
     let mut alerts = Vec::new();
     for reservation in reservations.iter() {
@@ -9341,13 +9344,22 @@ fn reservation_alerts(
                 )],
             });
         }
-        // A failed observation is worth reporting only while the evidence it retained still
-        // refuses something, which is what `MergeExtent::retains_protection` asks. Matching
-        // the variant alone raised the alert over `RetainedMergeEvidence::Empty` too, where
-        // `MergeExtent::protection` answers `Clear` -- so the message claimed retained
-        // protection for a reservation that holds none. A holder whose worktree is deleted
-        // stays in that state permanently, since no later observation can succeed, so the
-        // alert also had no condition under which it would ever stop.
+        let id = reservation.id();
+        if unregistered.contains(&reservation.actor().worktree)
+            && repository_snapshot
+                .reservation(id)
+                .is_ok_and(|holder| holder.worktree_liveness == WorktreeLiveness::Unknown)
+        {
+            let root = reservation.worktree_root();
+            let failure = format!(
+                "Reservation {id} has no registered holder at {root}. Verify the surviving work. Run `cargo-berth resolve {id} --recovered` in the checkout with that work"
+            );
+            alerts.push(Alert::MergeExtentUnavailable {
+                reservation_id: id,
+                failure,
+            });
+            continue;
+        }
         let merge_extent = reservation.merge_extent();
         if let MergeExtent::Unavailable { failure, .. } = merge_extent
             && merge_extent.retains_protection()
@@ -9447,9 +9459,9 @@ impl ReconciliationAction {
         let reservations = state
             .reservations()
             .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?;
-        {
+        let repair = {
             let _step = GateStep::IdentityFiles.enter();
-            let blocked = CheckoutEntry::repair_all(
+            CheckoutEntry::repair_all(
                 &self.common_git_directory,
                 self.marker_contexts
                     .iter()
@@ -9463,15 +9475,25 @@ impl ReconciliationAction {
                             )
                     })
                 },
-            );
+            )
+        };
+        if repair.is_err() {
             self.marker_contexts
-                .retain(|item| !blocked.contains(item.administrative_directory()));
+                .retain(|item| item.administrative_directory() == self.common_git_directory);
+            self.cover_marker_publications.retain(|(context, _, _)| {
+                context.administrative_directory() == self.common_git_directory
+            });
         }
-        Self::finish_cover_markers(
+        let markers = Self::finish_cover_markers(
             &self.marker_contexts,
             &active_reservation_holders(reservations),
             &self.cover_marker_publications,
-        )?;
+        );
+        self.unregistered = repair.map_err(LedgerError::io_at(
+            "repair checkout entries",
+            &self.common_git_directory,
+        ))?;
+        markers?;
         if matches!(
             self.recovered_bypass_reporting,
             RecoveredBypassReporting::Report
@@ -9497,6 +9519,7 @@ impl ReconciliationAction {
             reservations,
             &self.repository_snapshot,
             &self.confirmed_lost_evidence,
+            &self.unregistered,
         )?;
         alerts.extend(self.covers.alerts(reservations));
         for alert_subject in self.alert_subjects {

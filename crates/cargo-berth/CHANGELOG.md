@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The ledger uses the time and inode of `commondir` for linked checkouts. It preserves unambiguous copies and merges Bash baselines (List 7478).
+- The ledger uses the birth time and inode of `commondir`. Use `resolve --recovered` for an ambiguous copy (List 7478).
 
 - Slow calls record pass times, reasons and remote read results (List 7534).
   They show target changes when both commits use the same known proof ref.

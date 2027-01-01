@@ -16,9 +16,15 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
+use rustix::fs::AtFlags;
+use rustix::fs::linkat;
+use rustix::fs::renameat;
+use rustix::fs::unlinkat;
 use uuid::Uuid;
 
+use super::birth_mark::Registration;
 use super::checkout_entry::CheckoutEntry;
+use super::checkout_entry::file_at;
 use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::constants::COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX;
 use super::constants::LEDGER_DIRECTORY_NAME;
@@ -668,8 +674,11 @@ impl WorktreeContext {
     }
 
     /// Only a confirmed missing identity permits removal of the unidentified Git marker.
-    pub(crate) fn sweep_unidentified_git_marker(&self) -> Result<(), LedgerError> {
-        Self::sweep_marker(self.git_marker(), |_| false)
+    pub(crate) fn sweep_unidentified_git_marker(
+        &self,
+        registration: Registration,
+    ) -> Result<(), LedgerError> {
+        self.sweep_git_marker(registration, |_| false)
     }
 
     pub(crate) fn sweep_coordination_run_marker(
@@ -683,75 +692,103 @@ impl WorktreeContext {
         if current != worktree_id {
             return Ok(());
         }
-        self.sweep_checkout_markers(
-            &registration.checkout(self),
-            worktree_id,
-            active_run_matches,
-        )
+        self.sweep_checkout_markers(registration, worktree_id, active_run_matches)
     }
 
     pub(crate) fn sweep_checkout_markers(
         &self,
-        entry: &CheckoutEntry,
+        registration: Registration,
         worktree_id: WorktreeId,
         active_run_matches: impl Fn(CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        let entry = entry.run_marker(worktree_id);
+        let entry = registration.checkout(self).run_marker(worktree_id);
         // Most checkouts have no entry marker. Avoid an open and a rename in that case.
         if !fs::symlink_metadata(&entry).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
             // Readers use the entry only when Git has no marker. An entry error must not
             // prevent the Git sweep or stop the complete pass for other checkouts.
             drop(Self::sweep_marker(entry, &active_run_matches));
         }
-        Self::sweep_marker(self.git_marker(), active_run_matches)
+        self.sweep_git_marker(registration, active_run_matches)
+    }
+
+    // Keep the checked folder open from detachment through restoration or removal.
+    fn sweep_git_marker(
+        &self,
+        registration: Registration,
+        active: impl Fn(CoordinationRunId) -> bool,
+    ) -> Result<(), LedgerError> {
+        let path = self.git_marker();
+        if !Self::obsolete(&path, &active)? {
+            return Ok(());
+        }
+        let Ok(folder) = registration.open_checked(self.administrative_directory()) else {
+            return Ok(());
+        };
+        let name = COORDINATION_RUN_MARKER_FILE_NAME;
+        let private = format!(
+            "{name}.{}.{COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX}",
+            Uuid::now_v7()
+        );
+        let sweep = || -> io::Result<()> {
+            if rustix::fs::statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir())
+            {
+                unlinkat(&folder, name, AtFlags::REMOVEDIR)?;
+                return folder.sync_all();
+            }
+            match renameat(&folder, name, &folder, private.as_str()) {
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                other => other?,
+            }
+            let result = file_at(&folder, private.as_str()).and_then(io::read_to_string);
+            let restore = match &result {
+                Ok(text) => text.trim().parse().is_ok_and(active),
+                Err(_) => true,
+            };
+            if restore {
+                match linkat(&folder, private.as_str(), &folder, name, AtFlags::empty()) {
+                    Err(rustix::io::Errno::EXIST) => {},
+                    other => other?,
+                }
+            }
+            unlinkat(&folder, private.as_str(), AtFlags::empty())?;
+            folder.sync_all()?;
+            result.map(drop)
+        };
+        sweep().map_err(LedgerError::io_at("sweep the checkout run marker", &path))
+    }
+
+    fn obsolete(
+        path: &Path,
+        active: impl Fn(CoordinationRunId) -> bool,
+    ) -> Result<bool, LedgerError> {
+        let mut read = fs::read_to_string(path);
+        if matches!(&read, Err(error) if error.kind() == ErrorKind::NotFound) {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Ok(metadata) if metadata.is_file() => read = fs::read_to_string(path),
+                _ => {},
+            }
+        }
+        match read {
+            Ok(text) => Ok(!text.trim().parse().is_ok_and(active)),
+            Err(error) if error.kind() == ErrorKind::IsADirectory => Ok(true),
+            Err(error) => Err(LedgerError::io("read the checkout run marker", path, error)),
+        }
     }
 
     fn sweep_marker(
         path: PathBuf,
         active_run_matches: impl Fn(CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        match fs::read_to_string(&path) {
-            Ok(marker)
-                if marker
-                    .trim()
-                    .parse::<CoordinationRunId>()
-                    .is_ok_and(&active_run_matches) =>
-            {
-                return Ok(());
-            },
-            Ok(_) => {},
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return match path.symlink_metadata() {
-                    Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(()),
-                    Err(failure) => Err(LedgerError::io(
-                        "inspect the checkout run marker",
-                        &path,
-                        failure,
-                    )),
-                    Ok(_) => Err(LedgerError::io(
-                        "read the checkout run marker",
-                        &path,
-                        error,
-                    )),
-                };
-            },
-            // A malformed directory cannot hold a marker. Never rename a replacement file.
-            Err(error) if error.kind() == ErrorKind::IsADirectory => {
-                fs::remove_dir(&path)
-                    .map_err(LedgerError::io_at("remove the marker directory", &path))?;
-                let parent = path
-                    .parent()
-                    .ok_or_else(|| LedgerError::io("find the marker parent", &path, error))?;
-                return publication::sync_parent(parent)
-                    .map_err(LedgerError::io_at("sync the marker directory", parent));
-            },
-            Err(error) => {
-                return Err(LedgerError::io(
-                    "read the checkout run marker",
-                    &path,
-                    error,
-                ));
-            },
+        if !Self::obsolete(&path, &active_run_matches)? {
+            return Ok(());
+        }
+        if path.is_dir() {
+            fs::remove_dir(&path)
+                .map_err(LedgerError::io_at("remove the marker directory", &path))?;
+            return publication::sync_parent(&path.with_file_name("."))
+                .map_err(LedgerError::io_at("sync the marker directory", &path));
         }
         match Self::detach_coordination_run_marker(path)? {
             CoordinationRunMarkerAtRetirement::AlreadyAbsent => Ok(()),
@@ -1259,11 +1296,15 @@ mod tests {
         fs::write(&marker, [0xff])?;
         let directory = File::open(root.path())?;
         directory.set_modified(UNIX_EPOCH)?;
-        assert!(context.sweep_unidentified_git_marker().is_err());
+        assert!(
+            context
+                .sweep_unidentified_git_marker(super::Registration::Main)
+                .is_err()
+        );
         assert_eq!(directory.metadata()?.modified()?, UNIX_EPOCH);
         assert_eq!(fs::read(&marker)?, [0xff]);
         fs::write(&marker, "damaged")?;
-        context.sweep_unidentified_git_marker()?;
+        context.sweep_unidentified_git_marker(super::Registration::Main)?;
         assert!(!marker.try_exists()?);
         Ok(())
     }

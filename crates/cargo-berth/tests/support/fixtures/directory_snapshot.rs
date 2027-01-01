@@ -96,7 +96,8 @@ impl DirectorySnapshot {
                     if path.starts_with(".git/worktrees") && path.ends_with("commondir") {
                         RegistrationTime::Preserve(
                             metadata.modified().expect("read the birth mark"),
-                            Registration::from_metadata(&metadata).expect("read the registration"),
+                            Registration::from_metadata(&absolute, &metadata)
+                                .expect("read the registration"),
                         )
                     } else {
                         RegistrationTime::OrdinaryFile

@@ -23,25 +23,26 @@ The edit check reads loose or packed target refs without a lock.
 
 All checkouts share the ledger in `<common Git directory>/cargo-berth/`.
 The main checkout uses `main-worktree/` there.
-A linked checkout uses `checkouts/<seconds>-<nanoseconds>-<inode>/`. The table calls either directory `<entry>`.
-One metadata read gives the modification time and inode of `commondir`.
+A linked checkout uses `checkouts/<birth-seconds>-<nanoseconds>-<inode>/`. The table calls either directory `<entry>`.
+One metadata read gives the birth time, modification time and inode of `commondir`. Only the JSON mark uses the modification time.
 Nanoseconds have nine digits. A rename preserves the entry. The journal keeps the original name.
 
 The reader checks the registration before lookup and again before accepting a Git identity.
 Ordinary lookup reads no link and lists no directories.
-The marker sweep preserves both markers if the registration changes.
+The Git marker sweep checks the registration through the same directory descriptor that it uses for removal.
 A symbolic link at the entry path prevents migration and cleanup.
 
-The locked pass merges matching install 27 files into the current entry. Current files take priority.
+The locked pass selects install 27 files by the Git identity in each filename. Current files take priority.
 It replaces or removes stale links at `worktrees/<name>` and keeps the relative link for install 27.
 It verifies the entry and link after the shared syncs, before it removes the Git identity.
-Keep registration names unchanged during rollback.
+During rollback, do not rename Git directories or reuse a removed checkout name.
 Install 27 cannot recover whole-second identities without the Git file.
 
 Locked creation and the complete pass restore copies with preserved times, including whole seconds.
-One current registration and one unowned entry must share the time. The compatibility link must connect them.
+One current registration and one unowned entry must share the modification time. The compatibility link must connect them.
 The program updates a whole-second inode before it moves the entry.
-Ambiguous candidates stay in place. Without a candidate, creation issues a new ID.
+Creation issues a new ID if this match fails. The pass removes stale links and keeps entries with open reservations.
+Verify the work in the replacement checkout. Run `cargo-berth resolve <id> --recovered` there.
 The pass also moves idle Bash baselines. The hook uses the old baseline if the move fails.
 
 The sweep removes links for absent registrations.
