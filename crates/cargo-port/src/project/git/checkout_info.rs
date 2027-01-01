@@ -70,11 +70,6 @@ pub(crate) struct CheckoutInfo {
     pub bisect:               CheckoutBisect,
 }
 
-pub(crate) enum CheckoutProbe {
-    NoRepositoryDetected,
-    Detected(CheckoutInfo),
-}
-
 impl CheckoutInfo {
     /// Find the first remote whose tracked ref matches `primary_tracked_ref`.
     fn primary_remote<'a>(&self, repo: &'a RepoInfo) -> PrimaryRemoteResolution<'a> {
@@ -170,6 +165,11 @@ impl CheckoutInfo {
     }
 }
 
+pub(crate) enum CheckoutProbe {
+    NoRepositoryDetected,
+    Detected(CheckoutInfo),
+}
+
 /// Wrapper for `CheckoutInfo` that distinguishes "not yet detected"
 /// from "detected with full metadata."
 #[derive(Clone, Debug, Default)]
@@ -179,6 +179,19 @@ pub(crate) enum LocalGitState {
     Pending,
     /// Per-checkout git metadata detected for this project path.
     Detected(Box<CheckoutInfo>),
+}
+
+impl LocalGitState {
+    pub(crate) fn detected(checkout_info: CheckoutInfo) -> Self {
+        Self::Detected(Box::new(checkout_info))
+    }
+
+    pub(crate) fn info(&self) -> CheckoutDetection<'_> {
+        match self {
+            Self::Detected(info) => CheckoutDetection::Detected(info),
+            Self::Pending => CheckoutDetection::Pending,
+        }
+    }
 }
 
 pub(crate) enum CheckoutDetection<'a> {
@@ -191,19 +204,6 @@ impl<'a> From<CheckoutDetection<'a>> for Option<&'a CheckoutInfo> {
         match detection {
             CheckoutDetection::Pending => None,
             CheckoutDetection::Detected(info) => Some(info),
-        }
-    }
-}
-
-impl LocalGitState {
-    pub(crate) fn detected(checkout_info: CheckoutInfo) -> Self {
-        Self::Detected(Box::new(checkout_info))
-    }
-
-    pub(crate) fn info(&self) -> CheckoutDetection<'_> {
-        match self {
-            Self::Detected(info) => CheckoutDetection::Detected(info),
-            Self::Pending => CheckoutDetection::Pending,
         }
     }
 }
