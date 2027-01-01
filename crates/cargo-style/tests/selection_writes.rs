@@ -38,6 +38,21 @@ struct Selection {
     ledger:    Connection,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MarkedRow {
+    id:      i64,
+    request: String,
+    key:     String,
+    mark:    String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Projection {
+    request: String,
+    key:     String,
+    cells:   Vec<u8>,
+}
+
 impl Selection {
     fn restore(group: &str) -> TestResult<Self> {
         let root = test_process::private_directory("selection-writes-");
@@ -104,18 +119,36 @@ impl Selection {
         )?)
     }
 
-    fn projection(&self, name: &str) -> TestResult<Vec<u8>> {
-        Ok(self
-            .open_store(name)?
-            .query_row("SELECT summary FROM cell_summaries", [], |row| row.get(0))?)
+    fn projections(&self, name: &str) -> TestResult<Vec<Projection>> {
+        let store = self.open_store(name)?;
+        let mut query = store
+            .prepare("SELECT request,summary_key,summary FROM cell_summaries ORDER BY request")?;
+        Ok(query
+            .query_map([], |row| {
+                Ok(Projection {
+                    request: row.get(0)?,
+                    key:     row.get(1)?,
+                    cells:   row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
-    fn row(&self) -> TestResult<(i64, String)> {
-        Ok(self
-            .store()?
-            .query_row("SELECT rowid,summary_key FROM cell_summaries", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?)
+    fn marked_rows(&self) -> TestResult<Vec<MarkedRow>> {
+        let store = self.store()?;
+        let mut query = store.prepare(
+            "SELECT rowid,request,summary_key,mark FROM cell_summaries ORDER BY request",
+        )?;
+        Ok(query
+            .query_map([], |row| {
+                Ok(MarkedRow {
+                    id:      row.get(0)?,
+                    request: row.get(1)?,
+                    key:     row.get(2)?,
+                    mark:    row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -134,7 +167,9 @@ fn ticket_and_finding_changes_preserve_the_stored_row() -> TestResult<()> {
          CREATE TRIGGER summary_write AFTER UPDATE OF summary ON cell_summaries
          BEGIN UPDATE cell_summaries SET mark=NULL WHERE rowid=NEW.rowid; END;",
     )?;
-    let before = selection.row()?;
+    let before = selection.marked_rows()?;
+    assert!(before.len() > 1);
+    assert!(before.iter().all(|row| row.mark == row.key));
     let changes = [
         ("new ticket", "INSERT INTO tickets(id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
                              state,branch,checkpoint,created_at,updated_at)
@@ -149,12 +184,7 @@ fn ticket_and_finding_changes_preserve_the_stored_row() -> TestResult<()> {
     for (change, sql) in changes {
         selection.change(sql, pin)?;
         let _ = selection.next("store")?;
-        assert_eq!(selection.row()?, before, "{change}");
-        let mark: String =
-            selection
-                .store()?
-                .query_row("SELECT mark FROM cell_summaries", [], |row| row.get(0))?;
-        assert_eq!(mark, before.1, "{change}");
+        assert_eq!(selection.marked_rows()?, before, "{change}");
     }
     Ok(())
 }
@@ -204,18 +234,32 @@ fn each_coverage_input_invalidates_cells_at_the_same_revision() -> TestResult<()
             params![],
         ),
     ] {
-        let before = selection.row()?;
+        let before = selection.projections("store")?;
         let _ = selection.ledger.execute(sql, parameters)?;
         selection
             .ledger
             .execute_batch("UPDATE ledger_revision SET revision=1")?;
         let warm = selection.next("store")?;
-        assert_ne!(selection.row()?.1, before.1, "{group}");
         assert_eq!(warm, selection.next(group)?, "{group}");
-        let projection = selection.projection("store")?;
-        assert_eq!(projection, selection.projection(group)?, "{group}");
-        if matches!(group, "judgment" | "generation") {
-            let cells: Vec<Value> = serde_json::from_slice(&projection)?;
+        let after = selection.projections("store")?;
+        assert_eq!(after, selection.projections(group)?, "{group}");
+        assert!(before.len() > 1);
+        assert_eq!(before.len(), after.len(), "{group}");
+        let local = matches!(group, "judgment" | "generation");
+        let mut changed = 0;
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.request, new.request, "{group}");
+            let request: Value = serde_json::from_str(&new.request)?;
+            if local && request["rule"] != rule {
+                assert_eq!(old, new, "{group}");
+                continue;
+            }
+            assert_ne!(old.key, new.key, "{group} {}", new.request);
+            changed += 1;
+            if !local {
+                continue;
+            }
+            let cells: Vec<Value> = serde_json::from_slice(&new.cells)?;
             let cell = cells
                 .iter()
                 .find(|cell| cell["rule"] == rule && cell["path"] == path)
@@ -227,6 +271,7 @@ fn each_coverage_input_invalidates_cells_at_the_same_revision() -> TestResult<()
             };
             assert_eq!(cell["state"], expected, "{group}");
         }
+        assert_eq!(changed, if local { 1 } else { before.len() }, "{group}");
     }
     Ok(())
 }

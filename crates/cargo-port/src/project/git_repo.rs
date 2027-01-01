@@ -27,12 +27,18 @@ impl RepositoryProbe {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum GitHubDescription {
+    NotProvided,
+    Text(String),
+}
+
 /// GitHub repository metadata fetched from the GitHub API.
 /// `GitHubMetadata::Loaded` can contain zero stars or no description.
 #[derive(Clone, Debug)]
 pub(crate) struct GitHubInfo {
     pub stars:       u64,
-    pub description: Option<String>,
+    pub description: GitHubDescription,
 }
 
 /// GitHub metadata stays `NotLoaded` until a repository metadata fetch stores it.
@@ -45,7 +51,7 @@ pub(crate) enum GitHubMetadata {
 }
 
 impl GitHubMetadata {
-    pub(crate) fn store(&mut self, stars: u64, description: Option<String>) {
+    pub(crate) fn store(&mut self, stars: u64, description: GitHubDescription) {
         *self = Self::Loaded(GitHubInfo { stars, description });
     }
 

@@ -37,6 +37,7 @@ use super::visible_rows::VisibleRow;
 use crate::ci::CiRun;
 use crate::ci::CiStatus;
 use crate::config::NonRustInclusion;
+use crate::http::RepositoryDescription;
 use crate::lint::LintRuns;
 use crate::project;
 use crate::project::AbsolutePath;
@@ -46,20 +47,24 @@ use crate::project::CratesIoRelease;
 use crate::project::DiskMeasurement;
 use crate::project::DisplayPath;
 use crate::project::EntryRepository;
+use crate::project::GitHubDescription;
 use crate::project::GitRepo;
 use crate::project::GitStatus;
 use crate::project::HeadBranch;
 use crate::project::LanguageStats;
+use crate::project::MemberGroup;
 use crate::project::OwnerRepo;
 use crate::project::Package;
 use crate::project::PackageDeclaredName;
 use crate::project::PackageRecord;
 use crate::project::PrimaryRemoteUrl;
 use crate::project::ProjectCiData;
-use crate::project::ProjectCiInfo;
+use crate::project::ProjectCiInfoAccess;
 use crate::project::ProjectEntry;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
+use crate::project::ProjectLanguageScan;
+use crate::project::ProjectName;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestInfoAccess;
@@ -1136,7 +1141,7 @@ impl ProjectList {
                     .submodules_mut()
                     .get_mut(submodule)?
                     .git_repo
-                    .get_or_insert_with(Default::default),
+                    .ensure_attached(),
             ),
         }
     }
@@ -1241,8 +1246,9 @@ impl ProjectList {
             .map(|repo| &repo.ci_data)
     }
 
-    pub(in crate::tui) fn ci_info_for(&self, path: &Path) -> Option<&ProjectCiInfo> {
-        self.ci_data_for(path).and_then(ProjectCiData::info)
+    pub(in crate::tui) fn ci_info_for(&self, path: &Path) -> ProjectCiInfoAccess<'_> {
+        self.ci_data_for(path)
+            .map_or(ProjectCiInfoAccess::Unfetched, ProjectCiData::info)
     }
 
     /// Whether the parent repository's CI describes this checkout, including
@@ -1273,7 +1279,9 @@ impl ProjectList {
             return None;
         }
         let display_mode = lookup.display_mode_for(self.ci_branch_owner_path(path).as_path());
-        let info = self.ci_info_for(path)?;
+        let ProjectCiInfoAccess::Loaded(info) = self.ci_info_for(path) else {
+            return None;
+        };
         let runs = info.runs.as_slice();
         let latest = match self.current_branch_for(path) {
             None => runs.first(),
@@ -2884,7 +2892,7 @@ impl ProjectList {
             let rows = stats.row_count();
             match self.at_path_mut(path.as_path()) {
                 ProjectPathLookup::Found(project) => {
-                    project.language_stats = Some(stats);
+                    project.language_stats = ProjectLanguageScan::Collected(stats);
                     self.most_language_rows = self.most_language_rows.max(rows);
                 },
                 ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => {},
@@ -2924,9 +2932,13 @@ impl ProjectList {
         &mut self,
         path: &Path,
         stars: u64,
-        description: Option<String>,
+        description: RepositoryDescription,
     ) {
         if let Some(repo) = self.ensure_git_repo_for(path) {
+            let description = match description {
+                RepositoryDescription::NotProvided => GitHubDescription::NotProvided,
+                RepositoryDescription::Text(text) => GitHubDescription::Text(text),
+            };
             repo.github_info.store(stars, description);
         }
     }
@@ -2996,7 +3008,7 @@ impl ProjectList {
             CiApplicability::UnreadableEvidence => return Vec::new(),
             CiApplicability::Applies | CiApplicability::Unpublished => {},
         }
-        let Some(info) = self.ci_info_for(path) else {
+        let ProjectCiInfoAccess::Loaded(info) = self.ci_info_for(path) else {
             return Vec::new();
         };
         if !self.ci_toggle_available_for_inner(path) {
@@ -3101,37 +3113,30 @@ fn metadata_member_package(
     Some(member)
 }
 
-fn workspace_member_signature(ws: &Workspace) -> Vec<(AbsolutePath, Option<String>)> {
-    let mut signature = ws
-        .groups()
-        .iter()
-        .flat_map(|group| {
-            group
-                .members()
-                .iter()
-                .map(|member| (member.path().clone(), member.name().map(String::from)))
+fn workspace_member_signature(ws: &Workspace) -> Vec<(AbsolutePath, ProjectName<String>)> {
+    package_signature(ws.groups().iter().flat_map(MemberGroup::members))
+}
+
+fn package_signature<'a>(
+    members: impl IntoIterator<Item = &'a Package>,
+) -> Vec<(AbsolutePath, ProjectName<String>)> {
+    let mut signature = members
+        .into_iter()
+        .map(|member| {
+            let name = match member.name() {
+                ProjectName::Unnamed => ProjectName::Unnamed,
+                ProjectName::Named(name) => ProjectName::Named(name.to_string()),
+            };
+            (member.path().clone(), name)
         })
         .collect::<Vec<_>>();
-    sort_package_signature(&mut signature);
-    signature
-}
-
-fn package_signature(members: &[Package]) -> Vec<(AbsolutePath, Option<String>)> {
-    let mut signature = members
-        .iter()
-        .map(|member| (member.path().clone(), member.name().map(String::from)))
-        .collect::<Vec<_>>();
-    sort_package_signature(&mut signature);
-    signature
-}
-
-fn sort_package_signature(signature: &mut [(AbsolutePath, Option<String>)]) {
     signature.sort_by(|left, right| {
         left.0
             .as_path()
             .cmp(right.0.as_path())
             .then_with(|| left.1.cmp(&right.1))
     });
+    signature
 }
 
 /// Classification of how a path resolves against `ProjectList.roots`, used

@@ -46,6 +46,7 @@ use crate::project::AbsolutePath;
 use crate::project::CheckoutGitDirectory;
 use crate::project::CommonGitDirectory;
 use crate::project::GitRefreshScope;
+use crate::project::MetadataTargetDirectory;
 #[cfg(test)]
 use crate::project::ProjectFields;
 use crate::project::WorkspaceMetadataStore;
@@ -762,12 +763,12 @@ pub(super) fn known_target_skips<'a>(
     let mut skips = WatchSkipSet::default();
     if let Ok(store) = dispatch.metadata_store.lock() {
         for path in store.dispatch_generations.keys() {
-            if let Some(target) = store.resolved_target_dir(path) {
+            if let MetadataTargetDirectory::Resolved(target) = store.resolved_target_dir(path) {
                 skips.add_target_directory(target.clone());
             }
         }
         for path in paths {
-            if let Some(target) = store.resolved_target_dir(path) {
+            if let MetadataTargetDirectory::Resolved(target) = store.resolved_target_dir(path) {
                 skips.add_target_directory(target.clone());
             }
         }

@@ -29,6 +29,7 @@ use crate::project;
 use crate::project::CommitDate;
 use crate::project::Comparison;
 use crate::project::FirstCommit;
+use crate::project::GitHubDescription;
 use crate::project::GitHubInfo;
 use crate::project::HeadBranch;
 use crate::project::PinnedCommit;
@@ -41,6 +42,7 @@ use crate::project::RemoteFetchUrl;
 use crate::project::RemoteList;
 use crate::project::RepositoryProbe;
 use crate::project::ResolvedBranch;
+use crate::project::SubmoduleTrackingBranch;
 use crate::project::TrackedRef;
 use crate::project::WorktreeHealth;
 use crate::tui::panes::DescriptionState;
@@ -552,7 +554,10 @@ impl<'a> GithubDescriptionSource<'a> {
         match self {
             Self::AwaitingRemotes | Self::AwaitingReply => DescriptionState::Pending,
             Self::NoGithubRemote => DescriptionState::KnownEmpty,
-            Self::Reply(info) => DescriptionState::from(info.description.clone()),
+            Self::Reply(info) => match &info.description {
+                GitHubDescription::NotProvided => DescriptionState::KnownEmpty,
+                GitHubDescription::Text(text) => DescriptionState::from(Some(text.clone())),
+            },
         }
     }
 }
@@ -912,7 +917,10 @@ pub(super) fn build_submodule_context(submodule: &Submodule) -> Option<Submodule
         PinnedCommit::Sha(_) | PinnedCommit::Unreadable => submodule.commit.clone(),
     };
     Some(SubmoduleContext {
-        tracks: submodule.branch.clone(),
+        tracks: match &submodule.branch {
+            SubmoduleTrackingBranch::Unspecified => None,
+            SubmoduleTrackingBranch::Declared(branch) => Some(branch.clone()),
+        },
         pinned_commit,
     })
 }
@@ -927,6 +935,9 @@ mod git_field_tests {
     use crate::project::RemoteOwnerName;
     use crate::project::RemoteRepositoryName;
     use crate::project::ResolvedBranch;
+    use crate::project::SubmoduleRepoEnrichment;
+    use crate::project::SubmoduleTrackingBranch;
+    use crate::project::SubmoduleUrl;
     use crate::tui::panes::DescriptionState;
     use crate::tui::panes::pane_data;
     use crate::tui::panes::pane_data::DetailField;
@@ -1173,14 +1184,14 @@ mod git_field_tests {
                 name:          "child".to_string(),
                 path:          path.clone(),
                 relative_path: "vendor/child".to_string(),
-                url:           Some("https://github.com/acme/proof".to_string()),
-                branch:        None,
+                url:           SubmoduleUrl::Declared("https://github.com/acme/proof".to_string()),
+                branch:        SubmoduleTrackingBranch::Unspecified,
                 commit:        PinnedCommit::Absent,
                 project_info:  ProjectInfo::default(),
-                git_repo:      Some(GitRepo {
+                git_repo:      SubmoduleRepoEnrichment::Attached(Box::new(GitRepo {
                     repo_info: repository,
                     ..GitRepo::default()
-                }),
+                })),
             }],
         );
         app.project_list.rebuild_path_index();

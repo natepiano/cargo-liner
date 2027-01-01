@@ -14,6 +14,7 @@ use crate::project::Package;
 use crate::project::PackageDeclaredName;
 use crate::project::RootItem;
 use crate::project::RustProject;
+use crate::project::VendoredEntryName;
 use crate::project::VendoredPackage;
 use crate::project::Visibility;
 use crate::project::Workspace;
@@ -265,7 +266,7 @@ fn deep_worktree_prefix_keeps_the_disk_column_at_the_name_floor() -> anyhow::Res
     let mut member = package(&scratch.path().join("linked/member"), LONG_NAME, 1 << 30)?;
     let mut vendored = VendoredPackage {
         path: AbsolutePath::from(scratch.path().join("linked/member/vendor/dependency")),
-        name: Some("dependency-with-a-long-name".to_string()),
+        name: VendoredEntryName::Named("dependency-with-a-long-name".to_string()),
         ..VendoredPackage::default()
     };
     vendored.project_info.disk = DiskMeasurement::TotalOnly(2 << 30);

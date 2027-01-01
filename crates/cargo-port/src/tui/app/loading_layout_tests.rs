@@ -12,9 +12,14 @@ use crate::http::ServiceKind;
 use crate::project::AbsolutePath;
 use crate::project::FileStamp;
 use crate::project::FirstCommit;
+use crate::project::ManifestDescription;
 use crate::project::ManifestFingerprint;
+use crate::project::ManifestHomepage;
+use crate::project::ManifestLicense;
+use crate::project::ManifestRepository;
 use crate::project::NonRustProject;
 use crate::project::PackageRecord;
+use crate::project::ProjectName;
 use crate::project::PublishPolicy;
 use crate::project::RemoteFetchUrl;
 use crate::project::RemoteInfo;
@@ -26,6 +31,7 @@ use crate::project::RepoInfo;
 use crate::project::ResolvedBranch;
 use crate::project::RootItem;
 use crate::project::RustProject;
+use crate::project::TargetSizeMeasurement;
 use crate::project::TrackedRef;
 use crate::project::WorkflowPresence;
 use crate::project::Workspace;
@@ -66,10 +72,13 @@ fn cargo_description(
         name:          "loading-layout".to_string(),
         version:       Version::new(0, 1, 0),
         edition:       "2024".to_string(),
-        description:   description.map(str::to_string),
-        license:       None,
-        homepage:      None,
-        repository:    None,
+        description:   description.map(str::to_string).map_or(
+            ManifestDescription::Unreported,
+            ManifestDescription::Reported,
+        ),
+        license:       ManifestLicense::Unreported,
+        homepage:      ManifestHomepage::Unreported,
+        repository:    ManifestRepository::Unreported,
         manifest_path: AbsolutePath::from(path.as_path().join("Cargo.toml")),
         targets:       Vec::new(),
         publish:       PublishPolicy::Never,
@@ -96,7 +105,7 @@ fn cargo_description(
                 rust_toolchain: None,
                 configs:        std::collections::BTreeMap::new(),
             },
-            out_of_tree_target_bytes: None,
+            out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
         });
     app.scan.manifest_metadata.record_success(path);
     app.scan.bump_generation();
@@ -175,7 +184,7 @@ fn completed_no_repository_probe_resolves_empty_descriptions() -> anyhow::Result
             } else {
                 RootItem::NonRust(NonRustProject::new(
                     path.clone(),
-                    Some("outside-git".to_string()),
+                    ProjectName::Named("outside-git".to_string()),
                 ))
             };
             let mut config = crate::config::CargoPortConfig::default();
@@ -313,7 +322,7 @@ fn non_rust_application() -> (App, AbsolutePath) {
     let path = AbsolutePath::from("/tmp/test/non-rust-project");
     let project = RootItem::NonRust(NonRustProject::new(
         path.clone(),
-        Some("non-rust".to_string()),
+        ProjectName::Named("non-rust".to_string()),
     ));
     let mut config = crate::config::CargoPortConfig::default();
     config.tui.include_non_rust = NonRustInclusion::Include;

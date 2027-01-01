@@ -274,6 +274,7 @@ use crate::project::GitStatus;
 use crate::project::LanguageStats;
 use crate::project::OwnerRepo;
 use crate::project::ProjectFields;
+use crate::project::ProjectLanguageScan;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::TestCounts;
@@ -1619,7 +1620,10 @@ impl App {
                     .is_some_and(|path| {
                         (match self.project_list.at_path(path) {
                             Found(p) if p.visibility == Visibility::Visible => {
-                                p.language_stats.as_ref()
+                                match &p.language_stats {
+                                    ProjectLanguageScan::AwaitingResult => None,
+                                    ProjectLanguageScan::Collected(stats) => Some(stats),
+                                }
                             },
                             Found(_) | UnknownPath | StaleRoute => None,
                         })
@@ -3172,6 +3176,7 @@ mod tests {
     use crate::project::ProjectCiData;
     use crate::project::ProjectCiInfo;
     use crate::project::ProjectFields;
+    use crate::project::ProjectName;
     use crate::project::RemoteFetchUrl;
     use crate::project::RemoteInfo;
     use crate::project::RemoteKind;
@@ -3184,6 +3189,7 @@ mod tests {
     use crate::project::RustInfo;
     use crate::project::RustProject;
     use crate::project::TrackedRef;
+    use crate::project::VendoredEntryName;
     use crate::project::VendoredPackage;
     use crate::project::Visibility::Deleted;
     use crate::project::Visibility::Dismissed;
@@ -4504,6 +4510,9 @@ mod tests {
         use crate::project::ProjectType;
         use crate::project::RootItem;
         use crate::project::Submodule;
+        use crate::project::SubmoduleRepoEnrichment;
+        use crate::project::SubmoduleTrackingBranch;
+        use crate::project::SubmoduleUrl;
         use crate::project::TrackedRef;
         use crate::test_support;
         use crate::tui::app::App;
@@ -5514,11 +5523,11 @@ mod tests {
                 name:          "submod".to_string(),
                 path:          crate::project::AbsolutePath::from(sub_path),
                 relative_path: "submod".to_string(),
-                url:           None,
-                branch:        None,
+                url:           SubmoduleUrl::Unspecified,
+                branch:        SubmoduleTrackingBranch::Unspecified,
                 commit:        PinnedCommit::Absent,
                 project_info:  crate::project::ProjectInfo::default(),
-                git_repo:      None,
+                git_repo:      SubmoduleRepoEnrichment::NotAttached,
             });
             app.ensure_visible_rows_cached();
             app.project_list.set_cursor(0);
@@ -6499,6 +6508,7 @@ mod tests {
         use crate::config::CargoPortConfig;
         use crate::constants::GIT_STATUS_UNREADABLE;
         use crate::constants::GIT_UNREADABLE_LABEL;
+        use crate::http::RepositoryDescription;
         use crate::lint::ArchiveSizeLookup;
         use crate::lint::LintCommand;
         use crate::lint::LintCommandDuration;
@@ -6525,12 +6535,17 @@ mod tests {
         use crate::project::GitStatus;
         use crate::project::HeadState;
         use crate::project::LibraryTargetKind;
+        use crate::project::ManifestDescription;
         use crate::project::ManifestFingerprint;
+        use crate::project::ManifestHomepage;
+        use crate::project::ManifestLicense;
+        use crate::project::ManifestRepository;
         use crate::project::MemberGroup;
         use crate::project::Package;
         use crate::project::PackageDeclaredName;
         use crate::project::PackageRecord;
         use crate::project::PinnedCommit;
+        use crate::project::ProjectCiInfoAccess;
         use crate::project::PublishPolicy;
         use crate::project::PublishStatus;
         use crate::project::RemoteFetchUrl;
@@ -6544,7 +6559,11 @@ mod tests {
         use crate::project::RootItem;
         use crate::project::RustProject;
         use crate::project::Submodule;
+        use crate::project::SubmoduleRepoEnrichment;
+        use crate::project::SubmoduleTrackingBranch;
+        use crate::project::SubmoduleUrl;
         use crate::project::TargetRecord;
+        use crate::project::TargetSizeMeasurement;
         use crate::project::TrackedRef;
         use crate::project::Visibility;
         use crate::project::WorkflowPresence;
@@ -7218,11 +7237,11 @@ mod tests {
                 name:          "vendor/dep".to_string(),
                 path:          AbsolutePath::from(sub_dir),
                 relative_path: "vendor/dep".to_string(),
-                url:           None,
-                branch:        None,
+                url:           SubmoduleUrl::Unspecified,
+                branch:        SubmoduleTrackingBranch::Unspecified,
                 commit:        PinnedCommit::Absent,
                 project_info:  crate::project::ProjectInfo::default(),
-                git_repo:      None,
+                git_repo:      SubmoduleRepoEnrichment::NotAttached,
             });
             render_ui(&mut app);
 
@@ -7258,11 +7277,11 @@ mod tests {
                 name:          "vendor/dep".to_string(),
                 path:          AbsolutePath::from(sub_dir),
                 relative_path: "vendor/dep".to_string(),
-                url:           None,
-                branch:        None,
+                url:           SubmoduleUrl::Unspecified,
+                branch:        SubmoduleTrackingBranch::Unspecified,
                 commit:        PinnedCommit::Absent,
                 project_info:  crate::project::ProjectInfo::default(),
-                git_repo:      None,
+                git_repo:      SubmoduleRepoEnrichment::NotAttached,
             });
             render_ui(&mut app);
 
@@ -8217,10 +8236,10 @@ mod tests {
                 name:          "demo".into(),
                 version:       Version::new(0, 1, 0),
                 edition:       "2021".into(),
-                description:   None,
-                license:       None,
-                homepage:      None,
-                repository:    None,
+                description:   ManifestDescription::Unreported,
+                license:       ManifestLicense::Unreported,
+                homepage:      ManifestHomepage::Unreported,
+                repository:    ManifestRepository::Unreported,
                 manifest_path: AbsolutePath::from(project_dir.join("Cargo.toml")),
                 targets:       vec![make_target("example_a"), make_target("example_b")],
                 publish:       PublishPolicy::Any,
@@ -8243,7 +8262,7 @@ mod tests {
                         rust_toolchain: None,
                         configs:        std::collections::BTreeMap::new(),
                     },
-                    out_of_tree_target_bytes: None,
+                    out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
                 });
             render_ui(&mut app);
 
@@ -8392,11 +8411,11 @@ mod tests {
                 name:          "dependency".to_string(),
                 path:          AbsolutePath::from(child),
                 relative_path: "dependency".to_string(),
-                url:           None,
-                branch:        None,
+                url:           SubmoduleUrl::Unspecified,
+                branch:        SubmoduleTrackingBranch::Unspecified,
                 commit:        PinnedCommit::Unreadable,
                 project_info:  crate::project::ProjectInfo::default(),
-                git_repo:      None,
+                git_repo:      SubmoduleRepoEnrichment::NotAttached,
             });
             app.project_list.set_cursor(0);
             assert!(app.expand());
@@ -8610,7 +8629,7 @@ mod tests {
                 project.path(),
                 app.project_list.repo_info_for(project.path()),
                 app.project_list.git_info_for(project.path()),
-                None,
+                ProjectCiInfoAccess::Unfetched,
                 None,
                 false,
             );
@@ -9591,7 +9610,7 @@ mod tests {
             app.project_list.handle_repo_meta(
                 &project_dir,
                 7,
-                Some("A useful demo repo".to_string()),
+                RepositoryDescription::Text("A useful demo repo".to_string()),
             );
             app.panes.git.viewport.set_pos(1);
             render_ui(&mut app);
@@ -9716,7 +9735,7 @@ mod tests {
                         rust_toolchain: None,
                         configs:        std::collections::BTreeMap::new(),
                     },
-                    out_of_tree_target_bytes: None,
+                    out_of_tree_target_bytes: TargetSizeMeasurement::AwaitingExternalWalk,
                 });
 
             app.open_ready_confirmation_for_test(ConfirmAction::Clean(AbsolutePath::from(
@@ -9751,10 +9770,16 @@ mod tests {
                 name:          "demo".into(),
                 version:       Version::new(0, 1, 0),
                 edition:       "2021".into(),
-                description:   None,
-                license:       license.map(String::from),
-                homepage:      homepage.map(String::from),
-                repository:    repository.map(String::from),
+                description:   ManifestDescription::Unreported,
+                license:       license
+                    .map(String::from)
+                    .map_or(ManifestLicense::Unreported, ManifestLicense::Reported),
+                homepage:      homepage
+                    .map(String::from)
+                    .map_or(ManifestHomepage::Unreported, ManifestHomepage::Reported),
+                repository:    repository
+                    .map(String::from)
+                    .map_or(ManifestRepository::Unreported, ManifestRepository::Reported),
                 manifest_path: manifest,
                 targets:       Vec::new(),
                 publish:       PublishPolicy::Any,
@@ -9773,7 +9798,7 @@ mod tests {
                     rust_toolchain: None,
                     configs:        std::collections::BTreeMap::new(),
                 },
-                out_of_tree_target_bytes: None,
+                out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
             };
             app.scan
                 .metadata_store_handle()
@@ -9915,7 +9940,7 @@ mod tests {
                         rust_toolchain: None,
                         configs:        std::collections::BTreeMap::new(),
                     },
-                    out_of_tree_target_bytes: Some(42 * 1024 * 1024),
+                    out_of_tree_target_bytes: TargetSizeMeasurement::Measured(42 * 1024 * 1024),
                 });
             }
 
@@ -9953,19 +9978,24 @@ mod tests {
                     name:          pkg_name,
                     version:       Version::new(0, 1, 0),
                     edition:       "2021".into(),
-                    description:   None,
-                    license:       None,
-                    homepage:      None,
-                    repository:    None,
+                    description:   ManifestDescription::Unreported,
+                    license:       ManifestLicense::Unreported,
+                    homepage:      ManifestHomepage::Unreported,
+                    repository:    ManifestRepository::Unreported,
                     manifest_path: manifest,
                     targets:       Vec::new(),
                     publish:       PublishPolicy::Any,
                 };
                 let mut packages = std::collections::HashMap::new();
                 packages.insert(pkg_id, pkg);
+                let target_directory = AbsolutePath::from(target_dir);
                 let workspace_metadata = WorkspaceMetadata {
+                    out_of_tree_target_bytes: TargetSizeMeasurement::initial(
+                        &target_directory,
+                        &root,
+                    ),
                     declared_checkout_root: root.clone(),
-                    target_directory: AbsolutePath::from(target_dir),
+                    target_directory,
                     packages,
                     fingerprint: ManifestFingerprint {
                         manifest:       FileStamp {
@@ -9975,7 +10005,6 @@ mod tests {
                         rust_toolchain: None,
                         configs:        std::collections::BTreeMap::new(),
                     },
-                    out_of_tree_target_bytes: None,
                 };
                 // Route through handle_bg_msg so the TargetDirIndex gets
                 // refreshed alongside the store (Step 6c handler path).
@@ -10836,16 +10865,25 @@ mod tests {
         use crate::project::FileStamp;
         use crate::project::FirstCommit;
         use crate::project::LibraryTargetKind;
+        use crate::project::ManifestDescription;
         use crate::project::ManifestFingerprint;
+        use crate::project::ManifestHomepage;
+        use crate::project::ManifestLicense;
+        use crate::project::ManifestRepository;
         use crate::project::PackageRecord;
         use crate::project::PinnedCommit;
         use crate::project::ProjectInfo;
+        use crate::project::ProjectName;
         use crate::project::PublishPolicy;
         use crate::project::PublishStatus;
         use crate::project::RemoteList;
         use crate::project::ResolvedBranch;
         use crate::project::Submodule;
+        use crate::project::SubmoduleRepoEnrichment;
+        use crate::project::SubmoduleTrackingBranch;
+        use crate::project::SubmoduleUrl;
         use crate::project::TargetRecord;
+        use crate::project::TargetSizeMeasurement;
         use crate::project::TrackedRef;
         use crate::project::WorkspaceMetadata;
         use crate::project::WorktreeHealth::Normal;
@@ -10864,11 +10902,11 @@ mod tests {
                 name:          name.to_string(),
                 path:          test_path(path),
                 relative_path: name.to_string(),
-                url:           None,
-                branch:        None,
+                url:           SubmoduleUrl::Unspecified,
+                branch:        SubmoduleTrackingBranch::Unspecified,
                 commit:        PinnedCommit::Absent,
                 project_info:  ProjectInfo::default(),
-                git_repo:      None,
+                git_repo:      SubmoduleRepoEnrichment::NotAttached,
             }
         }
 
@@ -11053,10 +11091,10 @@ mod tests {
                 name:          "demo".into(),
                 version:       Version::new(0, 1, 0),
                 edition:       "2021".into(),
-                description:   None,
-                license:       None,
-                homepage:      None,
-                repository:    None,
+                description:   ManifestDescription::Unreported,
+                license:       ManifestLicense::Unreported,
+                homepage:      ManifestHomepage::Unreported,
+                repository:    ManifestRepository::Unreported,
                 manifest_path: AbsolutePath::from(project_path.as_path().join("Cargo.toml")),
                 targets:       vec![crate::project::TargetRecord {
                     name:              example_name.to_string(),
@@ -11088,7 +11126,7 @@ mod tests {
                         rust_toolchain: None,
                         configs:        std::collections::BTreeMap::new(),
                     },
-                    out_of_tree_target_bytes: None,
+                    out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
                 });
         }
 
@@ -11258,10 +11296,10 @@ mod tests {
                 name: "demo".into(),
                 version: Version::new(0, 1, 0),
                 edition: "2021".into(),
-                description: None,
-                license: None,
-                homepage: None,
-                repository: None,
+                description: ManifestDescription::Unreported,
+                license: ManifestLicense::Unreported,
+                homepage: ManifestHomepage::Unreported,
+                repository: ManifestRepository::Unreported,
                 manifest_path,
                 targets: vec![example],
                 publish: PublishPolicy::Any,
@@ -11280,7 +11318,7 @@ mod tests {
                     rust_toolchain: None,
                     configs:        std::collections::BTreeMap::new(),
                 },
-                out_of_tree_target_bytes: None,
+                out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
             };
             let generation = app
                 .scan
@@ -11351,9 +11389,9 @@ mod tests {
 
         #[test]
         fn initial_metadata_roots_skips_non_rust_leaves() {
-            let non_rust = RootItem::NonRust(crate::project::NonRustProject::new(
+            let non_rust = RootItem::NonRust(NonRustProject::new(
                 super::test_path("~/notes"),
-                Some("notes".into()),
+                ProjectName::Named("notes".into()),
             ));
             let pkg = make_project(Some("pkg"), "~/pkg");
             let roots = startup::initial_metadata_roots(&super::as_entries(vec![non_rust, pkg]));
@@ -11707,6 +11745,9 @@ mod tests {
         use crate::lint::LintRunPhase;
         use crate::project::PinnedCommit;
         use crate::project::Submodule;
+        use crate::project::SubmoduleRepoEnrichment;
+        use crate::project::SubmoduleTrackingBranch;
+        use crate::project::SubmoduleUrl;
         use crate::tui::columns;
         use crate::tui::columns::LintColumnStatus;
         use crate::tui::panes;
@@ -11730,11 +11771,11 @@ mod tests {
                     name:          "lib/linux_x64".to_string(),
                     path:          AbsolutePath::from(sub_path.clone()),
                     relative_path: "lib/linux_x64".to_string(),
-                    url:           None,
-                    branch:        None,
+                    url:           SubmoduleUrl::Unspecified,
+                    branch:        SubmoduleTrackingBranch::Unspecified,
                     commit:        PinnedCommit::Absent,
                     project_info:  crate::project::ProjectInfo::default(),
-                    git_repo:      None,
+                    git_repo:      SubmoduleRepoEnrichment::NotAttached,
                 }],
             });
 
@@ -13271,6 +13312,7 @@ mod tests {
         use crate::config::LintIndicator;
         use crate::constants::IN_SYNC;
         use crate::constants::NO_REMOTE_SYNC;
+        use crate::http::RepositoryDescription;
         use crate::lint::CachedLintStatus;
         use crate::lint::LintRun;
         use crate::lint::LintRunDuration;
@@ -13279,6 +13321,7 @@ mod tests {
         use crate::lint::LintRunStatus;
         use crate::project::AbsolutePath;
         use crate::project::AheadBehind;
+        use crate::project::CachedWorkspaceMetadata;
         use crate::project::CheckoutBisect;
         use crate::project::CommitDate;
         use crate::project::Comparison;
@@ -13286,11 +13329,19 @@ mod tests {
         use crate::project::FINGERPRINT_CAPTURES;
         use crate::project::FileStamp;
         use crate::project::FirstCommit;
+        use crate::project::GitHubDescription;
         use crate::project::GithubRunCount;
         use crate::project::HeadState;
+        use crate::project::ManifestDescription;
         use crate::project::ManifestFingerprint;
+        use crate::project::ManifestHomepage;
+        use crate::project::ManifestLicense;
+        use crate::project::ManifestRepository;
         use crate::project::Package;
         use crate::project::PackageRecord;
+        use crate::project::ProjectCiInfoAccess;
+        use crate::project::ProjectLanguageScan;
+        use crate::project::ProjectName;
         use crate::project::ProjectPrData;
         use crate::project::ProjectPrInfo;
         use crate::project::PublishPolicy;
@@ -13303,6 +13354,7 @@ mod tests {
         use crate::project::ResolvedBranch;
         use crate::project::RootItem;
         use crate::project::RustProject;
+        use crate::project::TargetSizeMeasurement;
         use crate::project::TrackedRef;
         use crate::project::WorkspaceMetadata;
         use crate::project::WorktreeGroup;
@@ -13414,11 +13466,11 @@ mod tests {
                 ),
                 Some(CiStatus::Passed)
             );
-            assert!(
+            assert!(matches!(
                 app.project_list
-                    .ci_info_for(test_path("~/ws/core").as_path())
-                    .is_some()
-            );
+                    .ci_info_for(test_path("~/ws/core").as_path()),
+                ProjectCiInfoAccess::Loaded(_)
+            ));
             // Member resolves to the same entry-level ci_data as the workspace root.
             assert!(matches!(
                 app.project_list
@@ -13779,7 +13831,7 @@ mod tests {
             app.project_list.handle_repo_meta(
                 primary_path.as_path(),
                 42,
-                Some("a great repo".to_string()),
+                RepositoryDescription::Text("a great repo".to_string()),
             );
 
             let read_description = |p: &Path| {
@@ -13787,16 +13839,19 @@ mod tests {
                     .entry_containing(p)
                     .and_then(|entry| entry.git_repo.as_ref())
                     .and_then(|repo| repo.github_info.as_ref())
-                    .and_then(|gh| gh.description.clone())
+                    .and_then(|gh| match &gh.description {
+                        GitHubDescription::NotProvided => None,
+                        GitHubDescription::Text(text) => Some(text.as_str()),
+                    })
             };
 
             assert_eq!(
                 read_description(primary_path.as_path()),
-                Some("a great repo".to_string()),
+                Some("a great repo"),
             );
             assert_eq!(
                 read_description(linked_path.as_path()),
-                Some("a great repo".to_string()),
+                Some("a great repo"),
                 "linked worktree should see the primary's fetched description",
             );
         }
@@ -13841,7 +13896,10 @@ mod tests {
                 Some(crate::project::ProjectCiData::Loaded(_))
             ));
             // Member inside the workspace also shares the entry-level ci_data.
-            assert!(app.project_list.ci_info_for(member.path()).is_some());
+            assert!(matches!(
+                app.project_list.ci_info_for(member.path()),
+                ProjectCiInfoAccess::Loaded(_)
+            ));
         }
 
         #[test]
@@ -14126,7 +14184,7 @@ mod tests {
 
             let non_rust = RootItem::NonRust(NonRustProject::new(
                 AbsolutePath::from(non_rust_dir.clone()),
-                Some(".claude".to_string()),
+                ProjectName::Named(".claude".to_string()),
             ));
             let workspace = RootItem::Rust(RustProject::Workspace(Workspace {
                 path: AbsolutePath::from(workspace_dir.clone()),
@@ -14626,13 +14684,8 @@ mod tests {
                 .vendored_at_path(vendored_path.as_path())
                 .expect("member-owned vendored package should be addressable by path");
             assert_eq!(vendored.project_info.disk.total(), Some(4097));
-            assert_eq!(
-                vendored
-                    .project_info
-                    .language_stats
-                    .as_ref()
-                    .map(|s| s.entries.len()),
-                Some(1)
+            assert!(
+                matches!(&vendored.project_info.language_stats, ProjectLanguageScan::Collected(stats) if stats.entries.len() == 1)
             );
             assert_eq!(
                 vendored.crates_io,
@@ -14707,10 +14760,10 @@ mod tests {
                 name:          "helper".into(),
                 version:       Version::new(0, 4, 0),
                 edition:       "2024".into(),
-                description:   None,
-                license:       None,
-                homepage:      None,
-                repository:    None,
+                description:   ManifestDescription::Unreported,
+                license:       ManifestLicense::Unreported,
+                homepage:      ManifestHomepage::Unreported,
+                repository:    ManifestRepository::Unreported,
                 manifest_path: AbsolutePath::from(vendored_path.as_path().join("Cargo.toml")),
                 targets:       vec![crate::project::TargetRecord {
                     name:              "helper".into(),
@@ -14729,7 +14782,7 @@ mod tests {
                 target_directory: test_path("~/app/target"),
                 packages,
                 fingerprint: fake_fingerprint(),
-                out_of_tree_target_bytes: None,
+                out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
             };
 
             app.project_list
@@ -16223,7 +16276,7 @@ mod tests {
                 ),
                 packages:                 HashMap::new(),
                 fingerprint:              fake_fingerprint(),
-                out_of_tree_target_bytes: None,
+                out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
             }
         }
 
@@ -16311,12 +16364,14 @@ mod tests {
                 "metadata.seen records the arrived workspace"
             );
             assert!(
-                app.scan
-                    .metadata_store_handle()
-                    .lock()
-                    .expect("store lock")
-                    .get(&workspace_root)
-                    .is_some(),
+                matches!(
+                    app.scan
+                        .metadata_store_handle()
+                        .lock()
+                        .expect("store lock")
+                        .get(&workspace_root),
+                    CachedWorkspaceMetadata::Cached(_)
+                ),
                 "successful metadata was upserted into the store"
             );
             assert!(
@@ -16487,12 +16542,14 @@ mod tests {
                 "stale-generation arrival does not advance metadata.seen"
             );
             assert!(
-                app.scan
-                    .metadata_store_handle()
-                    .lock()
-                    .expect("store")
-                    .get(&workspace_root)
-                    .is_none(),
+                matches!(
+                    app.scan
+                        .metadata_store_handle()
+                        .lock()
+                        .expect("store")
+                        .get(&workspace_root),
+                    CachedWorkspaceMetadata::NotCached
+                ),
                 "stale-generation arrival does not upsert"
             );
         }
@@ -16701,7 +16758,7 @@ mod tests {
             app.handle_bg_msg(BackgroundMsg::ScanResult {
                 projects:     vec![RootItem::NonRust(NonRustProject::new(
                     root.clone(),
-                    Some("a".into()),
+                    ProjectName::Named("a".into()),
                 ))],
                 disk_entries: Vec::new(),
             });
@@ -17078,7 +17135,7 @@ mod tests {
                     target_directory:         custom_target,
                     packages:                 HashMap::new(),
                     fingerprint:              fake_fingerprint(),
-                    out_of_tree_target_bytes: None,
+                    out_of_tree_target_bytes: TargetSizeMeasurement::AwaitingExternalWalk,
                 });
 
             assert!(
@@ -17120,7 +17177,7 @@ mod tests {
                     target_directory:         custom_target,
                     packages:                 HashMap::new(),
                     fingerprint:              fake_fingerprint(),
-                    out_of_tree_target_bytes: None,
+                    out_of_tree_target_bytes: TargetSizeMeasurement::AwaitingExternalWalk,
                 });
 
             assert!(
@@ -18189,7 +18246,7 @@ mod tests {
                     target_directory:         target_dir.clone(),
                     packages:                 HashMap::new(),
                     fingerprint:              fake_fingerprint(),
-                    out_of_tree_target_bytes: None,
+                    out_of_tree_target_bytes: TargetSizeMeasurement::AwaitingExternalWalk,
                 });
             }
 
@@ -18199,14 +18256,14 @@ mod tests {
                 bytes: 1_234_567,
             });
 
-            let stamped = app
-                .scan
-                .metadata_store_handle()
-                .lock()
-                .expect("lock test store")
-                .get(&workspace_root)
-                .and_then(|s| s.out_of_tree_target_bytes);
-            assert_eq!(stamped, Some(1_234_567));
+            let store = app.scan.metadata_store_handle();
+            let guard = store.lock().expect("lock test store");
+            assert!(matches!(
+                guard.get(&workspace_root),
+                CachedWorkspaceMetadata::Cached(metadata)
+                    if metadata.out_of_tree_target_bytes == TargetSizeMeasurement::Measured(1_234_567)
+            ));
+            drop(guard);
         }
 
         #[test]
@@ -18238,10 +18295,10 @@ mod tests {
                 name: "demo".into(),
                 version: Version::new(0, 1, 0),
                 edition: "2024".into(),
-                description: None,
-                license: None,
-                homepage: None,
-                repository: None,
+                description: ManifestDescription::Unreported,
+                license: ManifestLicense::Unreported,
+                homepage: ManifestHomepage::Unreported,
+                repository: ManifestRepository::Unreported,
                 manifest_path,
                 targets: vec![
                     crate::project::TargetRecord {
@@ -18267,7 +18324,7 @@ mod tests {
                 target_directory: AbsolutePath::from(project_path.as_path().join("target")),
                 packages,
                 fingerprint: fake_fingerprint(),
-                out_of_tree_target_bytes: None,
+                out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
             };
             let generation = app
                 .scan
@@ -18375,10 +18432,15 @@ mod tests {
         use crate::lint::LintRunPhase;
         use crate::lint::LintTriggerDecision;
         use crate::project::FileStamp;
+        use crate::project::ManifestDescription;
         use crate::project::ManifestFingerprint;
+        use crate::project::ManifestHomepage;
+        use crate::project::ManifestLicense;
+        use crate::project::ManifestRepository;
         use crate::project::PackageRecord;
         use crate::project::PublishPolicy;
         use crate::project::TargetRecord;
+        use crate::project::TargetSizeMeasurement;
         use crate::project::WorkspaceMetadata;
         use crate::tui::keymap::TargetsAction;
         use crate::tui::panes;
@@ -18403,10 +18465,10 @@ mod tests {
                 name:          package_name.to_string(),
                 version:       Version::new(0, 1, 0),
                 edition:       "2021".to_string(),
-                description:   None,
-                license:       None,
-                homepage:      None,
-                repository:    None,
+                description:   ManifestDescription::Unreported,
+                license:       ManifestLicense::Unreported,
+                homepage:      ManifestHomepage::Unreported,
+                repository:    ManifestRepository::Unreported,
                 manifest_path: AbsolutePath::from(root.as_path().join("Cargo.toml")),
                 targets:       vec![target],
                 publish:       PublishPolicy::Any,
@@ -18431,7 +18493,7 @@ mod tests {
                     rust_toolchain: None,
                     configs:        BTreeMap::new(),
                 },
-                out_of_tree_target_bytes: None,
+                out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
             }
         }
 
@@ -18447,10 +18509,10 @@ mod tests {
                         name:          (*name).to_string(),
                         version:       Version::new(0, 1, 0),
                         edition:       "2021".to_string(),
-                        description:   None,
-                        license:       None,
-                        homepage:      None,
-                        repository:    None,
+                        description:   ManifestDescription::Unreported,
+                        license:       ManifestLicense::Unreported,
+                        homepage:      ManifestHomepage::Unreported,
+                        repository:    ManifestRepository::Unreported,
                         manifest_path: AbsolutePath::from(member_root.as_path().join("Cargo.toml")),
                         targets:       vec![TargetRecord {
                             name:              example_name.clone(),
@@ -18486,7 +18548,7 @@ mod tests {
                     rust_toolchain: None,
                     configs:        BTreeMap::new(),
                 },
-                out_of_tree_target_bytes: None,
+                out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
             }
         }
 
@@ -19932,7 +19994,12 @@ mod tests {
     }
 
     fn make_non_rust_project(name: Option<&str>, path: &str) -> RootItem {
-        RootItem::NonRust(NonRustProject::new(test_path(path), name.map(String::from)))
+        RootItem::NonRust(NonRustProject::new(
+            test_path(path),
+            name.map_or(ProjectName::Unnamed, |name| {
+                ProjectName::Named(name.to_string())
+            }),
+        ))
     }
 
     fn make_workspace_project(name: Option<&str>, path: &str) -> RootItem {
@@ -20049,7 +20116,9 @@ mod tests {
     fn make_vendored(name: Option<&str>, path: &str) -> VendoredPackage {
         VendoredPackage {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map_or(VendoredEntryName::Unnamed, |name| {
+                VendoredEntryName::Named(name.to_string())
+            }),
             ..VendoredPackage::default()
         }
     }

@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use super::App;
 use crate::constants::GIT_DIR;
 use crate::project::AbsolutePath;
+use crate::project::CachedWorkspaceMetadata;
 use crate::project::DispatchFreshness;
 use crate::project::FileStamp;
 use crate::project::ManifestFingerprint;
 use crate::project::RootItem;
 use crate::project::RustProject;
+use crate::project::TargetSizeMeasurement;
 use crate::project::Workspace;
 use crate::project::WorkspaceMetadata;
 use crate::scan::BackgroundMsg;
@@ -50,7 +52,7 @@ fn metadata(root: &AbsolutePath) -> WorkspaceMetadata {
             rust_toolchain: None,
             configs:        BTreeMap::new(),
         },
-        out_of_tree_target_bytes: None,
+        out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
     }
 }
 
@@ -78,7 +80,7 @@ fn repeated_checkout_replacements_release_metadata() -> anyhow::Result<()> {
     assert_eq!(
         roots
             .iter()
-            .filter(|root| guard.get(root).is_some())
+            .filter(|root| matches!(guard.get(root), CachedWorkspaceMetadata::Cached(_)))
             .count(),
         1,
         "only the current checkout owns cached metadata"
@@ -113,7 +115,7 @@ fn removed_checkout_reply_cannot_restore_metadata() -> anyhow::Result<()> {
     });
     let guard = store.lock().map_err(|error| anyhow::anyhow!("{error}"))?;
     assert!(
-        guard.get(&retired).is_none(),
+        matches!(guard.get(&retired), CachedWorkspaceMetadata::NotCached),
         "late replies cannot recreate an owner"
     );
     assert!(!guard.dispatch_generations.contains_key(&retired));
@@ -146,7 +148,7 @@ fn recreated_checkout_rejects_its_previous_lifetime_stamp() -> anyhow::Result<()
         DispatchFreshness::Current
     );
     assert!(
-        guard.get(&root).is_none(),
+        matches!(guard.get(&root), CachedWorkspaceMetadata::NotCached),
         "recreated checkout has no metadata yet"
     );
     drop(guard);

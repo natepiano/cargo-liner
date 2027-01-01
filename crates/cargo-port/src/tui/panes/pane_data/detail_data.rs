@@ -43,12 +43,19 @@ use super::package_data::PackageVersion;
 use super::package_data::StructureCounts;
 use super::package_data::WorktreeGroupSummary;
 use super::project;
+use crate::project::CachedWorkspaceMetadata;
 use crate::project::CratesIoRelease;
 use crate::project::CratesIoReleaseState;
 use crate::project::DiskMeasurement;
+use crate::project::ManifestHomepage;
+use crate::project::ManifestLicense;
+use crate::project::ManifestRepository;
 use crate::project::PackageMetadataLookup;
 use crate::project::ProjectFields;
+use crate::project::ProjectName;
 use crate::project::PublishStatus;
+use crate::project::SubmoduleUrl;
+use crate::project::VendoredEntryName;
 use crate::scan;
 use crate::tui::panes::DescriptionBlock;
 use crate::tui::panes::DescriptionState;
@@ -374,7 +381,10 @@ pub fn build_pane_data_for_submodule(app: &App, submodule: &Submodule) -> Detail
             primary_section:          None,
             path:                     display_path,
             version:                  PackageVersion::Submodule(submodule.commit.clone()),
-            description:              DescriptionState::from(submodule.url.clone()),
+            description:              match &submodule.url {
+                SubmoduleUrl::Unspecified => DescriptionState::KnownEmpty,
+                SubmoduleUrl::Declared(url) => DescriptionState::from(Some(url.clone())),
+            },
             crates_io_rows:           Vec::new(),
             types:                    None,
             disk:                     submodule.project_info.disk,
@@ -451,7 +461,7 @@ fn build_pane_data_for_workspace(
             abs_path,
             display_path,
             name: ws.package_label().into_string(),
-            package_presence: PackagePresence::from(ws.name().is_some()),
+            package_presence: PackagePresence::from(matches!(ws.name(), ProjectName::Named(_))),
             cargo: Some(cargo),
             worktree_item: worktree_item_ref,
             stats_rows,
@@ -578,7 +588,8 @@ fn crates_io_section(
 ) -> CratesIoSection {
     if !rust_info.is_some_and(|r| r.cargo.publish_status() == PublishStatus::Publishable)
         && !vendored.is_some_and(|v| {
-            v.cargo.publish_status() == PublishStatus::Publishable && v.name.is_some()
+            v.cargo.publish_status() == PublishStatus::Publishable
+                && matches!(v.name, VendoredEntryName::Named(_))
         })
     {
         return CratesIoSection::NotPublishable;
@@ -625,9 +636,18 @@ fn manifest_fields_from(package_record: Option<&PackageRecord>) -> ManifestField
     let (version, description) = package_data::version_and_description(package_record);
     ManifestFields {
         edition: package_record.map(|pkg| pkg.edition.clone()),
-        license: package_record.and_then(|pkg| pkg.license.clone()),
-        homepage: package_record.and_then(|pkg| pkg.homepage.clone()),
-        repository: package_record.and_then(|pkg| pkg.repository.clone()),
+        license: package_record.and_then(|pkg| match &pkg.license {
+            ManifestLicense::Unreported => None,
+            ManifestLicense::Reported(value) => Some(value.clone()),
+        }),
+        homepage: package_record.and_then(|pkg| match &pkg.homepage {
+            ManifestHomepage::Unreported => None,
+            ManifestHomepage::Reported(value) => Some(value.clone()),
+        }),
+        repository: package_record.and_then(|pkg| match &pkg.repository {
+            ManifestRepository::Unreported => None,
+            ManifestRepository::Reported(value) => Some(value.clone()),
+        }),
         version,
         description,
     }
@@ -890,11 +910,12 @@ pub(super) fn collect_metadata_fields(
         manifest.description,
         crate::tui::panes::DescriptionState::Pending
     ) && is_workspace
-        && app
-            .scan
-            .metadata_store_handle()
-            .lock()
-            .is_ok_and(|store| store.get(abs_path_owned).is_some())
+        && app.scan.metadata_store_handle().lock().is_ok_and(|store| {
+            matches!(
+                store.get(abs_path_owned),
+                CachedWorkspaceMetadata::Cached(_)
+            )
+        })
     {
         manifest.description = DescriptionState::KnownEmpty;
     }
@@ -1012,6 +1033,7 @@ mod tests {
     use crate::project::CratesIoReleaseState;
     use crate::project::PublishStatus;
     use crate::project::RustInfo;
+    use crate::project::VendoredEntryName;
     use crate::project::VendoredPackage;
 
     fn release(version: &str, prerelease: Option<&str>, downloads: u64) -> CratesIoRelease {
@@ -1086,7 +1108,7 @@ mod tests {
             ..RustInfo::default()
         };
         let vendored = VendoredPackage {
-            name: Some("demo".to_string()),
+            name: VendoredEntryName::Named("demo".to_string()),
             crates_io: CratesIoReleaseState::Released(vendored_release.clone()),
             ..VendoredPackage::default()
         };

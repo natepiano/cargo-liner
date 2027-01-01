@@ -11,7 +11,11 @@ use tui_pane::ColorMode;
 use super::data;
 use super::data::TargetLookupContext;
 use crate::project::AbsolutePath;
+use crate::project::ManifestDescription;
 use crate::project::ManifestFingerprint;
+use crate::project::ManifestHomepage;
+use crate::project::ManifestLicense;
+use crate::project::ManifestRepository;
 use crate::project::Package;
 use crate::project::PackageDeclaredName;
 use crate::project::PackageRecord;
@@ -19,6 +23,7 @@ use crate::project::PublishPolicy;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::TargetRecord;
+use crate::project::TargetSizeMeasurement;
 use crate::project::WorkspaceMetadata;
 use crate::project::WorktreeGroup;
 use crate::tui::panes::PaneId;
@@ -35,10 +40,10 @@ fn checkout_metadata(root: &Path) -> anyhow::Result<WorkspaceMetadata> {
         name:          "proof_crate".to_string(),
         version:       Version::new(0, 1, 0),
         edition:       "2024".to_string(),
-        description:   None,
-        license:       None,
-        homepage:      None,
-        repository:    None,
+        description:   ManifestDescription::Unreported,
+        license:       ManifestLicense::Unreported,
+        homepage:      ManifestHomepage::Unreported,
+        repository:    ManifestRepository::Unreported,
         manifest_path: AbsolutePath::from(root.join("Cargo.toml")),
         targets:       vec![TargetRecord {
             name:              "proof_crate".to_string(),
@@ -59,7 +64,7 @@ fn checkout_metadata(root: &Path) -> anyhow::Result<WorkspaceMetadata> {
         ))
         .collect(),
         fingerprint:              ManifestFingerprint::capture(root)?,
-        out_of_tree_target_bytes: None,
+        out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
     })
 }
 

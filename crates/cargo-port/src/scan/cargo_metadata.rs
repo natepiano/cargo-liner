@@ -36,6 +36,7 @@ use crate::constants::CARGO_TOML;
 use crate::http::HttpClient;
 use crate::project::AbsolutePath;
 use crate::project::ManifestFingerprint;
+use crate::project::MetadataTargetDirectory;
 use crate::project::RootItem;
 use crate::project::WorkspaceMetadata;
 use crate::project::WorkspaceMetadataStore;
@@ -275,16 +276,17 @@ impl MetadataDispatchContext {
             .disk_usage
             .for_target(project, target)
     }
-    /// Lock the store briefly and clone the resolved `target_directory`
-    /// for any `path` inside a known workspace. Callers that hold a live
-    /// `App` should use `App::resolve_target_dir` instead; this shim
-    /// exists for the watcher, which holds the dispatch context but has
-    /// no direct App handle.
+    /// Hold the store lock only while resolving and cloning `target_directory`
+    /// for a path in a known workspace. The watcher has a `MetadataDispatchContext`
+    /// without an `App` handle. Callers with an `App` use `Scan::resolve_target_dir`.
     pub(crate) fn resolved_target_dir(&self, path: &AbsolutePath) -> Option<AbsolutePath> {
         self.metadata_store
             .lock()
             .ok()
-            .and_then(|store| store.resolved_target_dir(path).cloned())
+            .and_then(|store| match store.resolved_target_dir(path) {
+                MetadataTargetDirectory::MetadataUnavailable => None,
+                MetadataTargetDirectory::Resolved(path) => Some(path.clone()),
+            })
     }
 }
 
@@ -527,7 +529,9 @@ mod tests {
 
     use super::*;
     use crate::constants::SCAN_METADATA_CONCURRENCY;
+    use crate::project::NonRustProject;
     use crate::project::Package;
+    use crate::project::ProjectName;
     use crate::project::RustProject;
     use crate::project::Workspace;
     use crate::project::WorktreeStatus;
@@ -812,9 +816,9 @@ mod tests {
 
     #[test]
     fn collect_cargo_metadata_roots_skips_non_rust_projects() {
-        let non_rust = RootItem::NonRust(crate::project::NonRustProject::new(
+        let non_rust = RootItem::NonRust(NonRustProject::new(
             AbsolutePath::from("/notes"),
-            Some("notes".into()),
+            ProjectName::Named("notes".into()),
         ));
         let pkg = make_package(Some("pkg"), "/pkg", false, Some("/pkg"));
 

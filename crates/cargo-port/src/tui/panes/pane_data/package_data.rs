@@ -22,11 +22,14 @@ use super::TESTS_TOTAL_LABEL;
 use super::TESTS_UNIT_LABEL;
 use super::TestCounts;
 use super::Workspace;
+use crate::project::CachedWorkspaceMetadata;
 use crate::project::CheckoutMetadataCoverage;
 use crate::project::DiskMeasurement;
 use crate::project::LibraryTargetKind;
+use crate::project::ManifestDescription;
 use crate::project::PinnedCommit;
 use crate::project::ProjectFields;
+use crate::project::TargetSizeMeasurement;
 use crate::tui::panes::DescriptionState;
 use crate::tui::state::CiDisplay;
 use crate::tui::state::LintDisplay;
@@ -433,8 +436,9 @@ pub(super) fn version_and_description(
     pkg: Option<&PackageRecord>,
 ) -> (Option<String>, DescriptionState) {
     let version = pkg.map(|p| p.version.to_string());
-    let description = pkg.map_or(DescriptionState::Pending, |p| {
-        DescriptionState::from(p.description.clone())
+    let description = pkg.map_or(DescriptionState::Pending, |p| match &p.description {
+        ManifestDescription::Unreported => DescriptionState::KnownEmpty,
+        ManifestDescription::Reported(text) => DescriptionState::from(Some(text.clone())),
     });
     (version, description)
 }
@@ -449,12 +453,17 @@ pub(super) fn lookup_out_of_tree_target_bytes(app: &App, abs_path: &AbsolutePath
     let CheckoutMetadataCoverage::Checkout(root) = guard.containing_checkout_root(abs_path) else {
         return None;
     };
-    let snap = guard.get(root)?;
+    let CachedWorkspaceMetadata::Cached(snap) = guard.get(root) else {
+        return None;
+    };
     let is_in_tree = snap
         .target_directory
         .as_path()
         .starts_with(snap.declared_checkout_root.as_path());
-    let bytes = (!is_in_tree).then_some(snap.out_of_tree_target_bytes)?;
+    let bytes = match snap.out_of_tree_target_bytes {
+        TargetSizeMeasurement::Measured(bytes) => (!is_in_tree).then_some(bytes),
+        TargetSizeMeasurement::InTreeTarget | TargetSizeMeasurement::AwaitingExternalWalk => None,
+    };
     drop(guard);
     bytes
 }

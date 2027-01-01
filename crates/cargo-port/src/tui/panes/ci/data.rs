@@ -2,6 +2,7 @@ use crate::ci::CiRun;
 use crate::constants::GIT_UNREADABLE_LABEL;
 use crate::project;
 use crate::project::GitOrigin;
+use crate::project::ProjectCiInfoAccess;
 use crate::project::RemoteFetchUrl;
 use crate::project::RepoInfo;
 use crate::tui::app::App;
@@ -55,7 +56,9 @@ pub fn build_ci_data(app: &App) -> CiData {
         .as_ref()
         .and_then(|owner| app.project_list.git_info_for(owner.as_path()));
     let repo_info = selected_path.and_then(|path| app.project_list.repo_info_for(path));
-    let project_ci_info = selected_path.and_then(|path| app.project_list.ci_info_for(path));
+    let project_ci_info = selected_path.map_or(ProjectCiInfoAccess::Unfetched, |path| {
+        app.project_list.ci_info_for(path)
+    });
     let current_branch = selected_path
         .and_then(|path| app.project_list.current_branch_for(path))
         .map(str::to_string);
@@ -71,7 +74,7 @@ pub fn build_ci_data(app: &App) -> CiData {
             && ci_owner
                 .as_ref()
                 .is_some_and(|owner| app.ci.display_mode_label_for(owner.as_path()) == "branch")
-    }) && project_ci_info.is_some_and(|info| !info.runs.is_empty())
+    }) && matches!(project_ci_info, ProjectCiInfoAccess::Loaded(info) if !info.runs.is_empty())
         && ci_runs.is_empty();
     // `CiRemoteAccess::of(repo_info)` checks GitHub remote access independently of branch upstream
     // tracking, since a branch without upstream still belongs to that repository.
@@ -112,7 +115,7 @@ pub fn build_ci_data(app: &App) -> CiData {
         CiEmptyState::NoWorkflowConfigured
     } else if is_fetching {
         CiEmptyState::Fetching
-    } else if project_ci_info.is_none() || !app.scan.is_complete() {
+    } else if matches!(project_ci_info, ProjectCiInfoAccess::Unfetched) || !app.scan.is_complete() {
         CiEmptyState::Loading
     } else if branch_filtered_empty {
         CiEmptyState::NoRunsForBranch(

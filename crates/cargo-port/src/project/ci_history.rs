@@ -54,11 +54,26 @@ pub(crate) enum ProjectCiData {
     Loaded(ProjectCiInfo),
 }
 
-impl ProjectCiData {
-    pub(crate) const fn info(&self) -> Option<&ProjectCiInfo> {
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectCiInfoAccess<'a> {
+    Unfetched,
+    Loaded(&'a ProjectCiInfo),
+}
+
+impl ProjectCiInfoAccess<'_> {
+    pub(crate) const fn run_count(self) -> usize {
         match self {
-            Self::Unfetched => None,
-            Self::Loaded(info) => Some(info),
+            Self::Unfetched => 0,
+            Self::Loaded(info) => info.runs.len(),
+        }
+    }
+}
+
+impl ProjectCiData {
+    pub(crate) const fn info(&self) -> ProjectCiInfoAccess<'_> {
+        match self {
+            Self::Unfetched => ProjectCiInfoAccess::Unfetched,
+            Self::Loaded(info) => ProjectCiInfoAccess::Loaded(info),
         }
     }
 
