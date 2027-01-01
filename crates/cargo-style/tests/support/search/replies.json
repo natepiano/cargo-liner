@@ -214,6 +214,11 @@
     "./scripts/test.sh\u0000",
     ""
   ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"--\", \".\"], \"\", \"5125f627dafd8fe932de7186ac2fdc62299123c8df13fb640f59b12674a84ec3\"]": [
+    0,
+    "./crates/alpha/src/lib.rs\u0000./crates/beta/src/a.rs\u0000./crates/beta/src/z.rs\u0000",
+    ""
+  ],
   "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"--\", \".\"], \"\", \"be2db11d55536fc96012f6faafc1717c6c7be36dcd49b6d90b053af8f34d3231\"]": [
     0,
     "./src/lib.rs\u0000",
@@ -472,6 +477,11 @@
   "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"526ec30206d9e0ac7711bdf432ddf2fee142c35329b0ead58cc4d12f9589decc\"]": [
     0,
     "./crates/alpha/src/lib.rs:1:fn sample() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"d6636bdb1d9e6d76ffed4934c7b5d6167e8dae2ecb32303ae3904e6641ac2c60\"]": [
+    0,
+    "./crates/beta/src/a.rs:1:fn sample() {}\n./crates/alpha/src/lib.rs:1:fn sample() {}\n./crates/beta/src/z.rs:1:fn sample() {}\n",
     ""
   ]
 }

@@ -358,6 +358,7 @@ mod tests {
     use crate::fixed::Fixture;
     use crate::ledger_read;
     use crate::rule_snapshot::RuleSnapshot;
+    use crate::search;
     use crate::sites::Catalog;
     use crate::sites::SiteProjection;
     use crate::stage_times;
@@ -415,6 +416,8 @@ mod tests {
                 .arg("--exact")
                 .arg(format!("coverage::summary::tests::{name}"))
                 .env(PROBE, root)
+                .env("PATH", search::path()?)
+                .env_remove("RIPGREP_CONFIG_PATH")
                 .env(STAGE_TIMES_ENV, root.join("reports"))
                 .env(STATE_DIRECTORY, root.join("state"))
                 .env("XDG_CONFIG_HOME", root.join("xdg")),

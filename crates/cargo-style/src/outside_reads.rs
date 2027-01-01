@@ -578,10 +578,6 @@ impl ObservedInputs {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/search.rs"]
-mod search;
-
-#[cfg(test)]
 mod tests {
     use std::env;
     use std::error::Error;
@@ -1090,7 +1086,7 @@ mod tests {
         let case = "legacy-decision-from-natedev";
         let mut child = fixture_child(root, "next/remote-staff", case)?;
         let folder = root.join(case);
-        let paths = super::search::path()?;
+        let paths = crate::search::path()?;
         let path =
             env::join_paths(std::iter::once(folder.join("bin")).chain(env::split_paths(&paths)))?;
         check_replies(
@@ -1124,7 +1120,7 @@ mod tests {
                 case["unit"].as_str().ok_or("missing unit")?,
             )
             .env(STATE_DIRECTORY, root.join("store"))
-            .env("PATH", super::search::path()?)
+            .env("PATH", crate::search::path()?)
             .env("HOME", root.join("home"))
             .env("CONF_DIR", root.join("home/.claude/config"))
             .env("TMPDIR", root.join("temp"))
