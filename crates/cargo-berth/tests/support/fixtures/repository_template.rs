@@ -21,12 +21,15 @@ use std::fs::File;
 use std::hash::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::io;
+use std::io::ErrorKind;
 use std::panic::UnwindSafe;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use serde::Deserialize;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -52,8 +55,66 @@ const LEDGER_DIRECTORY: &str = ".git/cargo-berth";
 const RECORDED_TEMPLATE_LIFETIME: Duration = Duration::from_hours(12);
 /// The repository identity `cargo-berth init` writes, relative to the repository root.
 const REPOSITORY_IDENTITY_PATH: &str = ".git/cargo-berth/repo-instance-id";
-/// The main worktree's identity, relative to the repository root.
-pub const WORKTREE_IDENTITY_PATH: &str = ".git/cargo-berth-worktree-id";
+
+/// Both storage locations for one fixture checkout.
+pub(crate) struct CheckoutFiles {
+    pub(crate) identity:        PathBuf,
+    pub(crate) legacy_identity: PathBuf,
+    pub(crate) legacy_marker:   PathBuf,
+    pub(crate) legacy_baseline: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct EntryIdentity {
+    id: String,
+}
+
+impl CheckoutFiles {
+    pub(crate) fn id(&self) -> io::Result<String> {
+        match fs::read_to_string(&self.legacy_identity) {
+            Ok(id) => Ok(id.trim().to_owned()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let saved: EntryIdentity = serde_json::from_slice(&fs::read(&self.identity)?)?;
+                Ok(saved.id)
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn marker(&self) -> io::Result<PathBuf> {
+        Ok(self.identity.with_file_name(format!("run-{}", self.id()?)))
+    }
+
+    pub(crate) fn baseline(&self) -> io::Result<PathBuf> {
+        Ok(self
+            .identity
+            .with_file_name(format!("bash-{}.json", self.id()?)))
+    }
+}
+
+/// Resolve linked paths from the Git locator before a test changes it.
+pub(crate) fn checkout_files(admin: &Path) -> io::Result<CheckoutFiles> {
+    let entry = match fs::read_to_string(admin.join("commondir")) {
+        Ok(relative) => admin
+            .join(relative.trim())
+            .join("cargo-berth/worktrees")
+            .join(
+                admin
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("missing checkout name"))?,
+            ),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            admin.join("cargo-berth/main-worktree")
+        },
+        Err(error) => return Err(error),
+    };
+    Ok(CheckoutFiles {
+        identity:        entry.join("identity.json"),
+        legacy_identity: admin.join("cargo-berth-worktree-id"),
+        legacy_marker:   admin.join("cargo-berth-run-id"),
+        legacy_baseline: admin.join("cargo-berth-bash.json"),
+    })
+}
 
 /// What journal state a repository template is allowed to keep.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,26 +154,33 @@ pub(super) struct IdentityRenewal(Vec<(String, String)>);
 
 impl IdentityRenewal {
     pub(super) fn read(root: &Path) -> Self {
-        let mut paths = vec![
-            root.join(REPOSITORY_IDENTITY_PATH),
-            root.join(WORKTREE_IDENTITY_PATH),
-        ];
-        if let Ok(entries) = fs::read_dir(root.join(".git/worktrees")) {
-            paths.extend(entries.map(|entry| {
-                entry
-                    .expect("worktree entry should read")
-                    .path()
-                    .join("cargo-berth-worktree-id")
-            }));
+        let mut ids = Vec::new();
+        let repository = root.join(REPOSITORY_IDENTITY_PATH);
+        if repository.is_file() {
+            let id = fs::read_to_string(repository).expect("read the repository identity");
+            ids.push(id.trim().to_owned());
+        }
+        let git = root.join(".git");
+        let mut add_checkout = |admin: &Path| {
+            let files = checkout_files(admin).expect("find the checkout files");
+            if files.legacy_identity.is_file() || files.identity.is_file() {
+                ids.push(files.id().expect("read the checkout identity"));
+            }
+        };
+        if git.is_dir() {
+            add_checkout(&git);
+        }
+        if let Ok(entries) = fs::read_dir(git.join("worktrees")) {
+            for entry in entries {
+                let path = entry.expect("read the registration").path();
+                if path.is_dir() {
+                    add_checkout(&path);
+                }
+            }
         }
         Self(
-            paths
-                .into_iter()
-                .filter(|path| path.is_file())
-                .map(|path| {
-                    let identity = fs::read_to_string(path).expect("template identity should read");
-                    (identity.trim().to_owned(), Uuid::now_v7().to_string())
-                })
+            ids.into_iter()
+                .map(|id| (id, Uuid::now_v7().to_string()))
                 .collect(),
         )
     }
@@ -264,12 +332,9 @@ impl LedgerTemplate {
     ) {
         let source = self.built_root();
         let path = |repository: &Path| {
-            let identity = repository
-                .join(".git/worktrees")
-                .join(checkout)
-                .join("cargo-berth-worktree-id");
-            let id = fs::read_to_string(identity).expect("linked worktree ID should read");
-            file(id.trim())
+            let admin = repository.join(".git/worktrees").join(checkout);
+            let files = checkout_files(&admin).expect("find the checkout files");
+            file(&files.id().expect("read the linked identity"))
         };
         let previous = path(&source);
         self.restore_from(&source, root);

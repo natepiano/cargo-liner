@@ -1,16 +1,14 @@
 //! Validation that a registered worktree still represents the recorded holder.
 
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
-use crate::ledger;
 use crate::ledger::CanonicalWorktreeRoot;
-use crate::ledger::CheckoutEntry;
 use crate::ledger::LedgerError;
+use crate::ledger::RecordedIdentity;
 use crate::ledger::WorktreeAdministrativeLocator;
 use crate::ledger::WorktreeContext;
 
@@ -29,38 +27,30 @@ impl RegisteredWorktreeIdentity {
     /// Share the observed identity with every reader of this registry snapshot.
     pub(super) fn observe(candidate: &WorktreeContext) -> Self {
         Self::read(
+            candidate.common_git_directory(),
             candidate.administrative_directory(),
             candidate.worktree_kind(),
         )
     }
 
-    pub(super) fn prunable(directory: &Path) -> Self { Self::read(directory, WorktreeKind::Linked) }
+    pub(super) fn prunable(common: &Path, directory: &Path) -> Self {
+        Self::read(common, directory, WorktreeKind::Linked)
+    }
 
-    fn read(directory: &Path, kind: WorktreeKind) -> Self {
-        match ledger::read_worktree_identity(directory) {
-            Ok(identity) => Self::Resolved(identity),
-            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
-                Self::after_not_found(directory, kind)
-            },
+    fn read(common: &Path, directory: &Path, kind: WorktreeKind) -> Self {
+        match RecordedIdentity::registered(common, directory, kind) {
+            Ok(RecordedIdentity::Present(id)) => Self::Resolved(id),
+            Ok(RecordedIdentity::Absent) => Self::after_not_found(directory),
             Err(_) => Self::Unavailable,
         }
     }
 
-    fn after_not_found(directory: &Path, kind: WorktreeKind) -> Self {
-        let file = directory.join(ledger::WORKTREE_ID_FILE_NAME);
-        match file.symlink_metadata() {
-            // Another command can restore the identity between the two reads.
-            Ok(metadata) if metadata.is_file() => {
-                return ledger::read_worktree_identity(directory)
-                    .map_or(Self::Unavailable, Self::Resolved);
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound && directory.is_dir() => {},
-            _ => return Self::Unavailable,
-        }
-        match CheckoutEntry::saved_identity(directory, kind) {
-            Ok(Some(id)) => Self::Resolved(id),
-            Ok(None) => Self::Missing,
-            Err(_) => Self::Unavailable,
+    fn after_not_found(directory: &Path) -> Self {
+        // Another command can restore the identity between the two reads.
+        match RecordedIdentity::git(directory) {
+            Ok(RecordedIdentity::Present(id)) => Self::Resolved(id),
+            Ok(RecordedIdentity::Absent) if directory.is_dir() => Self::Missing,
+            Ok(RecordedIdentity::Absent) | Err(_) => Self::Unavailable,
         }
     }
 }
@@ -189,7 +179,6 @@ mod tests {
 
     use super::RegisteredWorktreeIdentity;
     use crate::ids::WorktreeId;
-    use crate::ids::WorktreeKind;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
 
     #[test]
@@ -198,7 +187,7 @@ mod tests {
         let id = WorktreeId::new();
         fs::write(directory.path().join(WORKTREE_ID_FILE_NAME), id.to_string())?;
         assert!(matches!(
-            RegisteredWorktreeIdentity::after_not_found(directory.path(), WorktreeKind::Linked),
+            RegisteredWorktreeIdentity::after_not_found(directory.path()),
             RegisteredWorktreeIdentity::Resolved(found) if found == id
         ));
         Ok(())
@@ -211,12 +200,12 @@ mod tests {
         fs::create_dir(&directory)?;
         symlink("missing", directory.join(WORKTREE_ID_FILE_NAME))?;
         assert!(matches!(
-            RegisteredWorktreeIdentity::prunable(&directory),
+            RegisteredWorktreeIdentity::prunable(parent.path(), &directory),
             RegisteredWorktreeIdentity::Unavailable
         ));
         fs::remove_dir_all(&directory)?;
         assert!(matches!(
-            RegisteredWorktreeIdentity::prunable(&directory),
+            RegisteredWorktreeIdentity::prunable(parent.path(), &directory),
             RegisteredWorktreeIdentity::Unavailable
         ));
         Ok(())

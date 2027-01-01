@@ -108,11 +108,11 @@ impl RollbackMarkers {
     }
 
     fn migrate(admin: &Path, entry: &Path) -> TestResult<Self> {
-        let id = fs::read_to_string(admin.join("cargo-berth-worktree-id"))?;
+        let files = fixtures::checkout_files(admin)?;
         fs::create_dir_all(entry)?;
         let markers = Self {
-            git:   admin.join("cargo-berth-run-id"),
-            entry: entry.join(format!("run-{}", id.trim())),
+            entry: files.marker()?,
+            git:   files.legacy_marker,
         };
         fs::rename(&markers.git, &markers.entry)?;
         Ok(markers)

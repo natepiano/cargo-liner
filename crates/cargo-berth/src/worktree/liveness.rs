@@ -240,6 +240,7 @@ impl WorktreeRegistration {
 
     fn holder_presence(
         &self,
+        common: &Path,
         lookup: impl FnOnce(&Path) -> Result<PathBuf, String>,
         reservation: &Reservation,
     ) -> ReservationHolderPresence {
@@ -267,7 +268,7 @@ impl WorktreeRegistration {
                             directory.display()
                         ));
                     }
-                    RegisteredWorktreeIdentity::prunable(&directory)
+                    RegisteredWorktreeIdentity::prunable(common, &directory)
                 } else {
                     RegisteredWorktreeIdentity::Unavailable
                 };
@@ -400,7 +401,7 @@ impl WorktreeRegistry {
                     .get_or_init(|| git::registration_directory(common, &mut blockers))
                     .lookup(common, root)
             };
-            match registration.holder_presence(lookup, reservation) {
+            match registration.holder_presence(common, lookup, reservation) {
                 ReservationHolderPresence::Live => return ReservationHolderPresence::Live,
                 ReservationHolderPresence::Absent => {},
                 ReservationHolderPresence::Unverifiable(detail) => blockers.push(detail),

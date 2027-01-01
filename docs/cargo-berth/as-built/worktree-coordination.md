@@ -40,8 +40,9 @@ A zero nanosecond part means the mark is unknown.
 For such a checkout the pass saves no identity, and an older record gives no recovery.
 The main checkout needs no mark.
 
-If the Git identity file disappears, the registry uses the saved identity when the mark matches.
-The registry writes nothing.
+If the Git identity file disappears, all identity readers use the saved identity when the mark matches.
+Session routing, drift comparison and the registry can read this identity without restoring the file.
+A broken link or failed read prevents creation.
 A call in that checkout can restore the Git file with the same identity.
 A missing `commondir` stops recovery for a linked checkout.
 A different mark or a missing entry gives a new identity.
@@ -50,10 +51,13 @@ Creation checks the mark again after publication.
 If the mark changes, creation removes its own file and reports failure.
 
 Only a complete reconciliation updates entry identities under the ledger lock.
-It skips matching records.
-For a repair, it reads the Git identity between two equal marks.
-It removes the Bash baselines and run markers of other identities.
-It then publishes the new record.
+The pass skips matching records when no old baseline or obsolete file needs work.
+For a repair, it checks the identity and mark again.
+It writes and syncs the record and its directories.
+It reads the record again and verifies the ID and mark before cleanup.
+It removes obsolete Bash baselines and run markers.
+It tries to move the old Git baseline even when the checkout has no Bash calls.
+A busy file lock defers the move.
 It removes a linked entry only when Git's registration directory is absent.
 The main entry stays.
 The journal keeps the original identity of each open reservation.
@@ -562,6 +566,7 @@ The hook emits nothing for background launches with `tool_input.run_in_backgroun
 Drift keeps the commit comparisons from `f828a9c82`.
 For foreground Bash calls, the hook filters only the dirty paths.
 The hook reads `cargo-berth-worktree-id` first.
+If the file is absent, the hook checks the checkout entry.
 Without a readable identity, the hook skips the comparison.
 The old Git file `cargo-berth-bash.json` is newer when it exists: an older program wrote it, or a rename failed.
 The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.

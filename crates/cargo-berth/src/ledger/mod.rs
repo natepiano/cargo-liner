@@ -42,7 +42,9 @@ pub(crate) use constants::GATE_DEADLINE_ENVIRONMENT;
 pub(crate) use constants::GATE_TARGETS_FILE_NAME;
 pub(crate) use constants::HARNESS_SESSION_ENVIRONMENT;
 pub(crate) use constants::JOURNAL_FILE_NAME;
+pub(crate) use constants::LEGACY_BASELINE;
 pub(crate) use constants::MUTATING_VERB_CONTENTION_TOLERANCE;
+#[cfg(test)]
 pub(crate) use constants::WORKTREE_ID_FILE_NAME;
 pub(crate) use constants::shortened_by_environment;
 pub(crate) use coordination_run_marker::CoordinationRunMarkerRemoval;
@@ -65,6 +67,7 @@ pub(crate) use handle::RecoverableReconciliationAppendFailures;
 pub(crate) use handle::ReplayedLedgerState;
 pub(crate) use handle::TransactionValidation;
 pub(crate) use history::FINISHED_HISTORY_RETENTION;
+pub(crate) use identity::RecordedIdentity;
 pub(crate) use identity::read_worktree_identity;
 pub(crate) use identity::resolve_identity;
 pub(crate) use identity::worktree_identity;

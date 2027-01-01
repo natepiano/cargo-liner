@@ -121,7 +121,7 @@ pub(crate) fn select_owned_reservation(
     };
     let holder = WorktreeContext::discover(reservation.worktree_root().as_ref())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
-    let holder_id = ledger::read_worktree_identity(holder.administrative_directory())
+    let holder_id = ledger::read_worktree_identity(&holder)
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
     if holder_id != reservation.actor().worktree
         || holder.common_git_directory() != context.common_git_directory()

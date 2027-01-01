@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Identity readers accept a matching checkout entry when Git has no identity file (List 7478).
+  A complete pass also moves idle Bash baselines.
+
 - Slow calls record pass times, reasons and remote read results (List 7534).
   They show target changes when both commits use the same known proof ref.
 

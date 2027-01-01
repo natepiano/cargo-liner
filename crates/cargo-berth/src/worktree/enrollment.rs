@@ -293,10 +293,7 @@ pub(crate) fn enroll_worktrees(
                 ));
             },
             WorktreeEnrollmentCandidate::Eligible(candidate_context) => {
-                let identity = match ledger::worktree_identity(
-                    candidate_context.administrative_directory(),
-                    candidate_context.worktree_kind(),
-                ) {
+                let identity = match ledger::worktree_identity(&candidate_context) {
                     Ok(identity) => identity,
                     Err(error) => {
                         report.failures.push(failure(

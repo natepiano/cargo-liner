@@ -33,6 +33,7 @@ use super::integration_constants::SECOND_RUN;
 use super::integration_constants::SLOW_CALL_LIMIT_ENVIRONMENT;
 use super::recorded_history;
 use super::repository_seed;
+use super::repository_template;
 use super::repository_template::IdentityRenewal;
 use super::repository_template::LedgerTemplate;
 use super::repository_template::RepositoryTemplate;
@@ -1177,11 +1178,10 @@ pub fn worktree_identity_and_marker_run(checkout: &Path) -> (String, String) {
             .expect("linked worktree git pointer names its administrative directory");
         checkout.join(directory)
     };
-    let worktree = fs::read_to_string(administrative_directory.join("cargo-berth-worktree-id"))
-        .expect("worktree identity reads")
-        .trim()
-        .to_owned();
-    let run = fs::read_to_string(administrative_directory.join("cargo-berth-run-id"))
+    let files = repository_template::checkout_files(&administrative_directory)
+        .expect("find the checkout files");
+    let worktree = files.id().expect("read the checkout identity");
+    let run = fs::read_to_string(files.legacy_marker)
         .expect("worktree coordination marker reads")
         .trim()
         .to_owned();

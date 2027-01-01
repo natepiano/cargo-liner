@@ -213,7 +213,6 @@ mod tests {
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
-    use crate::ids::WorktreeKind;
     use crate::ledger::constants::COORDINATION_RUN_MARKER_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::test_support;
@@ -227,8 +226,7 @@ mod tests {
         fs::write(root.path().join(".git"), "gitdir: worktrees/linked").expect("write gitdir");
         fs::write(directory.join("commondir"), "../..\n").expect("write commondir");
         let context = WorktreeContext::discover(root.path()).expect("discover the checkout");
-        let identity = identity::worktree_identity(&directory, WorktreeKind::Linked)
-            .expect("create the checkout identity");
+        let identity = identity::worktree_identity(&context).expect("create the checkout identity");
         (root, context, identity.id)
     }
 

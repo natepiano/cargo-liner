@@ -959,9 +959,17 @@ Median times of 20 calls on natedev, release build, December 31, 2026, before an
 | 58 | 15.2 ms | 16.1 ms | 16.8 ms | 17.2 ms |
 | 185 | 25.6 ms | 25.9 ms | 31.4 ms | 32.2 ms |
 
-The first pass after the install writes all entries under the ledger lock, without a forced disk save.
+In that measurement, the first pass wrote all entries under the ledger lock without a forced disk save.
 The Bash hook call with this pass took 29.0 ms for 185 checkouts and 22.0 ms for 58 checkouts.
 The pass that removed 184 entries took 13.2 ms. The next pass took 11.5 ms.
+
+The current reader checks the Git identity file type before it reads the ID.
+A missing Git file selects the entry read and a linked checkout needs the `commondir` time.
+A quick edit with a Git identity adds one metadata check per lookup.
+It adds no file content read, directory list, Git process or lock.
+A complete pass lists each checkout entry to detect unfinished cleanup.
+It syncs each repair and checks for an idle Git baseline.
+The measurements above predate these changes.
 
 ### Post-Bash hook in daily use
 

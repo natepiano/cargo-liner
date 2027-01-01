@@ -843,10 +843,7 @@ fn execute_release(
         .repository_trunk()
         .map_err(ConfigError::InvalidTrunk)?;
     if lifecycle_admission == ReleaseLifecycleAdmission::ActiveCheckpointOnly {
-        let worktree_identity = ledger::worktree_identity(
-            worktree_context.administrative_directory(),
-            worktree_context.worktree_kind(),
-        )?;
+        let worktree_identity = ledger::worktree_identity(&worktree_context)?;
         sweep_current_marker_against_active_reservations(
             &worktree_context,
             &ledger,

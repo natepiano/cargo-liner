@@ -19,6 +19,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::SystemTime;
 
 use super::fixture_cache;
 use super::fixture_command::FixtureCommand as Command;
@@ -30,14 +31,21 @@ pub struct DirectorySnapshot {
     entries: Vec<SnapshotEntry>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum RegistrationTime {
+    Preserve(SystemTime),
+    OrdinaryFile,
+}
+
 /// One path relative to a `DirectorySnapshot` root; a directory precedes its entries.
 #[derive(Debug, Eq, PartialEq)]
 enum SnapshotEntry {
     Directory(PathBuf),
     File {
-        path:        PathBuf,
-        contents:    Vec<u8>,
-        permissions: Permissions,
+        path:         PathBuf,
+        contents:     Vec<u8>,
+        permissions:  Permissions,
+        registration: RegistrationTime,
     },
 }
 
@@ -70,18 +78,25 @@ impl DirectorySnapshot {
                     path.display()
                 );
                 let absolute = root.join(&path);
+                let metadata = fs::metadata(&absolute).expect("read the snapshot metadata");
+                let registration = if path.starts_with(".git/worktrees")
+                    && path.ends_with("commondir")
+                {
+                    RegistrationTime::Preserve(metadata.modified().expect("read the birth mark"))
+                } else {
+                    RegistrationTime::OrdinaryFile
+                };
                 entries.push(SnapshotEntry::File {
+                    registration,
                     contents: fs::read(&absolute).expect("snapshot file should read"),
-                    permissions: fs::metadata(&absolute)
-                        .expect("snapshot file metadata should read")
-                        .permissions(),
+                    permissions: metadata.permissions(),
                     path,
                 });
             }
         }
     }
 
-    /// Replace `from` with `to` in every captured file that contains it.
+    /// Replace text in file contents and renew the names of checkout baselines and markers.
     ///
     /// Returns the path of each file it changed, relative to the captured root.
     ///
@@ -90,23 +105,34 @@ impl DirectorySnapshot {
     /// Panics when a file that contains `from` is not UTF-8 text.
     #[must_use]
     pub fn replace_text(&mut self, from: &str, to: &str) -> Vec<PathBuf> {
-        self.entries
-            .iter_mut()
-            .filter_map(|entry| match entry {
-                SnapshotEntry::File { path, contents, .. }
-                    if contents
-                        .windows(from.len())
-                        .any(|window| window == from.as_bytes()) =>
-                {
-                    let replaced = str::from_utf8(contents)
-                        .expect("a file that holds replaced text should be UTF-8")
-                        .replace(from, to);
-                    *contents = replaced.into_bytes();
-                    Some(path.clone())
-                },
-                SnapshotEntry::File { .. } | SnapshotEntry::Directory(_) => None,
-            })
-            .collect()
+        let baseline = format!("bash-{from}.json");
+        let marker = format!("run-{from}");
+        let mut changed = Vec::new();
+        for entry in &mut self.entries {
+            let SnapshotEntry::File { path, contents, .. } = entry else {
+                continue;
+            };
+            let keyed = path.starts_with(".git/cargo-berth/main-worktree")
+                || path.starts_with(".git/cargo-berth/worktrees");
+            let replace = contents
+                .windows(from.len())
+                .any(|window| window == from.as_bytes());
+            if keyed && path.ends_with(&baseline) {
+                path.set_file_name(format!("bash-{to}.json"));
+            } else if keyed && path.ends_with(&marker) {
+                path.set_file_name(format!("run-{to}"));
+            } else if !replace {
+                continue;
+            }
+            if replace {
+                let replaced = str::from_utf8(contents)
+                    .expect("a file that holds replaced text should be UTF-8")
+                    .replace(from, to);
+                *contents = replaced.into_bytes();
+            }
+            changed.push(path.clone());
+        }
+        changed
     }
 
     /// Replace everything under `root` with the captured entries.
@@ -138,6 +164,7 @@ impl DirectorySnapshot {
                     path,
                     contents,
                     permissions,
+                    registration,
                 } => {
                     let absolute = root.join(path);
                     if permissions.mode() & 0o111 != 0
@@ -147,6 +174,11 @@ impl DirectorySnapshot {
                             .link(&absolute);
                     } else {
                         fs::write(&absolute, contents).expect("snapshot file should restore");
+                        if let RegistrationTime::Preserve(time) = registration {
+                            File::open(&absolute)
+                                .and_then(|file| file.set_modified(*time))
+                                .expect("restore the birth mark");
+                        }
                         fs::set_permissions(&absolute, permissions.clone())
                             .expect("snapshot file permissions should restore");
                     }

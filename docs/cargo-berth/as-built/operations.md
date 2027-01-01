@@ -714,10 +714,27 @@ When the scan cannot verify the saved work on the target, `board`, `claim` and `
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
 
+### Checkout identities
+
+The program reads the Git file `cargo-berth-worktree-id` first.
+If the file is absent, the program checks the shared ledger under `<common Git directory>/cargo-berth/`.
+
+- The main checkout uses `main-worktree/identity.json`.
+- A linked checkout uses `worktrees/<registration name>/identity.json`.
+- The linked entry must match the modification time of `commondir`, including its fractional second.
+
+The program still creates and restores the Git identity file.
+A linked checkout with a whole-second time keeps only the Git identity as proof.
+If the program cannot write the entry, the Git identity stays available.
+The next complete pass tries the repair again.
+A complete pass also moves an idle `cargo-berth-bash.json` to `<entry>/bash-<identity>.json`.
+If a hook holds either file lock, the pass defers the move.
+
 ### Repository copies that change file times
 
-List 7478 row A keeps each identity when the copy includes its Git identity file.
-If the copy omits these files, or after row B, a changed `commondir` time gives a linked checkout a new identity.
+A copy that includes the Git identity files keeps the identities.
+Without these files, a changed `commondir` time gives a linked checkout a new identity.
+A copy of the main checkout can use its saved entry without a time check.
 Old reservations can remain open under the previous identity.
 
 1. Check the old reservations with `cargo-berth board`.
@@ -736,10 +753,13 @@ Later calls give correct results when the program can save the baseline.
 
 The error names `<entry>/identity.json`.
 
-1. If Git's `cargo-berth-worktree-id` is readable, take no action. The next complete pass repairs the entry.
-2. Otherwise, remove only the named `identity.json`.
-3. Run `cargo-berth board` in that checkout. It assigns a new identity when the Git identity file is absent.
-4. Follow the steps above for repository copies that change file times. Reservations of the old identity stay open.
+1. Preserve both identity files and the journal before repair.
+2. If the Git file contains the correct ID, run `cargo-berth board` to repair the entry.
+3. If the Git file is absent, restore the matching entry from a verified copy.
+4. Check the holder ID and run with `cargo-berth board --json`.
+
+If neither source proves the ID, keep the evidence.
+Removing the only entry can give the checkout a new identity and leave its reservations open.
 
 ### Saved work without a cover
 

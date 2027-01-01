@@ -876,8 +876,7 @@ impl Ledger {
         if matches!(
             EngineAnswerOccasion::current(),
             EngineAnswerOccasion::CompletedBashCall
-        ) && let Ok(worktree) =
-            identity::read_worktree_identity(worktree_context.administrative_directory())
+        ) && let Ok(worktree) = identity::read_worktree_identity(worktree_context)
         {
             ledger.first_load = FirstLoad::Drift(BTreeSet::from([worktree]));
         }
@@ -974,10 +973,7 @@ impl Ledger {
             ),
         };
         let worktree_context = WorktreeContext::discover(&self.paths.repository_root)?;
-        let worktree = identity::worktree_identity(
-            worktree_context.administrative_directory(),
-            worktree_context.worktree_kind(),
-        )?;
+        let worktree = identity::worktree_identity(&worktree_context)?;
         self.conclude(transaction, |transaction| {
             let appended = transaction.append(worktree.id, run, operation)?;
             transaction.publish(&self.paths)?;

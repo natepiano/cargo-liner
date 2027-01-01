@@ -107,9 +107,7 @@ pub(super) struct OrderedBoardFixture {
 impl TestActor {
     fn discover(root: &Path) -> FixtureResult<Self> {
         let context = WorktreeContext::discover(root)?;
-        let worktree_id =
-            ledger::worktree_identity(context.administrative_directory(), context.worktree_kind())?
-                .id;
+        let worktree_id = ledger::worktree_identity(&context)?.id;
         let canonical_root = fs::canonicalize(context.repository_root())?;
         let worktree_root = canonical_root
             .to_str()

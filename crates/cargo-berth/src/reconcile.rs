@@ -802,7 +802,7 @@ impl ReservationEvidenceScope {
     fn for_repository(repository: &git::RepositorySnapshot) -> Self {
         match EngineAnswerOccasion::current() {
             EngineAnswerOccasion::CompletedBashCall => {
-                ledger::read_worktree_identity(repository.context().administrative_directory())
+                ledger::read_worktree_identity(repository.context())
                     .map_or(Self::AllRetained, |invoking_worktree| {
                         Self::LiveConstraints { invoking_worktree }
                     })
@@ -2592,10 +2592,7 @@ fn drift_observation_reservations_after_current_marker_sweep(
     worktree_context: &WorktreeContext,
     ledger: &Ledger,
 ) -> Result<ObservedReservations, ReconcileError> {
-    let worktree_identity = ledger::worktree_identity(
-        worktree_context.administrative_directory(),
-        worktree_context.worktree_kind(),
-    )?;
+    let worktree_identity = ledger::worktree_identity(worktree_context)?;
     let observed = read_observed_reservations(worktree_context, ledger)?;
     let names_active_run = |run| {
         observed.reservations.iter().any(|reservation| {
@@ -2704,11 +2701,7 @@ fn reconcile_enrolled(
     select_merged_run_endings: impl FnOnce(WorktreeId) -> MergedRunEndings,
 ) -> Result<ReconciliationReport, ReconcileError> {
     let ledger = Ledger::open_from_discovered_worktree(worktree_context)?;
-    let worktree_id = ledger::worktree_identity(
-        worktree_context.administrative_directory(),
-        worktree_context.worktree_kind(),
-    )?
-    .id;
+    let worktree_id = ledger::worktree_identity(worktree_context)?.id;
     let repository = git::RepositorySnapshot::new(worktree_context.clone());
     reconcile_with_open_ledger(
         &repository,
@@ -5953,9 +5946,8 @@ fn append_cover_for_branch(
     repository_trunk: &IntegrationTarget,
     plan: &mut ReconciliationPlan,
 ) -> Result<CoverState, CoverFailure> {
-    let identity =
-        ledger::worktree_identity(context.administrative_directory(), context.worktree_kind())
-            .map_err(|error| CoverFailure::Identity(error.to_string()))?;
+    let identity = ledger::worktree_identity(context)
+        .map_err(|error| CoverFailure::Identity(error.to_string()))?;
     let parent = ClaimTarget::cover_parent(
         context.common_git_directory(),
         branch,
@@ -10041,11 +10033,7 @@ mod tests {
         let context = crate::ledger::WorktreeContext::discover(&root)?;
         let actor = JournalActor {
             repository: ledger.repository_identity()?,
-            worktree:   crate::ledger::worktree_identity(
-                context.administrative_directory(),
-                context.worktree_kind(),
-            )?
-            .id,
+            worktree:   crate::ledger::worktree_identity(&context)?.id,
             run:        crate::ids::CoordinationRunId::new(),
         };
         let claims = fixture["claims"].as_array().ok_or("snapshot claims")?;
@@ -10621,10 +10609,7 @@ mod tests {
             let directory = drift_repository()?;
             let root = directory.path();
             let worktree_context = WorktreeContext::discover(root)?;
-            let worktree = ledger::worktree_identity(
-                worktree_context.administrative_directory(),
-                worktree_context.worktree_kind(),
-            )?;
+            let worktree = ledger::worktree_identity(&worktree_context)?;
             let run = CoordinationRunId::new();
             let reservation_id =
                 append_file_claim(root, worktree.id, run, Self::CLAIMED_FILE, "main", None)?;
@@ -10734,8 +10719,7 @@ mod tests {
             ],
         )?;
         let context = WorktreeContext::discover(&orphan)?;
-        let worktree =
-            ledger::worktree_identity(context.administrative_directory(), context.worktree_kind())?;
+        let worktree = ledger::worktree_identity(&context)?;
         let id = append_file_claim(
             &orphan,
             worktree.id,
