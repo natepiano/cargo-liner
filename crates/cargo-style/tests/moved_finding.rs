@@ -691,8 +691,121 @@ fn next_drops_the_whole_ticket_when_either_decision_loses_approval() -> TestResu
     Ok(())
 }
 
+fn check_hold(reply: &Value, missing: &Path, findings: &[&str]) -> TestResult<()> {
+    assert_ne!(reply["ticket"]["id"], "7", "{reply}");
+    let notes = reply["notes"].as_array().ok_or("missing notes")?;
+    let mut waits = notes
+        .iter()
+        .filter(|note| note["kind"] == "assignment_wait" && note["ticket"] == "7");
+    let wait = waits.next().ok_or("missing hold")?;
+    assert_eq!(
+        wait["reason"],
+        format!("decision record missing: {}", missing.display())
+    );
+    assert!(waits.next().is_none(), "{reply}");
+    for effect in reply["effects"].as_array().ok_or("missing effects")? {
+        assert_ne!(effect["ticket"], "7", "{reply}");
+        assert_ne!(effect["issue"], json!(missing), "{reply}");
+        for ids in [&effect["finding_ids"], &effect["row"]["finding_ids"]] {
+            assert!(
+                !ids.as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .any(|id| findings.contains(&id))
+                }),
+                "{reply}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
-fn next_reports_a_queued_rename_awaiting_approval_when_its_decision_is_absent() -> TestResult<()> {
+fn next_holds_only_the_ticket_with_a_missing_decision() -> TestResult<()> {
+    let fixture = test_process::private_directory("cargo-style-missing-decision-");
+    let root = fixture.path();
+    restore(root, "next/phase-proposal")?;
+    let directory = root.join("phase-proposal-cells");
+    let unit = "519c25c8-ef68-5f96-9d3b-e397387e64cd";
+    let first = directory.join("proposals/decision.md");
+    let second = directory.join("proposals/listed.md");
+    let saved = fs::read_to_string(&first)?;
+    let pending = saved.replacen(&format!("\nunit: {unit}\n"), "\n", 1);
+    assert_ne!(pending, saved);
+    fs::write(&first, pending)?;
+    fs::rename(&second, root.join("listed.md"))?;
+    let path = directory.join("state.json");
+    let inputs: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let select = |inputs: &Value| {
+        fs::write(&path, serde_json::to_vec(inputs)?)?;
+        let state = tempfile::tempdir_in(root)?;
+        next(root, &directory, unit, state.path())
+    };
+    let findings = [
+        "5978a30219723fc3",
+        "1ea79f21fc74ffee",
+        "cee9c572f3be1526",
+        "2d5dac7ebcffe03f",
+    ];
+    let mut outside = inputs.clone();
+    outside["family_pilot_scopes"]["names"] = json!({"kind":"crates","crates":[]});
+    for settings in [&inputs, &outside] {
+        let reply = select(settings)?;
+        check_hold(&reply, &second, &findings)?;
+        let effects = reply["effects"].as_array().ok_or("missing effects")?;
+        assert!(
+            effects.iter().all(|effect| effect["issue"] != json!(first)),
+            "{reply}"
+        );
+    }
+
+    // Ticket 8 builds another finding of the first decision.
+    fs::write(&first, saved)?;
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    let (&shared, held) = findings.split_last().ok_or("missing shared finding")?;
+    ledger.execute(
+        "UPDATE tickets SET finding_ids=?1,
+             files=json_array('crates/alpha/src/keep.rs','crates/alpha/src/third.rs')
+         WHERE id='7'",
+        [serde_json::to_string(held)?],
+    )?;
+    ledger.execute(
+        "INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
+                              state,branch,checkpoint,created_at,updated_at,proposal,finding_ids)
+         SELECT '8',t.unit,'proposal',t.family,t.rule,t.crate,json_array(h.path),'[]',
+                t.rules,t.rule_blobs,'queued','','',t.created_at,t.updated_at,
+                h.proposal,json_array(h.finding_id)
+         FROM held_findings h JOIN tickets t ON t.id=h.ticket WHERE h.finding_id=?1",
+        [shared],
+    )?;
+    ledger.execute(
+        "UPDATE held_findings SET build_ticket='8' WHERE finding_id=?1",
+        [shared],
+    )?;
+    let reply = select(&inputs)?;
+    check_hold(&reply, &second, held)?;
+    assert_eq!(reply["ticket"]["id"], "8", "{reply}");
+    assert_eq!(reply["ticket"]["finding_ids"], json!([shared]));
+    let effects = reply["effects"].as_array().ok_or("missing effects")?;
+    assert!(
+        effects
+            .iter()
+            .any(|effect| effect["kind"] == "ticket_assign" && effect["ticket"] == "8"),
+        "{reply}"
+    );
+    let mut shared_effects = effects
+        .iter()
+        .filter(|effect| effect["issue"] == json!(first));
+    assert_eq!(
+        shared_effects.next().ok_or("missing start")?["kind"],
+        "start"
+    );
+    assert!(shared_effects.next().is_none(), "{reply}");
+    Ok(())
+}
+
+#[test]
+fn next_follows_only_the_other_rename_when_a_queued_decision_is_absent() -> TestResult<()> {
     let fixture = test_process::private_directory("cargo-style-awaiting-approval-");
     let root = fixture.path();
     restore(root, "next/follow-unapproved-rename")?;
@@ -704,19 +817,14 @@ fn next_reports_a_queued_rename_awaiting_approval_when_its_decision_is_absent() 
     let reply = next(root, &directory, unit, state.path())?;
     let follow = &reply["effects"][0];
     assert_eq!(follow["kind"], "follow_declarations", "{reply}");
+    assert_eq!(follow["finding_ids"], json!(["2fa0f17c1be2e13d"]));
     assert_eq!(
-        follow["finding_ids"],
-        json!(["2fa0f17c1be2e13d", "759b4cb4ed773f6b"])
+        follow["outcomes"]
+            .as_array()
+            .ok_or("missing outcomes")?
+            .len(),
+        1
     );
-    assert_eq!(
-        follow["outcomes"][1],
-        json!({
-            "finding_id": "759b4cb4ed773f6b",
-            "anchor": {"status":"anchored","commit":"91efa392133b95c4a0e20c49d8909c9f92578141","path":PATH,"line":1},
-            "approvals": [{"answer":"unanswered","path":decision}],
-            "declaration": {"status":"rename_awaiting_approval"},
-            "site_evidence": {"status":"needs_judgment","reason":"existing declaration proof refused this transition"}
-        })
-    );
-    Ok(())
+    assert_eq!(follow["outcomes"][0]["finding_id"], "2fa0f17c1be2e13d");
+    check_hold(&reply, &decision, &["759b4cb4ed773f6b"])
 }

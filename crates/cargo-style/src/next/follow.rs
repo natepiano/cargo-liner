@@ -74,6 +74,7 @@ pub(super) struct FollowInputs<'a> {
     pub(super) held:    &'a mut HashMap<String, HeldSite>,
     pub(super) built:   &'a mut BuiltHistory,
     pub(super) closed:  &'a mut BTreeSet<PathBuf>,
+    pub(super) exclude: &'a BTreeSet<PathBuf>,
     pub(super) effects: &'a mut Vec<Effect>,
     pub(super) notes:   &'a mut Vec<Note>,
 }
@@ -422,6 +423,9 @@ impl FollowInputs<'_> {
         let mut refreshes = BTreeSet::new();
         let mut withdrawals = BTreeSet::new();
         for row in &self.rows.findings {
+            if self.exclude.contains(&row.proposal) {
+                continue;
+            }
             if !row.proposal.as_os_str().is_empty()
                 && matches!(&row.state, DecisionFindingState::Withdrawn(reason) if reason.triggers_follow())
             {

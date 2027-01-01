@@ -720,14 +720,29 @@ fn queued_proposal_reply(status: Option<&str>) -> TestResult<Value> {
     let [case] = oracle_cases(root, "queued-proposal-drops-extras")?
         .try_into()
         .map_err(|_: Vec<NextCase>| "expected one queued proposal")?;
+    supply_queued_proposal(root, &case, "decision.md", status)?;
+    queued_reply(root, &case)
+}
+
+fn supply_queued_proposal(
+    root: &Path,
+    case: &NextCase,
+    file: &str,
+    status: Option<&str>,
+) -> TestResult<()> {
     let directory = root.join(&case.name);
     let path = directory.join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let issue = directory.join("proposals/decision.md");
+    let issue = directory.join("proposals").join(file);
     state["proposals"] = json!({});
     if let Some(status) = status {
         let saved = fs::read_to_string(&issue)?;
         let (_, body) = saved.split_once("\n---\n").ok_or("missing proposal body")?;
+        let body = if body.is_empty() {
+            "<!-- style-decision:start -->\nParent: fixture parent\n<!-- style-decision:end -->\n"
+        } else {
+            body
+        };
         let ledger = Connection::open(directory.join("ledger.sqlite"))?;
         let (rule, blob): (String, String) = ledger.query_row(
             "SELECT rule,rule_blob FROM held_findings WHERE build_ticket='7'",
@@ -742,12 +757,12 @@ fn queued_proposal_reply(status: Option<&str>) -> TestResult<Value> {
             },
             "body": body
         });
-        if status == "open" {
+        if status == "open" && saved.contains("status: open") {
             fs::write(&issue, saved.replace("status: open", "status: closed"))?;
         }
     }
     fs::write(path, serde_json::to_vec(&state)?)?;
-    queued_reply(root, &case)
+    Ok(())
 }
 
 #[test]
@@ -769,7 +784,39 @@ fn next_takes_an_open_supplied_decision_when_the_saved_file_says_closed() -> Tes
 
 #[test]
 fn next_keeps_a_queued_proposal_without_a_supplied_record() -> TestResult<()> {
-    assert_eq!(queued_proposal_reply(None)?["ticket"]["id"], "7");
+    let reply = queued_proposal_reply(None)?;
+    assert_eq!(reply["ticket"]["id"], "8", "{reply}");
+    let notes = reply["notes"].as_array().ok_or("missing notes")?;
+    let mut waits = notes
+        .iter()
+        .filter(|note| note["kind"] == "assignment_wait" && note["ticket"] == "7");
+    let reason = waits
+        .next()
+        .and_then(|note| note["reason"].as_str())
+        .ok_or("missing hold")?;
+    assert!(waits.next().is_none(), "{reply}");
+    let issue = reason
+        .strip_prefix("decision record missing: ")
+        .ok_or("wrong hold reason")?;
+    assert!(issue.ends_with("/queued-proposal-drops-extras/proposals/decision.md"));
+    let effects = reply["effects"].as_array().ok_or("missing effects")?;
+    assert!(
+        effects
+            .iter()
+            .any(|effect| { effect["kind"] == "ticket_assign" && effect["ticket"] == "8" }),
+        "{reply}"
+    );
+    for effect in effects {
+        assert_ne!(effect["ticket"], "7", "{reply}");
+        assert_ne!(effect["issue"], issue, "{reply}");
+        for ids in [&effect["finding_ids"], &effect["row"]["finding_ids"]] {
+            assert!(
+                !ids.as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == "ca7256e074cd5158")),
+                "{reply}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1060,7 +1107,13 @@ fn next_checks_queued_structure_with_an_approved_finding() -> TestResult<()> {
 
 #[test]
 fn next_waits_for_a_queued_proposal_reference_added_on_main() -> TestResult<()> {
-    compare_group("queued-proposal-main-reference")
+    let fixture = test_process::private_directory("cargo-style-main-reference-");
+    let root = fixture.path();
+    for case in oracle_cases(root, "queued-proposal-main-reference")? {
+        supply_queued_proposal(root, &case, "renamed-7.md", Some("open"))?;
+        compare_case(root, case)?;
+    }
+    Ok(())
 }
 
 #[test]

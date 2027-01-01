@@ -104,12 +104,20 @@ pub(in crate::next) struct DecisionSelection<'a, 'repo> {
     pub(in crate::next) decisions:  &'a mut DecisionProjection,
 }
 
+#[derive(Default)]
+pub(in crate::next) struct QueuedHolds {
+    pub(in crate::next) tickets:   HashSet<String>,
+    pub(in crate::next) decisions: BTreeSet<PathBuf>,
+}
+
 pub(in crate::next) struct DecisionProjection {
     files:           DecisionFiles,
     pub(super) rows: DecisionRows,
     held:            HashMap<String, HeldSite>,
     built:           BuiltHistory,
     closed:          BTreeSet<PathBuf>,
+
+    pub(in crate::next) holds: QueuedHolds,
 }
 
 #[derive(Default)]
@@ -137,6 +145,12 @@ pub(in crate::next) struct DecisionLoop {
     pub(in crate::next) candidates: Vec<DecisionCandidate>,
     pub(in crate::next) wait:       DecisionWait,
     pub(in crate::next) renumber:   RenumberAfterClose,
+}
+
+pub(in crate::next) enum QueuedProposal {
+    Assignable,
+    Drop(&'static str),
+    Hold(PathBuf),
 }
 
 pub(in crate::next) enum QueuedRenamePlan {
@@ -224,6 +238,7 @@ impl DecisionProjection {
             held: HashMap::new(),
             built: BuiltHistory::default(),
             closed: BTreeSet::new(),
+            holds: QueuedHolds::default(),
         }
     }
 
@@ -315,6 +330,7 @@ impl DecisionProjection {
             .approved
             .iter()
             .filter(|decision| !self.closed.contains(&decision.path))
+            .filter(|decision| !self.holds.decisions.contains(&decision.path))
             .map(|decision| DecisionMembers {
                 ids:      self
                     .rows
@@ -424,6 +440,7 @@ impl DecisionSelection<'_, '_> {
                 held:    &mut self.decisions.held,
                 built:   &mut self.decisions.built,
                 closed:  &mut self.decisions.closed,
+                exclude: &self.decisions.holds.decisions,
                 effects: self.effects,
                 notes:   self.notes,
             }
@@ -750,21 +767,23 @@ impl DecisionSelection<'_, '_> {
         Ok(priorities)
     }
 
-    pub(in crate::next) fn queued_drop_reason(
-        &mut self,
-        ticket: &StoredTicket,
-    ) -> Option<&'static str> {
-        let issues = ticket.issues();
-        if issues.iter().any(|issue| self.decision_closed(issue)) {
-            return Some(CLOSED_DECISION);
+    pub(in crate::next) fn queued_proposal(&mut self, ticket: &StoredTicket) -> QueuedProposal {
+        let mut result = QueuedProposal::Assignable;
+        // The reply needs every decision file, even after a hold.
+        for issue in ticket.issues() {
+            let closed = self.decision_closed(&issue);
+            let document = self.decisions.files.document(&issue);
+            result = match (result, document.filter(|doc| doc.open_decision())) {
+                (hold @ QueuedProposal::Hold(_), _) => hold,
+                _ if closed => QueuedProposal::Drop(CLOSED_DECISION),
+                (_, None) => QueuedProposal::Hold(issue),
+                (QueuedProposal::Assignable, Some(doc)) if !doc.approved() => {
+                    QueuedProposal::Drop(LOST_APPROVAL)
+                },
+                (current, _) => current,
+            };
         }
-        // The caller needs every decision file of the queued ticket in the reply.
-        issues.iter().fold(None, |reason, issue| {
-            match self.decisions.files.document(issue) {
-                Some(doc) if doc.open_decision() && !doc.approved() => Some(LOST_APPROVAL),
-                _ => reason,
-            }
-        })
+        result
     }
 
     /// A saved file can say closed after the decision moves to the List.

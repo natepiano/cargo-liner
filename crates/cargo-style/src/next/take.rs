@@ -22,6 +22,7 @@ use super::decision_work::DecisionProjection;
 use super::decision_work::DecisionSelection;
 use super::decision_work::DecisionWork;
 use super::decision_work::QueuedEditPaths;
+use super::decision_work::QueuedProposal;
 use super::decision_work::QueuedRenamePlan;
 use super::decision_work::RenumberAfterClose;
 use super::phase_data::PhaseRequest;
@@ -144,6 +145,10 @@ impl<'repo> TicketSelection<'_, 'repo> {
         }
     }
 
+    fn unavailable(&self, id: &str) -> bool {
+        self.dropped.contains(id) || self.decisions.holds.tickets.contains(id)
+    }
+
     pub(super) fn take(&mut self) -> Result<NextOutcome, QueueError> {
         let candidates = std::mem::take(&mut self.work.queue.tickets);
         let before_follow = self.effects.len();
@@ -152,12 +157,12 @@ impl<'repo> TicketSelection<'_, 'repo> {
             .iter()
             .filter(|ticket| {
                 self.state.queue.families.contains(&ticket.family)
-                    && !self.dropped.contains(&ticket.id)
+                    && !self.unavailable(&ticket.id)
                     && (ticket.kind != TicketKind::Proposal || !ticket.finding_ids.is_empty())
             })
             .collect::<Vec<_>>();
         self.check_queued(&queued)?;
-        queued.retain(|ticket| !self.dropped.contains(&ticket.id));
+        queued.retain(|ticket| !self.unavailable(&ticket.id));
         let mut work = self.decision_selection().prepare_decisions(&queued)?;
         let has_build_work = !work.pending.is_empty()
             || queued
@@ -615,14 +620,25 @@ impl<'repo> TicketSelection<'_, 'repo> {
             .collect::<Result<HashMap<_, _>, _>>()
             .map_err(LedgerReadFailure::from)?;
         for &ticket in queued {
-            if !self.state.queue.in_pilot_scope(&ticket.member) {
-                continue;
-            }
             if ticket.kind == TicketKind::Proposal {
-                if let Some(reason) = self.decision_selection().queued_drop_reason(ticket) {
-                    self.drop_ticket(ticket, reason.to_owned());
+                match self.decision_selection().queued_proposal(ticket) {
+                    QueuedProposal::Drop(reason)
+                        if self.state.queue.in_pilot_scope(&ticket.member) =>
+                    {
+                        self.drop_ticket(ticket, reason.to_owned());
+                    },
+                    QueuedProposal::Assignable | QueuedProposal::Drop(_) => {},
+                    QueuedProposal::Hold(path) => {
+                        let _ = self.decisions.holds.tickets.insert(ticket.id.clone());
+                        self.decisions.holds.decisions.extend(ticket.issues());
+                        self.notes.push(Note::AssignmentWait {
+                            ticket: ticket.id.clone(),
+                            reason: format!("decision record missing: {}", path.display()),
+                        });
+                    },
                 }
-            } else if let Some(&Some(time)) = created.get(&ticket.id)
+            } else if self.state.queue.in_pilot_scope(&ticket.member)
+                && let Some(&Some(time)) = created.get(&ticket.id)
                 && matches!(self.cell_judgments(ticket, time)?, CellJudgments::AllNewer)
             {
                 self.drop_ticket(ticket, NEWER_JUDGMENTS.to_owned());
@@ -702,7 +718,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 && waiting.kind == TicketKind::Proposal
                 && waiting.id != ticket.id
         }) {
-            if self.dropped.contains(&waiting.id) {
+            if self.unavailable(&waiting.id) {
                 continue;
             }
             let ids = self.decision_selection().queued_names(waiting)?;
