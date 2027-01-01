@@ -521,6 +521,19 @@ pub(super) const UNRELATED_SECTIONS: [&str; 4] = [
     "gc",
     "maintenance",
 ];
+/// The history command writes to a pipe, starts no editor and prints no author.
+pub(super) const UNUSED_LOG_OVERRIDES: [(&str, Option<&str>, &str); 10] = [
+    ("author", None, "name"),
+    ("author", None, "email"),
+    ("committer", None, "name"),
+    ("committer", None, "email"),
+    ("gitoxide", Some("commit"), "authorDate"),
+    ("gitoxide", Some("commit"), "committerDate"),
+    ("core", None, "editor"),
+    ("gitoxide", None, "editor"),
+    ("gitoxide", None, "visual"),
+    ("gitoxide", None, "term"),
+];
 
 // status of some files
 /// The Git attribute that selects a filter driver for a file.

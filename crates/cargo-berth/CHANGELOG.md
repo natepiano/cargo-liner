@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   If it does, run `cargo-berth resolve <id> --recovered` there.
   If it does not, restore the old checkout.
 
+- Edit hooks can reuse saved history replies from commit hooks. Slow calls report lookup and save results (List 7534).
 - Slow calls now show Git gate passes and mark passes still in progress with `"stopped": true` (List 7534).
 - Slow calls record pass times, reasons and remote read results (List 7534).
   They show target changes when both commits use the same known proof ref.
