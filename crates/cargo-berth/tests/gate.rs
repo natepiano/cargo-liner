@@ -255,6 +255,8 @@ const SCRATCH_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
 };
 
 pub use std::collections::BTreeMap;
+#[cfg(debug_assertions)]
+use std::error::Error;
 pub use std::ffi::OsStr;
 use std::io::Error as IoError;
 pub use std::os::unix::fs::MetadataExt;
@@ -264,6 +266,10 @@ pub use std::time::Duration;
 pub use std::time::Instant;
 
 use lock_contention::LOCK_CONTENTION_TOLERANCE;
+#[cfg(debug_assertions)]
+use serde_json::Value;
+#[cfg(debug_assertions)]
+use support::git::TestProcessGroup;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
 use timing::SCHEDULING_ALLOWANCE;
@@ -7146,6 +7152,60 @@ fn hook_lock_contention_uses_one_shortened_lock_deadline() {
     assert!(!diagnostic.contains("total deadline"), "{diagnostic}");
     assert!(diagnostic.contains("60-second"));
     assert!(diagnostic.contains("CARGO_BERTH_BYPASS=1"));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn gate_deadline_records_the_stopped_cover_pass() -> Result<(), Box<dyn Error>> {
+    const DEADLINE_MS: u64 = 10;
+    let repository = IntegrationRepository::from_recorded_template(HISTORY_LISTED_TARGET);
+    let root = repository.root();
+    let base = git_stdout(root, &["rev-parse", "main"]);
+    let next = commit_with_head_tree(root, &base, "advance main");
+    let input = format!("{base} {next} refs/heads/main\n");
+
+    // Keep the main identity so only the cover pass needs the mutation lock.
+    let admin = git_stdout(
+        &repository.integration,
+        &["rev-parse", "--absolute-git-dir"],
+    );
+    let files = fixtures::checkout_files(Path::new(&admin))?;
+    for path in [files.identity, files.legacy_identity] {
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(LOCK_PATH))?;
+    lock.try_lock()?;
+    let blocked = TestProcessGroup::spawn(
+        berth_command()
+            .args(["__reference-transaction", "prepared", "refs/heads/main"])
+            .current_dir(root)
+            .env(REFERENCE_TRANSACTION_ISSUING_DIRECTORY_ENVIRONMENT, root)
+            .env_remove(BYPASS_ENVIRONMENT)
+            .env_remove(RUN_ENVIRONMENT)
+            .env_remove(SESSION_ENVIRONMENT)
+            .env_remove(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT)
+            .env(GATE_DEADLINE_ENVIRONMENT, DEADLINE_MS.to_string())
+            .env(fixtures::SLOW_CALL_LIMIT_ENVIRONMENT, "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?
+    .output_with_input(input.as_bytes())?;
+    drop(lock);
+    assert_eq!(blocked.status.code(), Some(6), "{blocked:?}");
+    let bytes = fs::read(root.join(".git/cargo-berth/slow-calls.jsonl"))?;
+    let record: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(record["call"], "__reference-transaction");
+    support::assert_passes(&record, &["First"]);
+    let pass = &record["passes"][0];
+    assert_eq!(pass["stopped"], true);
+    assert!(pass["ms"].as_u64().is_some_and(|ms| ms >= DEADLINE_MS));
+    Ok(())
 }
 
 #[test]

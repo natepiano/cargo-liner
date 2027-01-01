@@ -33,6 +33,7 @@ use crate::git::STATUS_PROCESSOR_MICROSECONDS;
 use crate::git::STATUS_READS;
 use crate::ids::RecordedAt;
 use crate::ledger;
+use crate::pass_times::PassSnapshot;
 use crate::pass_times::PassTimes;
 
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
@@ -55,7 +56,7 @@ struct SlowCall {
     #[serde(flatten)]
     finished_git:        FinishedGit,
     #[serde(flatten)]
-    pass_times:          PassTimes,
+    pass_times:          PassSnapshot,
     scope_comparisons:   u64,
     scope_comparison_ms: u128,
     scope_git_fallbacks: u64,

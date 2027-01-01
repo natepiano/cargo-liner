@@ -22,6 +22,7 @@ use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerReconciliationOutcome;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::WorktreeContext;
+use crate::pass_times::DecisionTime;
 use crate::reconcile;
 use crate::reconcile::GateReconciliationPurpose;
 use crate::reconcile::PreparedCommittedHookReconciliation;
@@ -55,6 +56,7 @@ pub(super) fn commit_forced_permit_audits(
                 journal_mutation_actor.worktree_id,
                 journal_mutation_actor.coordination_run_id,
                 |state| {
+                    let _time = DecisionTime::start();
                     let observation =
                         reconcile::GenerationBoundReconciliation::new(state, &repository);
                     let state = observation.state();

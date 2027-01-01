@@ -18,9 +18,15 @@ use crate::ledger::IntegrationTarget;
 
 static TIMES: OnceLock<Mutex<PassTimes>> = OnceLock::new();
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Default)]
 pub(crate) struct PassTimes {
     passes:       Vec<Pass>,
+    remote_reads: Vec<RemoteRead>,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct PassSnapshot {
+    passes:       Vec<RecordedPass>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     remote_reads: Vec<RemoteRead>,
 }
@@ -34,7 +40,15 @@ impl PassTimes {
         Some(TIMES.get()?.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(crate) fn snapshot() -> Self { Self::lock().map_or_default(|times| times.clone()) }
+    pub(crate) fn snapshot() -> PassSnapshot {
+        Self::lock().map_or_default(|times| {
+            let now = Instant::now();
+            PassSnapshot {
+                passes:       times.passes.iter().map(|pass| pass.record(now)).collect(),
+                remote_reads: times.remote_reads.clone(),
+            }
+        })
+    }
 
     pub(crate) fn failed_read() {
         if let Some(mut times) = Self::lock() {
@@ -88,18 +102,26 @@ impl Drop for PreviousReason {
 #[must_use]
 pub(crate) enum DecisionTime {
     Untimed,
-    Timed { reason: PassReason, start: Instant },
+    Timed { index: usize },
 }
 
 impl DecisionTime {
     pub(crate) fn start() -> Self {
-        if !PassTimes::enabled() {
+        let Some(mut times) = PassTimes::lock() else {
             return Self::Untimed;
-        }
-        Self::Timed {
-            reason: PassReason::current(),
-            start:  Instant::now(),
-        }
+        };
+        let index = times.passes.len();
+        // A first-touch check can reach capacity recovery before its first reconciliation.
+        let reason = if index == 0 {
+            PassReason::First
+        } else {
+            PassReason::current()
+        };
+        times.passes.push(Pass {
+            reason,
+            state: PassState::Running(Instant::now()),
+        });
+        Self::Timed { index }
     }
 
     pub(crate) fn file_retry() -> Self {
@@ -112,26 +134,46 @@ impl DecisionTime {
 
 impl Drop for DecisionTime {
     fn drop(&mut self) {
-        let Self::Timed { reason, start } = self else {
-            return;
-        };
-        let ms = start.elapsed().as_millis();
-        if let Some(mut times) = PassTimes::lock() {
-            // A first-touch check can reach capacity recovery before its first reconciliation.
-            let reason = if times.passes.is_empty() {
-                PassReason::First
-            } else {
-                *reason
-            };
-            times.passes.push(Pass { reason, ms });
+        if let Self::Timed { index } = self
+            && let Some(mut times) = PassTimes::lock()
+            && let Some(pass) = times.passes.get_mut(*index)
+            && let PassState::Running(start) = pass.state
+        {
+            pass.state = PassState::Complete(start.elapsed().as_millis());
         }
     }
 }
 
-#[derive(Clone, Serialize)]
+enum PassState {
+    Running(Instant),
+    Complete(u128),
+}
+
 struct Pass {
     reason: PassReason,
-    ms:     u128,
+    state:  PassState,
+}
+
+impl Pass {
+    fn record(&self, now: Instant) -> RecordedPass {
+        let (ms, stopped) = match self.state {
+            PassState::Running(start) => (now.duration_since(start).as_millis(), Some(true)),
+            PassState::Complete(ms) => (ms, None),
+        };
+        RecordedPass {
+            reason: self.reason,
+            ms,
+            stopped,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RecordedPass {
+    reason:  PassReason,
+    ms:      u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<bool>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -253,16 +295,42 @@ mod tests {
     use super::PassTimes;
 
     #[test]
+    fn a_snapshot_marks_only_the_running_pass_as_stopped() -> Result<(), Box<dyn Error>> {
+        PassTimes::enable();
+        let _race = PassReason::LostRace.enter();
+        drop(DecisionTime::start());
+        let retry = DecisionTime::start();
+        let snapshot = PassTimes::snapshot();
+        drop(retry);
+        let running = serde_json::to_value(snapshot)?;
+        let complete = serde_json::to_value(PassTimes::snapshot())?;
+        for record in [&running, &complete] {
+            let passes = record["passes"].as_array().ok_or("missing passes")?;
+            assert_eq!(passes.len(), 2);
+            assert_eq!(passes[0]["reason"], "First");
+            assert!(passes[0].get("stopped").is_none());
+            assert_eq!(passes[1]["reason"], "LostRace");
+            assert!(passes[1]["ms"].is_u64());
+        }
+        assert_eq!(running["passes"][1]["stopped"], true);
+        assert!(complete["passes"][1].get("stopped").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn only_a_changed_file_adds_a_pass_outside_reconciliation() -> Result<(), Box<dyn Error>> {
         PassTimes::enable();
         drop(DecisionTime::start());
         let _cover = PassReason::NewCover.enter();
-        let mut decision = DecisionTime::start();
-        let DecisionTime::Timed { start, .. } = &mut decision else {
-            return Err("missing timer".into());
-        };
-        // Set an earlier start so the test needs no sleep.
-        *start = start.checked_sub(Duration::from_millis(5)).ok_or("start")?;
+        let decision = DecisionTime::start();
+        {
+            let mut times = PassTimes::lock().ok_or("missing recorder")?;
+            let pass = times.passes.last_mut().ok_or("missing pass")?;
+            let super::PassState::Running(start) = &mut pass.state else {
+                return Err("missing timer".into());
+            };
+            *start = start.checked_sub(Duration::from_millis(5)).ok_or("start")?;
+        }
         drop(decision);
         drop(DecisionTime::file_retry());
         let _file = PassReason::FileDecision.enter();
