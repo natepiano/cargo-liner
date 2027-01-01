@@ -927,40 +927,33 @@ fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionRe
 
 /// Republish the existing selection.
 ///
-/// The index keeps its bytes when it holds the selection, because a quiet note of a Bash hook
-/// compares them. Else the index also gets the journal records that it does not hold yet.
+/// Keep the original bytes for the Bash hook when the index has the selection.
+/// Otherwise, read the missing journal records. Publish the updated index if the selection matches.
+/// Report a changed selection only if the current index still differs.
 pub(crate) fn republish_current_selection(
     ledger_directory: &Path,
+    harness_session_id: &HarnessSessionId,
     identity: SessionReservationIdentity,
-) -> SessionIdentityMappingPublication {
-    let HarnessSessionIdentity::Available {
-        harness_session_id, ..
-    } = HarnessSessionId::from_current_process()
-    else {
-        return SessionIdentityMappingPublication::LeftUnmapped;
-    };
-    let publication = (|| {
-        let publication = SessionIndexPublication::lock(ledger_directory)?;
-        let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
-        let bytes = fs::read(&mapping_path)
-            .map_err(|error| SessionIdentityStoreError::read(&mapping_path, error))?;
-        let saved: SessionIdentityStore = serde_json::from_slice(&bytes)
-            .map_err(|error| SessionIdentityStoreError::decode(&mapping_path, error))?;
-        if saved.identities.get(&harness_session_id) == Some(&identity) {
-            return publication.replace(&mapping_path, &bytes);
-        }
-        let current = SessionIdentityStore::read_current(ledger_directory)?;
-        if current.identities.get(&harness_session_id) != Some(&identity) {
-            return Err(SessionIdentityStoreError::SelectionChanged {
-                mapping:     mapping_path,
-                reservation: identity.reservation_id,
-            });
-        }
-        let bytes = serde_json::to_vec(&current)
-            .map_err(|error| SessionIdentityStoreError::encode(ledger_directory, error))?;
-        publication.replace(&mapping_path, &bytes)
-    })();
-    publication.into()
+) -> Result<(), SessionIdentityStoreError> {
+    let publication = SessionIndexPublication::lock(ledger_directory)?;
+    let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
+    let bytes = fs::read(&mapping_path)
+        .map_err(|error| SessionIdentityStoreError::read(&mapping_path, error))?;
+    let saved: SessionIdentityStore = serde_json::from_slice(&bytes)
+        .map_err(|error| SessionIdentityStoreError::decode(&mapping_path, error))?;
+    if saved.identities.get(harness_session_id) == Some(&identity) {
+        return publication.replace(&mapping_path, &bytes);
+    }
+    let current = SessionIdentityStore::read_current(ledger_directory)?;
+    if current.identities.get(harness_session_id) != Some(&identity) {
+        return Err(SessionIdentityStoreError::SelectionChanged {
+            mapping:     mapping_path,
+            reservation: identity.reservation_id,
+        });
+    }
+    let bytes = serde_json::to_vec(&current)
+        .map_err(|error| SessionIdentityStoreError::encode(ledger_directory, error))?;
+    publication.replace(&mapping_path, &bytes)
 }
 
 /// Mapping bytes computed during generation- and session-version-bound preparation.

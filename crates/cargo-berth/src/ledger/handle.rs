@@ -46,6 +46,7 @@ use super::error::LedgerTransactionError;
 use super::identity;
 #[cfg(test)]
 use super::journal;
+use super::journal::AnswerSubject;
 use super::journal::CheckpointOrderingRecord;
 use super::journal::ClaimSource;
 use super::journal::HistoryRequest;
@@ -60,6 +61,7 @@ use super::journal::JournalReplaySourceStatus;
 use super::journal::PreparedJournalAppend;
 use super::journal::RecordCeiling;
 use super::journal::ReplayHistory;
+use super::journal::ReservationScopeSet;
 use super::lock::MutationLock;
 use super::ordering_repair;
 use super::ordering_repair::OrderingCycleRepair;
@@ -771,16 +773,29 @@ impl RecoverableReconciliationAppendFailures {
 }
 
 /// The durable result of a validation-controlled ledger transaction.
-pub(crate) enum LedgerTransactionOutcome<Rejection> {
+pub(crate) enum LedgerTransactionOutcome<Rejection, Event = Box<JournalEvent>> {
     /// Exactly one validated event was appended and published.
     Appended {
-        /// The durable journal event.
-        event:                       Box<JournalEvent>,
+        /// The durable journal event or its committed result.
+        event:                       Event,
         /// Whether the event's session identity consequence was published.
         session_mapping_publication: SessionIdentityMappingPublication,
     },
     /// Validation rejected the operation before any append.
     Rejected(Rejection),
+}
+
+/// Only a claim acquires a reservation and publishes its marker.
+pub(crate) enum ClaimAppend {
+    Claim {
+        run:         CoordinationRunId,
+        publication: Result<(), LedgerError>,
+    },
+    Answer {
+        subject:        AnswerSubject,
+        scopes:         ReservationScopeSet,
+        authorizations: Vec<ConflictAuthorization>,
+    },
 }
 
 /// The result of applying or rejecting locked reconciliation work.
@@ -1299,6 +1314,48 @@ impl Ledger {
             worktree_id,
             coordination_run_id,
             validate,
+            |_| Ok(()),
+            Box::new,
+        )
+    }
+
+    /// Publish only a committed claim. A marker error leaves the claim in the journal.
+    pub(crate) fn transact_claim<Rejection>(
+        &self,
+        context: &WorktreeContext,
+        worktree_id: WorktreeId,
+        coordination_run_id: CoordinationRunId,
+        validate: impl FnMut(ReplayedLedgerState<'_>) -> TransactionValidation<Rejection>,
+    ) -> Result<LedgerTransactionOutcome<Rejection, ClaimAppend>, LedgerTransactionError> {
+        self.transact_tolerating(
+            MUTATING_VERB_CONTENTION_TOLERANCE,
+            worktree_id,
+            coordination_run_id,
+            validate,
+            |operation| match operation {
+                JournalOperation::Claim { .. } | JournalOperation::Answer { .. } => Ok(()),
+                _ => Err(LedgerError::InvalidProposedRecord(
+                    self.paths.journal.clone(),
+                    1,
+                    "A claim transaction requires a claim or an answer.".to_owned(),
+                )),
+            },
+            |event| match event.operation {
+                JournalOperation::Answer {
+                    subject,
+                    scopes,
+                    authorizations,
+                } => ClaimAppend::Answer {
+                    subject,
+                    scopes,
+                    authorizations,
+                },
+                _ => ClaimAppend::Claim {
+                    run:         event.actor.run,
+                    publication: context
+                        .publish_coordination_run_marker(event.actor.worktree, event.actor.run),
+                },
+            },
         )
     }
 
@@ -1309,7 +1366,14 @@ impl Ledger {
         coordination_run_id: CoordinationRunId,
         validate: impl FnMut(ReplayedLedgerState<'_>) -> TransactionValidation<Rejection>,
     ) -> Result<LedgerTransactionOutcome<Rejection>, LedgerTransactionError> {
-        self.transact_tolerating(Duration::ZERO, worktree_id, coordination_run_id, validate)
+        self.transact_tolerating(
+            Duration::ZERO,
+            worktree_id,
+            coordination_run_id,
+            validate,
+            |_| Ok(()),
+            Box::new,
+        )
     }
 
     /// Append one scoped first-touch claim from reservation facts and the ordering graph.
@@ -2035,13 +2099,15 @@ impl Ledger {
     }
 
     /// [`Self::transact`], waiting at most `contention_tolerance` for the mutation lock.
-    fn transact_tolerating<Rejection>(
+    fn transact_tolerating<Rejection, Event>(
         &self,
         contention_tolerance: Duration,
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
         mut validate: impl FnMut(ReplayedLedgerState<'_>) -> TransactionValidation<Rejection>,
-    ) -> Result<LedgerTransactionOutcome<Rejection>, LedgerTransactionError> {
+        check_operation: impl FnOnce(&JournalOperation) -> Result<(), LedgerError>,
+        after_append: impl FnOnce(JournalEvent) -> Event,
+    ) -> Result<LedgerTransactionOutcome<Rejection, Event>, LedgerTransactionError> {
         let (transaction, validation) = self
             .prepare_mutation(contention_tolerance, |state| match validate(state) {
                 TransactionValidation::Append(operation) => PreparedTransactionValidation::Append(
@@ -2069,13 +2135,15 @@ impl Ledger {
             .map_err(LedgerTransactionError::from_ledger_error)?;
         self.conclude(transaction, |transaction| match validation {
             PreparedTransactionValidation::Append(operation) => {
+                let prepared = *operation?;
+                check_operation(prepared.operation.operation())?;
                 let journal_append =
-                    transaction.append(worktree_id, coordination_run_id, *operation?)?;
+                    transaction.append(worktree_id, coordination_run_id, prepared)?;
                 transaction
                     .publish(&self.paths)
                     .map_err(LedgerTransactionError::LedgerUnreadable)?;
                 Ok(LedgerTransactionOutcome::Appended {
-                    event:                       Box::new(journal_append.event),
+                    event:                       after_append(journal_append.event),
                     session_mapping_publication: journal_append.session_mapping_publication,
                 })
             },

@@ -58,15 +58,15 @@ use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::AnswerSubject;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::CheckIdentity;
+use crate::ledger::ClaimAppend;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
 use crate::ledger::CommittedActionValidation;
 use crate::ledger::EditAuthorization;
-use crate::ledger::ExistingCoordinationRun;
 use crate::ledger::ExplicitWidenReason;
 use crate::ledger::IntegrationTarget;
-use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::JournalRelease;
 use crate::ledger::Ledger;
@@ -74,6 +74,7 @@ use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerCommittedActionOutcome;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionOutcome;
+use crate::ledger::MarkerObservation;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::RefusedVerb;
 use crate::ledger::ReleaseSource;
@@ -124,6 +125,7 @@ use crate::session::HarnessSessionIdentity;
 use crate::session::PreparedSessionMappingPublication;
 use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
+use crate::session::SessionIdentityStoreError;
 use crate::session::SessionReservationIdentity;
 use crate::uncovered_work;
 use crate::unread_holder;
@@ -591,12 +593,17 @@ impl CheckAcquisitionDecision {
         repository_trunk: &IntegrationTarget,
         scopes: &ReservationScopeSet,
         selection: CheckReservationSelection,
-        identity: ResolvedEditAuthorization,
+        identity: CheckIdentity,
         path_case: PathCase,
         context: &WorktreeContext,
     ) -> Option<HeldCheckAcquisition> {
-        let reservation =
-            selected_active_reservation(reservations, selection, identity, scopes, path_case)?;
+        let reservation = selected_active_reservation(
+            reservations,
+            selection,
+            identity.caller,
+            scopes,
+            path_case,
+        )?;
         if reservation.run_status() != ReservationRunStatus::Editing
             || !scopes.as_slice().iter().all(|asked| {
                 asked.kind == ScopeKind::File
@@ -606,7 +613,15 @@ impl CheckAcquisitionDecision {
                         .iter()
                         .any(|held| held.kind == ScopeKind::File && held.contains(asked, path_case))
             })
-            || !selection_is_published(context, reservation)
+        {
+            return None;
+        }
+        let run = reservation.actor().run;
+        if !identity.marker.names(run)
+            || !session::saved_mapping_names(
+                &context.ledger_directory(),
+                SessionReservationIdentity::new(run, reservation.id()),
+            )
         {
             return None;
         }
@@ -615,12 +630,14 @@ impl CheckAcquisitionDecision {
             repository_trunk,
             scopes.clone(),
             selection,
+            identity.marker,
         ))
     }
 }
 
 /// The reservation selected by the lock-free check before any publication.
 pub(in crate::verb) struct HeldCheckAcquisition {
+    observed:            MarkerObservation,
     committed:           Box<CommittedReservationAcquisition>,
     worktree_id:         WorktreeId,
     coordination_run_id: CoordinationRunId,
@@ -633,6 +650,7 @@ impl HeldCheckAcquisition {
         repository_trunk: &IntegrationTarget,
         scopes: ReservationScopeSet,
         selection: CheckReservationSelection,
+        observed: MarkerObservation,
     ) -> Self {
         let committed = already_held_acquisition(
             reservation,
@@ -641,6 +659,7 @@ impl HeldCheckAcquisition {
             FirstTouchConflictOutcome::None,
         );
         Self {
+            observed,
             committed: Box::new(committed),
             worktree_id: reservation.actor().worktree,
             coordination_run_id: reservation.actor().run,
@@ -665,25 +684,55 @@ impl HeldCheckAcquisition {
         self,
         worktree_context: &WorktreeContext,
     ) -> (ReservationAcquisition, ReservationScopeSet) {
-        let session_mapping_publication = session::republish_current_selection(
-            &worktree_context.ledger_directory(),
-            SessionReservationIdentity::new(
-                self.coordination_run_id,
-                self.committed.reservation_id,
-            ),
-        );
+        let (session_mapping_publication, publication) =
+            match session::current_process_harness_session() {
+                HarnessSessionIdentity::Available {
+                    harness_session_id, ..
+                } => {
+                    let mapping = session::republish_current_selection(
+                        &worktree_context.ledger_directory(),
+                        &harness_session_id,
+                        SessionReservationIdentity::new(
+                            self.coordination_run_id,
+                            self.committed.reservation_id,
+                        ),
+                    );
+                    let marker = if matches!(
+                        mapping,
+                        Err(SessionIdentityStoreError::SelectionChanged { .. })
+                    ) {
+                        CoordinationRunMarkerPublication::Unavailable {
+                            diagnostic: "The session selection changed during the check."
+                                .to_owned(),
+                        }
+                    } else {
+                        self.publish_if_current(worktree_context)
+                    };
+                    (SessionIdentityMappingPublication::from(mapping), marker)
+                },
+                HarnessSessionIdentity::Unavailable => (
+                    SessionIdentityMappingPublication::LeftUnmapped,
+                    self.publish_if_current(worktree_context),
+                ),
+            };
         let (acquisition, scopes, _) = first_touch_acquisition(
             *self.committed,
             self.coordination_run_id,
-            publish_coordination_run_marker(
-                worktree_context,
-                self.worktree_id,
-                self.coordination_run_id,
-            ),
+            publication,
             self.selection
                 .reported_session_mapping_publication(session_mapping_publication),
         );
         (acquisition, scopes)
+    }
+
+    fn publish_if_current(&self, context: &WorktreeContext) -> CoordinationRunMarkerPublication {
+        let current = context.observe_marker(self.worktree_id);
+        if current != self.observed && !current.names(self.coordination_run_id) {
+            return CoordinationRunMarkerPublication::Unavailable {
+                diagnostic: "The run marker changed during the check.".to_owned(),
+            };
+        }
+        publish_coordination_run_marker(context, self.worktree_id, self.coordination_run_id)
     }
 }
 
@@ -738,27 +787,17 @@ fn selected_active_reservation<'facts>(
     Some(reservation)
 }
 
-fn selection_is_published(context: &WorktreeContext, reservation: &Reservation) -> bool {
-    let run = reservation.actor().run;
-    let marker = context.existing_coordination_run(reservation.actor().worktree);
-    matches!(marker, Ok(ExistingCoordinationRun::Present(id)) if id == run)
-        && session::saved_mapping_names(
-            &context.ledger_directory(),
-            SessionReservationIdentity::new(run, reservation.id()),
-        )
-}
-
 /// Reuse the locked path's coverage rules without publishing state.
 pub(in crate::verb) fn selected_reservation_check_acquisition(
     reservations: &ReservationFacts,
     repository_trunk: &IntegrationTarget,
     scopes: ReservationScopeSet,
     selection: CheckReservationSelection,
-    identity: ResolvedEditAuthorization,
+    identity: CheckIdentity,
     path_case: PathCase,
 ) -> CheckAcquisitionDecision {
     let Some(reservation) =
-        selected_active_reservation(reservations, selection, identity, &scopes, path_case)
+        selected_active_reservation(reservations, selection, identity.caller, &scopes, path_case)
     else {
         return CheckAcquisitionDecision::NeedsLockedDecision;
     };
@@ -786,8 +825,8 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
         matches!(selection, CheckReservationSelection::SessionMappingOrNew) && {
             let siblings = active_run_reservations(
                 reservations,
-                identity.coordination_run_id,
-                identity.worktree_id,
+                identity.caller.coordination_run_id,
+                identity.caller.worktree_id,
             );
             scopes.as_slice().iter().any(|scope| {
                 sibling_drift_file(&siblings, Some(reservation_id), scope, path_case).is_some()
@@ -801,6 +840,7 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
         repository_trunk,
         scopes,
         selection,
+        identity.marker,
     ))
 }
 
@@ -1079,13 +1119,17 @@ fn acquire(
             recovery_command_line,
             observations,
         ),
-        ClaimReservationSelection::NewReservation => {
-            acquire_new(claim_request, recovery_command_line, observations)
-        },
+        ClaimReservationSelection::NewReservation => acquire_new(
+            &session::command_directory()?,
+            claim_request,
+            recovery_command_line,
+            observations,
+        ),
     }
 }
 
 fn acquire_new(
+    invocation_directory: &Path,
     claim_request: ClaimRequest,
     recovery_command_line: &RecoveryCommandLine,
     observations: &mut ClaimObservations<'_>,
@@ -1101,8 +1145,7 @@ fn acquire_new(
         overlap_authorization,
         answer_recovery: _,
     } = claim_request;
-    let invocation_directory = session::command_directory()?;
-    let worktree_context = WorktreeContext::discover(&invocation_directory)?;
+    let worktree_context = WorktreeContext::discover(invocation_directory)?;
     let resolved_edit_authorization = ledger::resolve_identity(&worktree_context)?;
     let claim_run_validation = coordination_run_selection.resolve(resolved_edit_authorization);
     let actor_run_id = claim_run_validation.actor_run_id();
@@ -1212,7 +1255,7 @@ impl NewClaimPublication {
 
 /// The result of one new claim and the orders in the journal state that it appends to.
 struct ClaimTransaction {
-    outcome:            LedgerTransactionOutcome<ClaimRejection>,
+    outcome:            LedgerTransactionOutcome<ClaimRejection, ClaimAppend>,
     /// Empty unless the transaction appended a [`JournalOperation::Answer`].
     recorded_orderings: RecordedOrderings,
 }
@@ -1240,11 +1283,10 @@ fn finish_new_claim(
             event,
             session_mapping_publication,
         } => claim_execution_from_outcome(
-            &event,
+            event,
             session_mapping_publication,
             publication,
             recorded_orderings,
-            worktree_context,
         ),
     };
     Ok(Enrollment::Enrolled(execution))
@@ -2010,20 +2052,25 @@ fn publish_coordination_run_marker(
 ) -> CoordinationRunMarkerPublication {
     worktree_context
         .publish_coordination_run_marker(worktree_id, coordination_run_id)
-        .map_or_else(
-            |error| CoordinationRunMarkerPublication::Unavailable {
+        .into()
+}
+
+impl From<Result<(), LedgerError>> for CoordinationRunMarkerPublication {
+    fn from(result: Result<(), LedgerError>) -> Self {
+        result.map_or_else(
+            |error| Self::Unavailable {
                 diagnostic: error.to_string(),
             },
-            |()| CoordinationRunMarkerPublication::Published,
+            |()| Self::Published,
         )
+    }
 }
 
 fn claim_execution_from_outcome(
-    event: &JournalEvent,
+    event: ClaimAppend,
     session_mapping_publication: SessionIdentityMappingPublication,
     publication: NewClaimPublication,
     recorded_orderings: RecordedOrderings,
-    worktree_context: &WorktreeContext,
 ) -> ClaimExecution {
     let NewClaimPublication {
         reservation_id,
@@ -2031,34 +2078,26 @@ fn claim_execution_from_outcome(
         scopes,
         answer_policy,
     } = publication;
-    // An answer acquired no reservation, so there is no run marker to publish for it.
-    if let JournalOperation::Answer {
-        subject,
-        scopes,
-        authorizations,
-    } = &event.operation
-    {
-        return ClaimExecution::Answered {
+    match event {
+        ClaimAppend::Answer {
+            subject,
+            scopes,
+            authorizations,
+        } => ClaimExecution::Answered {
             reservation_id: subject.reservation_id(),
-            blockers: authorization::answered_blockers(authorizations),
+            blockers: authorization::answered_blockers(&authorizations),
             recorded_orderings,
-            scopes: scopes.clone(),
+            scopes,
             answer_policy,
-        };
-    }
-    let coordination_run_id = event.actor.run;
-    let marker_publication = publish_coordination_run_marker(
-        worktree_context,
-        event.actor.worktree,
-        coordination_run_id,
-    );
-    ClaimExecution::Claimed {
-        reservation_id,
-        target,
-        coordination_run_id,
-        scopes,
-        marker_publication,
-        session_mapping_publication,
+        },
+        ClaimAppend::Claim { run, publication } => ClaimExecution::Claimed {
+            reservation_id,
+            target,
+            coordination_run_id: run,
+            scopes,
+            marker_publication: publication.into(),
+            session_mapping_publication,
+        },
     }
 }
 
@@ -3722,7 +3761,8 @@ impl PreparedClaim {
             worktree_id:         requester.worktree_id,
         };
         let mut recorded_orderings = RecordedOrderings::default();
-        let outcome = ledger.transact(
+        let outcome = ledger.transact_claim(
+            &context.worktree_context,
             requester.worktree_id,
             requester.coordination_run_id,
             |state| match validate_claim_transaction(&state, self.clone(), context.clone()) {
@@ -4037,10 +4077,14 @@ fn publish_selected_reservation(
     reservation: ReservationId,
 ) -> SessionIdentityMappingPublication {
     match session::current_process_harness_session() {
-        HarnessSessionIdentity::Available { .. } => session::republish_current_selection(
+        HarnessSessionIdentity::Available {
+            harness_session_id, ..
+        } => session::republish_current_selection(
             &worktree_context.ledger_directory(),
-            session::SessionReservationIdentity::new(run, reservation),
-        ),
+            &harness_session_id,
+            SessionReservationIdentity::new(run, reservation),
+        )
+        .into(),
         HarnessSessionIdentity::Unavailable => SessionIdentityMappingPublication::Published,
     }
 }
@@ -4380,5 +4424,98 @@ fn authorization(
             context.path_case,
         )
         .map(NamedAuthorization::Acquire),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::path::PathBuf;
+
+    use super::ClaimCapacityRecovery;
+    use super::ClaimExecution;
+    use super::ClaimObservations;
+    use crate::answer::OrderingReplacement;
+    use crate::answer::OverlapAuthorizationRequest;
+    use crate::cli::BINARY_NAME;
+    use crate::cli::CliOutputFormat;
+    use crate::config::Enrollment;
+    use crate::coordination_identity::RecoveryCommandLine;
+    use crate::fixtures;
+    use crate::fixtures::GitDriver;
+    use crate::fixtures::OptionalLocks;
+    use crate::ledger::ClaimSource;
+    use crate::ledger::Ledger;
+    use crate::ledger::ReservationPurpose;
+    use crate::ledger::ScopeKind;
+    use crate::ledger::WorktreeContext;
+    use crate::ledger::publication::sync_tests;
+    use crate::reconcile;
+    use crate::scope::DeclaredReservationScopeSet;
+    use crate::session;
+    use crate::verb::claim::ClaimCoordinationRunSelection;
+    use crate::verb::claim::ClaimRecoveryCommand;
+    use crate::verb::claim::ClaimRequest;
+    use crate::verb::claim::ClaimReservationSelection;
+    use crate::verb::claim::PhaseStartSelection;
+
+    #[test]
+    fn plain_claim_publishes_before_unlock() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let git = GitDriver {
+            executable:          BINARY_NAME,
+            optional_locks:      OptionalLocks::Taken,
+            cleared_environment: &[],
+        };
+        fixtures::build_scratch_repository(root, git);
+        git.run(root, ["switch", "--quiet", "-c", "work"]);
+        Ledger::initialize(root)?;
+        let context = WorktreeContext::discover(root)?;
+        let Enrollment::Enrolled(mut report) = reconcile::reconcile_with_upstream_reads(root)?
+        else {
+            return Err("missing configuration".into());
+        };
+        let mut observations = ClaimObservations {
+            report:            &mut report,
+            capacity_recovery: ClaimCapacityRecovery::default(),
+            caller_alerts:     None,
+        };
+        let paths = vec![PathBuf::from("held.txt")];
+        let request = ClaimRequest {
+            reservation_selection:      ClaimReservationSelection::NewReservation,
+            target:                     None,
+            declared_scopes:            DeclaredReservationScopeSet::parse(
+                paths.clone(),
+                ScopeKind::File,
+            )?,
+            source:                     ClaimSource::Explicit,
+            purpose:                    ReservationPurpose::NotProvidedByCaller,
+            coordination_run_selection: ClaimCoordinationRunSelection::ContinueOrStart,
+            phase_start:                PhaseStartSelection::CurrentHead,
+            overlap_authorization:      OverlapAuthorizationRequest::Absent,
+            answer_recovery:            ClaimRecoveryCommand {
+                paths,
+                selectors: Vec::new(),
+                replacement: OrderingReplacement::Keep,
+                output: CliOutputFormat::Json,
+            },
+        };
+        let recovery = RecoveryCommandLine::try_from(
+            [BINARY_NAME, "claim", "--path", "held.txt"]
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+        )?;
+        let result = sync_tests::require_locked_marker(&context, || {
+            session::with_test_harness_session(None, || {
+                super::acquire_new(root, request, &recovery, &mut observations)
+            })
+        })??;
+        assert!(matches!(
+            result,
+            Enrollment::Enrolled(ClaimExecution::Claimed { .. })
+        ));
+        Ok(())
     }
 }

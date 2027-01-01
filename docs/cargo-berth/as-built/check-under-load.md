@@ -4,8 +4,10 @@
 
 Both agent harnesses call `cargo-berth check` before an edit.
 The fast path applies when the selected run already protects the requested paths and the snapshot shows no conflict.
-It writes and syncs the coordination-run marker and any required session index before it returns `clear` / `already_held`.
+It returns `clear` and `already_held` even if it skips the marker write or publication fails.
 It takes no ledger mutation lock and runs no reconciliation.
+The edit hook must answer while another command holds the lock.
+A wait can cause the hook to time out and stop a valid edit.
 A replay can also rewrite its checkpoint (`ledger/replay_checkpoint.rs`).
 
 When reconciliation is necessary, it observes each holder worktree on its own thread.
@@ -46,15 +48,21 @@ pub(crate) fn execute(
 
 ### Data flow in `check::execute`
 
-`execute` runs `execute_with_capacity_recovery` with a `ClaimCapacityRecovery` and adds the releases it committed to the answer. The capacity scan at `maximum_reservations` is described in [worktree-coordination.md](worktree-coordination.md).
+`execute_at` calls `RepositorySnapshot::discover` once.
+Each decision, reconciliation and locked acquisition uses this snapshot.
+Each decision refreshes the repository observation and keeps the caches for merge pairs and history.
+A valid saved answer avoids a new merge.
+`execute_after_read` adds the automatic releases from capacity recovery to the answer.
 
-`execute_with_capacity_recovery` calls `RepositorySnapshot::discover` once. Every decision pass, the reconcile and the locked acquisition take that snapshot. Each `decide` pass reads `check_repository_observation`, which is `RepositorySnapshot::fresh_observation`: it reads status, HEAD and the worktree list again, and keeps the object reader, the merge-pair cache, the trunk-ancestry cache and the `git merge-tree --stdin` sessions. So one check runs each merge pair and each trunk history read once. A pair with a saved answer runs no merge ("Saved merges" in [hook-cost.md](hook-cost.md)).
-
-1. **`decide`, lock-free.**
-   - `Ledger::read_for_edit_check(invocation_directory)` returns an `EditCheckLedgerSnapshot`: the replayed `RetainedReservationSet` (or its replay error), the `WorktreeContext` and the full `BerthConfig`. It is read without git, locking, repair or publication; replay goes through the checkpoint.
-   - `decide` reads `PathCase` and builds two antichains: exact-file scopes for acquisition and minimal scopes for refusal.
-   - It resolves identity once through `ledger::resolve_identity` and observes `ActingHeadContainment::observe_for_edit`. That observation judges only the holders whose protection touches the requested scopes. A disjoint holder costs no history read and no merge pair, because containment can only remove protection.
-   - It validates the coordination identity and the worktree occupancy. A stale or released session mapping fails here with `invalid_input` / `stale_session_mapping`, exit 5, before any lock.
+1. **Read and decide without the ledger lock.**
+   - `CheckInputs::read` reads the configuration, reservation facts, replay position and path case without starting Git.
+     Replay can refresh its checkpoint and take the journal file lock.
+   - It builds exact-file scopes for acquisition and minimal scopes for refusal.
+   - `CheckIdentity::read` reads the marker once and resolves the caller.
+   - `decide` uses `ActingHeadContainment::observe_for_edit` for holders whose protection touches the requested scopes.
+     A foreign checkout that protects none of the requested paths costs no history read or merge comparison.
+   - It validates the coordination identity and worktree occupancy before it takes the ledger mutation lock.
+     A stale or released session mapping returns `invalid_input` and `stale_session_mapping` with exit code 5.
    - It computes `conflicts_for_edit`.
    - The fast selection requires no conflict, the caller's original authorization, a parseable target, and no change to the session selection.
    - When those conditions hold, `decide` calls `claim::selected_reservation_check_acquisition`. Otherwise it returns `NeedsLockedDecision`.
@@ -87,7 +95,7 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
     repository_trunk: &IntegrationTarget,
     scopes: ReservationScopeSet,
     selection: CheckReservationSelection,
-    identity: ResolvedEditAuthorization,
+    identity: CheckIdentity,
     path_case: PathCase,
 ) -> CheckAcquisitionDecision
 ```
@@ -105,7 +113,15 @@ The selected reservation must pass `FirstTouchReservationSelection::from_explici
 The answer is built by the helpers the locked path uses:
 
 - `already_held_acquisition` records `kind: AlreadyHeld`, the selected reservation's id, its target and its `phase_start_head`, with `already_held: vec![]`.
-- `HeldCheckAcquisition::publish` republishes the coordination-run marker and the session index when the session requires an entry.
+- `CheckIdentity::read` saves the marker when it identifies the caller.
+- `HeldCheckAcquisition::publish` updates the session index when the session requires an entry.
+  If the selection changes, the check skips the marker write.
+- Otherwise the check reads the marker again before publication.
+  It writes if the location, run and read result match or if the second read names the selected run.
+  A skipped write reports `unavailable` for the marker.
+  Two identical reads can miss a release when the marker is absent or names another run.
+  A release after the last read can also precede the rename.
+  See `operations.md` for the publication races and recovery steps.
 - Each publication writes and syncs a temporary file, replaces the destination, and syncs the directory before reporting `published`.
 - A failed sync reports `unavailable` with its diagnostic. An explicit selection without a harness session applies only to the current invocation.
 
@@ -162,18 +178,18 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - `crates/cargo-berth/src/git/snapshot.rs`: `RepositorySnapshot`, `fresh_observation`, the merge-pair and trunk-ancestry caches, and one merge-tree session per checkout.
 - `crates/cargo-berth/src/reservation/containment.rs`: `ActingHeadContainment::observe_for_edit`.
 - `crates/cargo-berth/src/verb/claim/acquisition.rs`: `CheckReservationSelection`, `CheckAcquisitionDecision`, `selected_reservation_check_acquisition`, and the shared `partition_first_touch_protected_scopes`, `already_held_acquisition` and `first_touch_acquisition`.
-- `crates/cargo-berth/src/ledger/handle.rs`: `read_for_edit_check`, `EditCheckLedgerSnapshot::into_parts`.
+- `crates/cargo-berth/src/ledger/handle.rs`: `Ledger::with_validated_reservation_facts`.
 - `crates/cargo-berth/src/reconcile.rs`: `reconcile_for_check`, `derive_merge_extents[_with_observer]`, `observe_holder_merge_extents`, `MergeExtentGitCost`, `ReconcileError::into_output`.
 - `crates/cargo-berth/src/output.rs`: `clear_check`, `contention`.
 - `crates/cargo-berth/src/hook/pre_tool_use.rs`: the Claude Code caller and its exit-code mapping.
 
 ## Invariants
 
-- The fast path appends no journal records and takes no ledger mutation lock. It republishes the marker and any required mapping. A read-only replay can also rewrite the replay checkpoint.
-- The fast path's envelope (message, scopes, acquisition, publication fields, exit code) is identical to the locked path's answer for the same state. Both are built from the same helpers; do not fork them.
+- The fast path appends no journal records and takes no ledger mutation lock. It checks the selection and marker before publication. A read-only replay can also rewrite the replay checkpoint.
+- Both paths use the same helpers for the held answer. A concurrent change can prevent marker publication on the fast path.
 - The fast path answers only with no conflict, a reservation selected through an existing mapping or a matching explicit id, and the run's active reservations in this worktree covering every exact-file scope. Every other case takes the locked path.
 - Any selection that would create or move a session mapping goes through the lock; remapping is a durable write.
-- Identity resolves through `ledger::resolve_identity`: `decide` resolves it on each pass, and reconciliation and acquisition resolve it again. A session mapping outranks `CARGO_BERTH_RUN` and the marker. Identity validation runs before the fast path.
+- `CheckInputs::read` resolves the caller on each pass. Reconciliation and acquisition resolve it again. A session mapping outranks `CARGO_BERTH_RUN` and the marker. Identity validation runs before the fast path.
 - The fast-path outcome is a type (`CheckAcquisitionDecision`), not a flag.
 - Concurrency does not change reconcile output: the same journal operations in the same order with the same JSON, and git cost counts equal to the serial sum. Holder dedup stays keyed on `(worktree, recorded target)` in first-seen order.
 - Every observer starts before any is joined. A lazy spawn/join iterator runs them one at a time.

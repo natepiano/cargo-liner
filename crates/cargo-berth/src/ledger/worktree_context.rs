@@ -141,8 +141,23 @@ pub(crate) struct WorktreeContext {
     worktree_kind:            WorktreeKind,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum MarkerSource {
+/// The first marker that the checkout reader finds, including its location.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MarkerObservation {
+    Present(MarkerSource, CoordinationRunId),
+    Absent,
+    Malformed(MarkerSource),
+    Unreadable(MarkerSource),
+}
+
+impl MarkerObservation {
+    pub(crate) fn names(self, run: CoordinationRunId) -> bool {
+        matches!(self, Self::Present(_, found) if found == run)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MarkerSource {
     Git,
     Entry,
 }
@@ -460,7 +475,7 @@ impl WorktreeContext {
         }
     }
 
-    fn git_marker(&self) -> PathBuf {
+    pub(super) fn git_marker(&self) -> PathBuf {
         self.administrative_directory()
             .join(COORDINATION_RUN_MARKER_FILE_NAME)
     }
@@ -532,13 +547,37 @@ impl WorktreeContext {
         &self,
         worktree_id: WorktreeId,
     ) -> Result<ExistingCoordinationRun, LedgerError> {
-        self.probe_marker(worktree_id, ExistingCoordinationRun::Absent, |path| {
-            let value = fs::read_to_string(path)?;
-            Ok(value.trim().parse().map_or(
-                ExistingCoordinationRun::Absent,
-                ExistingCoordinationRun::Present,
-            ))
+        let marker = self.read_marker(worktree_id).map_err(|(_, error)| error)?;
+        Ok(match marker {
+            MarkerObservation::Present(_, run) => ExistingCoordinationRun::Present(run),
+            MarkerObservation::Absent
+            | MarkerObservation::Malformed(_)
+            | MarkerObservation::Unreadable(_) => ExistingCoordinationRun::Absent,
         })
+    }
+
+    pub(crate) fn observe_marker(&self, worktree_id: WorktreeId) -> MarkerObservation {
+        self.read_marker(worktree_id)
+            .unwrap_or_else(|(source, _)| MarkerObservation::Unreadable(source))
+    }
+
+    fn read_marker(
+        &self,
+        worktree_id: WorktreeId,
+    ) -> Result<MarkerObservation, (MarkerSource, LedgerError)> {
+        let mut location = MarkerSource::Git;
+        self.probe_marker_sources(worktree_id, MarkerObservation::Absent, |source, path| {
+            location = source;
+            let value = fs::read_to_string(path)?;
+            let marker = value
+                .trim()
+                .parse()
+                .map_or(MarkerObservation::Malformed(source), |run| {
+                    MarkerObservation::Present(source, run)
+                });
+            Ok(ControlFlow::Break(marker))
+        })
+        .map_err(|error| (location, error))
     }
 
     /// Try the entry first, then Git. Return the first error after both attempts.
@@ -737,6 +776,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::fs::File;
+    use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -1023,6 +1063,11 @@ mod tests {
     }
 
     impl WorktreeContext {
+        pub(crate) fn move_marker_to_entry(&self, worktree: WorktreeId) -> io::Result<()> {
+            CheckoutEntry::for_context(self).prepare()?;
+            fs::rename(self.git_marker(), self.entry_marker(worktree))
+        }
+
         pub(crate) fn for_cover_test(
             root: &Path,
             worktree: WorktreeId,

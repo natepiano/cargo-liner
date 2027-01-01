@@ -250,6 +250,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Plain claims and enrollment publish run markers under the ledger lock. Held checks preserve marker changes they detect (List 7478).
 - Covers skip known runs without active work in the checkout (List 7478).
   Retirement reads each marker before it renames a matching file.
 

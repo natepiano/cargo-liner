@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 
 use super::constants::COORDINATION_RUN_ENVIRONMENT;
-use super::worktree_context::ExistingCoordinationRun;
+use super::worktree_context::MarkerObservation;
 use super::worktree_context::WorktreeContext;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
@@ -20,6 +20,20 @@ pub(crate) struct ResolvedEditAuthorization {
 }
 
 impl ResolvedEditAuthorization {
+    pub(super) fn resolve_for_worktree(
+        worktree_context: &WorktreeContext,
+        worktree_id: WorktreeId,
+        marker: impl FnOnce() -> MarkerObservation,
+    ) -> Self {
+        let authorization = EditAuthorization::resolve_from_sources(
+            session::resolve(&worktree_context.ledger_directory()),
+            EnvironmentCoordinationRunSelection::from_current_process(),
+            marker,
+            worktree_id,
+        );
+        Self::for_edit_authorization(worktree_id, authorization)
+    }
+
     /// Build one coherent result from an edit authorization and its issuing worktree.
     pub(crate) fn for_edit_authorization(
         worktree_id: WorktreeId,
@@ -140,18 +154,6 @@ impl From<OsString> for EnvironmentCoordinationRunSelection {
 }
 
 impl EditAuthorization {
-    pub(super) fn resolve_for_worktree(
-        worktree_context: &WorktreeContext,
-        worktree_id: WorktreeId,
-    ) -> Self {
-        Self::resolve_from_sources(
-            session::resolve(&worktree_context.ledger_directory()),
-            EnvironmentCoordinationRunSelection::from_current_process(),
-            worktree_context,
-            worktree_id,
-        )
-    }
-
     /// Resolve one authorization from the three sources, in a fixed precedence.
     ///
     /// A live harness session mapping first, then `CARGO_BERTH_RUN`, then the worktree marker.
@@ -166,7 +168,7 @@ impl EditAuthorization {
     fn resolve_from_sources(
         session_identity: SessionIdentityLookup,
         environment_run_selection: EnvironmentCoordinationRunSelection,
-        worktree_context: &WorktreeContext,
+        marker: impl FnOnce() -> MarkerObservation,
         worktree_id: WorktreeId,
     ) -> Self {
         if let SessionIdentityLookup::Mapped(identity) = session_identity {
@@ -184,9 +186,7 @@ impl EditAuthorization {
                 worktree_id,
             };
         }
-        let Ok(ExistingCoordinationRun::Present(coordination_run_id)) =
-            worktree_context.existing_coordination_run(worktree_id)
-        else {
+        let MarkerObservation::Present(_, coordination_run_id) = marker() else {
             return Self::Unidentified;
         };
         Self::Marker {
@@ -256,7 +256,7 @@ mod tests {
                 session_reservation,
             )),
             EnvironmentCoordinationRunSelection::Identified(environment_run),
-            &context,
+            || context.observe_marker(administrative_worktree),
             administrative_worktree,
         );
 
@@ -305,7 +305,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::Identified(environment_run),
-                &context,
+                || context.observe_marker(administrative_worktree),
                 administrative_worktree,
             ),
             EditAuthorization::Environment {
@@ -325,7 +325,7 @@ mod tests {
                     ),
                 ),
                 EnvironmentCoordinationRunSelection::Identified(environment_run),
-                &context,
+                || context.observe_marker(administrative_worktree),
                 administrative_worktree,
             ),
             EditAuthorization::Session {
@@ -339,7 +339,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::NotSupplied,
-                &context,
+                || context.observe_marker(administrative_worktree),
                 administrative_worktree,
             ),
             EditAuthorization::Marker {
@@ -357,7 +357,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::Identified(environment_run),
-                &context,
+                || context.observe_marker(administrative_worktree),
                 administrative_worktree,
             ),
             EditAuthorization::Environment {
@@ -369,7 +369,7 @@ mod tests {
             EditAuthorization::resolve_from_sources(
                 crate::session::SessionIdentityLookup::Unavailable,
                 EnvironmentCoordinationRunSelection::NotSupplied,
-                &context,
+                || context.observe_marker(administrative_worktree),
                 administrative_worktree,
             ),
             EditAuthorization::Unidentified
@@ -405,7 +405,7 @@ mod tests {
                 EditAuthorization::resolve_from_sources(
                     crate::session::SessionIdentityLookup::Unavailable,
                     environment_run_selection,
-                    &context,
+                    || context.observe_marker(administrative_worktree),
                     administrative_worktree,
                 ),
                 EditAuthorization::Marker {
@@ -426,7 +426,7 @@ mod tests {
                 EditAuthorization::resolve_from_sources(
                     crate::session::SessionIdentityLookup::Unavailable,
                     environment_run_selection,
-                    &context,
+                    || context.observe_marker(administrative_worktree),
                     administrative_worktree,
                 ),
                 EditAuthorization::Unidentified
