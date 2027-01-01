@@ -1,6 +1,7 @@
 //! Elapsed times of finished Git processes.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -122,6 +123,21 @@ pub(super) fn record_scope_fallback(reason: ScopeFallback, search: Duration, git
         .insert_scope_fallback(reason, search, git);
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) enum LogLookup {
+    Found,
+    Missing,
+    NotPossible,
+    FailedRead,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) enum LogSave {
+    Saved,
+    NotPossible,
+    FailedSave,
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct FinishedGit {
     #[serde(rename = "git_ms", serialize_with = "serialize_milliseconds")]
@@ -131,6 +147,10 @@ pub(crate) struct FinishedGit {
     git_logs:        Vec<SlowLog>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     scope_fallbacks: Vec<ScopeTimes>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    log_lookups:     BTreeMap<LogLookup, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    log_saves:       BTreeMap<LogSave, u64>,
 }
 
 impl FinishedGit {
@@ -139,6 +159,8 @@ impl FinishedGit {
         slowest_git:     SlowestGit::NoProcess,
         git_logs:        Vec::new(),
         scope_fallbacks: Vec::new(),
+        log_lookups:     BTreeMap::new(),
+        log_saves:       BTreeMap::new(),
     };
 
     pub(crate) fn snapshot() -> Self {
@@ -219,17 +241,28 @@ pub(super) struct SlowLog {
     pub(super) context:  LogContext,
     #[serde(rename = "ms", serialize_with = "serialize_milliseconds")]
     pub(super) elapsed:  Duration,
+    pub(super) lookup:   LogLookup,
+    pub(super) save:     LogSave,
     pub(super) paths:    usize,
     pub(super) commits:  Option<usize>,
     pub(super) checkout: String,
     pub(super) question: String,
 }
 
-pub(super) fn record_log(elapsed: Duration, log: impl FnOnce() -> SlowLog) {
+pub(super) fn record_lookup(lookup: LogLookup) {
+    *FINISHED_GIT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .log_lookups
+        .entry(lookup)
+        .or_default() += 1;
+}
+
+pub(super) fn record_log(elapsed: Duration, save: LogSave, log: impl FnOnce() -> SlowLog) {
     FINISHED_GIT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert_log(elapsed, log);
+        .insert_log(elapsed, save, log);
 }
 
 impl FinishedGit {
@@ -256,7 +289,13 @@ impl FinishedGit {
         }
     }
 
-    pub(super) fn insert_log(&mut self, elapsed: Duration, log: impl FnOnce() -> SlowLog) {
+    pub(super) fn insert_log(
+        &mut self,
+        elapsed: Duration,
+        save: LogSave,
+        log: impl FnOnce() -> SlowLog,
+    ) {
+        *self.log_saves.entry(save).or_default() += 1;
         let logs = &mut self.git_logs;
         let index = logs.partition_point(|entry| entry.elapsed >= elapsed);
         if index < MAXIMUM_SLOW_LOGS {

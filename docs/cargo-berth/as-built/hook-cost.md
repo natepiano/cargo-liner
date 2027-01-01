@@ -220,6 +220,23 @@ The file name covers the format version, Git program, settings and each argument
 This includes the full commit IDs, history mode and literal paths.
 A missing older object cannot change the contents of a commit.
 
+The history command writes to a pipe, starts no editor and prints no author.
+For saved logs only, berth ignores these keys when gix takes them from the environment.
+
+- `author.name`, `author.email`, `committer.name` and `committer.email`
+- `gitoxide.commit.authorDate` and `gitoxide.commit.committerDate`
+- `core.editor`, `gitoxide.editor`, `gitoxide.visual` and `gitoxide.term`
+
+The same keys in a configuration file still count.
+Berth keeps all other keys in their original order.
+It omits a section if it removes all its keys.
+
+Git can start a hook with `libexec/git-core/git` first in its search path.
+For saved logs, berth uses the identity of `bin/git` from the same installation if both binaries match.
+It compares the file sizes and modification times to the nanosecond.
+Neither file can be a script.
+These rules do not change saved merge names.
+
 The common Git directory stores replies in `cargo-berth/history-logs/`.
 Only a complete, successful log that takes at least 500 ms and returns at most 4 MiB qualifies.
 Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
@@ -234,6 +251,22 @@ The first line holds only the SHA-256 digest of the reply.
 Each read checks that digest against the remaining bytes.
 A missing or damaged file sends the query to Git.
 A saved reply starts no log process and adds no `git_logs` entry.
+
+The slow call record omits each empty count field.
+`log_lookups` counts all lookups by result.
+
+- `Found` means berth used a saved reply.
+- `Missing` means the file does not exist.
+- `NotPossible` means berth could not select a file name.
+- `FailedRead` means berth could not read the file or the reply was damaged or too large.
+
+`log_saves` counts results only when Git takes at least the time limit.
+
+- `Saved` means berth published the reply.
+- `NotPossible` means Git failed, the reply was too large, the name was unavailable or the settings changed.
+- `FailedSave` means berth could not create the directory, write the file or rename it.
+
+Each entry in `git_logs` includes its `lookup` and `save` results.
 
 ### Saved merges
 

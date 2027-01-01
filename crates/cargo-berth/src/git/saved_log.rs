@@ -39,8 +39,15 @@ use super::paths;
 use super::read;
 use super::read::CommitRepositoryReader;
 use super::read::RepositoryRead;
+use super::timing::LogSave;
 use crate::ids::GitObjectId;
 use crate::ledger::publication;
+
+pub(super) enum SavedReply {
+    Found(GitReply),
+    Missing,
+    FailedRead,
+}
 
 /// The file for one command with fixed revisions and known settings.
 #[derive(Eq)]
@@ -95,21 +102,29 @@ impl SavedLog {
 
     pub(super) const fn arguments(&self) -> &[String] { self.arguments.as_slice() }
 
-    pub(super) fn reply(&self, root: &Path) -> Option<GitReply> {
-        let mut file = File::open(&self.file).ok()?;
+    pub(super) fn reply(&self, root: &Path) -> SavedReply {
+        match File::open(&self.file) {
+            Ok(file) => self
+                .read_reply(root, file)
+                .map_or(SavedReply::FailedRead, SavedReply::Found),
+            Err(error) if error.kind() == ErrorKind::NotFound => SavedReply::Missing,
+            Err(_) => SavedReply::FailedRead,
+        }
+    }
+
+    fn read_reply(&self, root: &Path, mut file: File) -> io::Result<GitReply> {
         let mut header = [0; Self::HEADER_BYTES];
-        file.read_exact(&mut header).ok()?;
+        file.read_exact(&mut header)?;
         let mut stdout = Vec::new();
-        file.take(u64::try_from(MAXIMUM_LOG_BYTES).ok()? + 1)
-            .read_to_end(&mut stdout)
-            .ok()?;
+        file.take(u64::try_from(MAXIMUM_LOG_BYTES).map_err(io::Error::other)? + 1)
+            .read_to_end(&mut stdout)?;
         if stdout.len() > MAXIMUM_LOG_BYTES || header.as_slice() != Self::header(&stdout).as_bytes()
         {
-            return None;
+            return Err(ErrorKind::InvalidData.into());
         }
-        let mut command = command::git_command(root).ok()?;
+        let mut command = command::git_command(root)?;
         command.args(&self.arguments);
-        Some(GitReply {
+        Ok(GitReply {
             source: child::description(&command),
             output: Output {
                 status: ExitStatus::default(),
@@ -128,17 +143,24 @@ impl SavedLog {
         header
     }
 
-    pub(super) fn save(&self, stdout: &[u8]) {
+    pub(super) fn save(&self, stdout: &[u8]) -> LogSave {
         let Some(directory) = self.file.parent() else {
-            return;
+            return LogSave::NotPossible;
         };
-        if stdout.len() > MAXIMUM_LOG_BYTES || fs::create_dir_all(directory).is_err() {
-            return;
+        if stdout.len() > MAXIMUM_LOG_BYTES {
+            return LogSave::NotPossible;
+        }
+        if fs::create_dir_all(directory).is_err() {
+            return LogSave::FailedSave;
         }
         let mut bytes = Self::header(stdout).into_bytes();
         bytes.extend_from_slice(stdout);
-        publication::publish_bytes(&self.file, &bytes);
+        let outcome = match publication::try_publish_bytes(&self.file, &bytes) {
+            Ok(()) => LogSave::Saved,
+            Err(_) => LogSave::FailedSave,
+        };
         drop(trim(directory));
+        outcome
     }
 }
 

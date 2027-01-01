@@ -185,21 +185,29 @@ pub(crate) fn publish_record(record_path: &Path, record: &impl Serialize) {
 
 /// Replace a disposable record atomically without a file lock or disk sync.
 pub(crate) fn publish_bytes(record_path: &Path, bytes: &[u8]) {
-    let Some(file_name) = record_path.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
-    let temporary_path = record_path.with_file_name(format!("{file_name}.{}.tmp", Uuid::now_v7()));
-    publish_bytes_via(record_path, &temporary_path, bytes);
+    drop(try_publish_bytes(record_path, bytes));
 }
 
 /// Write the bytes to a new temporary path before replacing the record.
+#[cfg(test)]
 pub(crate) fn publish_bytes_via(record_path: &Path, temporary_path: &Path, bytes: &[u8]) {
-    if fs::write(temporary_path, bytes)
+    drop(replace_disposable(record_path, temporary_path, bytes));
+}
+
+/// Replace a disposable record without a lock or disk sync.
+pub(crate) fn try_publish_bytes(record_path: &Path, bytes: &[u8]) -> IoResult<()> {
+    let file_name = record_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(ErrorKind::InvalidInput)?;
+    let temporary_path = record_path.with_file_name(format!("{file_name}.{}.tmp", Uuid::now_v7()));
+    replace_disposable(record_path, &temporary_path, bytes)
+}
+
+fn replace_disposable(record_path: &Path, temporary_path: &Path, bytes: &[u8]) -> IoResult<()> {
+    fs::write(temporary_path, bytes)
         .and_then(|()| fs::rename(temporary_path, record_path))
-        .is_err()
-    {
-        std::mem::drop(fs::remove_file(temporary_path));
-    }
+        .inspect_err(|_| drop(fs::remove_file(temporary_path)))
 }
 
 #[cfg(test)]
