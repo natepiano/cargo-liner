@@ -17,9 +17,11 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::project::AbsolutePath;
+use crate::project::CachedWorkspaceMetadata;
 use crate::project::CheckoutMetadataCoverage;
 use crate::project::CommitDate;
 use crate::project::ManifestFingerprint;
+use crate::project::MetadataTargetDirectory;
 use crate::project::TargetSizeUpdate;
 use crate::project::WorkspaceMetadataStore;
 use crate::scan::MetadataRefreshQueue;
@@ -154,11 +156,14 @@ impl Scan {
         let Ok(store) = self.metadata_store.lock() else {
             return TargetDirectoryResolution::MetadataStorePoisoned;
         };
-        store
-            .resolved_target_dir(path)
-            .map_or(TargetDirectoryResolution::MetadataMissing, |path| {
+        match store.resolved_target_dir(path) {
+            MetadataTargetDirectory::MetadataUnavailable => {
+                TargetDirectoryResolution::MetadataMissing
+            },
+            MetadataTargetDirectory::Resolved(path) => {
                 TargetDirectoryResolution::Resolved(path.clone())
-            })
+            },
+        }
     }
 
     // `Scan::target_dir_index` indexes workspace target directories.
@@ -203,7 +208,7 @@ impl Scan {
             // `should_verify_before_clean` needs a cached fingerprint for comparison.
             return true;
         };
-        let Some(metadata) = store.get(checkout_root) else {
+        let CachedWorkspaceMetadata::Cached(metadata) = store.get(checkout_root) else {
             return true;
         };
         let Ok(current) = ManifestFingerprint::capture(checkout_root.as_path()) else {

@@ -47,8 +47,10 @@ use crate::project::FileStamp;
 use crate::project::ManifestFingerprint;
 use crate::project::NonRustProject;
 use crate::project::Package;
+use crate::project::ProjectName;
 use crate::project::RootItem;
 use crate::project::RustProject;
+use crate::project::TargetSizeMeasurement;
 use crate::project::Workspace;
 use crate::project::WorkspaceMetadata;
 use crate::scan::BackgroundMsg;
@@ -438,7 +440,10 @@ fn project_discovered_draws_one_new_frame() {
     let mut frames = FrameState::default();
     assert!(frames.needs_draw(&app, now));
     // A non-Rust root starts no `cargo metadata` task, so its reply cannot join this poll.
-    let discovered = NonRustProject::new(AbsolutePath::from("/tmp/phase3-discovered"), None);
+    let discovered = NonRustProject::new(
+        AbsolutePath::from("/tmp/phase3-discovered"),
+        ProjectName::Unnamed,
+    );
     queue(
         &mut app,
         BackgroundMsg::ProjectDiscovered {
@@ -600,7 +605,7 @@ fn unselected_manifest_error_and_recovery_each_draw() {
         target_directory:         AbsolutePath::from(root.join("target")),
         packages:                 std::collections::HashMap::new(),
         fingerprint:              fixture_fingerprint(),
-        out_of_tree_target_bytes: None,
+        out_of_tree_target_bytes: TargetSizeMeasurement::InTreeTarget,
     };
     queue(
         &mut app,

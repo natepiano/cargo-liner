@@ -19,11 +19,10 @@ impl HttpClient {
         &self,
         owner: &str,
         repo: &str,
-        branch: Option<&str>,
         count: u32,
         run_window: WorkflowRunWindow<'_>,
     ) -> HttpOutcome<GhRunsList> {
-        let path = workflow_runs_path(owner, repo, branch, count, run_window);
+        let path = workflow_runs_path(owner, repo, count, run_window);
         let (body, signal) = self.github_get_async(&path).await;
         (
             body.as_deref()
@@ -37,26 +36,21 @@ impl HttpClient {
         &self,
         owner: &str,
         repo: &str,
-        branch: Option<&str>,
         count: u32,
         run_window: WorkflowRunWindow<'_>,
     ) -> HttpOutcome<GhRunsList> {
         self.handle
-            .block_on(self.list_runs_async(owner, repo, branch, count, run_window))
+            .block_on(self.list_runs_async(owner, repo, count, run_window))
     }
 }
 
 fn workflow_runs_path(
     owner: &str,
     repo: &str,
-    branch: Option<&str>,
     count: u32,
     run_window: WorkflowRunWindow<'_>,
 ) -> String {
     let mut path = format!("repos/{owner}/{repo}/actions/runs?per_page={count}&status=completed");
-    if let Some(branch) = branch {
-        let _ = write!(path, "&branch={branch}");
-    }
     // `WorkflowRunWindow::CreatedBefore` is a strict less-than bound.
     match run_window {
         WorkflowRunWindow::Unrestricted => {},
@@ -73,23 +67,15 @@ mod tests {
     use super::workflow_runs_path;
 
     #[test]
-    fn workflow_runs_path_applies_branch_and_strict_creation_bound() {
+    fn workflow_runs_path_applies_strict_creation_bound() {
         let date = "2026-11-01T12:00:00Z";
-        let path = workflow_runs_path(
-            "owner",
-            "repo",
-            Some("main"),
-            10,
-            WorkflowRunWindow::CreatedBefore(date),
-        );
+        let path = workflow_runs_path("owner", "repo", 10, WorkflowRunWindow::CreatedBefore(date));
         assert_eq!(
             path,
-            format!(
-                "repos/owner/repo/actions/runs?per_page=10&status=completed&branch=main&created=<{date}"
-            )
+            format!("repos/owner/repo/actions/runs?per_page=10&status=completed&created=<{date}")
         );
         assert_eq!(
-            workflow_runs_path("owner", "repo", None, 5, WorkflowRunWindow::Unrestricted),
+            workflow_runs_path("owner", "repo", 5, WorkflowRunWindow::Unrestricted),
             "repos/owner/repo/actions/runs?per_page=5&status=completed"
         );
     }

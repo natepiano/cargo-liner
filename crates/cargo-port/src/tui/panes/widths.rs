@@ -16,12 +16,13 @@
 
 use std::path::Path;
 
+use super::GitSyncLabels;
 use super::constants;
 use super::constants::DiskCell;
 use super::constants::PREFIX_ROOT_COLLAPSED;
 use super::constants::PROJECT_LIST_LEFT_PADDING;
 use super::constants::TreeRowDepth;
-use crate::project::CheckoutInfo;
+use crate::project::CheckoutDetection;
 use crate::project::LiveWorktreeSelection;
 use crate::project::MemberGroup;
 use crate::project::Package;
@@ -160,9 +161,9 @@ fn observe_item_fit_widths(
         item.worktree_health(),
     );
     observe_disk_width(widths, &cell);
-    let checkout: Option<&CheckoutInfo> = item.git_info().into();
-    widths.observe(COL_SYNC, dw(&git_sync_label(checkout, repo_info)));
-    widths.observe(COL_MAIN, dw(&git_main_sync_label(checkout, repo_info)));
+    let labels = git_sync_labels(item.git_info(), repo_info);
+    widths.observe(COL_SYNC, dw(&labels.origin));
+    widths.observe(COL_MAIN, dw(&labels.main));
 
     match item {
         RootItem::Rust(RustProject::Workspace(workspace)) => observe_rust_children_fit_widths(
@@ -331,8 +332,9 @@ fn observe_workspace_worktree_entry_fit_widths(
             + dw(metadata.for_project(disk_context.ancestor).name_marker()),
     );
     observe_disk_width(widths, &disk_context.cell(ws));
-    widths.observe(COL_SYNC, dw(&git_sync_label(ws.git_info(), repo_info)));
-    widths.observe(COL_MAIN, dw(&git_main_sync_label(ws.git_info(), repo_info)));
+    let labels = git_sync_labels(ws.git_info(), repo_info);
+    widths.observe(COL_SYNC, dw(&labels.origin));
+    widths.observe(COL_MAIN, dw(&labels.main));
     let child_depth = TreeRowDepth::root_child().child();
     observe_new_member_group_fit_widths(widths, ws.groups(), child_depth, disk_context);
     observe_typed_vendored_fit_widths(widths, ws.vendored(), child_depth, disk_context);
@@ -359,11 +361,9 @@ fn observe_package_worktree_entry_fit_widths(
             + dw(metadata.for_project(disk_context.ancestor).name_marker()),
     );
     observe_disk_width(widths, &disk_context.cell(pkg));
-    widths.observe(COL_SYNC, dw(&git_sync_label(pkg.git_info(), repo_info)));
-    widths.observe(
-        COL_MAIN,
-        dw(&git_main_sync_label(pkg.git_info(), repo_info)),
-    );
+    let labels = git_sync_labels(pkg.git_info(), repo_info);
+    widths.observe(COL_SYNC, dw(&labels.origin));
+    widths.observe(COL_MAIN, dw(&labels.main));
     observe_typed_vendored_fit_widths(
         widths,
         pkg.vendored(),
@@ -455,18 +455,13 @@ fn formatted_disk(disk_fit_size: DiskFitSize) -> String {
     }
 }
 
-fn git_sync_label(checkout: Option<&CheckoutInfo>, repo: OriginSyncRepoContext<'_>) -> String {
-    match repo {
-        OriginSyncRepoContext::Metadata(repo) => super::GitSyncLabels::of(checkout, Some(repo)),
-        OriginSyncRepoContext::MetadataUnavailable => super::GitSyncLabels::of(checkout, None),
-    }
-    .origin
-}
-
-fn git_main_sync_label(checkout: Option<&CheckoutInfo>, repo: OriginSyncRepoContext<'_>) -> String {
-    match repo {
-        OriginSyncRepoContext::Metadata(repo) => super::GitSyncLabels::of(checkout, Some(repo)),
-        OriginSyncRepoContext::MetadataUnavailable => super::GitSyncLabels::of(checkout, None),
-    }
-    .main
+fn git_sync_labels(
+    checkout: CheckoutDetection<'_>,
+    repo: OriginSyncRepoContext<'_>,
+) -> GitSyncLabels {
+    let repo = match repo {
+        OriginSyncRepoContext::Metadata(repo) => Some(repo),
+        OriginSyncRepoContext::MetadataUnavailable => None,
+    };
+    GitSyncLabels::of(checkout.into(), repo)
 }

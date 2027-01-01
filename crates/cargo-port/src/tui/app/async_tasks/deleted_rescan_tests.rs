@@ -9,9 +9,14 @@ use ratatui::style::Modifier;
 
 use crate::config::CargoPortConfig;
 use crate::project::AbsolutePath;
+use crate::project::NonRustProject;
 use crate::project::Package;
+use crate::project::ProjectName;
 use crate::project::RootItem;
 use crate::project::RustProject;
+use crate::project::SubmoduleRepoEnrichment;
+use crate::project::SubmoduleTrackingBranch;
+use crate::project::SubmoduleUrl;
 use crate::project::Visibility;
 use crate::project::Workspace;
 use crate::project::WorktreeGroup;
@@ -350,11 +355,11 @@ fn submodule_refresh_preserves_dismissal_until_rescan() {
         path:          AbsolutePath::from(child),
         name:          "child".to_string(),
         relative_path: "child".to_string(),
-        url:           None,
-        branch:        None,
+        url:           SubmoduleUrl::Unspecified,
+        branch:        SubmoduleTrackingBranch::Unspecified,
         commit:        PinnedCommit::Absent,
         project_info:  crate::project::ProjectInfo::default(),
-        git_repo:      None,
+        git_repo:      SubmoduleRepoEnrichment::NotAttached,
     };
     let mut app = test_support::make_app(&[root(owner, "repo")]);
     let _ = app.handle_bg_msg(BackgroundMsg::Submodules {
@@ -411,7 +416,7 @@ fn app_with_deleted_member() -> App {
 #[test]
 fn rescan_removes_deleted_member_when_workspace_becomes_non_rust() {
     let mut app = app_with_deleted_member();
-    let non_rust = crate::project::NonRustProject::new(AbsolutePath::from("/workspace"), None);
+    let non_rust = NonRustProject::new(AbsolutePath::from("/workspace"), ProjectName::Unnamed);
     complete_rescan(&mut app, vec![RootItem::NonRust(non_rust)]);
     assert_rescan_removed(&mut app, Path::new("/workspace/crates/member"));
 }
@@ -926,11 +931,11 @@ fn deleted_submodule_package_title_names_the_deleted_state() -> anyhow::Result<(
             name:          "dependency".to_string(),
             path:          AbsolutePath::from(child.clone()),
             relative_path: "dependency".to_string(),
-            url:           None,
-            branch:        None,
+            url:           SubmoduleUrl::Unspecified,
+            branch:        SubmoduleTrackingBranch::Unspecified,
             commit:        PinnedCommit::Absent,
             project_info:  crate::project::ProjectInfo::default(),
-            git_repo:      None,
+            git_repo:      SubmoduleRepoEnrichment::NotAttached,
         }],
     });
     assert!(app.expand());

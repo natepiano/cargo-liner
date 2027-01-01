@@ -19,6 +19,7 @@ use crate::channel::Sender;
 use crate::project::AbsolutePath;
 use crate::project::FileStamp;
 use crate::project::ManifestFingerprint;
+use crate::project::TargetSizeMeasurement;
 use crate::project::WorkspaceMetadata;
 use crate::project::WorkspaceMetadataStore;
 use crate::scan::BackgroundMsg;
@@ -56,6 +57,7 @@ pub(super) fn target_metadata(
 ) -> MetadataDispatchContext {
     let mut store = WorkspaceMetadataStore::new();
     store.upsert(WorkspaceMetadata {
+        out_of_tree_target_bytes: TargetSizeMeasurement::initial(&target_directory, &project_path),
         declared_checkout_root: project_path,
         target_directory,
         packages: HashMap::new(),
@@ -67,7 +69,6 @@ pub(super) fn target_metadata(
             rust_toolchain: None,
             configs:        BTreeMap::new(),
         },
-        out_of_tree_target_bytes: None,
     });
     MetadataDispatchContext {
         handle: test_support::test_runtime().handle().clone(),

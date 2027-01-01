@@ -53,15 +53,19 @@ impl GithubAuth {
         }
     }
 
-    /// Projects the auth state to the gap the UI surfaces, dropping the
-    /// token. `None` means authenticated — there is nothing to warn about.
-    pub(super) const fn gap(&self) -> Option<GithubAuthGap> {
+    /// Report the startup warning status without exposing the token.
+    pub(super) const fn status(&self) -> GithubAuthStatus {
         match self {
-            Self::Authenticated(_) => None,
-            Self::Unauthenticated => Some(GithubAuthGap::Unauthenticated),
-            Self::NotInstalled => Some(GithubAuthGap::NotInstalled),
+            Self::Authenticated(_) => GithubAuthStatus::Authenticated,
+            Self::Unauthenticated => GithubAuthStatus::Gap(GithubAuthGap::Unauthenticated),
+            Self::NotInstalled => GithubAuthStatus::Gap(GithubAuthGap::NotInstalled),
         }
     }
+}
+
+pub(crate) enum GithubAuthStatus {
+    Authenticated,
+    Gap(GithubAuthGap),
 }
 
 /// Why GitHub calls are disabled, surfaced to the UI so the startup toast

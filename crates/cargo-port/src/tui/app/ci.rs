@@ -11,6 +11,7 @@ use crate::project::CiPagination;
 use crate::project::GithubRunCount;
 use crate::project::ProjectCiData;
 use crate::project::ProjectCiInfo;
+use crate::project::ProjectCiInfoAccess;
 use crate::project::ProjectPrData;
 use crate::scan;
 use crate::scan::CachedRepoData;
@@ -66,17 +67,16 @@ impl App {
     ) -> bool {
         let absolute_path = AbsolutePath::from(Path::new(path));
 
-        let previous_project_ci_info = self.project_list.ci_info_for(absolute_path.as_path());
-        let prev_count =
-            previous_project_ci_info.map_or(0, |project_ci_info| project_ci_info.runs.len());
-        let prev_pagination = previous_project_ci_info
-            .map_or(CiPagination::HasMore, |project_ci_info| {
-                project_ci_info.ci_pagination
-            });
-        let prev_github_total = previous_project_ci_info
-            .map_or(GithubRunCount::Loading, |project_ci_info| {
-                project_ci_info.github_total
-            });
+        let (existing, prev_pagination, prev_github_total) =
+            match self.project_list.ci_info_for(absolute_path.as_path()) {
+                ProjectCiInfoAccess::Unfetched => {
+                    (Vec::new(), CiPagination::HasMore, GithubRunCount::Loading)
+                },
+                ProjectCiInfoAccess::Loaded(info) => {
+                    (info.runs.clone(), info.ci_pagination, info.github_total)
+                },
+            };
+        let prev_count = existing.len();
 
         // Only `CiFetchKind::Sync` returns GitHub's unfiltered total_count. `CiFetchKind::Older`
         // uses created=<{date} and gets a filtered count; `CiFetchResult::CacheOnly` means the
@@ -91,8 +91,6 @@ impl App {
             _ => prev_github_total,
         };
         let new_runs = ci_fetch_result.into_runs();
-        let existing = previous_project_ci_info
-            .map_or_else(Vec::new, |project_ci_info| project_ci_info.runs.clone());
 
         let merged = merge_ci_runs(new_runs, existing);
 

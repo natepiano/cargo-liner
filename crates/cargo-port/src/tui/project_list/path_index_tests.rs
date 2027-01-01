@@ -10,9 +10,14 @@ use super::ProjectPathLookup::UnknownPath;
 use super::*;
 use crate::project::DiskMeasurement;
 use crate::project::MemberGroup;
+use crate::project::NonRustProject;
 use crate::project::PinnedCommit;
+use crate::project::ProjectName;
 use crate::project::RepoInfo;
 use crate::project::Submodule;
+use crate::project::SubmoduleRepoEnrichment;
+use crate::project::SubmoduleTrackingBranch;
+use crate::project::SubmoduleUrl;
 use crate::scan::BackgroundMsg;
 use crate::tui::project_list::ReplacementExpansion;
 use crate::tui::test_support;
@@ -153,11 +158,11 @@ fn index_routes_linked_members_vendored_and_submodules_mutably() {
         name:          "child".into(),
         path:          AbsolutePath::from("/primary/child"),
         relative_path: "child".into(),
-        url:           None,
-        branch:        None,
+        url:           SubmoduleUrl::Unspecified,
+        branch:        SubmoduleTrackingBranch::Unspecified,
         commit:        PinnedCommit::Absent,
         project_info:  ProjectInfo::default(),
-        git_repo:      None,
+        git_repo:      SubmoduleRepoEnrichment::NotAttached,
     });
     primary.vendored.push(VendoredPackage {
         path: AbsolutePath::from("/primary/vendor/dep"),
@@ -176,9 +181,9 @@ fn index_routes_linked_members_vendored_and_submodules_mutably() {
         vec![RustProject::Workspace(linked)],
     );
     let mut list = ProjectList::new(vec![RootItem::Worktrees(group)]);
-    list.insert_into_hierarchy(RootItem::NonRust(crate::project::NonRustProject::new(
+    list.insert_into_hierarchy(RootItem::NonRust(NonRustProject::new(
         AbsolutePath::from("/non-rust"),
-        None,
+        ProjectName::Unnamed,
     )));
     let paths = [
         "/primary",
@@ -240,11 +245,11 @@ fn workspace_member_retains_its_submodule_repository_role() {
         name:          "member".into(),
         path:          member_path.clone(),
         relative_path: "member".into(),
-        url:           None,
-        branch:        None,
+        url:           SubmoduleUrl::Unspecified,
+        branch:        SubmoduleTrackingBranch::Unspecified,
         commit:        PinnedCommit::Absent,
         project_info:  ProjectInfo::default(),
-        git_repo:      None,
+        git_repo:      SubmoduleRepoEnrichment::NotAttached,
     });
     // App startup builds member groups from flat discovery results.
     let mut app = test_support::make_app(&[

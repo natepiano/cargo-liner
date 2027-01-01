@@ -22,6 +22,7 @@ pub(crate) use client::WorkflowRunWindow;
 pub(crate) use github_actions::GhRun;
 pub(crate) use github_actions::build_ci_run;
 pub(crate) use github_auth::GithubAuthGap;
+pub(crate) use github_auth::GithubAuthStatus;
 pub(crate) use github_auth::GithubAuthentication;
 pub(crate) use rate_limit::GitHubRateLimit;
 pub(crate) use rate_limit::RateLimitQuota;

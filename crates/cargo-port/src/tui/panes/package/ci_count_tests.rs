@@ -7,6 +7,7 @@ use crate::project::AbsolutePath;
 use crate::project::CiPagination;
 use crate::project::GithubRunCount;
 use crate::project::ProjectCiInfo;
+use crate::project::ProjectCiInfoAccess;
 use crate::project::RepoInfo;
 use crate::project::WorkflowPresence;
 use crate::tui::panes;
@@ -127,7 +128,7 @@ fn known_zero_ci_draws_the_empty_message_while_loading_keeps_both_counts() -> an
                 &AbsolutePath::from(test_support::PROJECT_PATH),
                 Some(&repo),
                 None,
-                Some(&info),
+                ProjectCiInfoAccess::Loaded(&info),
                 None,
                 false,
             );

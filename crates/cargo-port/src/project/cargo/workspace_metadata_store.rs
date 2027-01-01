@@ -25,6 +25,29 @@ pub(crate) enum TargetSizeUpdate {
     Stale,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetSizeMeasurement {
+    InTreeTarget,
+    AwaitingExternalWalk,
+    Measured(u64),
+}
+
+impl TargetSizeMeasurement {
+    pub(crate) fn initial(
+        target_directory: &AbsolutePath,
+        declared_checkout_root: &AbsolutePath,
+    ) -> Self {
+        if target_directory
+            .as_path()
+            .starts_with(declared_checkout_root.as_path())
+        {
+            Self::InTreeTarget
+        } else {
+            Self::AwaitingExternalWalk
+        }
+    }
+}
+
 /// A single workspace's resolved `cargo metadata` output.
 #[derive(Clone, Debug)]
 pub(crate) struct WorkspaceMetadata {
@@ -36,12 +59,12 @@ pub(crate) struct WorkspaceMetadata {
     /// Byte size of `target_directory` when it lives *outside*
     /// `declared_checkout_root` (a sharer — e.g. redirected by
     /// `CARGO_TARGET_DIR` or an ancestor `.cargo/config.toml`).
-    /// `None` for in-tree targets (the scan walker's
-    /// `in_project_target` covers those) and until the
-    /// out-of-tree walk has reported back. Populated by
-    /// [`crate::scan::BackgroundMsg::OutOfTreeTargetSize`] arrivals
-    /// via `WorkspaceMetadataStore::set_out_of_tree_target_bytes`.
-    pub out_of_tree_target_bytes: Option<u64>,
+    /// `InTreeTarget` means that `target_directory` is at or below `declared_checkout_root`.
+    /// The scan counts only paths with a `target` component in `in_project_target`.
+    /// For external targets, `Scan::handle_out_of_tree_target_size` passes
+    /// `workspace_root`, `target_dir`, and `bytes` to
+    /// `WorkspaceMetadataStore::set_out_of_tree_target_bytes`.
+    pub out_of_tree_target_bytes: TargetSizeMeasurement,
 }
 
 impl WorkspaceMetadata {
@@ -58,11 +81,14 @@ impl WorkspaceMetadata {
             .map(|package| (package.id.clone(), PackageRecord::from(package)))
             .collect();
         Self {
+            out_of_tree_target_bytes: TargetSizeMeasurement::initial(
+                &target_directory,
+                &declared_checkout_root,
+            ),
             declared_checkout_root,
             target_directory,
             packages,
             fingerprint,
-            out_of_tree_target_bytes: None,
         }
     }
 
@@ -76,7 +102,7 @@ impl WorkspaceMetadata {
         if self.target_directory != *target_dir {
             return TargetSizeUpdate::Stale;
         }
-        self.out_of_tree_target_bytes = Some(bytes);
+        self.out_of_tree_target_bytes = TargetSizeMeasurement::Measured(bytes);
         TargetSizeUpdate::Applied
     }
 }
@@ -92,12 +118,22 @@ pub(crate) enum PackageMetadataLookup<T> {
     Found(T),
 }
 
+pub(crate) enum CachedWorkspaceMetadata<T> {
+    NotCached,
+    Cached(T),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MetadataTargetDirectory<T> {
+    MetadataUnavailable,
+    Resolved(T),
+}
+
 /// Process-wide cache of `cargo metadata` results, keyed by checkout root.
 ///
-/// Populated by [`BackgroundMsg::CargoMetadata`](crate::scan::BackgroundMsg)
-/// arrivals. Callers that want read-only access should go through
-/// `App::resolve_metadata` / `App::resolve_target_dir` rather than touching
-/// this type directly.
+/// `BackgroundMsg::CargoMetadata` supplies the entries.
+/// Read packages through `WorkspaceMetadataStore::package_for_path` and target
+/// directories through `Scan::resolve_target_dir` to keep cache access in one place.
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceMetadataStore {
     /// `DiskUsageMeasurements` shares disk indexes between startup scans and watcher updates.
@@ -120,8 +156,14 @@ impl WorkspaceMetadataStore {
     }
 
     /// Look up the metadata keyed by `checkout_root`.
-    pub(crate) fn get(&self, checkout_root: &AbsolutePath) -> Option<&WorkspaceMetadata> {
-        self.by_checkout_root.get(checkout_root)
+    pub(crate) fn get(
+        &self,
+        checkout_root: &AbsolutePath,
+    ) -> CachedWorkspaceMetadata<&WorkspaceMetadata> {
+        self.by_checkout_root.get(checkout_root).map_or(
+            CachedWorkspaceMetadata::NotCached,
+            CachedWorkspaceMetadata::Cached,
+        )
     }
 
     /// Walk `path`'s ancestors and return the first checkout root with metadata.
@@ -146,17 +188,22 @@ impl WorkspaceMetadataStore {
     }
 
     /// Resolve the owning checkout's `target_directory` for any `path`
-    /// inside a known checkout. Returns `None` when no metadata covers
+    /// inside a known checkout. Returns `MetadataUnavailable` when no metadata covers
     /// `path` yet; callers should fall back to `<project_root>/target`.
-    /// This is the lock-free core of `App::resolve_target_dir`.
-    pub(crate) fn resolved_target_dir(&self, path: &AbsolutePath) -> Option<&AbsolutePath> {
-        let CheckoutMetadataCoverage::Checkout(checkout_root) = self.containing_checkout_root(path)
-        else {
-            return None;
+    /// `Scan::resolve_target_dir` holds the store lock during this lookup.
+    pub(crate) fn resolved_target_dir(
+        &self,
+        path: &AbsolutePath,
+    ) -> MetadataTargetDirectory<&AbsolutePath> {
+        let CheckoutMetadataCoverage::Checkout(root) = self.containing_checkout_root(path) else {
+            return MetadataTargetDirectory::MetadataUnavailable;
         };
-        self.by_checkout_root
-            .get(checkout_root)
-            .map(|workspace_metadata| &workspace_metadata.target_directory)
+        match self.get(root) {
+            CachedWorkspaceMetadata::NotCached => MetadataTargetDirectory::MetadataUnavailable,
+            CachedWorkspaceMetadata::Cached(entry) => {
+                MetadataTargetDirectory::Resolved(&entry.target_directory)
+            },
+        }
     }
 
     /// Find the record for the manifest at `path/Cargo.toml`.
@@ -230,7 +277,11 @@ mod tests {
 
     use super::*;
     use crate::project::FileStamp;
+    use crate::project::ManifestDescription;
     use crate::project::ManifestFingerprint;
+    use crate::project::ManifestHomepage;
+    use crate::project::ManifestLicense;
+    use crate::project::ManifestRepository;
     use crate::project::PublishPolicy;
 
     fn fake_metadata(
@@ -238,6 +289,10 @@ mod tests {
         target_directory: AbsolutePath,
     ) -> WorkspaceMetadata {
         WorkspaceMetadata {
+            out_of_tree_target_bytes: TargetSizeMeasurement::initial(
+                &target_directory,
+                &checkout_root,
+            ),
             declared_checkout_root: checkout_root,
             target_directory,
             packages: std::collections::HashMap::new(),
@@ -249,17 +304,17 @@ mod tests {
                 rust_toolchain: None,
                 configs:        BTreeMap::new(),
             },
-            out_of_tree_target_bytes: None,
         }
     }
 
     #[test]
-    fn resolved_target_dir_is_none_without_metadata() {
+    fn resolved_target_dir_is_unavailable_without_metadata() {
         let store = WorkspaceMetadataStore::new();
         let path = AbsolutePath::from(PathBuf::from("/ws/src/lib.rs"));
-        assert!(
-            store.resolved_target_dir(&path).is_none(),
-            "no metadata → None; callers fall back to <project>/target"
+        assert_eq!(
+            store.resolved_target_dir(&path),
+            MetadataTargetDirectory::MetadataUnavailable,
+            "no metadata → MetadataUnavailable; callers fall back to <project>/target"
         );
     }
 
@@ -271,8 +326,8 @@ mod tests {
         store.upsert(fake_metadata(root.clone(), target.clone()));
 
         assert_eq!(
-            store.resolved_target_dir(&root).cloned(),
-            Some(target),
+            store.resolved_target_dir(&root),
+            MetadataTargetDirectory::Resolved(&target),
             "exact-match checkout root resolves its own target_directory"
         );
     }
@@ -286,8 +341,8 @@ mod tests {
 
         let member = AbsolutePath::from(PathBuf::from("/ws/crates/core/src/lib.rs"));
         assert_eq!(
-            store.resolved_target_dir(&member).cloned(),
-            Some(target),
+            store.resolved_target_dir(&member),
+            MetadataTargetDirectory::Resolved(&target),
             "member paths resolve via ancestor walk up to the checkout root"
         );
     }
@@ -300,10 +355,10 @@ mod tests {
             name: name.into(),
             version: Version::new(0, 1, 0),
             edition: "2021".into(),
-            description: None,
-            license: Some("MIT".into()),
-            homepage: None,
-            repository: Some(format!("https://example.test/{name}")),
+            description: ManifestDescription::Unreported,
+            license: ManifestLicense::Reported("MIT".into()),
+            homepage: ManifestHomepage::Unreported,
+            repository: ManifestRepository::Reported(format!("https://example.test/{name}")),
             manifest_path,
             targets: Vec::new(),
             publish: PublishPolicy::Any,
@@ -335,7 +390,7 @@ mod tests {
         assert!(matches!(
             store.package_for_path(&root),
             PackageMetadataLookup::Found(record)
-                if record.name == "demo" && record.license.as_deref() == Some("MIT"),
+                if record.name == "demo" && matches!(&record.license, ManifestLicense::Reported(license) if license == "MIT"),
         ));
     }
 
@@ -387,10 +442,11 @@ mod tests {
             TargetSizeUpdate::Applied,
             "matching target_directory accepts the stamp"
         );
-        assert_eq!(
-            store.get(&root).and_then(|s| s.out_of_tree_target_bytes),
-            Some(42_000)
-        );
+        assert!(matches!(
+            store.get(&root),
+            CachedWorkspaceMetadata::Cached(metadata)
+                if metadata.out_of_tree_target_bytes == TargetSizeMeasurement::Measured(42_000)
+        ));
     }
 
     #[test]
@@ -410,12 +466,11 @@ mod tests {
             TargetSizeUpdate::Stale,
             "A new walk is in progress for the current target directory. Ignore the stale result."
         );
-        assert!(
-            store
-                .get(&root)
-                .and_then(|s| s.out_of_tree_target_bytes)
-                .is_none()
-        );
+        assert!(matches!(
+            store.get(&root),
+            CachedWorkspaceMetadata::Cached(metadata)
+                if metadata.out_of_tree_target_bytes == TargetSizeMeasurement::AwaitingExternalWalk
+        ));
     }
 
     #[test]

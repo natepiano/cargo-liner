@@ -34,6 +34,7 @@ use crate::project::GithubRunCount;
 use crate::project::HeadBranch;
 use crate::project::HeadState;
 use crate::project::ProjectCiInfo;
+use crate::project::ProjectCiInfoAccess;
 use crate::project::RepoInfo;
 use crate::project::ResolvedBranch;
 use crate::project::TrackedRef;
@@ -315,7 +316,7 @@ impl Ci {
         abs: &AbsolutePath,
         repo_info: Option<&RepoInfo>,
         git_info: Option<&CheckoutInfo>,
-        ci_info: Option<&ProjectCiInfo>,
+        ci_info: ProjectCiInfoAccess<'_>,
         latest_conclusion: Option<CiStatus>,
         is_worktree_group: bool,
     ) -> CiDisplay {
@@ -334,10 +335,13 @@ impl Ci {
             CiApplicability::Applies => {},
         }
         let display_mode = self.display_mode_for(abs.as_path());
-        let local = ci_info.map_or(0, |info| {
-            Self::filtered_run_count(info, git_info, display_mode)
-        });
-        let github_total = ci_info.map_or(GithubRunCount::Loading, |info| info.github_total);
+        let (local, github_total) = match ci_info {
+            ProjectCiInfoAccess::Unfetched => (0, GithubRunCount::Loading),
+            ProjectCiInfoAccess::Loaded(info) => (
+                Self::filtered_run_count(info, git_info, display_mode),
+                info.github_total,
+            ),
+        };
         if local == 0 && matches!(github_total, GithubRunCount::Known(0)) {
             return CiDisplay::NoRuns;
         }
@@ -556,7 +560,14 @@ mod tests {
     fn no_workflow_when_repo_info_missing() {
         let ci = Ci::new();
         let abs = AbsolutePath::from(std::path::Path::new("/abs/x"));
-        let display = ci.package_display(&abs, None, None, None, None, false);
+        let display = ci.package_display(
+            &abs,
+            None,
+            None,
+            ProjectCiInfoAccess::Unfetched,
+            None,
+            false,
+        );
         assert_eq!(display, CiDisplay::NoWorkflow);
     }
 

@@ -2,13 +2,14 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::path::Path;
 
-use super::PublishStatus;
 use super::rust_info::RustInfo;
 use super::rust_info::VendoredPackage;
 use crate::lint::LintRuns;
+use crate::project::CratesIoQuery;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
-use crate::project::git::CheckoutInfo;
+use crate::project::ProjectName;
+use crate::project::git::CheckoutDetection;
 use crate::project::git::WorktreeHealth;
 use crate::project::git::WorktreeStatus;
 use crate::project::paths;
@@ -134,10 +135,10 @@ impl Package {
 impl ProjectFields for Package {
     fn path(&self) -> &AbsolutePath { &self.path }
 
-    fn name(&self) -> Option<&str> {
+    fn name(&self) -> ProjectName<&str> {
         match self.name.as_deref() {
-            PackageDeclaredName::Unspecified => None,
-            PackageDeclaredName::Named(name) => Some(name),
+            PackageDeclaredName::Unspecified => ProjectName::Unnamed,
+            PackageDeclaredName::Named(name) => ProjectName::Named(name),
         }
     }
 
@@ -147,9 +148,7 @@ impl ProjectFields for Package {
 
     fn disk_usage_bytes(&self) -> Option<u64> { self.rust.project_info.disk.total() }
 
-    fn git_info(&self) -> Option<&CheckoutInfo> {
-        self.rust.project_info.local_git_state.info().into()
-    }
+    fn git_info(&self) -> CheckoutDetection<'_> { self.rust.project_info.local_git_state.info() }
 
     fn info(&self) -> &ProjectInfo { &self.rust.project_info }
 
@@ -161,11 +160,8 @@ impl ProjectFields for Package {
 
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
-    fn crates_io_name(&self) -> Option<&str> {
-        match self.rust.cargo.publish_status() {
-            PublishStatus::Publishable => self.name(),
-            PublishStatus::NotPublishable => None,
-        }
+    fn crates_io_name(&self) -> CratesIoQuery<'_> {
+        CratesIoQuery::of(self.rust.cargo.publish_status(), self.name())
     }
 }
 

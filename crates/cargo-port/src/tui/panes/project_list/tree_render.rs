@@ -344,6 +344,7 @@ mod tests {
     use crate::project::MemberGroup;
     use crate::project::NonRustProject;
     use crate::project::Package;
+    use crate::project::ProjectName;
     use crate::project::RootItem;
     use crate::project::RustProject;
     use crate::project::Visibility;
@@ -447,7 +448,7 @@ mod tests {
     }
 
     fn non_rust(path: &str) -> RootItem {
-        RootItem::NonRust(NonRustProject::new(self::path(path), None))
+        RootItem::NonRust(NonRustProject::new(self::path(path), ProjectName::Unnamed))
     }
 
     fn workspace_worktree_group(primary: &str, linked: &str) -> RootItem {

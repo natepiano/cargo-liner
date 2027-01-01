@@ -12,6 +12,7 @@ use tui_pane::TrackedItemTiming;
 
 use super::constants::MAX_MSGS_PER_FRAME;
 use super::constants::SLOW_BG_MSG_MS;
+use crate::project::ProjectCiInfoAccess;
 use crate::scan::BackgroundMsg;
 use crate::tui::app::App;
 use crate::tui::app::OwnedRunEvent;
@@ -84,34 +85,27 @@ impl App {
         while let Ok(msg) = self.background.ci_fetch_rx().try_recv() {
             match msg {
                 CiFetchMsg::Complete { path, result, kind } => {
-                    let before = self
-                        .project_list
-                        .ci_info_for(Path::new(&path))
-                        .map_or(0, |info| info.runs.len());
+                    let before = self.project_list.ci_info_for(Path::new(&path)).run_count();
                     let chain_older = self.handle_ci_fetch_complete(&path, result, kind);
-                    let after = self
-                        .project_list
-                        .ci_info_for(Path::new(&path))
-                        .map_or(0, |info| info.runs.len());
+                    let after = self.project_list.ci_info_for(Path::new(&path)).run_count();
                     let new_runs = after.saturating_sub(before);
-                    if chain_older {
-                        // handle_ci_fetch_complete returned chain_older with no new runs; schedule
-                        // PendingCiFetch with CiFetchKind::Older using the unchanged cached tail
-                        // cursor and retain ci.fetch_toast for one continuous Fetching CI task.
-                        let oldest_created_at = self
-                            .project_list
-                            .ci_info_for(Path::new(&path))
-                            .and_then(|info| info.runs.last().map(|r| r.created_at.clone()));
-                        if let Some(oldest_created_at) = oldest_created_at {
-                            self.inflight.set_pending_ci_fetch(PendingCiFetch {
-                                project_path:      path.clone(),
-                                ci_run_count:      self.config.ci_run_count(),
-                                oldest_created_at: Some(oldest_created_at),
-                                ci_fetch_kind:     CiFetchKind::Older,
-                            });
-                            count += 1;
-                            continue;
-                        }
+                    // When a sync finds no new runs, reuse the cached cursor in
+                    // `PendingCiFetch` for `CiFetchKind::Older`.
+                    // Keep `ci.fetch_toast` active so both requests share one task.
+                    if chain_older
+                        && let ProjectCiInfoAccess::Loaded(info) =
+                            self.project_list.ci_info_for(Path::new(&path))
+                        && let Some(oldest) = info.runs.last()
+                    {
+                        let oldest_created_at = oldest.created_at.clone();
+                        self.inflight.set_pending_ci_fetch(PendingCiFetch {
+                            project_path:      path.clone(),
+                            ci_run_count:      self.config.ci_run_count(),
+                            oldest_created_at: Some(oldest_created_at),
+                            ci_fetch_kind:     CiFetchKind::Older,
+                        });
+                        count += 1;
+                        continue;
                     }
                     if let Some(task_id) = self.ci.take_fetch_toast() {
                         let empty: HashSet<TrackedItemKey> = HashSet::new();
