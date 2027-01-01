@@ -177,6 +177,18 @@ pub(crate) enum Alert {
         #[serde(skip)]
         cause:                CoverCause,
     },
+    /// A checkout matches the missing holder's branch, path, or registration name.
+    /// Its HEAD contains the reservation's last recorded commit.
+    HolderWithoutCheckout {
+        #[serde(skip)]
+        caller:         bool,
+        reservation_id: ReservationId,
+        recovery:       String,
+    },
+    CheckoutRepairFailed {
+        path:    String,
+        failure: String,
+    },
     /// A failed branch observation retains protection until the repository can answer again.
     MergeExtentUnavailable {
         /// The reservation whose last successful surface remains protected.
@@ -279,15 +291,28 @@ impl Alert {
         !files.is_empty()
     }
 
+    /// Only the board reports failed checkout repairs.
+    pub(crate) fn outside_board(mut alerts: Vec<Self>) -> Vec<Self> {
+        alerts.retain(|alert| !matches!(alert, Self::CheckoutRepairFailed { .. }));
+        alerts
+    }
+
     /// These alerts address the caller that can change the files.
     pub(crate) const fn for_caller(&self) -> bool {
-        matches!(self, Self::HolderUnread { .. } | Self::UncoveredWork { .. })
+        matches!(
+            self,
+            Self::HolderUnread { .. }
+                | Self::UncoveredWork { .. }
+                | Self::HolderWithoutCheckout { caller: true, .. }
+        )
     }
 
     /// A failed target read takes precedence over a failed holder read.
     pub(crate) const fn concerns_holder(&self, target: &TargetObservation) -> bool {
         match self {
-            Self::OrphanedOutstanding(_) | Self::HolderUnread { .. } => true,
+            Self::OrphanedOutstanding(_)
+            | Self::HolderWithoutCheckout { .. }
+            | Self::HolderUnread { .. } => true,
             Self::MergeExtentUnavailable { .. } => matches!(target, TargetObservation::Resolved(_)),
             _ => false,
         }
@@ -310,31 +335,11 @@ impl Alert {
     /// Keep the alerts that still apply after a target change.
     fn retain_current_target(&mut self, id: ReservationId, current: &IntegrationTarget) -> bool {
         match self {
-            Self::TargetMissing { .. } => self.reservation_id() != id,
+            Self::TargetMissing { reservation_id, .. } => *reservation_id != id,
             Self::TargetUncovered { target, .. } if target != current => {
                 self.retain_reservations(|waiting| waiting != id)
             },
             _ => true,
-        }
-    }
-
-    /// Return the reservation whose retained state keeps this alert active.
-    fn reservation_id(&self) -> ReservationId {
-        match self {
-            Self::TargetMissing { reservation_id, .. }
-            | Self::UncoveredWork { reservation_id, .. }
-            | Self::MergeExtentUnavailable { reservation_id, .. } => *reservation_id,
-            Self::TargetUncovered {
-                waiting_reservations,
-                ..
-            } => waiting_reservations[0],
-            Self::HolderUnread { reservations, .. } => reservations[0],
-            Self::LostIntegrationEvidence(lost_integration_evidence_alert) => {
-                lost_integration_evidence_alert.reservation_id
-            },
-            Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
-                orphaned_outstanding_alert.reservation_id
-            },
         }
     }
 
@@ -352,7 +357,7 @@ impl Alert {
             waiting_reservations.retain(|id| keep(*id));
             !waiting_reservations.is_empty()
         } else {
-            keep(self.reservation_id())
+            self.reservation_ids().iter().copied().all(keep)
         }
     }
 
@@ -362,8 +367,10 @@ impl Alert {
     /// is one it is addressed to.
     const fn reservation_ids(&self) -> &[ReservationId] {
         match self {
+            Self::CheckoutRepairFailed { .. } => &[],
             Self::TargetMissing { reservation_id, .. }
             | Self::UncoveredWork { reservation_id, .. }
+            | Self::HolderWithoutCheckout { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => {
                 std::slice::from_ref(reservation_id)
             },
@@ -383,20 +390,13 @@ impl Alert {
 
     /// Count the git queries that established this orphan recovery verdict.
     pub(crate) const fn recovery_evidence_query_count(&self) -> u64 {
-        match self {
-            Self::TargetMissing { .. }
-            | Self::TargetUncovered { .. }
-            | Self::MergeExtentUnavailable { .. }
-            | Self::HolderUnread { .. }
-            | Self::UncoveredWork { .. }
-            | Self::LostIntegrationEvidence(_) => 0,
-            Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
-                match orphaned_outstanding_alert.branch_ref_status {
-                    BranchRefStatus::Present { .. } => 4,
-                    BranchRefStatus::Missing { .. } => 3,
-                    BranchRefStatus::Detached => 2,
-                }
-            },
+        let Self::OrphanedOutstanding(orphan) = self else {
+            return 0;
+        };
+        match orphan.branch_ref_status {
+            BranchRefStatus::Present { .. } => 4,
+            BranchRefStatus::Missing { .. } => 3,
+            BranchRefStatus::Detached => 2,
         }
     }
 
@@ -423,6 +423,12 @@ impl Alert {
                 "Integration target {} lacks a current cover",
                 target.short_name()
             ),
+            Self::CheckoutRepairFailed { path, .. } => {
+                format!("cargo-berth could not repair {path}.")
+            },
+            Self::HolderWithoutCheckout { reservation_id, .. } => {
+                format!("The holder of reservation {reservation_id} has no checkout.")
+            },
             Self::MergeExtentUnavailable { reservation_id, .. } => format!(
                 "cargo-berth could not observe the merge extent of reservation {reservation_id}, which keeps its previous protection"
             ),
@@ -466,6 +472,10 @@ impl Display for Alert {
                 waiting_reservations,
                 cause,
             )),
+            Self::CheckoutRepairFailed { path, failure } => {
+                write!(formatter, "cargo-berth could not repair {path}. {failure}")
+            },
+            Self::HolderWithoutCheckout { recovery, .. } => formatter.write_str(recovery),
             Self::MergeExtentUnavailable {
                 reservation_id,
                 failure,

@@ -46,7 +46,6 @@ use crate::fixtures::IntegrationRepository;
 use crate::fixtures::MAIN_COORDINATION_RUN_ID;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::PENDING_PREFIX;
-use crate::fixtures::RUN_MARKER_FILE_NAME;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::assert_success;
@@ -101,7 +100,6 @@ const RECORDED_INCIDENT_COORDINATION_RUN_ID: &str = "01a03f60-2e87-7b93-b933-e3d
 const RECORDED_INCIDENT_WORKTREE_ID: &str = "01a03f1f-6d9c-7383-8389-a6fd541e79d5";
 const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
 const UNKNOWN_RESERVATION_ID: &str = "01a03f08-e197-7a83-9b7c-bc7c555d0c01";
-const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 
 #[test]
 fn init_reports_invalid_configured_trunk_as_input_error() {
@@ -1814,16 +1812,13 @@ fn write_identity_markers(
     worktree_id: &str,
     coordination_run_id: &str,
 ) {
-    fs::write(
-        administrative_directory.join(WORKTREE_ID_FILE_NAME),
-        format!("{worktree_id}\n"),
-    )
-    .expect("worktree identity marker should write");
-    fs::write(
-        administrative_directory.join(RUN_MARKER_FILE_NAME),
-        format!("{coordination_run_id}\n"),
-    )
-    .expect("coordination run marker should write");
+    let files =
+        fixtures::checkout_files(administrative_directory).expect("find the checkout files");
+    files
+        .write_id(worktree_id)
+        .expect("write the checkout identity");
+    fs::write(files.legacy_marker, format!("{coordination_run_id}\n"))
+        .expect("coordination run marker should write");
 }
 
 fn projection_size_with_replay_metadata_normalized(

@@ -15,7 +15,6 @@ use hook_evidence_templates::ACTIVE_LANE;
 use hook_evidence_templates::ACTIVE_READER;
 use hook_evidence_templates::BUSY_SPARE;
 use hook_evidence_templates::CLAIM_ID;
-use hook_evidence_templates::HELD_BASELINE;
 use hook_evidence_templates::HELD_BASH;
 use hook_evidence_templates::HELD_BEFORE_CHECKPOINT;
 use hook_evidence_templates::HELD_FINGERPRINT;
@@ -9976,27 +9975,15 @@ fn session_start_rejects_a_payload_it_cannot_read() -> TestResult {
     Ok(())
 }
 
-/// A deliberate divergence from `berth_session_start.sh`, not parity with it.
+/// The shell hook `berth_session_start.sh` passed the ambient session to `board`.
+/// The verb selects no session when the payload has no usable session ID.
+/// The control confirms that the ambient session causes a refusal for a command that uses it.
 ///
-/// The installed shell hook reads no `session_id` and sets no `CARGO_BERTH_SESSION_ID`, so
-/// whatever the surrounding process exported stayed visible to the `board` it ran. The verb
-/// publishes a no-session selection when the payload names no usable session, so an ambient
-/// value cannot reach identity selection. The control below proves the ambient value is live
-/// in this repository: a verb that does consult it refuses under the same environment.
-///
-/// What this cannot reach, stated rather than implied. The board verb does resolve a harness
-/// session identity on every run — `board::execute` reconciles, and `reconcile_with_open_ledger`
-/// reaches `EditAuthorization::resolve_for_worktree`, which resolves the session mapping — and
-/// then throws the result away: it asks that authorization for
-/// `journal_mutation_actor_for(CoordinationRunId::new())`, and that method discards the
-/// authorization's own coordination run in favour of the caller's fresh one, keeping only the
-/// worktree, which never depends on the session. So session-start's response is invariant under
-/// the selection by construction, and no comparison of that response can fail when the binding
-/// is removed. The guarantee is pinned where it has a consumer that reads the resolved identity
-/// instead of discarding it, by
-/// `post_tool_use_runs_drift_under_the_payload_session_not_the_ambient_one`; both verbs bind
-/// through the same `select_for_current_process` helper. What this test does prove is the half
-/// it can: the ambient value is live in this repository, and this response does not carry it.
+/// During reconciliation, `ResolvedEditAuthorization::resolve_for_worktree` reads the session.
+/// `journal_mutation_actor_for(CoordinationRunId::new())` keeps the checkout and selects a new run.
+/// Thus the board response alone cannot prove which session the hook selected.
+/// `post_tool_use_runs_drift_under_the_payload_session_not_the_ambient_one` checks the selection
+/// through drift. Both hooks use `select_for_current_process`.
 #[test]
 fn session_start_answers_the_same_with_and_without_an_ambient_session_identity() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
@@ -13554,12 +13541,13 @@ fn bash_preserves_files_when_identity_recovery_fails() -> TestResult {
     let payload = begin_bash(root, HOLDER_SESSION)?;
     let baseline = support::bash_baseline(root)?;
     let saved = fs::read(&baseline)?;
-    let old = root.join(".git/cargo-berth-bash.json");
-    let record = baseline.with_file_name("identity.json");
-    let identity = root.join(".git/cargo-berth-worktree-id");
+    let files = fixtures::checkout_files(&root.join(".git"))?;
+    let old = files.legacy_baseline;
+    let record = files.identity;
+    let identity = files.legacy_identity;
     fs::write(&old, &saved)?;
     fs::write(&record, "{")?;
-    fs::remove_file(&identity)?;
+    assert!(!identity.try_exists()?);
     let output = run_post_tool_use(root, &payload)?;
     assert_foreign_files_unavailable(&output)?;
     assert!(!identity.try_exists()?);
@@ -13577,14 +13565,14 @@ fn a_linked_checkout_without_commondir_keeps_its_saved_identity() -> TestResult 
     require_success(&board()?, "save the linked identity")?;
     let git = repository.path().join(".git");
     let admin = git.join("worktrees/lane");
-    let identity = admin.join("cargo-berth-worktree-id");
-    let record = git.join("cargo-berth/worktrees/lane/identity.json");
-    let original = fs::read(&identity)?;
+    let files = fixtures::checkout_files(&admin)?;
+    let identity = files.legacy_identity;
+    let record = files.identity;
     let saved = fs::read(&record)?;
     let mark = admin.join("commondir");
     let backup = admin.join("commondir.saved");
     fs::rename(&mark, &backup)?;
-    fs::remove_file(&identity)?;
+    assert!(!identity.try_exists()?);
 
     let hook = run_post_tool_use(&lane, &bash_payload(&lane, HOLDER_SESSION))?;
     hook_feedback(&hook, HookResponseEvent::PostToolUse, "missing commondir")?;
@@ -13599,7 +13587,8 @@ fn a_linked_checkout_without_commondir_keeps_its_saved_identity() -> TestResult 
 
     fs::rename(backup, mark)?;
     require_success(&board()?, "restore the linked identity")?;
-    assert_eq!(fs::read(identity)?, original);
+    assert_eq!(fs::read(record)?, saved);
+    assert!(!identity.try_exists()?);
     Ok(())
 }
 
@@ -13619,7 +13608,7 @@ fn bash_ignores_the_previous_checkout_with_the_same_name() -> TestResult {
     add_named_worktree(&repository, "replacement", &lane)?;
     // An older program can give the new checkout an identity before any repair.
     fs::write(
-        root.join(".git/worktrees/lane/cargo-berth-worktree-id"),
+        fixtures::checkout_files(&root.join(".git/worktrees/lane"))?.legacy_identity,
         format!("{}\n", Uuid::now_v7()),
     )?;
     assert_first_bash_claim(&lane, root)
@@ -15499,7 +15488,7 @@ impl SavedLane {
         let root = lane.root();
         let fingerprint = hook_evidence_templates::reader_fingerprint(root)?;
         fs::rename(root.join(HELD_FINGERPRINT), &fingerprint)?;
-        fs::rename(root.join(HELD_BASELINE), support::bash_baseline(root)?)?;
+        fs::metadata(support::bash_baseline(root)?)?;
         let baseline: Value = from_slice(&fs::read(fingerprint)?)?;
         assert_eq!(baseline["tracked_paths"], json!([]));
         assert_eq!(baseline["untracked_paths"], json!([]));
@@ -17152,7 +17141,7 @@ impl UnsavedState {
         let git_directory = self.repository.path().join(".git");
         let mut files = BTreeMap::new();
         let ledger = git_directory.join("cargo-berth");
-        let linked = ledger.join("worktrees");
+        let linked = ledger.join("checkouts");
         let mut directories = vec![git_directory, ledger.join("main-worktree"), ledger];
         if linked.try_exists()? {
             for entry in fs::read_dir(linked)? {

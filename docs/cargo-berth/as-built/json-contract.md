@@ -604,6 +604,22 @@ The envelope-level `payload.alerts[]` form carries the same fields under
 `{ "kind": "lost_integration_evidence", "data": { ... } }`. Board alerts are
 flattened under `payload.data.alerts.entries[]` as shown above.
 
+The board lists each checkout repair failure in `payload.data.alerts.entries[]` with `kind` set to `checkout_repair_failed`.
+The string `path` identifies the file or folder. The string `failure` describes the error.
+A refusal omits this alert. The repair does not change the command decision or exit code.
+
+The `holder_without_checkout` alert requires an open reservation with a missing holder and a possible replacement.
+A registered checkout must match the recorded branch, path, or Git registration name (`worktrees/<name>`).
+The checkout's HEAD must equal or descend from the reservation's last recorded commit.
+If Git cannot confirm this, the checkout does not qualify.
+The recovery message names the qualifying checkout. Removal alone gives no such alert.
+In `payload.alerts[]`, `data.reservation_id` identifies the reservation.
+The string `data.recovery` names the old checkout and the possible replacement.
+Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+If it does, run `cargo-berth resolve <id> --recovered` there.
+If it does not, restore the old checkout.
+Board alerts put `reservation_id` and `recovery` beside `kind`.
+
 When a harness hook drives the verb, the alerts it states are routed by the invoking
 worktree (`AlertRouting` in `src/alert.rs`). A `PostToolUse` drift's `payload.alerts[]`
 carries only alerts whose reservation the invoking worktree holds; `TargetUncovered` counts as

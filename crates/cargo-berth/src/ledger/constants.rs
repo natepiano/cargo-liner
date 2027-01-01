@@ -3,8 +3,6 @@
 use std::time::Duration;
 
 // file names
-pub(super) const COORDINATION_RUN_MARKER_ENTRY_PREFIX: &str = "run-";
-pub(super) const COORDINATION_RUN_MARKER_FILE_NAME: &str = "cargo-berth-run-id";
 pub(super) const COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX: &str = "retiring";
 /// An empty file that exists after `git::keep_commits_of_earlier_ends` was complete.
 pub(super) const EARLIER_ENDS_CHECK_FILE_NAME: &str = "earlier-ends-checked";
@@ -24,7 +22,6 @@ pub(super) const REPLAY_CHECKPOINT_FILE_NAME: &str = "replay-checkpoint.json";
 /// An empty file that exists while the last store of the replay checkpoint is a failed one.
 pub(super) const REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME: &str = "replay-checkpoint-store-failed";
 pub(super) const REPO_INSTANCE_ID_FILE_NAME: &str = "repo-instance-id";
-pub(crate) const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 
 // file operations
 pub(super) const ACQUIRE_LEDGER_MUTATION_LOCK: &str = "acquire the ledger mutation lock";
@@ -111,9 +108,6 @@ pub(super) const MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES: usize = 256;
 // journal record text
 /// The text that each claim record holds. A search for it finds the claims before a decode.
 pub(super) const CLAIM_OPERATION: &str = r#""op":"claim""#;
-
-// ledger layout
-pub(super) const LEDGER_DIRECTORY_NAME: &str = "cargo-berth";
 
 // lock-free reads
 /// Reads before a projection that is ahead of the journal is an error.

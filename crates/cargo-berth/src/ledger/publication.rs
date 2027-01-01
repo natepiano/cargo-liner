@@ -28,46 +28,96 @@ pub(crate) fn replace(
     temporary_path: &Path,
     bytes: &[u8],
 ) -> Result<(), FileOperationError> {
-    let publication = (|| {
+    StagedFile::write(path, temporary_path, bytes)?.commit(directory)
+}
+
+/// Discard a temporary file if its writer cancels publication or encounters an error.
+pub(super) struct StagedFile<'a> {
+    path:      &'a Path,
+    temporary: &'a Path,
+    renamed:   bool,
+}
+
+impl<'a> StagedFile<'a> {
+    pub(super) fn write(
+        path: &'a Path,
+        temporary: &'a Path,
+        bytes: &[u8],
+    ) -> Result<Self, FileOperationError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(temporary_path)
+            .open(temporary)
             .map_err(FileOperationError::at(
                 "create the temporary file",
-                temporary_path,
+                temporary,
             ))?;
-        write_temporary_file(&mut file, temporary_path, bytes)?;
-        #[cfg(test)]
-        sync_tests::observe(path, sync_tests::SyncStep::File).map_err(FileOperationError::at(
-            "sync the temporary file",
-            temporary_path,
-        ))?;
-        file.sync_all().map_err(FileOperationError::at(
-            "sync the temporary file",
-            temporary_path,
-        ))?;
-        fs::rename(temporary_path, path)
-            .map_err(FileOperationError::at("replace the file", path))?;
-        let directory_error = |operation: &'static str| {
-            move |source| {
-                FileOperationError::new(
-                    format!("{operation} the directory for {}", path.display()),
-                    directory,
-                    source,
-                )
-            }
+        let staged = Self {
+            path,
+            temporary,
+            renamed: false,
         };
-        let parent = File::open(directory).map_err(directory_error("open"))?;
-        #[cfg(test)]
-        sync_tests::observe(path, sync_tests::SyncStep::Directory)
-            .map_err(directory_error("sync"))?;
-        parent.sync_all().map_err(directory_error("sync"))
-    })();
-    if publication.is_err() {
-        std::mem::drop(fs::remove_file(temporary_path));
+        write_temporary_file(&mut file, temporary, bytes)?;
+        sync_file(&file, path, temporary)?;
+        Ok(staged)
     }
-    publication
+
+    pub(super) fn commit(mut self, directory: &Path) -> Result<(), FileOperationError> {
+        fs::rename(self.temporary, self.path)
+            .map_err(FileOperationError::at("replace the file", self.path))?;
+        self.renamed = true;
+        sync_directory(directory, self.path)
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.renamed {
+            drop(fs::remove_file(self.temporary));
+        }
+    }
+}
+
+/// Finish a previous publication without replacing its matching record.
+pub(super) fn sync_existing(directory: &Path, path: &Path) -> Result<(), FileOperationError> {
+    let file = File::open(path).map_err(FileOperationError::at("open the existing file", path))?;
+    sync_file(&file, path, path)?;
+    sync_directory(directory, path)
+}
+
+fn sync_file(file: &File, destination: &Path, path: &Path) -> Result<(), FileOperationError> {
+    let operation = if destination == path {
+        "sync the existing file"
+    } else {
+        "sync the temporary file"
+    };
+    #[cfg(test)]
+    sync_tests::observe(destination, sync_tests::SyncStep::File)
+        .map_err(FileOperationError::at(operation, path))?;
+    file.sync_all()
+        .map_err(FileOperationError::at(operation, path))
+}
+
+pub(super) fn sync_parent(directory: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    sync_tests::observe(directory, sync_tests::SyncStep::Directory)?;
+    File::open(directory)?.sync_all()
+}
+
+fn sync_directory(directory: &Path, path: &Path) -> Result<(), FileOperationError> {
+    let directory_error = |operation: &'static str| {
+        move |source| {
+            FileOperationError::new(
+                format!("{operation} the directory for {}", path.display()),
+                directory,
+                source,
+            )
+        }
+    };
+    let parent = File::open(directory).map_err(directory_error("open"))?;
+    #[cfg(test)]
+    sync_tests::observe(path, sync_tests::SyncStep::Directory).map_err(directory_error("sync"))?;
+    parent.sync_all().map_err(directory_error("sync"))
 }
 
 /// Replace one disposable record through a temporary file, so a reader never sees half of one.
@@ -107,6 +157,7 @@ pub(crate) mod sync_tests {
     use std::path::Path;
     use std::path::PathBuf;
 
+    use crate::ids::CoordinationRunId;
     use crate::ledger::WorktreeContext;
     use crate::ledger::constants::LOCK_FILE_NAME;
 
@@ -116,14 +167,25 @@ pub(crate) mod sync_tests {
         Directory,
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    pub(crate) enum MarkerSync {
+        Succeed,
+        Fail,
+    }
+
     enum SyncTarget {
         Directory {
             path:    PathBuf,
             fail_at: Option<SyncStep>,
         },
         Marker {
+            path:    PathBuf,
+            lock:    File,
+            outcome: MarkerSync,
+        },
+        ConcurrentMarker {
             path: PathBuf,
-            lock: File,
+            run:  CoordinationRunId,
         },
     }
 
@@ -166,9 +228,26 @@ pub(crate) mod sync_tests {
         (output, steps)
     }
 
+    pub(crate) fn replace_marker_during_sync<T>(
+        context: &WorktreeContext,
+        run: CoordinationRunId,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        let (output, steps) = observe_syncs(
+            SyncTarget::ConcurrentMarker {
+                path: context.git_marker(),
+                run,
+            },
+            action,
+        );
+        assert_eq!(steps, [SyncStep::File]);
+        output
+    }
+
     /// A separate descriptor must fail to take the lock during the marker file sync.
     pub(crate) fn require_locked_marker<T>(
         context: &WorktreeContext,
+        outcome: MarkerSync,
         action: impl FnOnce() -> T,
     ) -> io::Result<T> {
         let lock = File::options()
@@ -176,8 +255,18 @@ pub(crate) mod sync_tests {
             .write(true)
             .open(context.ledger_directory().join(LOCK_FILE_NAME))?;
         let path = context.git_marker();
-        let (output, steps) = observe_syncs(SyncTarget::Marker { path, lock }, action);
-        assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
+        let (output, steps) = observe_syncs(
+            SyncTarget::Marker {
+                path,
+                lock,
+                outcome,
+            },
+            action,
+        );
+        match outcome {
+            MarkerSync::Succeed => assert_eq!(steps, [SyncStep::File, SyncStep::Directory]),
+            MarkerSync::Fail => assert_eq!(steps, [SyncStep::File]),
+        }
         Ok(output)
     }
 
@@ -196,9 +285,22 @@ pub(crate) mod sync_tests {
                         return Err(io::Error::other(format!("injected {step:?} sync failure")));
                     }
                 },
-                SyncTarget::Marker { path: marker, lock } if path == marker => {
+                SyncTarget::Marker {
+                    path: marker,
+                    lock,
+                    outcome,
+                } if path == marker => {
                     probe.steps.push(step);
                     assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+                    if *outcome == MarkerSync::Fail {
+                        return Err(io::Error::other("injected marker sync failure"));
+                    }
+                },
+                SyncTarget::ConcurrentMarker { path: marker, run }
+                    if path == marker && step == SyncStep::File =>
+                {
+                    probe.steps.push(step);
+                    std::fs::write(marker, run.to_string())?;
                 },
                 _ => {},
             }

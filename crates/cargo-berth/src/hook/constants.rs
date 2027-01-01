@@ -1,9 +1,5 @@
 use std::time::Duration;
 
-// bash baseline
-/// A hook moves this Git file before the first comparison for the checkout identity.
-pub(super) const BASELINE_FILE: &str = "cargo-berth-bash.json";
-
 // edit notices
 pub(super) const BYPASS_SYSTEM_MESSAGE: &str =
     "CARGO_BERTH_BYPASS=1 skipped cargo-berth for this edit.";

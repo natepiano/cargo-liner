@@ -9,7 +9,6 @@ use std::process::Output;
 use super::hook_repository;
 use super::hook_repository::CONFIGURED_REPOSITORY;
 use super::hook_repository::TRUNK_BRANCH;
-use super::support;
 use crate::fixtures;
 use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::GitDriver;
@@ -35,7 +34,6 @@ pub(super) const INCURSION_SESSION: &str = "incursion-session";
 pub(super) const HOLDER_SESSION: &str = "holder-session";
 pub(super) const CLAIM_ID: &str = ".git/hook-claim-id";
 pub(super) const HELD_FINGERPRINT: &str = ".git/held-bash-fingerprint.json";
-pub(super) const HELD_BASELINE: &str = ".git/held-bash-baseline.json";
 pub(super) const STATE: &str = ".git/hook-evidence-state.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -116,18 +114,15 @@ pub(super) const RESET_HOLDER: LedgerTemplate = saved_history("hook-reset-holder
 pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |root| {
     SAVED_LANE_WITH_HELD_FILE.restore_into(root);
     let baseline = hook_repository::begin_bash(root, "reader").and_then(|_| {
-        // IdentityRenewal::apply uses DirectorySnapshot::replace_text to renew IDs
-        // in file contents. File names keep the old ID. Use HELD_FINGERPRINT and
-        // HELD_BASELINE so the fixture can restore both files under the new ID.
+        // DirectorySnapshot::replace_text renews the Bash name. Rename HELD_FINGERPRINT separately.
         fs::rename(reader_fingerprint(root)?, root.join(HELD_FINGERPRINT))?;
-        fs::rename(support::bash_baseline(root)?, root.join(HELD_BASELINE))?;
         Ok(())
     });
     assert!(baseline.is_ok(), "held file baseline failed: {baseline:?}");
 });
 
 pub(super) fn reader_fingerprint(root: &Path) -> TestResult<PathBuf> {
-    let id = fs::read_to_string(root.join(fixtures::WORKTREE_IDENTITY_PATH))?;
+    let id = fixtures::checkout_files(&root.join(".git"))?.entry_id()?;
     Ok(fingerprint_path(root, id.trim()))
 }
 
@@ -418,17 +413,15 @@ fn build_reported_incursion(root: &Path) -> TestResult {
     Ok(())
 }
 
-// Checkout repair removes Bash files that name a previous owner.
-fn restore_reported_incursion(root: &Path) {
-    REPORTED_INCURSION.restore_with_worktree_file(root, "straying", |id| {
-        root.join(format!(
-            ".git/cargo-berth/worktrees/straying/bash-{id}.json"
-        ))
-    });
+fn restore_reported_incursion(root: &Path) -> TestResult {
+    REPORTED_INCURSION.restore_into(root);
+    let files = fixtures::checkout_files(&root.join(".git/worktrees/straying"))?;
+    fs::metadata(files.baseline()?)?;
+    Ok(())
 }
 
 fn build_incursion_beside_stop_text_files(root: &Path) -> TestResult {
-    restore_reported_incursion(root);
+    restore_reported_incursion(root)?;
     fs::remove_file(root.join(STATE))?;
     let second = root.join(".git/fixture-worktrees/second-holder");
     hook_repository::add_named_worktree(root, "second-holder", &second)?;
@@ -505,7 +498,7 @@ fn build_pending_sibling(root: &Path) -> TestResult {
 }
 
 fn build_answered_incursion_with_lost_evidence(root: &Path) -> TestResult {
-    restore_reported_incursion(root);
+    restore_reported_incursion(root)?;
     let (checkout, straying, incident_id, foreign_reservation_id): (
         PathBuf,
         String,

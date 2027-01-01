@@ -2377,7 +2377,9 @@ fn unconstrained_holders_show_all_liveness_states_and_distinct_history_failures(
     fs::remove_dir_all(orphaned_administrative_directory)
         .expect("orphaned registration should remove");
     fs::write(
-        unknown_administrative_directory.join("cargo-berth-worktree-id"),
+        fixtures::checkout_files(&unknown_administrative_directory)
+            .expect("find the entry")
+            .identity,
         "invalid",
     )
     .expect("invalidate the holder identity");
@@ -6084,11 +6086,10 @@ fn append_pending_mapped_subject(fixture: &HistoricalIntegrationFixture) -> Stri
         &["rev-parse", "--absolute-git-dir"],
     ));
     let mapped_worktree_id = uuid::Uuid::now_v7().to_string();
-    fs::write(
-        administrative.join("cargo-berth-worktree-id"),
-        &mapped_worktree_id,
-    )
-    .expect("mapped worktree identity should write");
+    fixtures::checkout_files(&administrative)
+        .expect("find the entry")
+        .write_id(&mapped_worktree_id)
+        .expect("mapped worktree identity should write");
     let claim = journal_events(root, "claim")
         .into_iter()
         .find(|event| event["reservation_id"] == reservation.reservation_id)

@@ -96,11 +96,11 @@ pub fn relocate_tree(root: &Path, relocations: &[(String, String)]) {
         for entry in fs::read_dir(directory).expect("history directory should read") {
             let entry = entry.expect("history entry should read");
             let path = entry.path();
-            if entry
-                .file_type()
-                .expect("history entry type should read")
-                .is_dir()
-            {
+            let kind = entry.file_type().expect("history entry type should read");
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
                 directories.push(path);
                 continue;
             }

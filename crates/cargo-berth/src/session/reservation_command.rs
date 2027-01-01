@@ -121,10 +121,10 @@ pub(crate) fn select_owned_reservation(
     };
     let holder = WorktreeContext::discover(reservation.worktree_root().as_ref())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
-    let holder_id = ledger::read_worktree_identity(holder.administrative_directory())
-        .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
-    if holder_id != reservation.actor().worktree
-        || holder.common_git_directory() != context.common_git_directory()
+    if holder.common_git_directory() != context.common_git_directory()
+        || ledger::read_worktree_identity(&holder)
+            .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?
+            != reservation.actor().worktree
     {
         return Err(Box::new(OutputEnvelope::invalid_with_recovery(
             verb,

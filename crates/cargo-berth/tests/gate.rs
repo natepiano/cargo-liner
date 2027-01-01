@@ -316,8 +316,6 @@ const TRACE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_TRACE";
 /// `/bin` holds more than `sh`.
 const UTILITY_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_UTILITY_PATH";
 
-const WORKTREE_IDENTITY_PATH: &str = ".git/cargo-berth-worktree-id";
-
 /// A `git` that records its arguments under the `TRACE_ENVIRONMENT` directory, then runs the
 /// real git or the failure `RAW_GIT_BEHAVIOR_ENVIRONMENT` names.
 ///
@@ -745,12 +743,15 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     let mapped_id = mapping["identities"][mismatch_session]["reservation_id"]
         .as_str()
         .expect("mapped reservation");
-    let holding_worktree_id =
-        fs::read_to_string(holding_root.join(WORKTREE_IDENTITY_PATH)).expect("holder worktree id");
+    let holding_worktree_id = fixtures::checkout_files(&holding_root.join(".git"))
+        .expect("holder files")
+        .entry_id()
+        .expect("holder worktree id");
     let issuing_git_dir = git_stdout(&issuing_root, &["rev-parse", "--absolute-git-dir"]);
-    let issuing_worktree_id =
-        fs::read_to_string(Path::new(&issuing_git_dir).join("cargo-berth-worktree-id"))
-            .expect("issuing worktree id");
+    let issuing_worktree_id = fixtures::checkout_files(Path::new(&issuing_git_dir))
+        .expect("issuer files")
+        .entry_id()
+        .expect("issuing worktree id");
     let holding_root = holding_root.display();
     let issuing_root = issuing_root.display();
     assert_eq!(
@@ -2980,8 +2981,7 @@ fn hooked_worktree_add_of_a_new_branch_leaves_the_repository_unchanged() {
 /// `initialized_repository` and `IntegrationRepository::new` commit the configuration without
 /// the hooks this test runs. The hooked commit starts `cargo-berth` at both reference-transaction
 /// phases and for the post-commit drift check, and every file under the git directory apart from
-/// git's own records of the commit reads the same after it. Only the entry of the main checkout is
-/// new, because the first complete pass after `init` saves it.
+/// Git's own records of the commit reads the same after it. Initialization saves the identity.
 #[test]
 fn hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged() {
     for source_baseline in [false, true] {
@@ -3020,9 +3020,7 @@ fn hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchang
             .chain(after.keys())
             .filter(|path| !commit_record(path) && before.get(*path) != after.get(*path))
             .collect();
-        let entry = PathBuf::from("cargo-berth/main-worktree/identity.json");
-        assert_eq!(changed, [&entry]);
-        assert!(!before.contains_key(&entry));
+        assert_eq!(changed, Vec::<&PathBuf>::new());
     }
 }
 
@@ -3051,7 +3049,11 @@ fn repository_template_copy_matches_its_recipe_built_in_place() {
         in_place_root.to_string_lossy().into_owned(),
         copy_root.to_string_lossy().into_owned(),
     )];
-    for path in [REPOSITORY_IDENTITY_PATH, WORKTREE_IDENTITY_PATH] {
+    let main = fixtures::main_identity_path();
+    for path in [
+        REPOSITORY_IDENTITY_PATH,
+        main.to_str().expect("use the main entry path"),
+    ] {
         assert_ne!(
             identity(&copy_root, path),
             identity(other_copy.path(), path)

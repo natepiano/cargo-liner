@@ -4,9 +4,11 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::checkout_names::IDENTITY;
 use super::journal::JournalError;
 use super::lock;
 use super::lock::MutationLockError;
@@ -31,6 +33,21 @@ pub(crate) struct FileOperationError {
 }
 
 impl FileOperationError {
+    fn with_repair(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let kind = self.source.kind();
+        if matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput)
+            && self.path.as_ref().is_some_and(|p| p.ends_with("commondir"))
+        {
+            return Display::fmt(&self.source, f);
+        }
+        self.fmt(f)?;
+        match self.path.as_deref() {
+            Some(path) if path.ends_with(IDENTITY) => f.write_str(". Restore access to this entry. If it is damaged, restore the matching identity.json from a verified backup."),
+            Some(path) if path.ends_with("commondir") => f.write_str(". Restore access to commondir. Preserve its registration time and inode."),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn new(operation: impl Into<String>, path: &Path, source: std::io::Error) -> Self {
         Self {
             operation: operation.into(),
@@ -47,6 +64,10 @@ impl FileOperationError {
             }
             Ok(())
         })
+    }
+
+    pub(super) fn path_or<'a>(&'a self, fallback: &'a Path) -> &'a Path {
+        self.path.as_deref().unwrap_or(fallback)
     }
 
     pub(crate) const fn cause(&self) -> &std::io::Error { &self.source }
@@ -279,6 +300,14 @@ fn missing_locator(f: &mut Formatter<'_>, path: &Path, kind: &str) -> fmt::Resul
     write!(f, "Worktree file {} has no {kind} locator.", path.display())
 }
 
+fn unverified_holder(f: &mut Formatter<'_>, path: &Path, holder: WorktreeId) -> fmt::Result {
+    write!(
+        f,
+        "cannot verify worktree at {} as recorded holder ID {holder}",
+        path.display()
+    )
+}
+
 fn holder_mismatch(
     f: &mut Formatter<'_>,
     path: &Path,
@@ -350,8 +379,8 @@ impl Display for LedgerError {
             Self::SessionPublication(diagnostic) => f.write_str(diagnostic),
             Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(f),
             Self::Config(error) => write!(f, "ledger configuration failed: {error}"),
-            Self::Io(error)
-            | Self::Journal(JournalError::Io(error))
+            Self::Io(error) => error.with_repair(f),
+            Self::Journal(JournalError::Io(error))
             | Self::Projection(ProjectionError::Io(error)) => error.fmt(f),
             Self::JournalReplaced(path) => write!(
                 f,
@@ -388,11 +417,7 @@ impl Display for LedgerError {
                 observed_id,
                 holder,
             } => holder_mismatch(f, path, observed_id, holder),
-            Self::WorktreeHolderUnverified { path, holder } => write!(
-                f,
-                "cannot verify worktree at {} as recorded holder ID {holder}",
-                path.display()
-            ),
+            Self::WorktreeHolderUnverified { path, holder } => unverified_holder(f, path, *holder),
             Self::RepositoryIdentityMismatch {
                 path,
                 recorded,

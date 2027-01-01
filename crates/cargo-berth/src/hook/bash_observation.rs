@@ -15,13 +15,13 @@ use std::time::SystemTime;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::constants::BASELINE_FILE;
 use crate::drift::WorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationScopePath;
-use crate::ledger;
 use crate::ledger::CheckoutEntry;
+use crate::ledger::IdentityLookup;
+use crate::ledger::LEGACY_BASELINE;
 use crate::ledger::WorktreeContext;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
@@ -197,20 +197,11 @@ impl Content {
 /// After a failed move, the old file stays in use, except when another hook moved it.
 fn baseline_path(context: &WorktreeContext) -> Option<PathBuf> {
     let directory = context.administrative_directory();
-    let id = ledger::read_worktree_identity(directory).ok()?;
-    let entry = CheckoutEntry::for_context(context);
-    let path = entry.baseline(id);
-    let old = directory.join(BASELINE_FILE);
-    if old.is_file()
-        && entry
-            .prepare()
-            .and_then(|()| fs::rename(&old, &path))
-            .is_err()
-        && old.is_file()
-    {
-        return Some(old);
-    }
-    Some(path)
+    let IdentityLookup::Found(id, mark) = IdentityLookup::observe(context).ok()? else {
+        return None;
+    };
+    let entry = mark.checkout(context);
+    Some(entry.baseline_path(directory, id))
 }
 
 /// Serialize marks and comparisons on the checkout baseline file.
@@ -252,8 +243,11 @@ pub(super) fn has_baseline(context: &WorktreeContext) -> bool {
 
 /// A failed update must not leave another baseline for the next call.
 fn discard_baselines(context: &WorktreeContext) {
-    discard_saved_baseline(&context.administrative_directory().join(BASELINE_FILE));
-    for path in CheckoutEntry::for_context(context).baselines() {
+    discard_saved_baseline(&context.administrative_directory().join(LEGACY_BASELINE));
+    let Ok(entry) = CheckoutEntry::for_context(context) else {
+        return;
+    };
+    for path in entry.baselines() {
         discard_saved_baseline(&path);
     }
 }
@@ -436,6 +430,7 @@ mod tests {
     use crate::ids::WorktreeId;
     use crate::ledger;
     use crate::ledger::CheckoutEntry;
+    use crate::ledger::LEGACY_BASELINE;
     use crate::ledger::WorktreeContext;
 
     #[test]
@@ -485,7 +480,7 @@ mod tests {
         let root = directory.path();
         let context = WorktreeContext::discover(root).expect("discover the checkout");
         let admin = context.administrative_directory();
-        ledger::worktree_identity(admin, context.worktree_kind()).expect("create the identity");
+        ledger::worktree_identity(&context).expect("create the identity");
         let current = super::baseline_path(&context).expect("resolve the baseline");
         let mut storage = Storage::open(&current, true).expect("open the baseline");
         let mut prior = PriorBaseline::default();
@@ -497,8 +492,10 @@ mod tests {
             })
             .expect("save the baseline");
         drop(storage);
-        let other = CheckoutEntry::for_context(&context).baseline(WorktreeId::new());
-        let old = admin.join(super::BASELINE_FILE);
+        let other = CheckoutEntry::for_context(&context)
+            .expect("find the entry")
+            .baseline(WorktreeId::new());
+        let old = admin.join(LEGACY_BASELINE);
         fs::copy(&current, &other).expect("save another identity's baseline");
         fs::copy(&current, &old).expect("save the old Git baseline");
         fs::write(admin.join(ledger::WORKTREE_ID_FILE_NAME), "invalid")

@@ -1,6 +1,12 @@
 //! Fixtures for the integration tests.
 
 mod berth_command;
+#[path = "../../../src/ledger/birth_mark.rs"]
+mod birth_mark;
+use birth_mark::Registration;
+mod checkout_files;
+#[path = "../../../src/ledger/checkout_names.rs"]
+mod checkout_names;
 mod constants;
 #[allow(
     clippy::expect_used,
@@ -66,6 +72,9 @@ mod repository_template;
 mod scratch_repository;
 
 pub use berth_command::berth_command;
+pub(crate) use checkout_files::for_admin as checkout_files;
+pub(crate) use checkout_files::main_identity_path;
+pub(crate) use checkout_names::COORDINATION_RUN_MARKER_FILE_NAME as RUN_MARKER_FILE_NAME;
 pub use constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use constants::SESSION_ENVIRONMENT;
 pub use directory_snapshot::DirectorySnapshot;
@@ -95,7 +104,6 @@ pub use integration_constants::MAIN_COORDINATION_RUN_ID;
 pub use integration_constants::PENDING_PREFIX;
 pub use integration_constants::RESERVATION_OPEN_EXIT_CODE;
 pub use integration_constants::RESERVATION_UNJUDGED_EXIT_CODE;
-pub use integration_constants::RUN_MARKER_FILE_NAME;
 pub use integration_constants::SECOND_RUN;
 pub use integration_constants::SLOW_CALL_LIMIT_ENVIRONMENT;
 pub use integration_constants::UNKNOWN_RESERVATION_ID;
@@ -130,5 +138,4 @@ pub use repository_template::LedgerFixture;
 pub use repository_template::LedgerTemplate;
 pub use repository_template::RepositoryTemplate;
 pub use repository_template::TemplateBuildTiming;
-pub use repository_template::WORKTREE_IDENTITY_PATH;
 pub use scratch_repository::build_scratch_repository;

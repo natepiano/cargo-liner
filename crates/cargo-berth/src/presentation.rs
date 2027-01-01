@@ -31,6 +31,18 @@ impl EnvelopePresentation {
     /// State that the engine considered this response and found nothing to show.
     pub(crate) const fn nothing_to_show() -> Self { Self::NothingToShow }
 
+    pub(crate) fn edit_heading(&mut self, recovery: bool) {
+        if let Self::RenderedBlocks { blocks } = self
+            && let Some(first) = blocks.0.first_mut()
+        {
+            first.summary = if recovery {
+                "cargo-berth refused this edit.".to_owned()
+            } else {
+                blocked_refusal_block("edit", "").summary
+            };
+        }
+    }
+
     /// Replace the current presentation with one rendered block.
     pub(crate) fn replace_with(&mut self, rendered_output_block: RenderedOutputBlock) {
         *self = rendered_output_block.into();
@@ -299,14 +311,14 @@ pub(crate) fn recovered_bypass_block(marker_name: &str) -> String {
     )
 }
 
-/// Render the complete decision document for a blocked edit.
-pub(crate) fn blocked_edit_refusal_block(detail: &str) -> RenderedOutputBlock {
-    RenderedOutputBlock {
-        summary:
-            "cargo-berth refused this edit because another reservation holds the requested paths."
-                .to_owned(),
-        detail:  detail.to_owned(),
-    }
+/// Name the request that the holder blocks.
+pub(crate) fn blocked_refusal_block(request: &str, detail: &str) -> RenderedOutputBlock {
+    engine_message_block(
+        &format!(
+            "cargo-berth refused this {request} because another reservation holds the requested paths."
+        ),
+        detail,
+    )
 }
 
 /// Render guidance for a successful edit whose session mapping is not reusable.

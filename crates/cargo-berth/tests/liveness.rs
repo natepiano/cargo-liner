@@ -77,6 +77,7 @@ use liveness_fixtures::reservation_id;
 use liveness_fixtures::run_berth;
 use liveness_fixtures::run_berth_with_session;
 
+use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::IntegrationRepository;
 use crate::fixtures::SECOND_RUN;
@@ -117,6 +118,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 pub use std::os::unix::fs::PermissionsExt;
 pub use std::os::unix::fs::symlink;
 pub use std::process::Child;
@@ -1131,11 +1133,10 @@ impl CheckoutFault {
                 "the checkout path still exists"
             },
             Self::InaccessibleParent => {
-                fs::write(
-                    admin.join(WORKTREE_ID_FILE_NAME),
-                    "00000000-0000-7000-8000-000000000123",
-                )
-                .expect("record a different identity");
+                fixtures::checkout_files(&admin)
+                    .expect("find the entry")
+                    .write_id("00000000-0000-7000-8000-000000000123")
+                    .expect("record a different identity");
                 fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o000))
                     .expect("deny access to the parent");
                 "cannot check the checkout folder: Permission denied"
@@ -1154,8 +1155,6 @@ impl CheckoutFault {
         result
     }
 }
-
-const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 
 impl PrunableIdentity {
     fn assert_reason(self, message: &str) {
@@ -1182,7 +1181,9 @@ fn leave_registration(root: &Path, checkout: &Path, identity: PrunableIdentity, 
         ],
     );
     let admin = linked_worktree_administrative_directory(checkout);
-    let file = admin.join(WORKTREE_ID_FILE_NAME);
+    let file = fixtures::checkout_files(&admin)
+        .expect("find the entry")
+        .legacy_identity;
     let write = |contents: &str| fs::write(&file, contents).expect("write the identity");
     match identity {
         PrunableIdentity::Missing => {
@@ -1292,8 +1293,13 @@ fn prepare_holder_registration(root: &Path, other: &Path, scenario: RehomeScenar
             GIT.add_worktree_without_hooks(root, other, "other", "HEAD");
             if matches!(scenario, RehomeScenario::InvalidIdentity) {
                 let admin = linked_worktree_administrative_directory(other);
-                fs::write(admin.join(WORKTREE_ID_FILE_NAME), "invalid")
-                    .expect("write an invalid identity");
+                fs::write(
+                    fixtures::checkout_files(&admin)
+                        .expect("find the entry")
+                        .legacy_identity,
+                    "invalid",
+                )
+                .expect("write an invalid identity");
             }
         },
         RehomeScenario::Detached => {
@@ -1655,9 +1661,11 @@ fn assert_moved_worktree_identity(after_move: impl FnOnce(&Path, &Path, &str)) {
         &["claim", "file:moved", "--run", FIRST_RUN, "--json"],
     );
     let reservation_id = reservation_id(&claim);
-    let entry = repository
-        .path()
-        .join(".git/cargo-berth/worktrees/original/identity.json");
+    let entry = fixtures::checkout_files(&linked_worktree_administrative_directory(
+        &original_worktree,
+    ))
+    .expect("find the entry")
+    .identity;
     let before = fs::read(&entry).expect("read the original entry");
     git(
         repository.path(),
@@ -2098,8 +2106,13 @@ fn check_unknown_holder_release(change: CheckpointChange) {
     }
 
     let admin = linked_worktree_administrative_directory(&holder);
-    fs::write(admin.join(WORKTREE_ID_FILE_NAME), "invalid")
-        .expect("invalidate the holder identity");
+    fs::write(
+        fixtures::checkout_files(&admin)
+            .expect("find the entry")
+            .identity,
+        "invalid",
+    )
+    .expect("invalidate the holder identity");
     let expected = if matches!(change, CheckpointChange::Locked) {
         git(
             root,
@@ -3267,13 +3280,16 @@ fn release_ignores_a_detached_build_among_153_registrations() {
         )
         .expect("link the registration");
         fs::write(admin.join("commondir"), "../..\n").expect("link the common directory");
+        File::open(admin.join("commondir"))
+            .expect("open the registration")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(index))
+            .expect("give each checkout a distinct mark");
         fs::write(admin.join("HEAD"), format!("{}\n", history.work_head)).expect("detach HEAD");
         if index != 3 {
-            fs::write(
-                admin.join(WORKTREE_ID_FILE_NAME),
-                format!("00000000-0000-7000-8000-{index:012}"),
-            )
-            .expect("write the identity");
+            fixtures::checkout_files(&admin)
+                .expect("find the entry")
+                .write_id(&format!("00000000-0000-7000-8000-{index:012}"))
+                .expect("write the identity");
         }
     }
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
@@ -3282,7 +3298,8 @@ fn release_ignores_a_detached_build_among_153_registrations() {
 }
 
 #[test]
-fn release_names_the_replacement_checkout_and_recorded_holder() {
+fn release_names_the_replacement_checkout_and_recorded_holder()
+-> Result<(), Box<dyn std::error::Error>> {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let root = repository.path();
     let history: AbsentHolderHistory = recorded_history::read(root);
@@ -3291,7 +3308,7 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
     GIT.add_worktree_without_hooks(root, &history.holder, "replacement", "HEAD");
     let admin = linked_worktree_administrative_directory(&history.holder);
     let replacement = "00000000-0000-7000-8000-000000000123";
-    fs::write(admin.join(WORKTREE_ID_FILE_NAME), replacement).expect("write the identity");
+    fixtures::checkout_files(&admin)?.write_id(replacement)?;
 
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
     assert_eq!(release.status.code(), Some(USAGE_ERROR_EXIT_CODE));
@@ -3312,6 +3329,34 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
     let terminal = run_berth(root, &["release", id]);
     assert_eq!(terminal.status.code(), Some(USAGE_ERROR_EXIT_CODE));
     assert_eq!(terminal.stdout, format!("{expected}\n").as_bytes());
+
+    let parent = tempdir()?;
+    let (other, _, other_id) = claimed_lane(root, parent.path(), "other", 123, SECOND_RUN);
+    commit_file(&other, "other", "work", "keep the other reservation open");
+    remove_lane(root, &other);
+    GIT.add_worktree_without_hooks(root, &other, "other-replacement", "lane-other");
+    let repeated = run_berth(root, &["release", id]);
+    assert_eq!(repeated.status.code(), Some(USAGE_ERROR_EXIT_CODE));
+    let text = String::from_utf8(repeated.stdout)?;
+    assert!(text.starts_with(&expected));
+    assert!(text.contains(&format!("cargo-berth resolve {other_id} --recovered")));
+    assert!(!text.contains(&format!("cargo-berth resolve {id} --recovered")));
+
+    let json = run_berth(root, &["release", id, "--json"]);
+    assert_eq!(json.status.code(), Some(USAGE_ERROR_EXIT_CODE));
+    let answer = json_output(&json);
+    let alerts = answer["payload"]["alerts"]
+        .as_array()
+        .ok_or("missing alerts")?;
+    let has_recovery = |reservation: &str| {
+        alerts.iter().any(|alert| {
+            alert["kind"] == "holder_without_checkout"
+                && alert["data"]["reservation_id"] == reservation
+        })
+    };
+    assert!(!has_recovery(id));
+    assert!(has_recovery(&other_id));
+    Ok(())
 }
 
 #[test]
@@ -3417,8 +3462,13 @@ fn release_names_each_registration_that_blocks_proof_of_holder_absence() {
     GIT.add_worktree_without_hooks(root, &invalid, "invalid", "HEAD");
     let missing_admin = linked_worktree_administrative_directory(&missing);
     let invalid_admin = linked_worktree_administrative_directory(&invalid);
-    fs::write(invalid_admin.join(WORKTREE_ID_FILE_NAME), "invalid")
-        .expect("write an invalid identity");
+    fs::write(
+        fixtures::checkout_files(&invalid_admin)
+            .expect("find the entry")
+            .legacy_identity,
+        "invalid",
+    )
+    .expect("write an invalid identity");
 
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
     assert_eq!(release.status.code(), Some(USAGE_ERROR_EXIT_CODE));
@@ -3448,7 +3498,12 @@ fn release_names_each_registration_that_blocks_proof_of_holder_absence() {
     );
     assert!(message.contains("cargo-berth board"), "{message}");
     assert_success(&run_berth(&missing, &["board", "--json"]));
-    assert!(missing_admin.join(WORKTREE_ID_FILE_NAME).is_file());
+    assert!(
+        fixtures::checkout_files(&missing_admin)
+            .expect("find the entry")
+            .identity
+            .is_file()
+    );
 }
 
 #[test]
@@ -3471,12 +3526,15 @@ fn release_keeps_the_live_holder_message() {
 
     complete_pass(root);
     let admin = linked_worktree_administrative_directory(&history.holder);
-    let name = admin.file_name().expect("read the registration name");
-    let record = root
-        .join(".git/cargo-berth/worktrees")
-        .join(name)
-        .join("identity.json");
-    fs::remove_file(admin.join(WORKTREE_ID_FILE_NAME)).expect("lose the Git identity");
+    let record = fixtures::checkout_files(&admin)
+        .expect("find the entry")
+        .identity;
+    assert!(
+        !fixtures::checkout_files(&admin)
+            .expect("find the entry")
+            .legacy_identity
+            .exists()
+    );
     fs::write(record, "{").expect("damage the entry");
     let refused = run_berth(root, &["release", &id, "--json"]);
     assert_eq!(refused.status.code(), Some(USAGE_ERROR_EXIT_CODE));
@@ -4493,13 +4551,11 @@ fn assert_checkpoint_free_refusal(root: &Path, history: &AbsentHolderHistory, ta
 
 fn complete_pass(root: &Path) { assert_success(&run_berth(root, &["board", "--json"])); }
 
-fn entry_id(entry: &Path) -> String {
-    let bytes = fs::read(entry.join("identity.json")).expect("read the checkout entry");
-    let identity: Value = serde_json::from_slice(&bytes).expect("decode the checkout entry");
-    identity["id"]
-        .as_str()
-        .expect("read the identity")
-        .to_owned()
+fn entry_id(admin: &Path) -> String {
+    fixtures::checkout_files(admin)
+        .expect("find the entry")
+        .entry_id()
+        .expect("read the checkout entry")
 }
 
 fn release_kept_work(root: &Path, id: &str) {
@@ -4514,29 +4570,90 @@ fn release_kept_work(root: &Path, id: &str) {
     assert_success(&run_berth(root, &args));
 }
 
-fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
+fn claim_actor<'journal>(events: &'journal [Value], id: &str) -> &'journal Value {
+    let event = events
+        .iter()
+        .find(|event| event["op"] == "claim" && event["reservation_id"] == id)
+        .expect("find the claim");
+    &event["actor"]
+}
+
+fn archived(root: &Path, owner: &str) -> PathBuf {
+    root.join(".git/cargo-berth/checkouts").join(owner)
+}
+
+fn assert_archived(root: &Path, owner: &str) {
+    let saved = fs::read(archived(root, owner).join("identity.json")).expect("read the archive");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).expect("read the owner")["id"],
+        owner
+    );
+}
+
+#[derive(Clone, Copy)]
+enum LaneWork {
+    Empty,
+    Committed,
+    Uncommitted,
+}
+
+impl LaneWork {
+    fn claim(self, checkout: &Path) -> Option<String> {
+        let scope = match self {
+            Self::Empty => return None,
+            Self::Committed => "file:lane",
+            Self::Uncommitted => "file:README.md",
+        };
+        let claim = run_berth(checkout, &["claim", scope, "--run", FIRST_RUN, "--json"]);
+        assert_success(&claim);
+        if matches!(self, Self::Uncommitted) {
+            fs::write(checkout.join("README.md"), "unfinished").expect("edit the tracked file");
+        } else {
+            commit_file(checkout, "lane", "work", "keep the lane open");
+        }
+        Some(reservation_id(&claim))
+    }
+}
+
+fn check_name_reuse(remove: impl Fn(&Path, &Path), work: LaneWork) {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir().expect("create a parent");
     let checkout = parent.path().join("lane");
-    let ledger = root.join(".git/cargo-berth");
-    let entry = ledger.join("worktrees/lane");
+
     GIT.add_worktree_without_hooks(root, &checkout, "first-lane", "HEAD");
-    let reservation = reserve.then(|| {
-        let claim = run_berth(
-            &checkout,
-            &["claim", "file:lane", "--run", FIRST_RUN, "--json"],
-        );
-        assert_success(&claim);
-        commit_file(&checkout, "lane", "work", "keep the lane open");
-        reservation_id(&claim)
-    });
+    let reservation = work.claim(&checkout);
+    let reserve = reservation.is_some();
     complete_pass(&checkout);
-    let original = entry_id(&entry);
+    let original_files =
+        fixtures::checkout_files(&linked_worktree_administrative_directory(&checkout))
+            .expect("find the original entry");
+    let original = original_files
+        .entry_id()
+        .expect("read the original identity");
+    let link = root.join(".git/cargo-berth/worktrees/lane");
+    let target = fs::read_link(&link).expect("read the old link");
     remove(root, &checkout);
+    let replacement_path = parent.path().join("replacement/lane");
+    if matches!(work, LaneWork::Uncommitted) {
+        let id = reservation.expect("find the claim");
+        check_uncommitted_recovery(root, &replacement_path, &id);
+        return;
+    }
     let board = run_berth(root, &["board", "--json"]);
     assert_success(&board);
-    assert!(!entry.try_exists().expect("check the removed entry"));
+    assert!(
+        !original_files
+            .identity
+            .try_exists()
+            .expect("check the old entry")
+    );
+    assert_eq!(
+        archived(root, &original)
+            .try_exists()
+            .expect("check the archive"),
+        reserve
+    );
     if let Some(id) = &reservation {
         let response = json_output(&board);
         let snapshot = board_reservation_snapshot(&response["payload"]["data"], id);
@@ -4546,19 +4663,73 @@ fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
             Some("active" | "outstanding")
         ));
     }
-    let checkout = parent.path().join("replacement/lane");
+    let checkout = replacement_path;
     GIT.add_worktree_without_hooks(root, &checkout, "second-lane", "HEAD");
-    complete_pass(&checkout);
-    let replacement = entry_id(&entry);
-    assert_ne!(replacement, original);
+    assert!(!link.is_symlink());
+    symlink(&target, &link).expect("model reuse before link cleanup");
+    let replacement_board = run_berth(&checkout, &["board", "--json"]);
+    assert_success(&replacement_board);
+    assert_ne!(fs::read_link(&link).expect("read the new link"), target);
     let admin = linked_worktree_administrative_directory(&checkout);
-    let published =
-        fs::read_to_string(admin.join(WORKTREE_ID_FILE_NAME)).expect("read the identity");
-    assert_eq!(published.trim(), replacement);
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let replacement = files.entry_id().expect("read the replacement identity");
+    assert_ne!(replacement, original);
+    assert!(!files.legacy_identity.exists());
+    let claim = run_berth(&checkout, &["claim", "file:replacement", "--json"]);
+    assert_success(&claim);
+    assert_eq!(
+        claim_actor(&read_journal(root), &reservation_id(&claim))["worktree"],
+        replacement
+    );
     if let Some(id) = reservation {
+        let response = json_output(&replacement_board);
+        assert!(
+            response["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("read alerts")
+                .iter()
+                .all(|alert| alert["kind"] != "holder_without_checkout"
+                    || alert["reservation_id"] != id)
+        );
+        let snapshot = board_reservation_snapshot(&response["payload"]["data"], &id);
+        assert_eq!(snapshot["holder"]["worktree_id"], original);
+        assert_archived(root, &original);
         release_kept_work(root, &id);
-        assert_eq!(entry_id(&entry), replacement);
+        complete_pass(root);
+        assert!(
+            !archived(root, &original)
+                .try_exists()
+                .expect("check the archive")
+        );
+        assert_eq!(
+            files.entry_id().expect("read the replacement identity"),
+            replacement
+        );
     }
+}
+
+fn check_uncommitted_recovery(root: &Path, checkout: &Path, id: &str) {
+    GIT.add_worktree_without_hooks(root, checkout, "second-lane", "HEAD");
+    let board = run_berth(checkout, &["board", "--json"]);
+    assert_success(&board);
+    let current = entry_id(&linked_worktree_administrative_directory(checkout));
+    let path = checkout.canonicalize().expect("read the new path");
+    let expected = format!(
+        "Verify that checkout {current} at {} contains the work of this reservation, also the work without a commit. If it does, run `cargo-berth resolve {id} --recovered` there. If it does not, restore the old checkout.",
+        path.display()
+    );
+    let response = json_output(&board);
+    let alerts = &response["payload"]["data"]["alerts"]["entries"];
+    assert!(
+        alerts.as_array().expect("read alerts").iter().any(|alert| {
+            alert["kind"] == "holder_without_checkout"
+                && alert["reservation_id"] == id
+                && alert["recovery"]
+                    .as_str()
+                    .is_some_and(|text| text.ends_with(&expected))
+        }),
+        "{alerts}"
+    );
 }
 
 fn remove_lane(root: &Path, checkout: &Path) {
@@ -4578,65 +4749,572 @@ fn prune_lane(root: &Path, checkout: &Path) {
 }
 
 #[test]
-fn removed_lane_keeps_open_work() { check_name_reuse(remove_lane, true); }
+fn removed_lane_keeps_open_work() { check_name_reuse(remove_lane, LaneWork::Committed); }
 
 #[test]
-fn removed_lane_without_work_expires() { check_name_reuse(remove_lane, false); }
+fn removed_lane_without_work_expires() { check_name_reuse(remove_lane, LaneWork::Empty); }
 
 #[test]
-fn pruned_lane_keeps_open_work() { check_name_reuse(prune_lane, true); }
+fn pruned_lane_keeps_open_work() {
+    check_name_reuse(prune_lane, LaneWork::Committed);
+    check_name_reuse(prune_lane, LaneWork::Uncommitted);
+}
 
 #[test]
-fn pruned_lane_without_work_expires() { check_name_reuse(prune_lane, false); }
+fn pruned_lane_without_work_expires() { check_name_reuse(prune_lane, LaneWork::Empty); }
 
-#[test]
-fn checkout_names_and_copy_preserve_distinct_identities() {
-    let repository = initialized_repository();
-    let root = repository.path();
-    let parent = tempdir().expect("create a parent");
-    complete_pass(root);
-    for name in ["main", "ended"] {
-        let checkout = parent.path().join(name);
-        GIT.add_worktree_without_hooks(root, &checkout, &format!("lane-{name}"), "HEAD");
-        complete_pass(&checkout);
-    }
-    let entries = ["main-worktree", "worktrees/main", "worktrees/ended"];
-    let ids = entries.map(|name| entry_id(&root.join(".git/cargo-berth").join(name)));
-    assert_ne!(ids[0], ids[1]);
-    assert_ne!(ids[1], ids[2]);
-    assert_ne!(ids[0], ids[2]);
-    let copy = parent.path().join("copy");
+/// Keep the original inodes allocated. Git still uses the same absolute paths after the swap.
+fn restore_copy(source: &Path, parent: &Path) {
+    let copy = parent.join("copy");
     assert_success(
         &Command::new("cp")
             .arg("-Rp")
-            .arg(root)
+            .arg(source)
             .arg(&copy)
             .output()
             .expect("copy the repository"),
     );
-    // Restore the copy at the same path so the Git locators still name its linked checkouts.
-    fs::rename(root, parent.path().join("original")).expect("save the original");
-    fs::rename(copy, root).expect("restore the copy");
-    let checkouts = entries.map(|name| {
-        let admin = root.join(".git");
-        let (directory, checkout) = if let Some(linked) = name.strip_prefix("worktrees/") {
-            (admin.join(name), parent.path().join(linked))
-        } else {
-            (admin, root.to_owned())
-        };
-        let old = directory.join(WORKTREE_ID_FILE_NAME);
-        fs::remove_file(&old).expect("lose the old file");
-        (old, checkout)
+    fs::rename(source, parent.join("original")).expect("save the original");
+    fs::rename(copy, source).expect("restore the copy");
+}
+
+fn claimed_lane(
+    root: &Path,
+    parent: &Path,
+    name: &str,
+    millis: u64,
+    run: &str,
+) -> (PathBuf, String, String) {
+    let lane = parent.join(name);
+    GIT.add_worktree_without_hooks(root, &lane, &format!("lane-{name}"), "HEAD");
+    set_registration_time(&lane, millis);
+    let claim = run_berth(
+        &lane,
+        &["claim", &format!("file:{name}"), "--run", run, "--json"],
+    );
+    assert_success(&claim);
+    let admin = linked_worktree_administrative_directory(&lane);
+    (lane, entry_id(&admin), reservation_id(&claim))
+}
+
+fn edit_file(work: &Path, file: &str) -> Output {
+    let input = serde_json::json!({
+        "tool_name": "Edit", "cwd": work, "tool_input": {"file_path": work.join(file)}
     });
-    for ((old, checkout), expected) in checkouts.into_iter().zip(ids) {
-        complete_pass(&checkout);
+    fixtures::spawn_hook_verb(
+        Path::new(BERTH_EXECUTABLE),
+        work,
+        "pre-tool-use",
+        input.to_string().as_bytes(),
+        &AmbientHarnessSession::Absent,
+    )
+    .expect("run the edit hook")
+}
+
+fn repair_board(root: &Path, path: &Path) -> Value {
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    let response = json_output(&board);
+    let alerts = &response["payload"]["data"]["alerts"]["entries"];
+    let expected = path.canonicalize().expect("find the failed path");
+    assert!(
+        alerts
+            .as_array()
+            .expect("read board alerts")
+            .iter()
+            .any(|alert| {
+                alert["kind"] == "checkout_repair_failed"
+                    && alert["path"] == expected.display().to_string()
+                    && alert["failure"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+            }),
+        "{alerts}"
+    );
+    response
+}
+
+fn without_access(path: &Path, action: impl FnOnce()) {
+    let saved = path.metadata().expect("read access").permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("deny access");
+    action();
+    fs::set_permissions(path, saved).expect("restore access");
+}
+
+#[test]
+fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (empty, _, ended) = claimed_lane(root, parent.path(), "empty", 123, FIRST_RUN);
+    let (lane, owner, id) = claimed_lane(root, parent.path(), "work", 456, SECOND_RUN);
+    commit_file(&lane, "work", "new", "keep the work");
+    fs::write(lane.join("work"), "unfinished").expect("leave an uncommitted edit");
+    complete_pass(root);
+
+    let copy = parent.path().join("copy");
+    fs::create_dir(&copy).expect("create the destination");
+    let sources = [root, empty.as_path(), lane.as_path()];
+    assert_success(
+        &Command::new("cp")
+            .arg("-Rp")
+            .args(sources)
+            .arg(&copy)
+            .output()
+            .expect("copy the repository and both checkouts"),
+    );
+    let [main, idle, work] =
+        sources.map(|source| copy.join(source.file_name().expect("read the checkout name")));
+    fs::rename(root.join(".git"), root.join("saved")).expect("keep the original Git directory");
+    fs::remove_dir_all(empty).expect("remove the old empty checkout");
+    let old_root = lane.canonicalize().expect("read the old path");
+    fs::remove_dir_all(&lane).expect("remove the old holder");
+    git(
+        &main,
+        &[
+            "worktree",
+            "repair",
+            idle.to_str().expect("read the path"),
+            work.to_str().expect("read the path"),
+        ],
+    );
+    let refused = edit_file(&work, "work");
+    assert_eq!(refused.status.code(), Some(2));
+    let text = String::from_utf8(refused.stderr).expect("read the refusal");
+    let current = entry_id(&linked_worktree_administrative_directory(&work));
+    assert_ne!(current, owner);
+    let work = work.canonicalize().expect("read the new path");
+    assert!(text.starts_with(&format!(
+        "cargo-berth refused this edit.\n\nThe holder of open reservation {id} has no checkout. The old checkout was {owner} at {}. A copy or restore can leave the new checkout without its own identity. Verify that checkout {current} at {} contains the work of this reservation, also the work without a commit. If it does, run `cargo-berth resolve {id} --recovered` there. If it does not, restore the old checkout.\n\n",
+        old_root.display(), work.display()
+    )), "{text}");
+    assert!(text.contains(&format!(
+        "Automatically released reservation {ended}: berth retired this orphan"
+    )));
+    assert!(!text.contains("--override"));
+    // Only the registration name still matches after Git detaches HEAD at the new path.
+    GIT.run_without_hooks(&work, ["switch", "--detach"]);
+    let board = run_berth(&main, &["board", "--json"]);
+    assert_success(&board);
+    let answer = json_output(&board);
+    let data = &answer["payload"]["data"];
+    assert!(
+        data["alerts"]["entries"]
+            .as_array()
+            .expect("read alerts")
+            .iter()
+            .any(|alert| {
+                alert["kind"] == "holder_without_checkout"
+                    && alert["reservation_id"] == id
+                    && alert["recovery"].as_str().is_some_and(|message| {
+                        message.contains(&format!(
+                            "Verify that checkout {current} at {} contains the work",
+                            work.display()
+                        ))
+                    })
+            })
+    );
+    assert_eq!(
+        board_reservation_snapshot(data, &ended)["lifecycle"]["disposition"]["kind"],
+        "retired_orphan"
+    );
+    assert_eq!(
+        board_reservation_snapshot(data, &id)["lifecycle"]["stage"],
+        "active"
+    );
+    assert_archived(&main, &owner);
+}
+
+#[test]
+fn a_copy_with_distinct_times_keeps_open_work_beside_an_unfinished_entry() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    complete_pass(root);
+    let git = root.join(".git");
+    let main = entry_id(&git);
+    let lanes = [
+        claimed_lane(root, parent.path(), "main", 123, FIRST_RUN),
+        claimed_lane(root, parent.path(), "ended", 1000, SECOND_RUN),
+    ];
+    // Other checkouts see the observed merge extent of each lane.
+    for ((lane, _, _), name) in lanes.iter().zip(["main", "ended"]) {
+        fs::write(lane.join(name), "work").expect("change the claimed file");
+    }
+    complete_pass(root);
+    assert_ne!(main, lanes[0].1);
+    assert_ne!(main, lanes[1].1);
+    assert_ne!(lanes[0].1, lanes[1].1);
+    let identities = || {
+        lanes.each_ref().map(|(lane, _, _)| {
+            fixtures::checkout_files(&linked_worktree_administrative_directory(lane))
+                .expect("find the entry")
+                .identity
+        })
+    };
+    let original = identities();
+    assert_ne!(original[0], original[1]);
+    let abandoned = git.join("cargo-berth/checkouts/unfinished");
+    fs::create_dir(&abandoned).expect("start a baseline");
+    fs::write(abandoned.join(format!("bash-{main}.json")), "unfinished").expect("write a baseline");
+    restore_copy(root, parent.path());
+    for path in identities() {
+        assert!(!original.contains(&path));
+    }
+    let unreadable = abandoned.with_file_name("unreadable");
+    fs::create_dir(&unreadable).expect("create an unrelated entry");
+    let record = unreadable.join("identity.json");
+    fs::write(&record, "{}").expect("save the identity");
+    without_access(&record, || {
+        let answer = repair_board(root, &unreadable);
+        for (_, old, id) in &lanes {
+            assert_archived(root, old);
+            assert!(
+                answer["payload"]["data"]["alerts"]["entries"]
+                    .to_string()
+                    .contains(&format!("cargo-berth resolve {id} --recovered"))
+            );
+        }
+    });
+    assert!(!abandoned.try_exists().expect("check the unfinished entry"));
+    complete_pass(root);
+    assert!(!unreadable.try_exists().expect("check the repaired entry"));
+    assert_eq!(entry_id(&git), main);
+    assert!(
+        !fixtures::checkout_files(&git)
+            .expect("find main")
+            .legacy_identity
+            .exists()
+    );
+    let current = lanes.each_ref().map(|(lane, _, id)| {
+        let name = lane.file_name().expect("find the lane").to_string_lossy();
+        let scope = format!("file:{name}");
+        let check = if name == "main" {
+            run_berth(lane, &["check", "--accept-held", &scope, "--json"])
+        } else {
+            run_berth(lane, &["claim", &scope, "--json"])
+        };
+        assert!(!check.status.success());
+        let answer = json_output(&check);
+        let request = if name == "main" { "check" } else { "claim" };
+        let blocks = answer["presentation"]["blocks"]
+            .as_array()
+            .expect("read the refusal");
+        assert_eq!(blocks.len(), 1);
         assert_eq!(
-            fs::read_to_string(old)
-                .expect("read the restored file")
-                .trim(),
-            expected
+            blocks[0]["summary"],
+            format!("cargo-berth refused this {request}.")
+        );
+        assert_eq!(blocks[0]["detail"], answer["message"]);
+        let detail = blocks[0]["detail"].as_str().expect("read the instruction");
+        assert!(detail.contains(&format!("cargo-berth resolve {id} --recovered")));
+        assert!(!detail.contains("--override"));
+        let admin = linked_worktree_administrative_directory(lane);
+        let fresh = entry_id(&admin);
+        assert_ne!(fresh, main);
+        assert!(lanes.iter().all(|(_, old, _)| old != &fresh));
+        assert!(
+            !fixtures::checkout_files(&admin)
+                .expect("find the entry")
+                .legacy_identity
+                .exists()
+        );
+        fresh
+    });
+    assert_ne!(current[0], current[1]);
+    for ((lane, old, id), run) in lanes.iter().zip([FIRST_RUN, SECOND_RUN]) {
+        assert_archived(root, old);
+        recover_run(lane, id, run);
+    }
+}
+
+#[test]
+fn a_single_saved_identity_cannot_follow_the_old_name_after_a_copy() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let y = parent.path().join("y");
+    GIT.add_worktree_without_hooks(root, &y, "y", "HEAD");
+    set_registration_time(&y, 123);
+    let (x, old, id) = claimed_lane(root, parent.path(), "x", 123, FIRST_RUN);
+    let a = linked_worktree_administrative_directory(&x);
+    let b = a.with_file_name("b");
+    let y_admin = linked_worktree_administrative_directory(&y);
+    assert!(
+        !fixtures::checkout_files(&y_admin)
+            .expect("find Y")
+            .identity
+            .exists()
+    );
+    rename_registration(&x, &b);
+    rename_registration(&y, &a);
+    restore_copy(root, parent.path());
+    rewrite_registration(&b);
+    set_registration_time(&x, 456);
+    complete_pass(&y);
+    assert_ne!(entry_id(&a), old);
+    assert_archived(root, &old);
+    complete_pass(&x);
+    assert_ne!(entry_id(&b), old);
+    assert_ne!(entry_id(&b), entry_id(&a));
+    recover_run(&x, &id, FIRST_RUN);
+}
+
+#[test]
+fn only_a_second_registration_with_the_same_file_blocks_lookup() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (x, old, id) = claimed_lane(root, parent.path(), "x", 123, FIRST_RUN);
+    let a = linked_worktree_administrative_directory(&x).join("commondir");
+    fs::write(x.join("x"), "work").expect("change the claimed file");
+    fs::hard_link(&a, parent.path().join("backup")).expect("link the backup");
+    complete_pass(&x);
+    assert_eq!(entry_id(a.parent().expect("find X")), old);
+    let y = parent.path().join("y");
+    GIT.add_worktree_without_hooks(root, &y, "y", "HEAD");
+    let admin = linked_worktree_administrative_directory(&y);
+    let b = admin.join("commondir");
+    fs::remove_file(&b).expect("remove the separate file");
+    fs::hard_link(&a, &b).expect("share the registration");
+    let failed = run_berth(&y, &["board", "--json"]);
+    assert!(!failed.status.success());
+    let response = json_output(&failed);
+    let reason = response["message"].as_str().expect("read the error");
+    for path in [&a, &b] {
+        assert!(reason.contains(&path.display().to_string()));
+    }
+    fs::remove_file(&b).expect("remove the hard link");
+    symlink(&a, &b).expect("link the registration");
+    let linked = run_berth(&y, &["board", "--json"]);
+    assert!(!linked.status.success());
+    let answer = json_output(&linked);
+    let error = answer["message"].as_str().expect("read the refusal");
+    assert!(error.contains(&b.display().to_string()) && error.contains("Replace the link"));
+    assert_eq!(entry_id(a.parent().expect("find X")), old);
+    rewrite_registration(&admin);
+    complete_pass(&y);
+    assert_ne!(entry_id(&admin), old);
+    let bad = root.join(".git/cargo-berth/checkouts/unrelated");
+    fs::create_dir(&bad).expect("create an unrelated entry");
+    let record = bad.join("identity.json");
+    fs::write(&record, "{}").expect("save the identity");
+    without_access(&record, || {
+        let claim = run_berth(&y, &["claim", "file:y", "--run", SECOND_RUN, "--json"]);
+        assert_success(&claim);
+        let check = run_berth(&y, &["check", "file:x", "--json"]);
+        assert_eq!(check.status.code(), Some(1));
+        let response = json_output(&check);
+        assert_eq!(response["status"], "blocked_by_overlap");
+        assert_eq!(response["blocked_by"], serde_json::json!([id]));
+        assert!(
+            !response["payload"]["alerts"]
+                .to_string()
+                .contains("checkout_repair_failed")
+        );
+        let edit = edit_file(&y, "x");
+        assert_eq!(edit.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&edit.stderr).contains("unrelated"));
+    });
+}
+
+#[test]
+fn a_copy_with_shared_times_and_a_reused_inode_requires_recovery() { check_shared_copy(false); }
+
+#[test]
+fn a_copied_replacement_cannot_take_the_renamed_reservation() { check_shared_copy(true); }
+
+fn rename_registration(lane: &Path, target: &Path) {
+    fs::rename(linked_worktree_administrative_directory(lane), target)
+        .expect("move the registration");
+    fs::write(lane.join(".git"), format!("gitdir: {}", target.display()))
+        .expect("repair the pointer");
+}
+
+fn recover_run(lane: &Path, reservation: &str, run: &str) {
+    let before = entry_id(&linked_worktree_administrative_directory(lane));
+    let recovered = run_berth(lane, &["resolve", reservation, "--recovered", "--json"]);
+    assert_success(&recovered);
+    let (current, marker) = worktree_identity_and_marker_run(lane);
+    assert_eq!(current, before);
+    assert_eq!(
+        json_output(&recovered)["payload"]["data"]["reservation_id"],
+        reservation
+    );
+    assert_eq!(
+        json_output(&recovered)["payload"]["data"]["worktree_id"],
+        current
+    );
+    assert_eq!(marker, run);
+}
+
+fn check_shared_copy(rename: bool) {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let lanes = [
+        claimed_lane(root, parent.path(), "first", 123, FIRST_RUN),
+        claimed_lane(root, parent.path(), "second", 123, SECOND_RUN),
+    ];
+    let [first, second] = lanes
+        .each_ref()
+        .map(|(lane, _, _)| linked_worktree_administrative_directory(lane));
+    let previous = fixtures::checkout_files(&second)
+        .expect("find the old entry")
+        .identity;
+    if rename {
+        rename_registration(&lanes[0].0, &first.with_file_name("renamed"));
+        rename_registration(&lanes[1].0, &first);
+    }
+    let git = root.join(".git");
+    restore_copy(if rename { &git } else { root }, parent.path());
+    if !rename {
+        // Give B's saved directory the inode of the new A. Keep B's original birth time.
+        let directory = previous.parent().expect("find the old entry");
+        let (birth, _) = directory
+            .file_name()
+            .expect("find the name")
+            .to_str()
+            .expect("read the name")
+            .rsplit_once('-')
+            .expect("split the inode");
+        let inode = first
+            .join("commondir")
+            .metadata()
+            .expect("read the new inode")
+            .ino();
+        let current = fixtures::checkout_files(&first).expect("find the new entry");
+        let name = format!("{birth}-{inode}");
+        let name = if directory.with_file_name(&name).join("identity.json") == current.identity {
+            format!("1-000000000-{inode}")
+        } else {
+            name
+        };
+        let target = directory.with_file_name(&name);
+        fs::rename(directory, &target).expect("reuse the inode number");
+        let link = root.join(".git/cargo-berth/worktrees/second");
+        fs::remove_file(&link).expect("remove the old link");
+        symlink(format!("../checkouts/{name}"), link).expect("link the renamed entry");
+    }
+    let current = lanes.each_ref().map(|(lane, _, _)| {
+        complete_pass(lane);
+        let id = entry_id(&linked_worktree_administrative_directory(lane));
+        assert!(lanes.iter().all(|(_, old, _)| old != &id));
+        id
+    });
+    assert_ne!(current[0], current[1]);
+    for (_, old, _) in &lanes {
+        assert_archived(root, old);
+    }
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    let response = json_output(&board);
+    for (_, owner, id) in &lanes {
+        let row = board_reservation_snapshot(&response["payload"]["data"], id);
+        assert_eq!(row["holder"]["worktree_id"], *owner);
+        assert_eq!(row["lifecycle"]["stage"], "active");
+        assert!(
+            response
+                .to_string()
+                .contains(&format!("cargo-berth resolve {id} --recovered"))
         );
     }
+    recover_run(&lanes[0].0, &lanes[0].2, FIRST_RUN);
+    complete_pass(&lanes[1].0);
+    assert_eq!(
+        entry_id(&linked_worktree_administrative_directory(&lanes[1].0)),
+        current[1]
+    );
+    recover_run(&lanes[1].0, &lanes[1].2, SECOND_RUN);
+}
+
+#[test]
+fn rewriting_commondir_keeps_the_open_entry_until_recovery() {
+    let repository = initialized_repository();
+    let parent = tempdir().expect("create a parent");
+    let root = repository.path();
+    let (lane, owner, id) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+    let admin = linked_worktree_administrative_directory(&lane);
+    rewrite_registration(&admin);
+    set_registration_time(&lane, 456);
+    let first = run_berth(&lane, &["check", "file:lane", "--json"]);
+    assert!(!first.status.success());
+    assert!(
+        json_output(&first)["presentation"]
+            .to_string()
+            .contains(&format!("cargo-berth resolve {id} --recovered"))
+    );
+    assert_ne!(entry_id(&admin), owner);
+    assert_archived(root, &owner);
+    recover_run(&lane, &id, FIRST_RUN);
+}
+
+fn rewrite_registration(admin: &Path) {
+    let path = admin.join("commondir");
+    let next = admin.join("next");
+    fs::copy(&path, &next).expect("copy the registration");
+    fs::rename(next, path).expect("replace the registration");
+}
+
+#[test]
+fn an_unreadable_checkout_list_preserves_both_git_markers() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    complete_pass(root);
+    let lanes = [
+        claimed_lane(root, parent.path(), "first", 123, FIRST_RUN),
+        claimed_lane(root, parent.path(), "second", 456, SECOND_RUN),
+    ];
+    restore_copy(root, parent.path());
+    let entries = root.join(".git/cargo-berth/checkouts");
+    let saved = entries
+        .metadata()
+        .expect("read the permissions")
+        .permissions();
+    fs::set_permissions(&entries, fs::Permissions::from_mode(0o300))
+        .expect("allow traversal without listing");
+    repair_board(root, &entries);
+    fs::set_permissions(&entries, saved).expect("restore directory access");
+    for ((lane, _, _), run) in lanes.iter().zip([FIRST_RUN, SECOND_RUN]) {
+        let marker = linked_worktree_administrative_directory(lane).join("cargo-berth-run-id");
+        assert_eq!(
+            fs::read_to_string(marker)
+                .expect("keep the Git marker")
+                .trim(),
+            run
+        );
+    }
+    complete_pass(root);
+    for ((lane, owner, id), run) in lanes.into_iter().zip([FIRST_RUN, SECOND_RUN]) {
+        assert_archived(root, &owner);
+        complete_pass(&lane);
+        assert_ne!(
+            entry_id(&linked_worktree_administrative_directory(&lane)),
+            owner
+        );
+        recover_run(&lane, &id, run);
+    }
+}
+
+#[test]
+fn a_copy_without_file_times_keeps_the_previous_open_entry() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (lane, owner, id) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+    let admin = linked_worktree_administrative_directory(&lane);
+    restore_copy(root, parent.path());
+    set_registration_time(&lane, 456);
+    let board = run_berth(&lane, &["board", "--json"]);
+    assert_success(&board);
+    assert_ne!(entry_id(&admin), owner);
+    assert_archived(root, &owner);
+    let response = json_output(&board);
+    assert_eq!(
+        board_reservation_snapshot(&response["payload"]["data"], &id)["holder"]["worktree_id"],
+        owner
+    );
 }
 
 #[test]
@@ -4647,11 +5325,11 @@ fn lost_identity_requires_a_readable_matching_mark() {
     GIT.add_worktree_without_hooks(repository.path(), &checkout, "lane", "HEAD");
     complete_pass(&checkout);
     let admin = linked_worktree_administrative_directory(&checkout);
-    let old = admin.join(WORKTREE_ID_FILE_NAME);
-    let entry = repository.path().join(".git/cargo-berth/worktrees/lane");
-    let record = entry.join("identity.json");
-    let original = entry_id(&entry);
-    fs::remove_file(&old).expect("lose the identity");
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let old = files.legacy_identity;
+    let record = files.identity;
+    let original = entry_id(&admin);
+    assert!(!old.exists());
     fs::write(&record, "{").expect("damage the entry");
     let failed = run_berth(&checkout, &["board", "--json"]);
     assert!(!failed.status.success());
@@ -4666,10 +5344,10 @@ fn lost_identity_requires_a_readable_matching_mark() {
     assert_eq!(fs::read(&record).expect("keep the entry"), b"{");
     fs::remove_file(&record).expect("remove only the damaged record");
     complete_pass(&checkout);
-    let recovered = entry_id(&entry);
+    let recovered = entry_id(&admin);
     assert_ne!(recovered, original);
     let saved = fs::read(&record).expect("read the new record");
-    fs::remove_file(&old).expect("lose the new identity");
+    assert!(!old.exists());
     let mark = admin.join("commondir");
     fs::rename(&mark, admin.join("saved")).expect("save commondir");
     fs::create_dir(&mark).expect("prevent a file read");
@@ -4678,43 +5356,365 @@ fn lost_identity_requires_a_readable_matching_mark() {
     assert_eq!(fs::read(&record).expect("keep the entry"), saved);
     fs::remove_dir(&mark).expect("remove the directory");
     fs::rename(admin.join("saved"), &mark).expect("restore commondir");
-    let commondir = File::open(mark).expect("open commondir");
+    let commondir = File::open(&mark).expect("open commondir");
     commondir
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(123))
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_hours(1_139_568))
         .expect("change the mark");
+    assert!(!run_berth(&checkout, &["board", "--json"]).status.success());
+    rewrite_registration(&admin);
+    set_registration_time(&checkout, 123);
     complete_pass(&checkout);
-    let replacement = entry_id(&entry);
+    let replacement = entry_id(&admin);
     assert_ne!(replacement, original);
     assert_ne!(replacement, recovered);
 
-    // A whole-second time cannot identify a registration, even on two consecutive calls.
-    // The older record stays, and no call uses it.
-    commondir
+    // A whole-second mark uses the inode. A previous Git identity must migrate too.
+    rewrite_registration(&admin);
+    set_registration_time(&checkout, 0);
+    let previous = File::open(&mark).expect("hold the old inode");
+    fs::write(&old, &replacement).expect("restore the old Git identity");
+    complete_pass(&checkout);
+    assert!(!old.exists());
+    assert_eq!(entry_id(&admin), replacement);
+    complete_pass(&checkout);
+    assert_eq!(entry_id(&admin), replacement);
+
+    // Keep the previous inode open while Git registers another checkout with the same name.
+    remove_lane(repository.path(), &checkout);
+    GIT.add_worktree_without_hooks(repository.path(), &checkout, "next-lane", "HEAD");
+    let next = linked_worktree_administrative_directory(&checkout);
+    assert_eq!(next, admin);
+    File::open(next.join("commondir"))
+        .expect("open the next mark")
         .set_modified(std::time::UNIX_EPOCH)
-        .expect("set a whole second");
-    fs::remove_file(&old).expect("lose the identity");
+        .expect("reuse the whole second");
     complete_pass(&checkout);
-    let first = fs::read_to_string(&old).expect("read the new identity");
-    assert_ne!(first.trim(), replacement);
-    fs::remove_file(&old).expect("lose the identity again");
-    complete_pass(&checkout);
-    assert_ne!(
-        fs::read_to_string(old).expect("read the next identity"),
-        first
-    );
-    assert_eq!(entry_id(&entry), replacement);
+    assert_ne!(entry_id(&admin), replacement);
+    assert!(!old.exists());
+    drop(previous);
+    drop(commondir);
 }
 
 #[test]
-fn old_files_survive_entry_repair_and_marker_retirement() {
+fn complete_pass_moves_install_27_and_repairs_an_interrupted_move() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let lane = parent.path().join("lane");
+    GIT.add_worktree_without_hooks(root, &lane, "lane", "HEAD");
+    let claim = run_berth(&lane, &["claim", "file:lane", "--run", FIRST_RUN, "--json"]);
+    assert_success(&claim);
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let entry = files.identity.parent().expect("find the directory");
+    let id = files.entry_id().expect("read the identity");
+    let baseline = files.baseline().expect("find the baseline");
+    let marker = files.marker().expect("find the marker");
+    fs::write(&baseline, "baseline").expect("save the comparison");
+    fs::rename(&files.legacy_marker, &marker).expect("save the run");
+    let inodes = || [&baseline, &marker].map(|path| path.metadata().expect("read the inode").ino());
+    let original = inodes();
+    let link = root.join(".git/cargo-berth/worktrees/lane");
+    fs::remove_file(&link).expect("remove the link");
+    fs::rename(entry, &link).expect("restore the install 27 directory");
+    fs::write(&files.legacy_identity, &id).expect("restore the Git identity");
+
+    let check = || {
+        assert_eq!(files.entry_id().expect("read the entry"), id);
+        assert_eq!(
+            fs::read(&baseline).expect("read the comparison"),
+            b"baseline"
+        );
+        assert_eq!(
+            fs::read_to_string(&marker).expect("read the marker").trim(),
+            FIRST_RUN
+        );
+        assert!(!files.legacy_identity.exists());
+        assert_eq!(
+            fs::canonicalize(&link).expect("follow the link"),
+            entry.canonicalize().expect("resolve the entry")
+        );
+        assert!(!fs::read_link(&link).expect("read the link").is_absolute());
+        assert_eq!(inodes(), original);
+    };
+    complete_pass(root);
+    check();
+    let snapshot = || {
+        [&files.identity, &baseline, &marker, &link].map(|path| {
+            let metadata = path.symlink_metadata().expect("read the metadata");
+            (metadata.ino(), metadata.modified().expect("read the time"))
+        })
+    };
+    let before = snapshot();
+    complete_pass(root);
+    assert_eq!(snapshot(), before);
+    fs::write(&files.legacy_identity, &id).expect("restore the Git identity");
+    fs::remove_file(&link).expect("stop before link publication");
+    assert_eq!(
+        fs::read_to_string(&files.legacy_identity).expect("read the Git identity"),
+        id
+    );
+    complete_pass(root);
+    check();
+}
+
+#[test]
+fn install_27_merges_around_a_new_baseline_and_resumes_between_moves() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (lane, id, _) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let entry = files.identity.parent().expect("find the entry directory");
+    let link = root.join(".git/cargo-berth/worktrees/lane");
+    let baseline = files.baseline().expect("find the baseline");
+    let marker = files.marker().expect("find the marker");
+    fs::rename(&files.legacy_marker, &marker).expect("save the entry marker");
+    for interrupted in [false, true] {
+        fs::write(&files.legacy_identity, &id).expect("restore the Git identity");
+        fs::write(&baseline, "old").expect("save the previous baseline");
+        fs::remove_file(&link).expect("remove the compatibility link");
+        fs::rename(entry, &link).expect("restore the real directory");
+        fs::create_dir(entry).expect("create the Bash directory");
+        fs::write(&baseline, "new").expect("save the new baseline");
+        if interrupted {
+            fs::rename(
+                link.join(marker.file_name().expect("find the marker name")),
+                &marker,
+            )
+            .expect("stop after the first move");
+        }
+        complete_pass(root);
+        assert_eq!(files.entry_id().expect("read the entry"), id);
+        assert_eq!(fs::read(&baseline).expect("keep the new baseline"), b"new");
+        assert_eq!(
+            fs::read_to_string(&marker).expect("keep the run").trim(),
+            FIRST_RUN
+        );
+        assert!(link.is_symlink());
+        assert!(!files.legacy_identity.exists());
+    }
+}
+
+fn install_27_directory(root: &Path, lane: &Path, owner: &str) -> PathBuf {
+    let admin = linked_worktree_administrative_directory(lane);
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let link = root
+        .join(".git/cargo-berth/worktrees")
+        .join(admin.file_name().expect("find the name"));
+    fs::write(&files.legacy_identity, owner).expect("restore the Git identity");
+    fs::write(files.baseline().expect("find the baseline"), owner).expect("save the baseline");
+    fs::rename(
+        &files.legacy_marker,
+        files.marker().expect("find the marker"),
+    )
+    .expect("move the run");
+    fs::remove_file(&link).expect("remove the link");
+    fs::rename(files.identity.parent().expect("find the directory"), &link)
+        .expect("restore the old directory");
+    link
+}
+
+#[test]
+fn exchanged_legacy_directories_follow_the_git_identities() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let lanes = [
+        claimed_lane(root, parent.path(), "first", 123, FIRST_RUN),
+        claimed_lane(root, parent.path(), "second", 123, SECOND_RUN),
+    ];
+    let [first, second] = lanes
+        .each_ref()
+        .map(|(lane, owner, _)| install_27_directory(root, lane, owner));
+    let temporary = first.with_file_name("swap");
+    fs::rename(&first, &temporary).expect("save the first directory");
+    fs::rename(&second, first).expect("move the second directory");
+    fs::rename(temporary, &second).expect("move the first directory");
+    let admin = linked_worktree_administrative_directory(&lanes[0].0);
+    rename_registration(&lanes[0].0, &admin.with_file_name("renamed"));
+    without_access(&second.join("identity.json"), || {
+        repair_board(root, &second);
+        for (lane, owner, _) in &lanes {
+            let files = fixtures::checkout_files(&linked_worktree_administrative_directory(lane))
+                .expect("find the entry");
+            assert_eq!(
+                fs::read_to_string(files.legacy_identity)
+                    .expect("keep Git ownership")
+                    .trim(),
+                owner
+            );
+        }
+        assert!(second.join(format!("run-{}", lanes[0].1)).is_file());
+        assert!(second.join(format!("bash-{}.json", lanes[0].1)).is_file());
+    });
+    complete_pass(root);
+    for ((lane, owner, _), run) in lanes.into_iter().zip([FIRST_RUN, SECOND_RUN]) {
+        let files = fixtures::checkout_files(&linked_worktree_administrative_directory(&lane))
+            .expect("find the entry");
+        assert!(!files.legacy_identity.exists());
+        assert_eq!(files.entry_id().expect("read the ID"), owner);
+        assert_eq!(
+            fs::read_to_string(files.baseline().expect("find the baseline"))
+                .expect("read the baseline"),
+            owner
+        );
+        assert_eq!(
+            fs::read_to_string(files.marker().expect("find the marker"))
+                .expect("read the marker")
+                .trim(),
+            run
+        );
+    }
+}
+
+#[test]
+fn a_legacy_baseline_needs_only_the_git_identity() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (lane, owner, _) = claimed_lane(root, parent.path(), "lane", 1000, FIRST_RUN);
+    let files = fixtures::checkout_files(&linked_worktree_administrative_directory(&lane))
+        .expect("find the entry");
+    let marker = files.marker().expect("find the marker");
+    let source = install_27_directory(root, &lane, &owner);
+    fs::rename(
+        source.join(marker.file_name().expect("find the name")),
+        &files.legacy_marker,
+    )
+    .expect("restore the Git marker");
+    fs::remove_file(source.join("identity.json")).expect("keep only the baseline");
+    complete_pass(root);
+    assert!(!files.legacy_identity.exists());
+    assert_eq!(files.entry_id().expect("read the ID"), owner);
+    assert_eq!(
+        fs::read_to_string(files.baseline().expect("find the baseline"))
+            .expect("read the baseline"),
+        owner
+    );
+}
+
+#[test]
+fn an_open_holder_keeps_a_legacy_baseline_without_an_identity_file() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (lane, owner, id) = claimed_lane(root, parent.path(), "lane", 1000, FIRST_RUN);
+    commit_file(&lane, "lane", "work", "keep the lane open");
+    complete_pass(&lane);
+    let source = install_27_directory(root, &lane, &owner);
+    fs::remove_file(source.join("identity.json")).expect("remove the identity");
+    fs::remove_file(source.join(format!("run-{owner}"))).expect("leave only the baseline");
+    remove_lane(root, &lane);
+    complete_pass(root);
+    let saved = archived(root, &owner).join(format!("bash-{owner}.json"));
+    assert_eq!(
+        fs::read_to_string(&saved).expect("keep the baseline"),
+        owner
+    );
+    release_kept_work(root, &id);
+    complete_pass(root);
+    assert!(!saved.exists());
+}
+
+#[test]
+fn an_unreadable_git_identity_defers_the_legacy_move() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (lane, owner, _) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let source = install_27_directory(root, &lane, &owner);
+    let git = &files.legacy_identity;
+    without_access(git, || {
+        repair_board(root, git);
+    });
+    assert!(!source.is_symlink());
+    assert!(source.join(format!("bash-{owner}.json")).is_file());
+    assert!(source.join(format!("run-{owner}")).is_file());
+    complete_pass(root);
+    assert_eq!(entry_id(&admin), owner);
+    assert_eq!(
+        fs::read_to_string(files.baseline().expect("find the baseline"))
+            .expect("read the baseline"),
+        owner
+    );
+    assert_eq!(
+        fs::read_to_string(files.marker().expect("find the marker"))
+            .expect("read the marker")
+            .trim(),
+        FIRST_RUN
+    );
+}
+
+#[test]
+fn a_directory_cannot_replace_the_only_legacy_marker() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (lane, owner, _) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let marker = files.marker().expect("find the marker");
+    let source = install_27_directory(root, &lane, &owner);
+    fs::create_dir_all(&marker).expect("block the marker");
+    repair_board(root, &source);
+    assert_eq!(
+        fs::read_to_string(source.join(format!("run-{owner}")))
+            .expect("keep the source")
+            .trim(),
+        FIRST_RUN
+    );
+    assert!(!marker.try_exists().expect("check the obstruction"));
+    complete_pass(root);
+    assert_eq!(
+        fs::read_to_string(marker)
+            .expect("restore the marker")
+            .trim(),
+        FIRST_RUN
+    );
+}
+
+#[test]
+fn a_reused_legacy_name_keeps_the_open_holder_until_release() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (lane, owner, id) = claimed_lane(root, parent.path(), "lane", 123, FIRST_RUN);
+    commit_file(&lane, "lane", "work", "keep the lane open");
+    complete_pass(&lane);
+    let link = install_27_directory(root, &lane, &owner);
+    remove_lane(root, &lane);
+    let lane = parent.path().join("replacement/lane");
+    GIT.add_worktree_without_hooks(root, &lane, "replacement", "HEAD");
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin).expect("find the replacement");
+    let replacement = "00000000-0000-7000-8000-000000000123";
+    fs::write(&files.legacy_identity, replacement).expect("write the replacement ID");
+    complete_pass(root);
+    assert!(link.is_symlink());
+    assert_eq!(entry_id(&admin), replacement);
+    assert!(!files.legacy_identity.exists());
+    let archive = root.join(".git/cargo-berth/checkouts").join(owner);
+    assert!(archive.join("identity.json").is_file());
+    release_kept_work(root, &id);
+    complete_pass(root);
+    assert!(!archive.exists());
+}
+
+#[test]
+fn git_identity_migrates_again_after_rollback_and_marker_retirement_still_works() {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir().expect("create a parent");
     let checkout = parent.path().join("lane");
     GIT.add_worktree_without_hooks(root, &checkout, "lane", "HEAD");
     let admin = linked_worktree_administrative_directory(&checkout);
-    let old = admin.join("cargo-berth-worktree-id");
-    let marker = admin.join("cargo-berth-run-id");
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let old = files.legacy_identity;
+    let marker = files.legacy_marker;
     let id = "00000000-0000-7000-8000-000000000123";
     fs::write(&old, format!("{id}\n")).expect("write the old identity");
     let claim = run_berth(
@@ -4722,16 +5722,13 @@ fn old_files_survive_entry_repair_and_marker_retirement() {
         &["claim", "file:lane", "--run", FIRST_RUN, "--json"],
     );
     assert_success(&claim);
-    let entry = root.join(".git/cargo-berth/worktrees/lane");
+    complete_pass(&checkout);
+    assert!(!old.exists());
+    assert_eq!(entry_id(&admin), id);
     fs::write(&marker, format!("{FIRST_RUN}\n")).expect("write the old marker");
-    complete_pass(root);
-    fs::remove_file(entry.join("identity.json")).expect("simulate a stop before publication");
-    complete_pass(root);
-    assert_eq!(entry_id(&entry), id);
-    let initial = fs::read_to_string(&old).expect("read the original Git identity");
-    assert_eq!(initial.trim(), id);
+    // Install 27 restores the Git file. Both copies also model a stop after entry publication.
+    fs::write(&old, id).expect("restore the Git identity");
     let reservation = reservation_id(&claim);
-    fs::remove_file(&old).expect("lose the Git identity");
     let board = run_berth(root, &["board", "--json"]);
     assert_success(&board);
     assert!(!old.exists());
@@ -4746,12 +5743,242 @@ fn old_files_survive_entry_repair_and_marker_retirement() {
     assert_eq!(snapshot["lifecycle"]["stage"], "active");
 
     complete_pass(&checkout);
-    let saved_id = fs::read_to_string(old).expect("read the old identity");
+    assert!(!old.exists());
     let saved_run = fs::read_to_string(&marker).expect("read the old marker");
-    assert_eq!(saved_id.trim(), id);
+    assert_eq!(entry_id(&admin), id);
     assert_eq!(saved_run.trim(), FIRST_RUN);
+
+    let saved = fs::read(&files.identity).expect("save the migrated identity");
+    fs::write(&files.identity, "{").expect("damage the migrated entry");
+    complete_pass(root);
+    assert_eq!(
+        fs::read_to_string(&marker).expect("retain the active run"),
+        saved_run
+    );
+    fs::write(&files.identity, saved).expect("restore the migrated identity");
     release_kept_work(&checkout, &reservation);
     assert!(!marker.exists());
+}
+
+enum RegistrationName {
+    Free,
+    ReusedByFirstCaller,
+    ReusedByOtherCheckout,
+    ReusedWithoutIdentity,
+}
+
+fn renamed_registration(name: &RegistrationName, first: impl FnOnce(&Path, &Path, &str)) {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let lane = parent.path().join("lane");
+    GIT.add_worktree_without_hooks(root, &lane, "lane", "HEAD");
+    let claim = run_berth_with_session(
+        &lane,
+        &["claim", "file:lane", "--run", FIRST_RUN, "--json"],
+        "renamed",
+    );
+    assert_success(&claim);
+    complete_pass(&lane);
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin).expect("find the original files");
+    let id = files.entry_id().expect("read the original identity");
+    assert!(!files.legacy_identity.exists());
+    let baseline = files.baseline().expect("find the baseline");
+    fs::write(&baseline, "original").expect("save the baseline");
+    let marker = files.marker().expect("find the entry marker");
+    fs::rename(&files.legacy_marker, &marker).expect("model a rollback marker");
+    let renamed = admin.with_file_name("new-name");
+    fs::rename(&admin, &renamed).expect("rename the registration");
+    fs::write(
+        lane.join(".git"),
+        format!("gitdir: {}\n", renamed.display()),
+    )
+    .expect("repair the pointer");
+
+    let replacement = parent.path().join("replacement/lane");
+    if !matches!(name, RegistrationName::Free) {
+        GIT.add_worktree_without_hooks(root, &replacement, "replacement", "HEAD");
+        assert_eq!(
+            linked_worktree_administrative_directory(&replacement),
+            admin
+        );
+    }
+    let caller = match name {
+        RegistrationName::ReusedByFirstCaller => &replacement,
+        RegistrationName::Free
+        | RegistrationName::ReusedByOtherCheckout
+        | RegistrationName::ReusedWithoutIdentity => &lane,
+    };
+    first(root, caller, &reservation_id(&claim));
+
+    let current = fixtures::checkout_files(&renamed).expect("find the renamed checkout");
+    assert_eq!(files.identity, current.identity);
+    assert!(!current.legacy_identity.exists());
+    assert_eq!(entry_id(&renamed), id);
+    assert_eq!(fs::read(baseline).expect("read the baseline"), b"original");
+    let run = if matches!(name, RegistrationName::ReusedByOtherCheckout) {
+        current.legacy_marker
+    } else {
+        marker
+    };
+    assert_eq!(
+        fs::read_to_string(run)
+            .expect("read the selected run")
+            .trim(),
+        FIRST_RUN
+    );
+    if matches!(name, RegistrationName::ReusedByFirstCaller) {
+        assert_ne!(entry_id(&admin), id);
+    }
+}
+
+#[test]
+fn first_held_check_recovers_the_renamed_registration() {
+    renamed_registration(&RegistrationName::Free, |_, lane, _| {
+        let check = run_berth_with_session(
+            lane,
+            &["check", "--accept-held", "file:lane", "--json"],
+            "renamed",
+        );
+        assert_success(&check);
+    });
+}
+
+#[test]
+fn complete_pass_recovers_the_renamed_registration_before_sweep() {
+    renamed_registration(&RegistrationName::Free, |root, lane, reservation| {
+        let old = root.join(".git/cargo-berth/worktrees/lane");
+        let new = old.with_file_name("new-name");
+        let target = fs::read_link(&old).expect("read the previous link");
+        assert!(!new.is_symlink());
+        let files = fixtures::checkout_files(&linked_worktree_administrative_directory(lane))
+            .expect("find the entry");
+        let board = run_berth(root, &["board", "--json"]);
+        assert_success(&board);
+        let response = json_output(&board);
+        let snapshot = board_reservation_snapshot(&response["payload"]["data"], reservation);
+        assert_eq!(snapshot["holder"]["liveness"], "unknown");
+        assert!(!old.is_symlink());
+        assert_eq!(fs::read_link(&new).expect("make the new link"), target);
+        symlink(&target, &old).expect("give the entry two links");
+        complete_pass(root);
+        assert!(!old.is_symlink());
+        assert_eq!(fs::read_link(&new).expect("keep the current link"), target);
+        assert!(files.identity.is_file());
+    });
+}
+
+#[test]
+fn a_replacement_without_identity_loses_the_old_link() {
+    renamed_registration(&RegistrationName::ReusedWithoutIdentity, |root, lane, _| {
+        let old = root.join(".git/cargo-berth/worktrees/lane");
+        let target = fs::read_link(&old).expect("read the old link");
+        let new = old.with_file_name("new-name");
+        complete_pass(root);
+        assert!(!old.is_symlink());
+        assert_eq!(fs::read_link(new).expect("read the new link"), target);
+        let admin = linked_worktree_administrative_directory(lane).with_file_name("lane");
+        assert!(
+            !fixtures::checkout_files(&admin)
+                .expect("find the entry")
+                .identity
+                .exists()
+        );
+    });
+}
+
+#[test]
+fn plain_claim_recovers_the_run_after_the_old_name_is_reused() {
+    renamed_registration(&RegistrationName::ReusedByOtherCheckout, |root, lane, _| {
+        let claim = run_berth(lane, &["claim", "file:plain", "--json"]);
+        assert_success(&claim);
+        assert_eq!(
+            claim_actor(&read_journal(root), &reservation_id(&claim))["run"],
+            FIRST_RUN
+        );
+    });
+}
+
+#[test]
+fn first_call_in_the_replacement_preserves_the_renamed_entry() {
+    renamed_registration(
+        &RegistrationName::ReusedByFirstCaller,
+        |_, replacement, _| {
+            let claim = run_berth(replacement, &["claim", "file:replacement", "--json"]);
+            assert_success(&claim);
+        },
+    );
+}
+
+#[test]
+fn equal_registration_times_give_distinct_identities() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let lanes = ["first", "second"].map(|name| {
+        let lane = parent.path().join(name);
+        GIT.add_worktree_without_hooks(root, &lane, name, "HEAD");
+        set_registration_time(&lane, 123);
+        lane
+    });
+    let ids = lanes.each_ref().map(|lane| {
+        complete_pass(lane);
+        entry_id(&linked_worktree_administrative_directory(lane))
+    });
+    assert_ne!(ids[0], ids[1]);
+    complete_pass(root);
+    for (lane, id) in lanes.iter().zip(ids) {
+        assert_eq!(
+            entry_id(&linked_worktree_administrative_directory(lane)),
+            id
+        );
+    }
+}
+
+fn set_registration_time(lane: &Path, millis: u64) {
+    File::open(linked_worktree_administrative_directory(lane).join("commondir"))
+        .expect("open commondir")
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(millis))
+        .expect("set the registration time");
+}
+
+#[test]
+fn a_linked_entry_cannot_redirect_migration_outside_the_ledger() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let lane = parent.path().join("lane");
+    GIT.add_worktree_without_hooks(root, &lane, "lane", "HEAD");
+    complete_pass(&lane);
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    let id = files.entry_id().expect("read the ID");
+    fs::write(&files.legacy_identity, &id).expect("restore the Git identity");
+    let entry = files.identity.parent().expect("find the directory");
+    let outside = parent.path().join("outside");
+    fs::rename(entry, parent.path().join("saved")).expect("save the directory");
+    fs::create_dir(&outside).expect("create an outside directory");
+    let protected = outside.join(format!("run-{SECOND_RUN}"));
+    fs::write(&protected, "keep").expect("write the outside file");
+    symlink(&outside, entry).expect("redirect the entry");
+    complete_pass(root);
+    let answer = run_berth(&lane, &["board", "--json"]);
+    assert!(!answer.status.success());
+    let response = json_output(&answer);
+    let error = response["message"].as_str().expect("read the error");
+    assert!(error.contains(&entry.display().to_string()) && error.contains("Remove the link"));
+    assert_eq!(
+        fs::read_to_string(&files.legacy_identity).expect("keep the Git ID"),
+        id
+    );
+    assert_eq!(
+        fs::read_dir(&outside)
+            .expect("read the outside directory")
+            .count(),
+        1
+    );
+    assert_eq!(fs::read(protected).expect("keep the outside file"), b"keep");
 }
 
 #[test]
@@ -4777,15 +6004,12 @@ fn simultaneous_first_calls_share_one_identity() {
     });
     assert_ne!(ids[0], ids[1]);
     let admin = linked_worktree_administrative_directory(&checkout);
-    let published =
-        fs::read_to_string(admin.join(WORKTREE_ID_FILE_NAME)).expect("read the identity");
+    let files = fixtures::checkout_files(&admin).expect("find the entry");
+    assert!(!files.legacy_identity.exists());
+    let published = files.entry_id().expect("read the identity");
     let events = read_journal(repository.path());
     for id in ids {
-        let event = events
-            .iter()
-            .find(|event| event["op"] == "claim" && event["reservation_id"] == id)
-            .expect("find the claim");
-        assert_eq!(event["actor"]["worktree"], published.trim());
+        assert_eq!(claim_actor(&events, &id)["worktree"], published.trim());
     }
 }
 

@@ -373,7 +373,7 @@ Edit authorization resolves in this exact order:
 5. An unidentified result.
 
 The shared Git directory holds the entry under `cargo-berth/main-worktree/`
-or `cargo-berth/worktrees/<registration>/`. Both files contain one run ID.
+or `cargo-berth/checkouts/<birth-seconds>-<nanoseconds>-<inode>/`. Both files contain one run ID.
 The worktree ID prevents a new checkout with the same name from using an old run.
 
 This version reads the entry so an open run survives rollback from a version
@@ -383,51 +383,46 @@ If both files are absent, the reader checks Git again in case publication moved 
 cargo-berth writes the Git marker first. It then tries to remove the entry marker.
 If removal fails, the Git marker still takes priority.
 Retirement reads the entry first, then Git. It attempts a rename only if the marker names the released run.
-A publisher can replace the file between the read and the rename.
-Retirement checks the renamed file again to avoid deleting another run's marker.
+A write between the read and rename can put another run's marker in the retirement file.
+Retirement tries to restore the marker. It keeps a replacement file that already occupies the path.
+A stop or an error can hide the detached marker. Use the restore command below.
 
 A new cover can reuse a run with an active reservation in this checkout.
 If Git names a known run without active work here, the cover checks the entry for an active run.
 If the entry is missing, the cover checks Git again in case a publisher moved the marker.
 Only a Git marker lets a cover reuse a run without retained history.
 After 24 hours, compaction can remove the last record of an ended run and make it look unused.
-An unreadable marker stops the cover claim. Reconciliation creates no run in this case.
-If the search ends without an error or a usable run, reconciliation creates a run and publishes its marker.
+An unreadable marker stops cover selection.
+If no run qualifies, reconciliation creates a cover run.
+Before publication, it checks the marker again under the lock. It keeps another active local run's marker and the new cover record.
 
-A sweep keeps the marker of an active run when cargo-berth can verify the checkout identity.
-Without an identity, the sweep removes the Git marker and does not touch the entry.
+A sweep keeps an active marker when it can verify the checkout.
+If the identity is missing, the sweep removes only the Git marker.
+If the program cannot verify the identity, the sweep keeps both markers.
 
-Plain claims and enrollment publish the marker before they release the ledger lock.
-A held check takes no ledger lock.
-An edit hook must answer while another command holds the lock.
-A wait can cause the hook to time out and stop a valid edit.
+Plain claims, named claims, enrollment and checks that make a locked decision publish under the ledger lock without a final marker comparison.
+A held check can restore another marker during their decision. The locked writer can replace it.
+A held check with an existing identity publishes without the ledger lock. A lock wait can cause an edit hook timeout.
 
-The check saves the marker when it identifies the caller.
+The held check saves the marker when it identifies the caller.
 It skips publication if the session index reports a different selection.
-Otherwise, it reads the marker again just before the write.
-It writes if both reads agree on the location, run and read result.
-It also writes if the second read names the selected run.
-This lets two checks of the same run both report `published`.
-If the check skips the write, it keeps the held answer and reports `unavailable` for the marker.
+Otherwise, it writes and syncs a temporary file. It reads the marker again just before the rename.
+It publishes if both reads agree on location, run and result, or if the second read names the selected run.
+A skipped write retains the held answer and reports `unavailable`.
+For held checks and new covers, the interval starts at the last Git marker read, even if the reader then checks the entry.
 
-Start command 1 before command 2 in each case.
+Start command 1 first.
 Session `s` selects run A. Its only active reservation `R` declares `held.txt`.
 Use `CARGO_BERTH_SESSION_ID=s` for the check and release of A.
-Session `t` selects active run B. Its reservation declares `other.txt`.
+Run B also has active work here.
 
 | Command 1 | Command 2 | Order | Result |
 |---|---|---|---|
 | `cargo-berth check file:held.txt --json` | `cargo-berth release R --abandon --why finished --json` | Release finishes after session publication and before the second read. Both reads find no marker. | The check restores released A. |
 | Same check | Same release | Release finishes after session publication and before the second read. Both reads find active B. | Release preserves B. The check replaces B with released A. |
-| Same check | Same release | Release finishes after the last read of A and before the rename. | Release removes A. The rename restores A. |
-| Same check | `CARGO_BERTH_SESSION_ID=t cargo-berth check file:other.txt --json` | The second check publishes B after the first check's last read and before its rename. | The first check replaces B with A. |
-| `cargo-berth board --json` | `cargo-berth check --reservation RB file:held.txt --json` | The board selects cover C. The held check publishes B. The board commits C and publishes C. | C replaces B. B stays active. |
-| `cargo-berth claim file:shared.rs --reservation RB --after RH --overlap-why "existing ordering" --json` | `cargo-berth board --json` | The repeated claim finishes reconciliation. New checkout work requires a cover. The board selects C. The claim adds no scopes or ordering records and publishes B. The board commits C and publishes C. | C replaces B. B stays active. |
-
-For both cover cases, start without either marker. Active reservation `RB` in run B protects a different target from the cover.
-Run the check or claim for B without a session and with `CARGO_BERTH_RUN=B`.
-For the check, `RB` declares `held.txt`. For the claim, repeat the original arguments.
-The check and the repeated claim each publish B without changing the journal or session index.
+| Same check | Same release | Release finishes between the last Git marker read and the rename. | Release removes A. The rename restores A. |
+| Same check | A held check or plain claim for B, or a new cover C | Command 2 publishes after the last Git marker read and before the rename. | A replaces B or C. |
+| Restore A without a session | Same release | Release finishes after the reservation read and before the second marker read. Both reads find no marker or both find B. | The check restores released A, even over B. |
 
 The held check can report `clear`, `already_held` and `published`.
 A later check that uses released A reports `invalid_input` and `stale_marker_run` with exit code 5.
@@ -438,19 +433,24 @@ Verify the active reservation and restore its marker as described below. Never r
 If the only run marker is missing or unreadable, an open reservation alone cannot identify the caller.
 Without a session mapping or an explicit run, the caller stays unidentified.
 cargo-berth never guesses the run from the ledger.
-A plain claim can start a second run while the original reservation stays active.
+A plain claim can start a second run.
 
-Before rollback, check that you can read each checkout entry folder.
-Keep the Git administrative folder name until you restore the marker.
-A rename can hide the entry under its old name.
-The same command restores the marker after a rename or an entry read failure
-if the checkout still has its original Git worktree ID.
+Before rollback, run `cargo-berth board` and verify the links under `cargo-berth/worktrees/`.
+Keep the Git registration names unchanged during rollback.
+An unreadable entry can hide the run marker.
+If the checkout identity is unreadable, repair it first as described under “Damaged checkout entry”.
+If the checkout still has its original ID, restore the missing run marker with these steps.
 
-1. Verify the original run and active reservation ID.
+1. Verify the original run A and active reservation ID.
 2. Choose a file that the reservation itself declares. A file that only drift added can cause a `Widen` record.
 3. Use a shell without a conflicting session mapping in that checkout.
 4. Run `CARGO_BERTH_RUN=<run> cargo-berth check --reservation <id> file:<path> --json`.
 5. Verify `already_held`, the original reservation ID and run, and `published` for the marker.
+6. Run `cargo-berth board --json` after the restore.
+
+If another run N is active here, a successful restore replaces N's marker with A's marker.
+Use explicit run and reservation IDs for N.
+If N presented its identity, the check refuses the restore. Finish N or move its work to another checkout before you retry.
 
 `CARGO_BERTH_RUN` therefore outranks the marker, but not a valid session
 mapping. A successful command can still report that its mapping was not
@@ -777,32 +777,131 @@ When the scan cannot verify the saved work on the target, `board`, `claim` and `
 Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
 ```
 
-### Repository copies that change file times
+### Checkout identities
 
-List 7478 row A keeps each identity when the copy includes its Git identity file.
-If the copy omits these files, or after row B, a changed `commondir` time gives a linked checkout a new identity.
-Old reservations can remain open under the previous identity.
+The ledger resides in `<common Git directory>/cargo-berth/`.
+The main checkout uses `main-worktree/identity.json`.
+A linked checkout uses `checkouts/<birth-seconds>-<nanoseconds>-<inode>/identity.json`.
+One metadata read of `commondir` gives its birth time, inode and modification time.
+The directory name uses the birth time with nine digits for nanoseconds. The JSON mark still uses the modification time.
+A different JSON mark stops lookup.
+If the file has more than one hard link, cargo-berth checks the other registrations in this repository.
+If two registrations share a file, write one copy again as a separate file.
+A hard link outside the registrations causes no error.
+Without a birth time, cargo-berth reports the path and cannot work on this disk.
+On Linux, programs cannot set the birth time or preserve it on a new file.
+On macOS, programs can set it. A clone or a `ditto` copy can preserve it.
+A false match also requires the same inode number.
 
-1. Check the old reservations with `cargo-berth board`.
-2. Confirm that the work landed or that you no longer need it.
-3. Run `cargo-berth resolve <id> --retire-orphan --why <reason>` for each such orphan.
+The reader checks the registration, then Git, then the entry, then Git again.
+It checks the registration again before it accepts a Git identity.
+Only creation needs the ledger lock for identity lookup.
+If the registration changes during the wait, run the command again.
+
+A complete pass checks the real install 27 directories and entries without registrations.
+A failed Git identity read stops migration before the pass changes these folders.
+The filename or `identity.json` identifies the owner.
+The pass moves files to the entry of the Git owner. A readable regular file at the destination takes priority.
+Without a Git owner, the pass saves files for open reservations under `checkouts/<identity>/`.
+It removes files of other known owners. It removes unidentified files only when no file must stay.
+It repairs relative links at `worktrees/<name>` for install 27 and removes stale links even for checkouts without identities.
+The pass moves the old files before it publishes or syncs the identity of each entry that it migrates.
+It syncs the shared directories before it verifies the link, entry and Git identity.
+If the pass cannot read an old entry, it keeps the entry and continues with the others.
+The board reports each failure with its path. These failures do not change the decision or exit code of a command.
+If a transfer from a real install 27 folder fails, the pass keeps every linked Git identity for the next pass.
+A shared sync failure keeps all Git identities. The next pass retries incomplete moves.
+The sweep keeps registered entries and open holders.
+A failed registration or entry listing stops the linked marker sweep.
+The pass still publishes a new cover marker for a verified checkout.
+The sweep checks the registration before it examines the entry marker.
+Git marker cleanup and Git identity removal use the same directory descriptor as their registration check.
+A directory rename cannot redirect these operations.
+
+A new registration name keeps the same entry.
+The journal retains the old Git directory name.
+An open holder at the same root shows `unknown` because the owner check still requires that name.
+
+A complete pass also moves an idle `cargo-berth-bash.json` to `<entry>/bash-<identity>.json`.
+If the rename fails, the hook uses the old file while it exists.
+
+### Repository copies
+
+Restore the ledger folder as a whole. A partial restore can separate a reservation from its checkout identity.
+
+A rename or a move on the same disk is not a copy.
+A copy keeps the main identity and any Git identities.
+A linked checkout without a matching entry or Git identity receives a new identity.
+Preserved modification times and links cannot transfer an identity.
+An open reservation keeps its holder until recovery. The same rule applies when a tool replaces `commondir`.
+The `holder_without_checkout` alert requires a possible replacement for the missing holder.
+A registered checkout must match the recorded branch, path, or Git registration name (`worktrees/<name>`).
+The checkout's HEAD must equal or descend from the reservation's last recorded commit.
+If Git cannot confirm this, the checkout does not qualify.
+The recovery message names the qualifying checkout. Removal alone gives no such alert.
+
+1. Run `cargo-berth board --json`.
+2. Match the old checkout and the reservation to the surviving work.
+3. Verify the branch and the commits in Git.
+
+On Hana, the producer and the showrunner decide after the Git proof. In other repositories, the showrunner decides.
+After a copy to another disk, check each open reservation of a linked checkout.
+Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+If it does not, restore the old checkout.
+If it does, run this command there.
+
+```sh
+cargo-berth resolve <id> --recovered
+```
+
+After an amend or a rebase, the board cannot name the restored checkout, so run the same command there for the reservation.
+
+After a copy, cargo-berth automatically releases a missing holder’s reservation if the last observation showed no work.
+
+Check the new holder and the active run before you resume work.
+
+### Return to install 27
+
+1. Stop commands and hooks that write to the repository.
+2. Verify each active identity, birth mark and run against the journal.
+3. Save the complete ledger and the Git registration directories.
+4. Restore the verified install 27 program from revision `9fd44be0915fc95dd133a2353ad7f2b8823737db`.
+5. Run `cargo-berth board --json` in each active checkout.
+6. Compare the reservation IDs, checkout IDs, run IDs and lifecycle states before you resume work.
+
+Do not rename a Git directory during rollback.
+Do not remove a checkout and reuse its name during rollback.
+Install 27 reads main entries and follows the links for fractional marks. It restores the Git file.
+Without a Git identity, install 27 creates a new ID for a whole-second mark.
+The previous reservation keeps its original holder.
+On return, the new program uses that Git identity. Recover the old reservation with `cargo-berth resolve <id> --recovered`.
+Programs before the entry reader can assign another identity.
+Use them only on repositories that still have the original Git files.
 
 ### First Bash call after a way back
 
-If the new program moved the old baseline, the older program has no baseline for its first Bash call in that checkout.
-That call can miss a rewrite of a file you released with `--keep-work`.
-When you return to the new program, the first Bash call can compare files with an old baseline.
-It can miss a rewrite or report a rewrite that did not occur.
-Later calls give correct results when the program can save the baseline.
+Install 27 reads and updates the same Bash baseline through a working link when the identity stays the same.
+An earlier Git-only reader, a changed identity or a missing link can leave a missing or stale baseline.
+The first comparison can miss a rewrite after `--keep-work` or report a rewrite that did not occur.
 
 ### Damaged checkout entry
 
-The error names `<entry>/identity.json`.
+The error names the entry, `identity.json` or `commondir`.
+If the entry is a symbolic link, remove only the link. Restore the real directory from a verified backup.
+Restore access before you retry. Preserve the time and inode of `commondir`.
+After repository discovery, an edit hook reports an identity read failure without a permission decision.
 
-1. If Git's `cargo-berth-worktree-id` is readable, take no action. The next complete pass repairs the entry.
-2. Otherwise, remove only the named `identity.json`.
-3. Run `cargo-berth board` in that checkout. It assigns a new identity when the Git identity file is absent.
-4. Follow the steps above for repository copies that change file times. Reservations of the old identity stay open.
+1. Save the journal and all available identity files before repair.
+2. If a file occupies the entry directory, save it elsewhere and restore the directory.
+3. If Git has the correct ID, save the damaged record elsewhere and run `cargo-berth board`.
+4. If the Git file is absent, restore the matching entry from a verified copy.
+5. Verify that the entry contains the correct ID and the Git identity file is gone.
+6. Check the holder ID and run with `cargo-berth board --json`.
+
+A successful board command can still use the Git identity when migration fails.
+
+If neither source proves the ID, keep the evidence.
+Removing the only entry can give the checkout a new identity and leave its reservations open.
 
 ### Saved work without a cover
 

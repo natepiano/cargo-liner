@@ -16,17 +16,24 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
+use rustix::fs::AtFlags;
+use rustix::fs::linkat;
+use rustix::fs::renameat;
+use rustix::fs::unlinkat;
 use uuid::Uuid;
 
+use super::birth_mark::Registration;
+use super::checkout_entry;
 use super::checkout_entry::CheckoutEntry;
-use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
+use super::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
+use super::checkout_names::LEDGER_DIRECTORY_NAME;
 use super::constants::COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX;
-use super::constants::LEDGER_DIRECTORY_NAME;
 use super::coordination_run_marker::CoordinationRunMarkerAtRetirement;
 use super::coordination_run_marker::CoordinationRunMarkerRemoval;
 use super::coordination_run_marker::DetachedCoordinationRunMarker;
 use super::coordination_run_marker::MarkerDisposition;
 use super::error::LedgerError;
+use super::identity::IdentityLookup;
 use super::journal::WorktreeAdministrativeLocator;
 use super::publication;
 use crate::config::ConfigurationLookup;
@@ -168,7 +175,7 @@ pub(crate) enum ExistingCoordinationRun {
     Absent,
 }
 
-/// The per-worktree Git directory that owns worktree and run identity markers.
+/// The Git directory that holds the run marker and any identity awaiting migration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WorktreeAdministrativeDirectory(PathBuf);
 
@@ -480,8 +487,8 @@ impl WorktreeContext {
             .join(COORDINATION_RUN_MARKER_FILE_NAME)
     }
 
-    fn entry_marker(&self, worktree_id: WorktreeId) -> PathBuf {
-        CheckoutEntry::for_context(self).run_marker(worktree_id)
+    fn entry_marker(&self, worktree_id: WorktreeId) -> Result<PathBuf, LedgerError> {
+        Ok(CheckoutEntry::for_context(self)?.run_marker(worktree_id))
     }
 
     pub(super) fn probe_marker<T>(
@@ -506,7 +513,7 @@ impl WorktreeContext {
         for source in [MarkerSource::Git, MarkerSource::Entry, MarkerSource::Git] {
             let path = match source {
                 MarkerSource::Git => self.git_marker(),
-                MarkerSource::Entry => self.entry_marker(worktree_id),
+                MarkerSource::Entry => self.entry_marker(worktree_id)?,
             };
             match probe(source, &path) {
                 Ok(ControlFlow::Break(value)) => return Ok(value),
@@ -524,22 +531,51 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
     ) -> Result<(), LedgerError> {
+        self.publish_marker_if(worktree_id, coordination_run_id, || Ok(true))
+            .map(drop)
+    }
+
+    pub(crate) fn restore_marker_if_current(
+        &self,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        observed: MarkerObservation,
+    ) -> Result<bool, LedgerError> {
+        self.publish_marker_if(worktree, run, || {
+            let current = self.observe_marker(worktree);
+            Ok(current == observed || current.names(run))
+        })
+    }
+
+    pub(crate) fn publish_marker_if(
+        &self,
+        worktree_id: WorktreeId,
+        coordination_run_id: CoordinationRunId,
+        should_publish: impl FnOnce() -> Result<bool, LedgerError>,
+    ) -> Result<bool, LedgerError> {
         let marker_path = self.git_marker();
         let publication_attempt_id = Uuid::now_v7();
         let temporary_path = self.administrative_directory.0.join(format!(
             "{COORDINATION_RUN_MARKER_FILE_NAME}.{coordination_run_id}.{publication_attempt_id}.tmp"
         ));
-        publication::replace(
-            &self.administrative_directory.0,
+        let staged = publication::StagedFile::write(
             &marker_path,
             &temporary_path,
             format!("{coordination_run_id}\n").as_bytes(),
         )
         .map_err(LedgerError::Io)?;
+        if !should_publish()? {
+            return Ok(false);
+        }
+        staged
+            .commit(self.administrative_directory())
+            .map_err(LedgerError::Io)?;
         // Git takes priority if removal fails. A later sweep tries to remove an ended run's copy.
         // Retirement removes the copy only if it names the released run.
-        drop(fs::remove_file(self.entry_marker(worktree_id)));
-        Ok(())
+        if let Ok(entry) = self.entry_marker(worktree_id) {
+            drop(fs::remove_file(entry));
+        }
+        Ok(true)
     }
 
     /// Malformed text ends the search even when another path has a valid marker.
@@ -586,8 +622,9 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         released_run_id: CoordinationRunId,
     ) -> Result<CoordinationRunMarkerRemoval, LedgerError> {
-        let entry =
-            Self::retire_marker_if_matching(self.entry_marker(worktree_id), released_run_id);
+        let entry = self
+            .entry_marker(worktree_id)
+            .and_then(|path| Self::retire_marker_if_matching(path, released_run_id));
         let git = Self::retire_marker_if_matching(self.git_marker(), released_run_id);
         let entry = entry?;
         Ok(CoordinationRunMarkerRemoval::combined(git?, entry))
@@ -636,9 +673,12 @@ impl WorktreeContext {
         }
     }
 
-    /// Without an identity, the sweep removes the Git marker and does not touch the entry.
-    pub(crate) fn sweep_unidentified_git_marker(&self) -> Result<(), LedgerError> {
-        Self::sweep_marker(self.git_marker(), |_| false)
+    /// Only a confirmed missing identity permits removal of the unidentified Git marker.
+    pub(crate) fn sweep_unidentified_git_marker(
+        &self,
+        registration: Registration,
+    ) -> Result<(), LedgerError> {
+        self.sweep_git_marker(registration, |_| false)
     }
 
     pub(crate) fn sweep_coordination_run_marker(
@@ -646,26 +686,109 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         active_run_matches: impl Fn(CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        let entry = self.entry_marker(worktree_id);
+        let Ok(IdentityLookup::Found(current, registration)) = IdentityLookup::observe(self) else {
+            return Ok(());
+        };
+        if current != worktree_id {
+            return Ok(());
+        }
+        self.sweep_checkout_markers(registration, worktree_id, active_run_matches)
+    }
+
+    pub(crate) fn sweep_checkout_markers(
+        &self,
+        registration: Registration,
+        worktree_id: WorktreeId,
+        active_run_matches: impl Fn(CoordinationRunId) -> bool,
+    ) -> Result<(), LedgerError> {
+        let entry = registration.checkout(self).run_marker(worktree_id);
         // Most checkouts have no entry marker. Avoid an open and a rename in that case.
         if !fs::symlink_metadata(&entry).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
             // Readers use the entry only when Git has no marker. An entry error must not
             // prevent the Git sweep or stop the complete pass for other checkouts.
             drop(Self::sweep_marker(entry, &active_run_matches));
         }
-        Self::sweep_marker(self.git_marker(), active_run_matches)
+        self.sweep_git_marker(registration, active_run_matches)
+    }
+
+    // Keep the checked folder open from detachment through restoration or removal.
+    fn sweep_git_marker(
+        &self,
+        registration: Registration,
+        active: impl Fn(CoordinationRunId) -> bool,
+    ) -> Result<(), LedgerError> {
+        let path = self.git_marker();
+        if !Self::obsolete(&path, &active)? {
+            return Ok(());
+        }
+        let Ok(folder) = registration.open_checked(self.administrative_directory()) else {
+            return Ok(());
+        };
+        let name = COORDINATION_RUN_MARKER_FILE_NAME;
+        let private = format!(
+            "{name}.{}.{COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX}",
+            Uuid::now_v7()
+        );
+        let sweep = || -> io::Result<()> {
+            if rustix::fs::statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir())
+            {
+                unlinkat(&folder, name, AtFlags::REMOVEDIR)?;
+                return folder.sync_all();
+            }
+            match renameat(&folder, name, &folder, private.as_str()) {
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                other => other?,
+            }
+            let result =
+                checkout_entry::file_at(&folder, private.as_str()).and_then(io::read_to_string);
+            let restore = result
+                .as_ref()
+                .map_or(true, |text| text.trim().parse().is_ok_and(active));
+            if restore {
+                match linkat(&folder, private.as_str(), &folder, name, AtFlags::empty()) {
+                    Err(rustix::io::Errno::EXIST) => {},
+                    other => other?,
+                }
+            }
+            unlinkat(&folder, private.as_str(), AtFlags::empty())?;
+            folder.sync_all()?;
+            result.map(drop)
+        };
+        sweep().map_err(LedgerError::io_at("sweep the checkout run marker", &path))
+    }
+
+    fn obsolete(
+        path: &Path,
+        active: impl Fn(CoordinationRunId) -> bool,
+    ) -> Result<bool, LedgerError> {
+        let mut read = fs::read_to_string(path);
+        if matches!(&read, Err(error) if error.kind() == ErrorKind::NotFound) {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Ok(metadata) if metadata.is_file() => read = fs::read_to_string(path),
+                _ => {},
+            }
+        }
+        match read {
+            Ok(text) => Ok(!text.trim().parse().is_ok_and(active)),
+            Err(error) if error.kind() == ErrorKind::IsADirectory => Ok(true),
+            Err(error) => Err(LedgerError::io("read the checkout run marker", path, error)),
+        }
     }
 
     fn sweep_marker(
         path: PathBuf,
         active_run_matches: impl Fn(CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        if fs::read_to_string(&path)
-            .ok()
-            .and_then(|marker| marker.trim().parse::<CoordinationRunId>().ok())
-            .is_some_and(&active_run_matches)
-        {
+        if !Self::obsolete(&path, &active_run_matches)? {
             return Ok(());
+        }
+        if path.is_dir() {
+            fs::remove_dir(&path)
+                .map_err(LedgerError::io_at("remove the marker directory", &path))?;
+            return publication::sync_parent(&path.with_file_name("."))
+                .map_err(LedgerError::io_at("sync the marker directory", &path));
         }
         match Self::detach_coordination_run_marker(path)? {
             CoordinationRunMarkerAtRetirement::AlreadyAbsent => Ok(()),
@@ -1064,8 +1187,9 @@ mod tests {
 
     impl WorktreeContext {
         pub(crate) fn move_marker_to_entry(&self, worktree: WorktreeId) -> io::Result<()> {
-            CheckoutEntry::for_context(self).prepare()?;
-            fs::rename(self.git_marker(), self.entry_marker(worktree))
+            let entry = CheckoutEntry::for_context(self).map_err(io::Error::other)?;
+            entry.prepare()?;
+            fs::rename(self.git_marker(), entry.run_marker(worktree))
         }
 
         pub(crate) fn for_cover_test(
@@ -1079,9 +1203,9 @@ mod tests {
             else {
                 return Err("missing checkout".into());
             };
-            CheckoutEntry::for_context(&context).prepare()?;
+            CheckoutEntry::for_context(&context)?.prepare()?;
             let git = context.git_marker();
-            let entry = context.entry_marker(worktree);
+            let entry = context.entry_marker(worktree)?;
             Ok((context, git, entry))
         }
     }
@@ -1102,8 +1226,8 @@ mod tests {
         let id = WorktreeId::new();
         let run = CoordinationRunId::new();
         let git = context.git_marker();
-        let entry = context.entry_marker(id);
-        CheckoutEntry::for_context(&context).prepare()?;
+        let entry = context.entry_marker(id)?;
+        CheckoutEntry::for_context(&context)?.prepare()?;
         fs::write(&entry, CoordinationRunId::new().to_string())?;
         fs::write(&git, run.to_string())?;
         assert!(matches!(
@@ -1125,8 +1249,8 @@ mod tests {
         let id = WorktreeId::new();
         let run = CoordinationRunId::new().to_string();
         let git = context.git_marker();
-        let entry = context.entry_marker(id);
-        CheckoutEntry::for_context(&context).prepare()?;
+        let entry = context.entry_marker(id)?;
+        CheckoutEntry::for_context(&context)?.prepare()?;
         fs::write(&entry, &run)?;
         let mut probes = Vec::new();
         let found = context.probe_marker(id, String::new(), |path| {
@@ -1149,7 +1273,7 @@ mod tests {
         let context = main_context(root.path())?;
         let id = WorktreeId::new();
         let run = CoordinationRunId::new();
-        let entry = context.entry_marker(id);
+        let entry = context.entry_marker(id)?;
         fs::create_dir_all(&entry)?;
         fs::write(entry.join("child"), "keep")?;
         context.publish_coordination_run_marker(id, run)?;
@@ -1165,6 +1289,27 @@ mod tests {
     }
 
     #[test]
+    fn sweep_does_not_rename_an_unreadable_marker() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let context = main_context(root.path())?;
+        let marker = context.git_marker();
+        fs::write(&marker, [0xff])?;
+        let directory = File::open(root.path())?;
+        directory.set_modified(UNIX_EPOCH)?;
+        assert!(
+            context
+                .sweep_unidentified_git_marker(super::Registration::Main)
+                .is_err()
+        );
+        assert_eq!(directory.metadata()?.modified()?, UNIX_EPOCH);
+        assert_eq!(fs::read(&marker)?, [0xff]);
+        fs::write(&marker, "damaged")?;
+        context.sweep_unidentified_git_marker(super::Registration::Main)?;
+        assert!(!marker.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn retirement_reports_the_first_preserved_marker() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let context = main_context(root.path())?;
@@ -1175,8 +1320,8 @@ mod tests {
         let (same, other) = (same.as_str(), other.as_str());
         let invalid = "invalid";
         let git = context.git_marker();
-        let entry = context.entry_marker(id);
-        CheckoutEntry::for_context(&context).prepare()?;
+        let entry = context.entry_marker(id)?;
+        CheckoutEntry::for_context(&context)?.prepare()?;
         let entry_directory = File::open(entry.parent().ok_or("missing entry directory")?)?;
         let git_directory = File::open(context.administrative_directory())?;
         let removed = CoordinationRunMarkerRemoval::Removed;

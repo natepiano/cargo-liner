@@ -8,6 +8,7 @@
 //! snapshot is restored at the root it was captured from, unless
 //! `DirectorySnapshot::replace_text` first rewrites each recorded path.
 
+use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
 use std::fs::Permissions;
@@ -16,28 +17,46 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::SystemTime;
 
+use super::Registration;
+use super::checkout_names;
+use super::checkout_names::CHECKOUTS;
+use super::checkout_names::LEDGER_DIRECTORY_NAME;
+use super::checkout_names::MAIN;
 use super::fixture_cache;
 use super::fixture_command::FixtureCommand as Command;
 use crate::git::CommandDeadlineExt as _;
 
-/// The files and directories under one root, with each file's permissions.
+/// The files, links and directories under one root, with each file's permissions.
 #[derive(Debug, Eq, PartialEq)]
 pub struct DirectorySnapshot {
     entries: Vec<SnapshotEntry>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum RegistrationTime {
+    Preserve(SystemTime, Registration),
+    OrdinaryFile,
 }
 
 /// One path relative to a `DirectorySnapshot` root; a directory precedes its entries.
 #[derive(Debug, Eq, PartialEq)]
 enum SnapshotEntry {
     Directory(PathBuf),
+    Link {
+        path:   PathBuf,
+        target: PathBuf,
+    },
     File {
-        path:        PathBuf,
-        contents:    Vec<u8>,
-        permissions: Permissions,
+        path:         PathBuf,
+        contents:     Vec<u8>,
+        permissions:  Permissions,
+        registration: RegistrationTime,
     },
 }
 
@@ -47,7 +66,7 @@ impl DirectorySnapshot {
     /// # Panics
     ///
     /// Panics when an entry cannot be read, or when `root` holds anything other
-    /// than files and directories.
+    /// than files, links and directories.
     #[must_use]
     pub fn capture(root: &Path) -> Self {
         let mut entries = Vec::new();
@@ -63,25 +82,38 @@ impl DirectorySnapshot {
             if file_type.is_dir() {
                 entries.push(SnapshotEntry::Directory(path.clone()));
                 Self::capture_directory(root, &path, entries);
+            } else if file_type.is_symlink() {
+                let target = fs::read_link(root.join(&path)).expect("read the link");
+                entries.push(SnapshotEntry::Link { path, target });
             } else {
                 assert!(
                     file_type.is_file(),
-                    "a snapshot holds only files and directories: {}",
+                    "a snapshot holds only files, links and directories: {}",
                     path.display()
                 );
                 let absolute = root.join(&path);
+                let metadata = fs::metadata(&absolute).expect("read the snapshot metadata");
+                let registration =
+                    if path.starts_with(".git/worktrees") && path.ends_with("commondir") {
+                        RegistrationTime::Preserve(
+                            metadata.modified().expect("read the birth mark"),
+                            Registration::from_metadata(&absolute, &metadata)
+                                .expect("read the registration"),
+                        )
+                    } else {
+                        RegistrationTime::OrdinaryFile
+                    };
                 entries.push(SnapshotEntry::File {
+                    registration,
                     contents: fs::read(&absolute).expect("snapshot file should read"),
-                    permissions: fs::metadata(&absolute)
-                        .expect("snapshot file metadata should read")
-                        .permissions(),
+                    permissions: metadata.permissions(),
                     path,
                 });
             }
         }
     }
 
-    /// Replace `from` with `to` in every captured file that contains it.
+    /// Replace text in file contents and renew the names of checkout baselines and markers.
     ///
     /// Returns the path of each file it changed, relative to the captured root.
     ///
@@ -90,56 +122,82 @@ impl DirectorySnapshot {
     /// Panics when a file that contains `from` is not UTF-8 text.
     #[must_use]
     pub fn replace_text(&mut self, from: &str, to: &str) -> Vec<PathBuf> {
-        self.entries
-            .iter_mut()
-            .filter_map(|entry| match entry {
-                SnapshotEntry::File { path, contents, .. }
-                    if contents
-                        .windows(from.len())
-                        .any(|window| window == from.as_bytes()) =>
-                {
-                    let replaced = str::from_utf8(contents)
-                        .expect("a file that holds replaced text should be UTF-8")
-                        .replace(from, to);
-                    *contents = replaced.into_bytes();
-                    Some(path.clone())
-                },
-                SnapshotEntry::File { .. } | SnapshotEntry::Directory(_) => None,
-            })
-            .collect()
+        let ledger = Path::new(".git").join(LEDGER_DIRECTORY_NAME);
+        let main = ledger.join(MAIN);
+        let linked = ledger.join(CHECKOUTS);
+        let names = [
+            (checkout_names::baseline(from), checkout_names::baseline(to)),
+            (checkout_names::marker(from), checkout_names::marker(to)),
+        ];
+        let mut changed = Vec::new();
+        for entry in &mut self.entries {
+            let SnapshotEntry::File { path, contents, .. } = entry else {
+                continue;
+            };
+            let replacement = names.iter().find(|(old, _)| {
+                path.ends_with(old) && (path.starts_with(&main) || path.starts_with(&linked))
+            });
+            let replace = contents
+                .windows(from.len())
+                .any(|window| window == from.as_bytes());
+            if let Some((_, new)) = replacement {
+                path.set_file_name(new);
+            } else if !replace {
+                continue;
+            }
+            if replace {
+                let replaced = str::from_utf8(contents)
+                    .expect("a file that holds replaced text should be UTF-8")
+                    .replace(from, to);
+                *contents = replaced.into_bytes();
+            }
+            changed.push(path.clone());
+        }
+        changed
     }
 
-    /// Replace everything under `root` with the captured entries.
+    /// Restore the captured entries under `root`. Keep unchanged files in place.
     ///
     /// # Panics
     ///
     /// Panics when the current contents of `root` cannot be removed or a captured
     /// entry cannot be written.
     pub fn restore(&self, root: &Path) {
-        for entry in fs::read_dir(root).expect("snapshot root should read") {
-            let entry = entry.expect("snapshot root entry should read");
-            if entry
-                .file_type()
-                .expect("snapshot root entry type should read")
-                .is_dir()
-            {
-                fs::remove_dir_all(entry.path())
-            } else {
-                fs::remove_file(entry.path())
-            }
-            .expect("previous snapshot contents should remove");
-        }
+        let saved = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let path = match entry {
+                    SnapshotEntry::Directory(path)
+                    | SnapshotEntry::Link { path, .. }
+                    | SnapshotEntry::File { path, .. } => path,
+                };
+                (root.join(path), entry)
+            })
+            .collect();
+        remove_changes(root, &saved).expect("remove changes since the snapshot");
+        let mut registrations = Vec::new();
         for entry in &self.entries {
             match entry {
+                SnapshotEntry::Link { path, target } => {
+                    symlink(target, root.join(path)).expect("restore the link");
+                },
                 SnapshotEntry::Directory(path) => {
-                    fs::create_dir(root.join(path)).expect("snapshot directory should restore");
+                    fs::create_dir_all(root.join(path)).expect("snapshot directory should restore");
                 },
                 SnapshotEntry::File {
                     path,
                     contents,
                     permissions,
+                    registration,
                 } => {
                     let absolute = root.join(path);
+                    if let RegistrationTime::Preserve(_, previous) = registration {
+                        registrations.push((absolute.clone(), *previous));
+                    }
+                    if absolute.is_file() {
+                        continue;
+                    }
                     if permissions.mode() & 0o111 != 0
                         && contents.starts_with(b"#!/bin/sh\n# cargo-berth managed hook:")
                     {
@@ -147,13 +205,91 @@ impl DirectorySnapshot {
                             .link(&absolute);
                     } else {
                         fs::write(&absolute, contents).expect("snapshot file should restore");
+                        if let RegistrationTime::Preserve(time, _) = registration {
+                            File::open(&absolute)
+                                .and_then(|file| file.set_modified(*time))
+                                .expect("restore the birth mark");
+                        }
                         fs::set_permissions(&absolute, permissions.clone())
                             .expect("snapshot file permissions should restore");
                     }
                 },
             }
         }
+        restore_checkout_entries(root, registrations).expect("restore the checkout entries");
     }
+}
+
+/// Keep unchanged files. A new commondir inode would identify a different checkout.
+fn remove_changes(root: &Path, saved: &HashMap<PathBuf, &SnapshotEntry>) -> std::io::Result<()> {
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        let path = item.path();
+        let kind = item.file_type()?;
+        match saved.get(&path) {
+            Some(SnapshotEntry::Directory(_)) if kind.is_dir() => remove_changes(&path, saved)?,
+            Some(SnapshotEntry::File {
+                contents,
+                permissions,
+                registration,
+                ..
+            }) if kind.is_file()
+                && item.metadata()?.permissions() == *permissions
+                && !matches!(registration, RegistrationTime::Preserve(time, _) if item.metadata()?.modified()? != *time)
+                && fs::read(&path).is_ok_and(|bytes| bytes == *contents) => {},
+            _ if kind.is_dir() => fs::remove_dir_all(path)?,
+            _ => fs::remove_file(path)?,
+        }
+    }
+    Ok(())
+}
+
+/// Stage the old directories first. A restored file can reuse another registration's inode.
+fn restore_checkout_entries(
+    root: &Path,
+    registrations: Vec<(PathBuf, Registration)>,
+) -> std::io::Result<()> {
+    let ledger = root.join(".git").join(LEDGER_DIRECTORY_NAME);
+    let mut staged = Vec::new();
+    for (path, previous) in registrations {
+        let old = previous.entry(&ledger);
+        if !old.is_dir() || old.is_symlink() {
+            continue;
+        }
+        let current = Registration::linked(&path)?;
+        if previous == current {
+            continue;
+        }
+        let name = path
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or_else(|| std::io::Error::other("missing registration name"))?;
+        let temporary = ledger
+            .join(CHECKOUTS)
+            .join(format!(".restore-{}", staged.len()));
+        fs::rename(&old, &temporary)?;
+        staged.push((
+            temporary,
+            ledger.join(checkout_names::LINKED).join(name),
+            previous,
+            current,
+        ));
+    }
+    for (temporary, link, previous, current) in staged {
+        let entry = current.entry(&ledger);
+        fs::rename(temporary, &entry)?;
+        let path = entry.join(checkout_names::IDENTITY);
+        if previous.mark() != current.mark() && path.is_file() {
+            let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            saved["mark"] = serde_json::to_value(current.mark())?;
+            fs::write(path, serde_json::to_vec(&saved)?)?;
+        }
+        if fs::read_link(&link).is_ok_and(|target| target == previous.entry(Path::new(".."))) {
+            fs::remove_file(&link)?;
+            symlink(current.entry(Path::new("..")), link)?;
+        }
+    }
+    Ok(())
 }
 
 /// An executable inode owned by the fixture cache and never rewritten by a copy.

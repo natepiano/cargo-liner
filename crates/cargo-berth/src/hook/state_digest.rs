@@ -52,8 +52,9 @@ impl StateDigest {
         let mut state = StateHasher(Sha256::new());
         state.program(program)?;
         state.part(&reader.identity());
-        state.caller(reader, worktree_context)?;
+        // Caller resolution can create a checkout entry. Check for the journal first.
         state.journal(&worktree_context.journal_path())?;
+        state.caller(reader, worktree_context)?;
         state.worktree_head(administrative_directory)?;
         state
             .part(format!("{:?}", WorktreeOperation::observe(administrative_directory)).as_bytes());

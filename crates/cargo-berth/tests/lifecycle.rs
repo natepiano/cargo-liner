@@ -268,6 +268,7 @@ fn assert_repeat(root: &Path, reason: &str) {
 mod integration_cover {
     use std::error::Error;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
 
     use super::ENDED_FIRST_COVER;
     use super::FIRST_RUN;
@@ -358,7 +359,9 @@ mod integration_cover {
             .expect("the prepared main hook creates a cover");
         let (integration_worktree, integration_run) =
             fixtures::worktree_identity_and_marker_run(&repo.integration);
-        let main_worktree = fs::read_to_string(repo.root().join(".git/cargo-berth-worktree-id"))
+        let main_worktree = fixtures::checkout_files(&repo.root().join(".git"))
+            .expect("find the main entry")
+            .entry_id()
             .expect("main worktree identity reads");
         assert_ne!(integration_worktree, main_worktree.trim());
         assert_eq!(cover["source"]["covered_branch"], "refs/heads/integration");
@@ -520,6 +523,40 @@ mod integration_cover {
         };
         let run = later["actor"]["run"].as_str().ok_or("missing later run")?;
         assert_ne!(run, ended, "the later cover reused the ended run");
+        assert_eq!(fs::read_to_string(marker)?.trim(), run);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_cover_gets_its_marker_when_the_entry_list_fails() -> Result<(), Box<dyn Error>> {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        fixtures::assert_success(&repo.run(&repo.integration, &["board", "--json"]));
+        let lane = repo.lane("cover-lane", "integration");
+        fixtures::assert_success(&repo.claim(&lane, "file:lane.txt", FIRST_RUN, None));
+        let marker =
+            linked_checkout::administrative_directory(&repo.integration).join(RUN_MARKER_FILE_NAME);
+        assert!(!marker.try_exists()?);
+        let entries = repo.root().join(".git/cargo-berth/checkouts");
+        let saved = entries.metadata()?.permissions();
+        fs::set_permissions(&entries, fs::Permissions::from_mode(0o300))?;
+        let board = repo.run(repo.root(), &["board", "--json"]);
+        fs::set_permissions(&entries, saved)?;
+        fixtures::assert_success(&board);
+        let answer: serde_json::Value = serde_json::from_slice(&board.stdout)?;
+        assert!(
+            answer["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .ok_or("missing alerts")?
+                .iter()
+                .any(|alert| alert["kind"] == "checkout_repair_failed")
+        );
+        let claims = repo.cover_claims();
+        let [cover] = claims.as_slice() else {
+            return Err("expected one cover".into());
+        };
+        let run = cover["actor"]["run"].as_str().ok_or("missing run")?;
+        assert_eq!(fs::read_to_string(&marker)?.trim(), run);
+        let _ = repo.board();
         assert_eq!(fs::read_to_string(marker)?.trim(), run);
         Ok(())
     }
