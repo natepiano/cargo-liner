@@ -12,11 +12,13 @@ mod ticket_fixture;
 #[path = "support/ticket_writer.rs"]
 mod ticket_writer;
 
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 use std::time::Instant;
 
+use regex::Regex;
 use rusqlite::Connection;
 use rusqlite::StatementStatus;
 use rusqlite::params;
@@ -188,6 +190,98 @@ fn withdraw(db: &Connection, record: &str, columns: &str) -> rusqlite::Result<us
     });
     db.execute_batch("ROLLBACK")?;
     result
+}
+
+#[test]
+fn ledger_writers_preserve_the_refill_change_log() -> TestResult<()> {
+    let schema = Path::new("src/ticket/extension/ledger.sql");
+    let refill = Path::new("src/coverage/refill.rs");
+    let comments = Regex::new(r"(?s)/\*.*?\*/|--[^\n]*")?;
+    let separators = Regex::new(r#"\\[nrt]|["'`\[\]\\]"#)?;
+    let writes = Regex::new(concat!(
+        r"(?-u)\b(?:",
+        r"(?:insert(?: or \w+)? into|update(?: or \w+)?|delete from|replace into) ",
+        r"(?:\w+ *\. *)?refill_tables",
+        r"|(?:delete from|replace into|update(?: or \w+)?) (?:\w+ *\. *)?refill_rows",
+        r"|drop table (?:if exists )?(?:\w+ *\. *)?refill_(?:rows|tables)",
+        r"|(?:replace into|update or replace) (?:\w+ *\. *)?(?:judgments|lint_runs))\b",
+    ))?;
+    let schema_writes = Regex::new(concat!(
+        r"(?-u)\binsert or ignore into refill_tables values \('\w+',0,0\);",
+        r"|\bcreate trigger if not exists refill_\w+ after (?:insert|update|delete) on \w+ ",
+        r"begin update refill_tables set version=version\+1 where source_table='\w+';",
+    ))?;
+    let unexpected_write = |path: &Path, source: &str| {
+        let source = source.to_ascii_lowercase();
+        if !(source.contains("refill_")
+            || (source.contains("replace")
+                && (source.contains("judgments") || source.contains("lint_runs"))))
+        {
+            return None;
+        }
+        let normalize = |sql: &str| sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        let mut sql = normalize(&comments.replace_all(&source, " "));
+        if path == refill {
+            sql = sql.replacen(
+                concat!(
+                    r#""update refill_tables set applied_version=version "#,
+                    r#"where applied_version<>version""#,
+                ),
+                "",
+                1,
+            );
+        } else if path == schema {
+            sql = schema_writes.replace_all(&sql, " ").into_owned();
+        }
+        let sql = normalize(&separators.replace_all(&sql, " "));
+        writes
+            .find(&sql)
+            .map(|statement| statement.as_str().to_owned())
+    };
+
+    for bad in [
+        r#"UPDATE OR IGNORE "refill_tables" AS t SET version=0"#,
+        "INSERT INTO refill_tables VALUES ('a',0,0) ON CONFLICT DO UPDATE SET version=0",
+        "DELETE FROM main.[refill_rows] AS r",
+        "INSERT OR REPLACE INTO [judgments] VALUES (1)",
+        "REPLACE INTO `lint_runs` VALUES (1)",
+        "UPDATE OR REPLACE main.judgments SET ticket='2'",
+        r#"r"DROP TABLE refill_rows""#,
+        r#""DELETE\nFROM refill_rows""#,
+    ] {
+        assert!(
+            unexpected_write(Path::new("example.sql"), bad).is_some(),
+            "{bad}"
+        );
+    }
+
+    let mut missing = vec![schema, refill];
+    let mut directories = vec![Path::new("src").to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let stem = path.file_stem().and_then(|name| name.to_str());
+            if path == Path::new("src/test_process.rs")
+                || stem == Some("tests")
+                || stem.is_some_and(|name| name.ends_with("_tests"))
+            {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                directories.push(path);
+            } else if matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("rs" | "sql")
+            ) {
+                let write = unexpected_write(&path, &fs::read_to_string(&path)?);
+                assert_eq!(write, None, "{}", path.display());
+                missing.retain(|required| *required != path.as_path());
+            }
+        }
+    }
+    assert!(missing.is_empty(), "The scan missed {missing:?}");
+    Ok(())
 }
 
 #[test]
