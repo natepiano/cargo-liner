@@ -155,7 +155,7 @@ use crate::worktree;
 
 const ABANDON_ARGUMENT: &str = "abandon";
 const ABOUT: &str = "Reserve git-worktree paths before they overlap";
-const BINARY_NAME: &str = "cargo-berth";
+pub(crate) const BINARY_NAME: &str = "cargo-berth";
 const BLOCKER_VALUE_NAME: &str = "BLOCKER";
 const CARGO_SUBCOMMAND_NAME: &str = "berth";
 const CLAIM_AFTER_ARGUMENT: &str = "after";

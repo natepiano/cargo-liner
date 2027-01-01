@@ -74,6 +74,7 @@ pub use berth_command::berth_command;
 pub(crate) use checkout_files::for_admin as checkout_files;
 pub(crate) use checkout_files::main_identity_path;
 pub(crate) use checkout_files::read_entry_id;
+pub(crate) use checkout_names::COORDINATION_RUN_MARKER_FILE_NAME as RUN_MARKER_FILE_NAME;
 pub(crate) use checkout_names::IDENTITY;
 pub use constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use constants::SESSION_ENVIRONMENT;

@@ -266,8 +266,8 @@ fn assert_repeat(root: &Path, reason: &str) {
 }
 
 mod integration_cover {
+    use std::error::Error;
     use std::fs;
-    use std::path::PathBuf;
 
     use super::ENDED_FIRST_COVER;
     use super::FIRST_RUN;
@@ -275,6 +275,8 @@ mod integration_cover {
     use super::SECOND_RUN;
     use crate::fixtures;
     use crate::fixtures::IntegrationRepository;
+    use crate::fixtures::RUN_MARKER_FILE_NAME;
+    use crate::linked_checkout;
 
     #[test]
     fn first_lane_creates_a_cover_in_the_integration_worktree_with_its_main_diff() {
@@ -466,15 +468,7 @@ mod integration_cover {
             "released",
             "{landed}"
         );
-        repo.commit_file(
-            &repo.integration,
-            "later.txt",
-            "later\n",
-            "later integration work",
-        );
-        let later = repo.lane("later-cover-lane", "integration");
-        let later_claim = repo.claim(&later, "file:later-lane.txt", FIRST_RUN, None);
-        fixtures::assert_success(&later_claim);
+        claim_later_lane(&repo);
         let _ = repo.board();
         let covers = repo.cover_claims();
         assert_eq!(covers.len(), 2);
@@ -490,22 +484,56 @@ mod integration_cover {
         );
     }
 
+    fn claim_later_lane(repo: &IntegrationRepository) {
+        repo.commit_file(
+            &repo.integration,
+            "later.txt",
+            "later\n",
+            "later integration work",
+        );
+        let later = repo.lane("later-cover-lane", "integration");
+        let later_claim = repo.claim(&later, "file:later-lane.txt", FIRST_RUN, None);
+        fixtures::assert_success(&later_claim);
+    }
+
+    #[test]
+    fn a_later_cover_does_not_revive_an_ended_run() -> Result<(), Box<dyn Error>> {
+        let repo = IntegrationRepository::from_recorded_template(ENDED_FIRST_COVER);
+        let _ = repo.board();
+        let first = repo.cover_claims();
+        let [cover] = first.as_slice() else {
+            return Err("expected one original cover".into());
+        };
+        let ended = cover["actor"]["run"].as_str().ok_or("missing run")?;
+        let id = cover["reservation_id"].as_str().ok_or("missing cover ID")?;
+        claim_later_lane(&repo);
+        let marker =
+            linked_checkout::administrative_directory(&repo.integration).join(RUN_MARKER_FILE_NAME);
+        fs::write(&marker, format!("{ended}\n"))?;
+        let board = repo.board();
+        assert_eq!(
+            fixtures::reservation_row(&board, id)["lifecycle"]["stage"],
+            "released",
+            "{board}"
+        );
+        let covers = repo.cover_claims();
+        let [_, later] = covers.as_slice() else {
+            return Err("expected a second cover".into());
+        };
+        let run = later["actor"]["run"].as_str().ok_or("missing later run")?;
+        assert_ne!(run, ended, "the later cover reused the ended run");
+        assert_eq!(fs::read_to_string(marker)?.trim(), run);
+        Ok(())
+    }
+
     #[test]
     fn cover_uses_existing_marker_and_unmapped_session_respects_its_held_paths() {
         for existing_marker in [false, true] {
             let repo =
                 IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
             let lane = repo.lane("session-cover-lane", "integration");
-            let marker_name = repo.git_stdout(
-                &repo.integration,
-                &["rev-parse", "--git-path", "cargo-berth-run-id"],
-            );
-            let marker = PathBuf::from(marker_name);
-            let marker = if marker.is_absolute() {
-                marker
-            } else {
-                repo.integration.join(marker)
-            };
+            let marker = linked_checkout::administrative_directory(&repo.integration)
+                .join(RUN_MARKER_FILE_NAME);
             let claimed = repo.claim(&lane, "file:lane.txt", FIRST_RUN, None);
             fixtures::assert_success(&claimed);
             if existing_marker {

@@ -8,7 +8,6 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use super::authorization::EditAuthorization;
 use super::authorization::ResolvedEditAuthorization;
 use super::birth_mark::BirthMark;
 use super::checkout_entry::CheckoutEntry;
@@ -22,6 +21,7 @@ use super::lock::MutationLock;
 use super::preparation;
 use super::renamed_entry::DisplacedEntries;
 use super::renamed_entry::Recovery;
+use super::worktree_context::MarkerObservation;
 use super::worktree_context::WorktreeContext;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
@@ -34,6 +34,22 @@ pub(crate) struct WorktreeIdentity {
     pub(crate) id: WorktreeId,
     /// Whether this is the main or a linked worktree.
     kind:          WorktreeKind,
+}
+
+/// Keep the marker that the check saw when it identified the caller.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckIdentity {
+    pub(crate) caller: ResolvedEditAuthorization,
+    pub(crate) marker: MarkerObservation,
+}
+
+impl CheckIdentity {
+    pub(crate) fn read(context: &WorktreeContext) -> Result<Self, LedgerError> {
+        let id = worktree_identity(context)?.id;
+        let marker = context.observe_marker(id);
+        let caller = ResolvedEditAuthorization::resolve_for_worktree(context, id, || marker);
+        Ok(Self { caller, marker })
+    }
 }
 
 /// Read the old file first during upgrades and after a rollback.
@@ -265,26 +281,22 @@ pub(crate) fn worktree_identity(
     })
 }
 
-/// Resolve the worktree and coordination-run ids recorded by a journal mutation.
+/// Resolve the checkout before selecting a run for a journal mutation.
 pub(crate) fn resolve_identity(
-    worktree_context: &WorktreeContext,
+    context: &WorktreeContext,
 ) -> Result<ResolvedEditAuthorization, LedgerError> {
-    let worktree_identity = worktree_identity(worktree_context)?;
     Ok(authorization_for_identity(
-        worktree_context,
-        worktree_identity.id,
+        context,
+        worktree_identity(context)?.id,
     ))
 }
 
-/// A drift worker uses the identity that it already read without acquiring the mutation lock.
+/// Use the known identity without another lookup or lock acquisition.
 pub(crate) fn authorization_for_identity(
     context: &WorktreeContext,
     id: WorktreeId,
 ) -> ResolvedEditAuthorization {
-    ResolvedEditAuthorization::for_edit_authorization(
-        id,
-        EditAuthorization::resolve_for_worktree(context, id),
-    )
+    ResolvedEditAuthorization::resolve_for_worktree(context, id, || context.observe_marker(id))
 }
 
 fn create_or_read_worktree_id(context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
