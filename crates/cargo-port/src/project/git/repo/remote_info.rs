@@ -23,20 +23,6 @@ use crate::project::git::support::Comparison;
 use crate::project::git::support::GitReadError;
 use crate::project::git::support::TrackedRef;
 
-/// Whether a project is a plain clone or a fork (has an "upstream" remote).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum GitOrigin {
-    /// The remote configuration could not be read.
-    Unreadable,
-    /// A local-only repo (no origin remote).
-    Local,
-    /// A plain git clone (has "origin" remote).
-    Clone,
-    /// A fork (has an "upstream" remote).
-    Fork,
-}
-
 /// How a single git remote relates to the repo: a plain clone or the fork
 /// origin when an `upstream` remote also exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -190,16 +176,6 @@ pub(super) fn build_remote_info(
         kind,
         push,
     })
-}
-
-pub(super) fn list_remote_names(repo_root: &Path) -> Result<Vec<String>, GitReadError> {
-    let output = support::git_output_logged(repo_root, "remote", &[GIT_REMOTE_COMMAND])?;
-    Ok(output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(String::from)
-        .collect())
 }
 
 /// Extract `owner/repo` from a GitHub URL like `https://github.com/owner/repo`.

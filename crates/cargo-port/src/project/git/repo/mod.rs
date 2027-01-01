@@ -6,11 +6,11 @@ mod workflow_presence;
 
 pub(crate) use history::get_first_commit;
 pub(crate) use info::FirstCommit;
+pub(crate) use info::GitOrigin;
 pub(crate) use info::RemoteList;
 pub(crate) use info::RepoInfo;
 pub(crate) use push_state::PushDisabledReason;
 pub(crate) use push_state::PushState;
-pub(crate) use remote_info::GitOrigin;
 pub(crate) use remote_info::OwnerRepo;
 pub(crate) use remote_info::RemoteFetchUrl;
 pub(crate) use remote_info::RemoteInfo;
