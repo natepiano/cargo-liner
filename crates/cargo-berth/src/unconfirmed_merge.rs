@@ -9,6 +9,7 @@ use crate::git::Reachability;
 use crate::git::RemoteBranchCopy;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::WorktreeContext;
 use crate::reservation::Reservation;
@@ -192,6 +193,7 @@ pub(crate) fn remote_can_confirm_saved_work(
     objects: &OperationObjectReader,
     snapshot: &RepositorySnapshot,
     reservation: &Reservation,
+    observe: impl FnOnce(IntegrationTarget, GitObjectId),
 ) -> bool {
     let Ok(ReservationEvidenceState::Outstanding { protected_tip, .. }) =
         reservation.evidence_state()
@@ -211,11 +213,15 @@ pub(crate) fn remote_can_confirm_saved_work(
     let Ok(proof) = IntegrationProofRef::resolve(objects, branch) else {
         return false;
     };
-    proof.is_remote()
-        && proof
-            .commit(objects)
-            .is_ok_and(|copied| only_local_branch_contains(objects, branch, &copied, saved))
-        && !has_uncommitted_change(objects, reservation, &reservation.landing_scopes())
+    if !proof.is_remote() {
+        return false;
+    }
+    let Ok(copied) = proof.commit(objects) else {
+        return false;
+    };
+    let only_local = only_local_branch_contains(objects, branch, &copied, saved);
+    observe(target, copied);
+    only_local && !has_uncommitted_change(objects, reservation, &reservation.landing_scopes())
 }
 
 /// Whether the local `branch` contains `work`, and the commit that judges a merge does not.

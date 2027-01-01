@@ -138,6 +138,9 @@ use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
+use crate::pass_times::BeforeRead;
+use crate::pass_times::DecisionTime;
+use crate::pass_times::PassReason;
 use crate::reservation;
 use crate::reservation::DurableScopedPatchComparison;
 use crate::reservation::EditBlockingStatus;
@@ -2739,6 +2742,7 @@ fn reconcile_with_open_ledger(
         request,
         &TargetUpstreams::default(),
         report_reservations,
+        PassReason::current(),
     )?;
     if report
         .covers
@@ -2754,9 +2758,11 @@ fn reconcile_with_open_ledger(
             request,
             &report.target_upstreams,
             report_reservations,
+            PassReason::NewCover,
         )?;
         report = report.followed_by(covered);
     }
+    let mut saved_work_observation = None;
     // The journal shows no merge when only the local target has the saved work. A release by hand
     // then reads the remote, because the push can be there already. Without a permitted read, the
     // answer must stay the same as for an unpushed merge.
@@ -2771,6 +2777,7 @@ fn reconcile_with_open_ledger(
                     &report.object_reader,
                     &report.repository_snapshot,
                     reservation,
+                    |target, commit| saved_work_observation = Some((target, commit)),
                 )
             })
     {
@@ -2783,9 +2790,21 @@ fn reconcile_with_open_ledger(
     // No journal lock is held here, so other agents do not wait for the network.
     if matches!(request.target_upstream_reads, TargetUpstreamReads::Allowed)
         && matches!(
-            report
-                .target_upstreams
-                .read_awaited(repository.context().repository_root()),
+            report.target_upstreams.read_awaited(
+                repository.context().repository_root(),
+                |target| {
+                    if let Some((branch, commit)) = &saved_work_observation
+                        && branch == target
+                    {
+                        return BeforeRead::observed(&report.object_reader, target, Some(commit));
+                    }
+                    BeforeRead::from_pass(
+                        &report.object_reader,
+                        target,
+                        report.repository_snapshot.targets().get(target),
+                    )
+                },
+            ),
             UpstreamReadOutcome::Updated
         )
     {
@@ -2797,7 +2816,11 @@ fn reconcile_with_open_ledger(
             request,
             &report.target_upstreams,
             report_reservations,
+            PassReason::RemoteRead,
         )?;
+        report
+            .target_upstreams
+            .compare_awaited(&confirmed.object_reader, &confirmed.repository_snapshot);
         report = report.followed_by(confirmed);
     }
     Ok(report)
@@ -2810,7 +2833,9 @@ fn reconcile_with_open_ledger_once(
     request: ReconciliationRequest<'_>,
     target_upstreams: &TargetUpstreams,
     report_reservations: ReportReservations<'_>,
+    reason: PassReason,
 ) -> Result<ReconciliationReport, ReconcileError> {
+    let _reason = reason.enter();
     let worktree_context = initial_repository.context();
     let requested = request.merged_run_endings.requested();
     let mut observation_pass = ReconciliationObservationPass::SharedInitial;
@@ -2824,6 +2849,7 @@ fn reconcile_with_open_ledger_once(
                     journal_mutation_actor.worktree_id,
                     journal_mutation_actor.coordination_run_id,
                     |state| {
+                        let _time = DecisionTime::start();
                         let observation = observation_pass.bind(state, initial_repository);
                         let rewrite_repository = observation.repository();
                         let preflight = match read_rewrite_preflight(
@@ -2895,19 +2921,25 @@ fn reconcile_with_open_ledger_once(
                     },
                     LedgerCommittedActionError::Action(error) => error,
                 })?;
-            match outcome {
-                LedgerReconciliationOutcome::Appended {
-                    output: mut report,
-                    session_mapping_publication,
-                } => {
-                    report.session_mapping_publication = session_mapping_publication;
-                    Ok(report)
-                },
-                LedgerReconciliationOutcome::Rejected(error) => Err(error),
-            }
+            reconciliation_report(outcome)
         },
         |error| matches!(error, ReconcileError::RewriteSubjectChanged(_)),
     )
+}
+
+fn reconciliation_report(
+    outcome: LedgerReconciliationOutcome<ReconcileError, ReconciliationReport>,
+) -> Result<ReconciliationReport, ReconcileError> {
+    match outcome {
+        LedgerReconciliationOutcome::Appended {
+            output: mut report,
+            session_mapping_publication,
+        } => {
+            report.session_mapping_publication = session_mapping_publication;
+            Ok(report)
+        },
+        LedgerReconciliationOutcome::Rejected(error) => Err(error),
+    }
 }
 
 /// Retry a preflight invalidated by a concurrent transaction, at most three times.
@@ -2921,6 +2953,7 @@ pub(crate) fn retry_rewrite_reconciliation<Output, Failure>(
         if !result.as_ref().is_err_and(&subject_changed) {
             break;
         }
+        let _reason = PassReason::RewriteChanged.enter();
         result = attempt();
     }
     result
@@ -9705,6 +9738,7 @@ mod tests {
     use super::ForeignHolderRead;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::HistoricalIntegrationCandidateDiscovery as Discovery;
+    use super::PassReason;
     use super::ReconcileError;
     use super::ReconciliationScopedPatchEvaluationBudget;
     use super::RewriteTargetJudgment;
@@ -11532,6 +11566,9 @@ mod tests {
         super::retry_rewrite_reconciliation(
             || {
                 attempts += 1;
+                if attempts > 1 {
+                    assert_eq!(PassReason::current(), PassReason::RewriteChanged);
+                }
                 if attempts < 3 {
                     Err(ReconcileError::RewriteSubjectChanged(id))
                 } else {

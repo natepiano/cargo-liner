@@ -894,10 +894,12 @@ impl Cli {
         });
         let interactive = matches!(&self.command, Command::Board(arguments) if !arguments.json_output.json)
             && matches!(tui::terminal_attachment(), TerminalAttachment::Attached);
-        let status = self.dispatch();
-        if !interactive {
-            slow_call::record(route.name(), started.elapsed());
+        if interactive {
+            return self.dispatch();
         }
+        slow_call::begin();
+        let status = self.dispatch();
+        slow_call::record(route.name(), started.elapsed());
         status
     }
 

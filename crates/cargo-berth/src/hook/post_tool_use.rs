@@ -52,6 +52,7 @@ use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::output::PostToolUseRendering;
 use crate::output::UndecidedIncursions;
+use crate::pass_times::PassReason;
 use crate::presentation;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
@@ -674,6 +675,7 @@ fn live_incursion_state() -> LiveIncursionState {
     let Ok(directory) = session::command_directory() else {
         return LiveIncursionState::NotStarted;
     };
+    let _reason = PassReason::Incursion.enter();
     match reconcile::reconcile_for_incursion_alert(&directory) {
         Ok(Enrollment::Enrolled(report)) => LiveIncursionState::Read(Box::new(report)),
         Ok(Enrollment::Unconfigured { .. }) => LiveIncursionState::NotStarted,

@@ -105,6 +105,7 @@ use crate::output::ReleaseDiagnostic;
 use crate::output::ReleaseNextStep;
 use crate::output::ReleasePassNotices;
 use crate::output::ReleaseReservationState;
+use crate::pass_times::PassReason;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
@@ -140,6 +141,7 @@ use crate::reservation::phase_boundary::ProvedCheckpoint;
 use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
+use crate::target_upstreams::ReleaseRead;
 use crate::target_upstreams::TargetUpstreams;
 use crate::unconfirmed_merge;
 use crate::worktree::WorktreeHead;
@@ -230,6 +232,7 @@ pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
     ) && first.saved_checkpoint()
     {
         let id = release_request.reservation_id;
+        let _reason = PassReason::ReleaseCheckpoint.enter();
         let (second, notices) = ledger::without_mutation_lock_wait(|| release(release_request));
         let second = if second.needs_release_state() {
             recover_release_state(second, id)
@@ -329,7 +332,12 @@ fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNoti
         let objects = &reconciliation_report.object_reader;
         let snapshot = &reconciliation_report.repository_snapshot;
         let output = if observed.reservation(id).is_ok_and(|reservation| {
-            unconfirmed_merge::remote_can_confirm_saved_work(objects, snapshot, reservation)
+            unconfirmed_merge::remote_can_confirm_saved_work(
+                objects,
+                snapshot,
+                reservation,
+                |_, _| {},
+            )
         }) && let Some(step) =
             unconfirmed_merge::local_only_merge(objects, id, unread.target.short_name())
         {
@@ -435,8 +443,8 @@ fn release_reconciled_request(
     };
     let release_result = match checkpoint_release(target_upstreams) {
         // Another reservation can share this read. Git runs without the journal lock.
-        Err(ReleaseError::UnreadTargetUpstream(target)) => {
-            match target_upstreams.read_target(invocation_directory, &target) {
+        Err(ReleaseError::UnreadTargetUpstream(request)) => {
+            match target_upstreams.read_target(invocation_directory, *request) {
                 Ok(()) => checkpoint_release(target_upstreams),
                 Err(unread) => {
                     return OutputEnvelope::release_target_unread(id, unread)
@@ -918,8 +926,8 @@ fn release_rejection_error(
             target: Box::new(target),
             refusal,
         },
-        ReleaseRejection::UnreadTargetUpstream(target) => {
-            ReleaseError::UnreadTargetUpstream(Box::new(target))
+        ReleaseRejection::UnreadTargetUpstream(request) => {
+            ReleaseError::UnreadTargetUpstream(Box::new(request))
         },
         ReleaseRejection::RequiresReconcileFirst => {
             ReleaseError::RequiresReconcileFirst(reservation_id)
@@ -1089,20 +1097,16 @@ fn release_operation_for_request(
             if let ReleasePlan::Append(append) = &plan
                 && matches!(append.operation, JournalOperation::Release { .. })
             {
+                let tip = append.integration_tip();
                 if let ReservationJudgingBranch::ReservationTarget(branch) = judging_branch {
-                    require_release_cover(
-                        context.observation.covers,
-                        branch,
-                        &append.prerequisites,
-                    )?;
+                    require_release_cover(context.observation.covers, branch, tip)?;
                 }
-                if context
-                    .target_upstreams
-                    .awaits_read(&context.repository.object_reader(), judging_branch.target())
-                {
-                    return Err(ReleaseRejection::UnreadTargetUpstream(
-                        judging_branch.target().clone(),
-                    ));
+                if let Some(request) = context.target_upstreams.release_read(
+                    &context.repository.object_reader(),
+                    judging_branch.target(),
+                    tip,
+                ) {
+                    return Err(ReleaseRejection::UnreadTargetUpstream(request));
                 }
             }
             Ok(plan)
@@ -1114,15 +1118,8 @@ fn release_operation_for_request(
 fn require_release_cover(
     covers: &TargetCovers,
     target: &IntegrationTarget,
-    prerequisites: &[JournalOperation],
+    tip: Option<&GitObjectId>,
 ) -> Result<(), ReleaseRejection> {
-    let tip = prerequisites.iter().find_map(|operation| match operation {
-        JournalOperation::EvidenceRevalidated {
-            status: IntegrationEvidenceStatus::Integrated { trunk_oid, .. },
-            ..
-        } => Some(trunk_oid),
-        _ => None,
-    });
     tip.ok_or(CoverCause::TargetChanged)
         .and_then(|tip| covers.decision(target).at_tip(tip))
         .map_err(|cause| ReleaseRejection::Uncovered(Box::new((target.clone(), cause))))
@@ -1317,6 +1314,7 @@ fn operation_for_state(
         scopes: &landing_scopes,
         merge_extent: reservation.merge_extent(),
         observed_integration: context.observation.integration,
+        target_upstreams: context.target_upstreams,
     };
     match evidence_state {
         ReservationEvidenceState::Active { .. } => {
@@ -1711,7 +1709,9 @@ fn absent_holder_checkpoint(
             "the old holder identity is absent but Git cannot confirm an unused path",
         )));
     }
-    let trunk_oid = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
+    let trunk_oid = context
+        .target_upstreams
+        .current_trunk(&repository.object_reader(), trunk)
         .map_err(ReleaseRejection::Git)?;
     git::require_checkpoint_ancestry(root, head, &trunk_oid).map_err(reject)?;
     if !matches!(
@@ -1771,11 +1771,12 @@ fn release_evidence(result: ReleaseEvidence) -> (IntegrationEvidenceStatus, Rele
 
 impl ReleaseRepositoryContext<'_> {
     fn current_trunk(&self) -> Result<GitObjectId, ReleaseDiagnostic> {
-        reservation::current_trunk(
-            &self.repository.object_reader(),
-            self.judging_branch.target().short_name(),
-        )
-        .map_err(|error| ReleaseDiagnostic::GitFailure(error.to_string()))
+        self.target_upstreams
+            .current_trunk(
+                &self.repository.object_reader(),
+                self.judging_branch.target(),
+            )
+            .map_err(|error| ReleaseDiagnostic::GitFailure(error.to_string()))
     }
 
     /// The short name of the ref that supplies the proof, such as `origin/main` or `main`.
@@ -2521,6 +2522,7 @@ struct ReleaseRepositoryContext<'repository> {
     /// The observed paths used when the target lacks the protected tip.
     merge_extent:         &'repository MergeExtent,
     observed_integration: ObservedIntegration<'repository>,
+    target_upstreams:     &'repository TargetUpstreams,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2718,6 +2720,19 @@ impl ReleaseAppend {
                 protected_tip,
             },
         }
+    }
+
+    /// The cover check and the remote read use the same transaction evidence.
+    fn integration_tip(&self) -> Option<&GitObjectId> {
+        self.prerequisites
+            .iter()
+            .find_map(|operation| match operation {
+                JournalOperation::EvidenceRevalidated {
+                    status: IntegrationEvidenceStatus::Integrated { trunk_oid, .. },
+                    ..
+                } => Some(trunk_oid),
+                _ => None,
+            })
     }
 
     /// Add `notice` to the response.
@@ -3274,7 +3289,7 @@ enum ReleaseRejection {
     },
     Uncovered(Box<(IntegrationTarget, CoverCause)>),
     /// Only a read of the remote can confirm the merge that ends this reservation.
-    UnreadTargetUpstream(IntegrationTarget),
+    UnreadTargetUpstream(ReleaseRead),
     RequiresReconcileFirst,
     Replay(ReservationReplayError),
     Git(GitError),
@@ -3299,7 +3314,7 @@ enum ReleaseError {
         target:         Box<IntegrationTarget>,
         refusal:        CheckpointRefusal,
     },
-    UnreadTargetUpstream(Box<IntegrationTarget>),
+    UnreadTargetUpstream(Box<ReleaseRead>),
     RequiresReconcileFirst(ReservationId),
     EdgeReplay(PathBuf, EdgeReplayError),
 }
@@ -3339,10 +3354,10 @@ impl Display for ReleaseError {
                 refusal,
             } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal, recovery),
             Self::Uncovered(detail) => formatter.write_str(&detail.1.step()),
-            Self::UnreadTargetUpstream(target) => write!(
+            Self::UnreadTargetUpstream(request) => write!(
                 formatter,
                 "only the remote can confirm a merge into {}",
-                target.short_name()
+                request.target.short_name()
             ),
             Self::RequiresReconcileFirst(id) => {
                 write!(formatter, "reservation {id} requires reconciliation")
@@ -3575,6 +3590,7 @@ mod tests {
     use super::ReleaseRepositoryContext;
     use super::ReleaseRetentionPlan;
     use super::Reservation;
+    use super::TargetUpstreams;
     use super::evidence_operation;
     use super::integrated_release_operation;
     use super::release_error_output;
@@ -3881,6 +3897,7 @@ mod tests {
             scopes: reservation.scopes(),
             merge_extent: &extent,
             observed_integration: ObservedIntegration::NoHistoricalProof,
+            target_upstreams: &TargetUpstreams::default(),
         };
         let tip = tip.parse()?;
         let release_append = evidence_append(

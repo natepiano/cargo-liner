@@ -1057,6 +1057,16 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   An automatic compaction and its wait for the journal lock count as `Validation`.
   `LockWait` covers only the mutation lock.
   During drift, `HolderWorktrees` can include time that holder checks spend waiting for the status of the caller's worktree.
+- `passes` lists decisions in order, with the `reason` and elapsed `ms` for each decision.
+  Each decision in `reconcile_with_open_ledger_once` counts as one reconciliation pass.
+  Outside reconciliation, only claim and drift decisions that repeat because a file decision changed count.
+  Each independent sequence starts with `First`. The first entry always says `First`, even if capacity recovery starts it.
+  Count entries for passes. Count entries with a reason other than `First` for repeats.
+  A line without `passes` comes from an older program.
+- `remote_reads` lists each attempted branch read once. The recorder omits an empty list.
+  The `result` is `Updated` or `Failed`. A successful read can confirm a merge without a change to the target.
+  The `target` is `Moved` or `Unchanged` when both commits use the same known proof ref.
+  A failed read, a failed confirmation pass, a missing commit or a different or unknown proof ref gives `Unknown`.
 - `holders` counts unreleased reservations in the first reconciliation pass.
   `reserved_files` counts their file scopes. The count excludes tree scopes.
   Both counts are `null` without reconciliation, as on the usual edit hook path for a file the caller already holds.
@@ -1112,6 +1122,20 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   A build with `cargo-style` can enable that feature.
   The Git and status totals can include overlapping intervals. Do not add them to the step times.
 
+### Reasons for another pass
+
+| Reason | What starts the pass |
+| --- | --- |
+| `LostRace` | The journal or session file changed during preparation. |
+| `MissingHistory` | The decision requested history that the ledger had yet to load. |
+| `NewCover` | A new branch cover needs a check. |
+| `RemoteRead` | A confirmation pass follows a batch with at least one successful remote read. |
+| `RewriteChanged` | The reservation lost its outstanding state or its proof revision no longer matches the rewrite. |
+| `Incursion` | The Bash hook checks which incursions remain open. |
+| `ReleaseCheckpoint` | A release saved a checkpoint and checks the reservation again. |
+| `ClaimCapacity` | A claim reached the reservation limit and checks for free places. |
+| `FileDecision` | The journal and session file stayed current, but the decision about a file changed. |
+
 ### Cost at or below two seconds
 
 The recorder starts no Git process, reads no file and writes nothing.
@@ -1126,6 +1150,13 @@ A completed comparison of committed paths inside the program adds two clock read
 A comparison that requires Git adds three clock reads and one short lock for the record.
 Each Git fallback adds the clock reads for its Git processes.
 Each complete pass adds four clock reads for `IdentityFiles`.
+The recorder checks whether the process has initialized the mutex in `OnceLock`. It saves and restores the reason on the current thread.
+An untimed file decision checks only the reason. A timed decision adds two clock reads and one mutex acquisition.
+A remote result adds one mutex acquisition and no clock read.
+Each comparison with matching proof refs takes the mutex again, even for a repeat comparison.
+The recorder searches cached maps, copies proof names and shares commit IDs.
+The branch map uses larger entries. The next pass copies its keys. Release and claim also copy the map.
+The lists allocate space as they grow. Only a slow call locks and copies both lists for JSON output.
 Drift logs reuse the process time. A short log adds no clock read, hash or path list.
 A qualifying log can allocate two marks and space in the list. The recorder copies the list only for a slow call.
 When a Git process ends, the recorder updates the total and maximum times under one mutex.
@@ -1136,7 +1167,7 @@ It copies the operation name only when the process sets a new maximum.
 The interactive board, argument errors and calls that end before the program finds the ledger directory produce no line.
 The recorder creates no directory. A missing or unwritable directory prevents a record.
 A signal or a panic on the main thread can prevent a record.
-Unknown values are `null`. The record excludes arguments, paths and file contents.
+Unknown measurements use `null`. An unknown target change uses `Unknown`. The record excludes arguments, paths and file contents.
 
 The recorder ignores write errors. It appends a line directly if the file stays within 1 MiB.
 Otherwise, it reads the file and keeps the newest complete lines that fit in 512 KiB.

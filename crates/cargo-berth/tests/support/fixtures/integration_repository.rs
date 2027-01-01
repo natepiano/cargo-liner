@@ -20,6 +20,7 @@ use super::constants::REPOSITORY_DIRECTORY_NAME;
 use super::constants::SESSION_ENVIRONMENT;
 use super::directory_snapshot::DirectorySnapshot;
 use super::exit_code;
+use super::fixture_command::FixtureCommand;
 use super::fixture_directory;
 use super::git_driver::GitDriver;
 use super::git_driver::OptionalLocks;
@@ -29,6 +30,7 @@ use super::integration_constants::JOURNAL_PATH;
 use super::integration_constants::PENDING_PREFIX;
 use super::integration_constants::RESERVATION_OPEN_EXIT_CODE;
 use super::integration_constants::SECOND_RUN;
+use super::integration_constants::SLOW_CALL_LIMIT_ENVIRONMENT;
 use super::recorded_history;
 use super::repository_seed;
 use super::repository_template::IdentityRenewal;
@@ -770,7 +772,30 @@ impl IntegrationRepository {
     /// Panics if the command fails or returns invalid JSON.
     #[must_use]
     pub fn board_at(executable: &'static str, root: &Path) -> Value {
-        let output = berth_output(executable, root, &["board", "--json"]);
+        Self::read_board(executable, root, |_| {})
+    }
+
+    /// Read the board with slow call measurements in debug builds.
+    ///
+    /// # Panics
+    /// The test stops if the command fails or returns invalid JSON.
+    #[must_use]
+    pub fn measured_board(&self) -> Value {
+        Self::read_board(self.executable, self.root(), |command| {
+            if cfg!(debug_assertions) {
+                command.env(SLOW_CALL_LIMIT_ENVIRONMENT, "0");
+            }
+        })
+    }
+
+    fn read_board(
+        executable: &'static str,
+        root: &Path,
+        configure: impl FnOnce(&mut FixtureCommand),
+    ) -> Value {
+        let mut command = fixture_command(executable, root, &["board", "--json"]);
+        configure(&mut command);
+        let output = command.bounded_output().expect("read the board");
         exit_code::assert_success(&output);
         json(&output)
     }
@@ -915,13 +940,23 @@ impl IntegrationRepository {
 /// Run `cargo-berth` in `checkout` without the `CARGO_BERTH_RUN` and `CARGO_BERTH_SESSION_ID` of
 /// this process.
 fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -> Output {
-    berth_command::berth_command(executable)
+    fixture_command(executable, checkout, arguments)
+        .bounded_output()
+        .expect("cargo-berth runs")
+}
+
+fn fixture_command(
+    executable: &'static str,
+    checkout: &Path,
+    arguments: &[&str],
+) -> FixtureCommand {
+    let mut command = berth_command::berth_command(executable);
+    command
         .args(arguments)
         .current_dir(checkout)
         .env_remove("CARGO_BERTH_RUN")
-        .env_remove(SESSION_ENVIRONMENT)
-        .bounded_output()
-        .expect("cargo-berth runs")
+        .env_remove(SESSION_ENVIRONMENT);
+    command
 }
 
 /// Check that the release command reports integration.

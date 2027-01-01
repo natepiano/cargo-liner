@@ -6,6 +6,24 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(debug_assertions)]
+use serde_json::Value;
+
+#[cfg(debug_assertions)]
+#[track_caller]
+pub(crate) fn assert_passes(record: &Value, expected: &[&str]) {
+    assert_eq!(
+        record["passes"].as_array().map(Vec::len),
+        Some(expected.len()),
+        "{record}"
+    );
+    for (index, reason) in expected.iter().enumerate() {
+        let pass = &record["passes"][index];
+        assert_eq!(pass["reason"], *reason, "{record}");
+        assert!(pass["ms"].is_u64(), "{record}");
+    }
+}
+
 pub(crate) fn bash_baseline(root: &Path) -> std::io::Result<PathBuf> {
     let id = std::fs::read_to_string(root.join(".git/cargo-berth-worktree-id"))?;
     Ok(root

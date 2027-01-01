@@ -33,6 +33,7 @@ use crate::git::STATUS_PROCESSOR_MICROSECONDS;
 use crate::git::STATUS_READS;
 use crate::ids::RecordedAt;
 use crate::ledger;
+use crate::pass_times::PassTimes;
 
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 static RESERVATIONS: OnceLock<ReservationCounts> = OnceLock::new();
@@ -53,6 +54,8 @@ struct SlowCall {
     git_processes:       u64,
     #[serde(flatten)]
     finished_git:        FinishedGit,
+    #[serde(flatten)]
+    pass_times:          PassTimes,
     scope_comparisons:   u64,
     scope_comparison_ms: u128,
     scope_git_fallbacks: u64,
@@ -72,9 +75,16 @@ pub(crate) fn remember_reservations(holders: usize, reserved_files: usize) {
     });
 }
 
-pub(crate) fn record(call: &'static str, elapsed: Duration) {
+pub(crate) fn begin() {
     #[cfg(debug_assertions)]
     if var_os(SLOW_CALL_LIMIT_ENVIRONMENT).is_none() {
+        return;
+    }
+    PassTimes::enable();
+}
+
+pub(crate) fn record(call: &'static str, elapsed: Duration) {
+    if !PassTimes::enabled() {
         return;
     }
     let Some(directory) = DIRECTORY.get() else {
@@ -113,6 +123,7 @@ fn record_if_slow(
         git_processes: GIT_PROCESSES.load(Ordering::Relaxed),
         scope_git_fallbacks: finished_git.scope_git_fallbacks(),
         finished_git,
+        pass_times: PassTimes::snapshot(),
         scope_comparisons: SCOPE_COMPARISONS.load(Ordering::Relaxed),
         scope_comparison_ms: milliseconds(SCOPE_COMPARISON_MICROSECONDS.load(Ordering::Relaxed)),
         status_reads: STATUS_READS.load(Ordering::Relaxed),
@@ -186,6 +197,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::pass_times::DecisionTime;
 
     #[test]
     fn only_a_call_above_the_limit_creates_a_line() -> Result<(), Box<dyn Error>> {
@@ -200,6 +212,12 @@ mod tests {
                 })
             });
         };
+        PassTimes::enable();
+        drop(DecisionTime::start());
+        let saved = serde_json::to_value(PassTimes::snapshot())?;
+        assert_eq!(saved["passes"][0]["reason"], "First");
+        record(Duration::ZERO);
+        assert!(!path.exists());
         record(SLOW_CALL_LIMIT);
         assert!(!path.exists());
         record(SLOW_CALL_LIMIT + Duration::from_nanos(1));
