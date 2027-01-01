@@ -1109,11 +1109,20 @@ Restore access before you retry. Preserve the time and inode of `commondir`.
 After repository discovery, an edit hook reports an identity read failure without a permission decision.
 
 1. Save the journal and all available identity files before repair.
-2. If a file occupies the entry directory, save it elsewhere and restore the directory.
-3. If Git has the correct ID, save the damaged record elsewhere and run `cargo-berth board`.
-4. If the Git file is absent, restore the matching entry from a verified copy.
-5. Verify that the entry contains the correct ID and the Git identity file is gone.
-6. Check the holder ID and run with `cargo-berth board --json`.
+2. If only the modification time of `commondir` changed, restore it from `identity.json` and continue at step 6.
+   Use `mark.Linked.seconds` and `mark.Linked.nanoseconds`. Pad the nanoseconds on the left with zeros to nine digits.
+   For `mark.LinkedWholeSecond`, use its `seconds` and `000000000` for the nanoseconds.
+   Replace `<registration>` with the Git registration directory. This command preserves the birth time and inode.
+
+   ```text
+   touch -m -d @<seconds>.<nine digits of nanoseconds> <registration>/commondir
+   ```
+
+3. If a file occupies the entry directory, save it elsewhere and restore the directory.
+4. If Git has the correct ID, save the damaged record elsewhere and run `cargo-berth board`.
+5. If the Git file is absent, restore the matching entry from a verified copy.
+6. Verify that the entry contains the correct ID and the Git identity file is gone.
+7. Check the holder ID and run with `cargo-berth board --json`.
 
 A successful board command can still use the Git identity when migration fails.
 

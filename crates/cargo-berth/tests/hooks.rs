@@ -373,7 +373,8 @@ fn assert_no_checkout_files(directory: &Path) -> TestResult {
         let name = item?.file_name();
         assert!(
             !name.to_string_lossy().starts_with("cargo-berth-"),
-            "{name:?}"
+            "{}",
+            name.display()
         );
     }
     Ok(())

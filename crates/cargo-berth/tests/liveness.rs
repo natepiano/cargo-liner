@@ -5370,10 +5370,29 @@ fn lost_identity_requires_a_readable_matching_mark() {
     fs::remove_dir(&mark).expect("remove the directory");
     fs::rename(admin.join("saved"), &mark).expect("restore commondir");
     let commondir = File::open(&mark).expect("open commondir");
+    let original_time = commondir
+        .metadata()
+        .expect("read commondir metadata")
+        .modified()
+        .expect("read the modification time");
     commondir
         .set_modified(std::time::UNIX_EPOCH + Duration::from_hours(1_139_568))
         .expect("change the mark");
-    assert!(!run_berth(&checkout, &["board", "--json"]).status.success());
+    let mismatch = run_berth(&checkout, &["board", "--json"]);
+    assert!(!mismatch.status.success());
+    let response = json_output(&mismatch);
+    let repair = response["message"].as_str().expect("read the repair");
+    assert!(
+        repair.contains(
+            "If only the commondir modification time changed, restore it from the mark in identity.json.",
+        ),
+        "{repair}"
+    );
+    commondir
+        .set_modified(original_time)
+        .expect("restore the modification time");
+    complete_pass(&checkout);
+    assert_eq!(entry_id(&admin), recovered);
     rewrite_registration(&admin);
     set_registration_time(&checkout, 123);
     complete_pass(&checkout);
