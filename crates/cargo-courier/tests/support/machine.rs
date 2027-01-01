@@ -36,7 +36,10 @@ impl Machine {
                     "aliases=local remote\nlocal.hosts={host}\nremote.hosts=elsewhere.invalid\n"
                 ),
             ),
-            ("waits.conf", "size.short.seconds=30\n".to_owned()),
+            (
+                "waits.conf",
+                "size.short.seconds=3600\nstall_alert.minutes=5\n".to_owned(),
+            ),
             ("user_zone.conf", "zone=UTC\n".to_owned()),
             (
                 "send_repeat_guard.conf",
@@ -52,6 +55,7 @@ courier.mailbox.routine_bytes=131072
 courier.mailbox.urgent_messages=8
 courier.mailbox.urgent_bytes=65536
 courier.alert.duty=mail-alerts
+courier.alert.phone_command=~/alert --channel mail
 producer_batch_minutes=15
 session_batch_minutes=15
 "
@@ -80,20 +84,16 @@ session_batch_minutes=15
         sender["former_names"] = json!(["shared"]);
         let mut reader = member(INBOX, "reader", READER, "local");
         reader["former_names"] = json!(["shared", "previous"]);
-        let mut worker = member(
-            "s00000000003",
-            "helper",
-            "00000000-0000-4000-8000-000000000003",
-            "local",
-        );
-        worker["kind"] = json!("worker");
-        let mut test_worker = member(
-            "s00000000008",
-            "assistant",
-            "00000000-0000-4000-8000-000000000008",
-            "local",
-        );
-        test_worker["kind"] = json!("test_worker");
+        let worker = json!({
+            "id": "s00000000003", "name": "helper", "kind": "worker", "role": "implement",
+            "home": root.join(".claude"), "parent": INBOX,
+            "current_session": "00000000-0000-4000-8000-000000000003"
+        });
+        let test_worker = json!({
+            "id": "s00000000008", "name": "assistant", "kind": "test_worker", "role": "review",
+            "home": root.join(".claude"), "parent": INBOX,
+            "current_session": "00000000-0000-4000-8000-000000000008"
+        });
         let remote = member(
             "s00000000004",
             "away",
@@ -137,21 +137,29 @@ session_batch_minutes=15
     }
 
     pub(crate) fn command(&self, words: &[&str]) -> Command {
+        // The Linux unit test runs its own test executable in the private home.
+        let binary = option_env!("CARGO_BIN_EXE_cargo-courier").unwrap_or("/proc/self/exe");
+        let mut command = self.program(Path::new(binary));
+        command.args(words);
+        if words.first() == Some(&"send") {
+            command.env("CODEX_THREAD_ID", SENDER);
+        }
+        command
+    }
+
+    pub(crate) fn program(&self, path: &Path) -> Command {
         let root = self.0.path();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-courier"));
+        let mut command = Command::new(path);
         command
             .env_clear()
             .current_dir(root)
             .env("HOME", root)
+            .env("XDG_RUNTIME_DIR", root)
             .env("PATH", root)
             .env("XDG_STATE_HOME", root.join("state"))
             .env("STAFF_FILE", root.join("staff.json"))
             .env("CONF_DIR", root.join("conf"))
-            .env("CLAUDE_CODE_SESSION_ID", READER)
-            .args(words);
-        if words.first() == Some(&"send") {
-            command.env("CODEX_THREAD_ID", SENDER);
-        }
+            .env("CLAUDE_CODE_SESSION_ID", READER);
         command
     }
 }

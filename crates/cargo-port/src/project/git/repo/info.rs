@@ -6,7 +6,6 @@ use serde::Serialize;
 use super::history;
 use super::push_state::PushUrlSetting;
 use super::remote_info;
-use super::remote_info::GitOrigin;
 use super::remote_info::RemoteInfo;
 use super::remote_info::RemoteResolveContext;
 use super::remote_info::UpstreamRemote;
@@ -21,6 +20,7 @@ use crate::project::git::constants::GIT_CONFIG_REMOTE_PREFIX;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_PATTERN;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_SUFFIX;
 use crate::project::git::constants::GIT_GET_REGEXP_ARG;
+use crate::project::git::constants::GIT_REMOTE_COMMAND;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
 use crate::project::git::head_state;
 use crate::project::git::probes;
@@ -55,6 +55,20 @@ pub(crate) enum FirstCommit {
     #[default]
     AwaitingProbe,
     Probed(CommitDate),
+}
+
+/// Whether a project is a plain clone or a fork (has an "upstream" remote).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum GitOrigin {
+    /// The remote configuration could not be read.
+    Unreadable,
+    /// A local-only repo (no origin remote).
+    Local,
+    /// A plain git clone (has "origin" remote).
+    Clone,
+    /// A fork (has an "upstream" remote).
+    Fork,
 }
 
 /// Repo-level metadata: state that is the same across every checkout of
@@ -128,8 +142,9 @@ impl RepoInfo {
             });
 
         let remotes = (|| {
-            let (remote_names, pushurls) = run_independent_probes(
-                || remote_info::list_remote_names(&repo_root),
+            // Run local probes outside Rayon so network work in its pool cannot delay them.
+            let (remote_names, pushurls) = tui_pane::run_scoped_pair(
+                || list_remote_names(&repo_root),
                 || list_remote_pushurls(&repo_root),
             );
             let remote_names = remote_names?;
@@ -171,6 +186,16 @@ impl RepoInfo {
     }
 }
 
+fn list_remote_names(repo_root: &Path) -> Result<Vec<String>, GitReadError> {
+    let output = support::git_output_logged(repo_root, "remote", &[GIT_REMOTE_COMMAND])?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 /// Batch-read every `remote.<name>.pushurl` value with a single
 /// `git config --get-regexp` shell-out. Returns a map keyed by remote
 /// name (with `remote.` and `.pushurl` stripped).
@@ -204,20 +229,6 @@ fn list_remote_pushurls(repo_root: &Path) -> Result<HashMap<String, String>, Git
     Ok(map)
 }
 
-/// Run local probes on their own threads so network work in rayon cannot delay them.
-fn run_independent_probes<A: Send, B: Send>(
-    left: impl FnOnce() -> A + Send,
-    right: impl FnOnce() -> B + Send,
-) -> (A, B) {
-    std::thread::scope(|scope| {
-        let left = scope.spawn(left);
-        let right = scope.spawn(right);
-        let left = probes::finish_probe(left);
-        let right = probes::finish_probe(right);
-        (left, right)
-    })
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -226,7 +237,6 @@ fn run_independent_probes<A: Send, B: Send>(
 mod tests {
     use super::RepoInfo;
     use super::ResolvedBranch;
-    use super::run_independent_probes;
 
     const TEST_CALLER_POOL_THREADS: usize = 1;
     const TEST_CALLER_POOL_CREATION_FAILURE: &str = "create probe caller pool";
@@ -254,7 +264,7 @@ mod tests {
         thread_pool.install(|| {
             assert!(rayon::current_thread_index().is_some());
             let (left, right) =
-                run_independent_probes(rayon::current_thread_index, rayon::current_thread_index);
+                tui_pane::run_scoped_pair(rayon::current_thread_index, rayon::current_thread_index);
             assert!(
                 left.is_none(),
                 "left probe must not queue behind rayon work"

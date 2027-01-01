@@ -16,7 +16,6 @@ use std::time::UNIX_EPOCH;
 use rustix::fs::OFlags;
 use rustix::fs::inotify;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 
 use super::constants::PRIVATE_FILE_MODE;
 use super::constants::SIGNALED;
@@ -31,6 +30,7 @@ use crate::mailbox::MailName;
 use crate::mailbox::QuietPeriod;
 use crate::outcome;
 use crate::outcome::Problem;
+use crate::routing::Pause;
 
 #[derive(Deserialize)]
 struct Staff {
@@ -40,7 +40,8 @@ struct Staff {
 #[derive(Deserialize)]
 struct Agent {
     id:     String,
-    paused: Option<IgnoredAny>,
+    #[serde(default)]
+    paused: Pause,
 }
 
 pub(super) enum StaffWatch {
@@ -75,7 +76,7 @@ impl StaffWatch {
         Ok(paused(&path, id))
     }
 
-    fn stop(&mut self, events: &OwnedFd) -> Result<(), Problem> {
+    pub(super) fn stop(&mut self, events: &OwnedFd) -> Result<(), Problem> {
         if let Self::Watching(descriptor) = *self {
             inotify::remove_watch(events, descriptor)
                 .map_err(|error| outcome::failed("stop watching staff folder", error))?;
@@ -93,7 +94,8 @@ pub(super) enum Deadline {
 }
 
 pub(super) struct Batch {
-    names:               String,
+    pub(super) names:    String,
+    pub(super) held:     bool,
     pub(super) count:    usize,
     pub(super) deadline: Deadline,
 }
@@ -140,7 +142,7 @@ fn paused(path: &Path, id: &str) -> bool {
     staff
         .rows
         .iter()
-        .any(|row| row.id == id && row.paused.is_some())
+        .any(|row| row.id == id && row.paused == Pause::Active)
 }
 
 pub(super) fn now() -> Duration {
@@ -175,6 +177,7 @@ pub(super) fn scan(
     let quiet = QuietPeriod::read(folder);
     let mut batch = Batch {
         names:    String::new(),
+        held:     false,
         count:    0,
         deadline: Deadline::OnChange,
     };
@@ -215,9 +218,6 @@ pub(super) fn scan(
             batch.signal(&name, state);
         }
     }
-    // A due signal can still need the watch for a missing Codex account.
-    if !held && batch.count == 0 {
-        staff.stop(events)?;
-    }
+    batch.held = held;
     Ok(batch)
 }

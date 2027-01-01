@@ -3,12 +3,16 @@
 use std::env;
 use std::path::PathBuf;
 
+use rustix::process;
+
 // Addresses
 pub(crate) const CLAUDE_CONVERSATION: &str = "session";
 pub(crate) const CODEX_CONVERSATION: &str = "codex";
 pub(crate) const CONVERSATION_LENGTH: usize = 48;
 pub(crate) const CONVERSATION_MARK: char = ':';
-pub(crate) const OTHER_PREFIXES: [&str; 2] = ["uds:", "worker:"];
+pub(crate) const WORKER_PREFIX: &str = "worker:";
+pub(crate) const WORKER_HINT: &str = "Use worker:<unit>/<worker>.";
+pub(crate) const OTHER_PREFIXES: [&str; 2] = ["uds:", WORKER_PREFIX];
 pub(crate) const STAFF_ID_LENGTH: usize = 12;
 pub(crate) const STAFF_ID_LETTER: char = 's';
 pub(crate) const STAFF_PREFIX: &str = "staff:";
@@ -90,10 +94,17 @@ pub(crate) fn zone_folders() -> Vec<PathBuf> {
         .collect()
 }
 
-fn in_home(path: &str) -> Result<PathBuf, HomeError> {
+pub(crate) fn in_home(path: &str) -> Result<PathBuf, HomeError> {
     path_variable(HOME)
         .map(|home| home.join(path))
         .ok_or(HomeError)
+}
+
+pub(crate) fn runtime_folder() -> PathBuf {
+    absolute_path_variable("XDG_RUNTIME_DIR").unwrap_or_else(|| {
+        let uid = process::getuid().as_raw();
+        PathBuf::from(format!("/run/user/{uid}"))
+    })
 }
 
 /// A folder of the XDG rules, which tell a program to ignore a relative path.

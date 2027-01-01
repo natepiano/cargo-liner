@@ -1,14 +1,18 @@
 //! Delivery to a staff mailbox.
 
 mod support;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 use std::process::Stdio;
 use std::sync::Barrier;
 use std::thread;
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde_json::Value;
 use serde_json::json;
 use support::entries;
@@ -95,16 +99,23 @@ fn refused_addresses_leave_the_mailbox_tree_absent() -> io::Result<()> {
     let tree = machine.state().join("mailboxes");
     let before = machine.snapshot()?;
     assert!(!tree.try_exists()?);
-    let worker = &["is a worker", "send.py"][..];
+    let path = machine.0.path().join("staff.json");
+    let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for index in [2, 7] {
+        staff["rows"][index]["parent"] = json!("s00000000004");
+    }
+    fs::write(path, staff.to_string())?;
+    let worker = &["is a worker", "worker:<unit>/<worker>"][..];
+    let remote = &["remote", "not on this machine", "send.py"][..];
     for (address, details) in [
         ("unknown", &[][..]),
         ("shared", &["writer", "reader"]),
         ("helper", worker),
-        ("staff:s00000000003", worker),
-        ("session:00000000-0000-4000-8000-000000000003", worker),
+        ("staff:s00000000003", remote),
+        ("session:00000000-0000-4000-8000-000000000003", remote),
         ("assistant", worker),
-        ("staff:s00000000008", worker),
-        ("session:00000000-0000-4000-8000-000000000008", worker),
+        ("staff:s00000000008", remote),
+        ("session:00000000-0000-4000-8000-000000000008", remote),
         ("away", &["remote", "not on this machine", "send.py"]),
     ] {
         let output = machine.send(address, "draft").output()?;
@@ -244,12 +255,67 @@ fn only_message(machine: &Machine) -> io::Result<Value> {
     Ok(serde_json::from_slice(&fs::read(&paths[0])?)?)
 }
 
+fn check_program_address(address: &str, body: &str) -> io::Result<()> {
+    let worker = "s00000000003";
+    for (session, sender) in [
+        ("", "night-check"),
+        (READER, "night-check, started by reader"),
+    ] {
+        let machine = Machine::new(&[])?;
+        let output = machine
+            .send(address, body)
+            .arg("--program=night-check")
+            .env_remove("CODEX_THREAD_ID")
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .output()?;
+        if address == "helper" {
+            refused(&output);
+            let reason = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                reason.contains("helper is a worker. Use worker:<unit>/<worker>."),
+                "{reason}"
+            );
+            assert!(!machine.mailbox(worker).try_exists()?);
+            assert_eq!(
+                entries(&machine.mailbox("s00000000005").join("new"))?.len(),
+                1
+            );
+            continue;
+        }
+        let id = saved(&output)?;
+        assert!(output.stdout.ends_with(b", not in a turn\n"));
+        let files = entries(&machine.mailbox(worker).join("new"))?;
+        assert_eq!(files.len(), 1);
+        let mail: Value = serde_json::from_slice(&fs::read(&files[0])?)?;
+        assert_eq!(mail["id"], id);
+        assert_eq!(mail["recipient"], worker);
+        assert_eq!(mail["from"]["name"], sender);
+        assert_eq!(mail["body"], body);
+        let notice = only_message(&machine)?;
+        assert_eq!(
+            notice["from"]["name"],
+            format!("cargo-courier, started by {sender}")
+        );
+        let detail = notice["body"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing notice body"))?;
+        assert!(detail.contains(&id) && detail.contains(sender), "{detail}");
+    }
+    Ok(())
+}
+
 #[test]
 fn conversation_and_staff_addresses_use_the_staff_mailbox() -> io::Result<()> {
-    for (address, body) in [
-        (format!("session:{READER}"), "from the pipe"),
-        (format!("staff:{INBOX}"), "from the pipe\n"),
+    for (address, body, program) in [
+        (format!("session:{READER}"), "from the pipe", false),
+        (format!("staff:{INBOX}"), "from the pipe\n", false),
+        ("worker:reader/helper".to_owned(), "report", true),
+        ("helper".to_owned(), "report", true),
     ] {
+        if program {
+            check_program_address(&address, body)?;
+            continue;
+        }
         let machine = Machine::new(&[])?;
         let id = saved(
             &machine
@@ -396,7 +462,7 @@ fn a_closed_output_pipe_preserves_the_store_and_reports_the_id() -> io::Result<(
 }
 
 #[test]
-fn only_a_human_can_send_the_third_recent_urgent_copy() -> io::Result<()> {
+fn only_human_permits_the_third_urgent_copy_without_a_pause() -> io::Result<()> {
     for archive in [false, true] {
         let machine = Machine::new(&[("window_seconds=1800", "window_seconds=86400")])?;
         let urgent = |body: &str| {
@@ -412,10 +478,12 @@ fn only_a_human_can_send_the_third_recent_urgent_copy() -> io::Result<()> {
             check_saved_ids(&machine, Vec::new())?;
         }
         let before = machine.snapshot()?;
-        let output = urgent("same").output()?;
-        assert_eq!(output.status.code(), Some(3), "{output:?}");
-        assert!(output.stdout.starts_with(b"HELD: "), "{output:?}");
-        assert_eq!(machine.snapshot()?, before);
+        for flags in [&["--during-pause"][..], &[]] {
+            let output = urgent("same").args(flags).output()?;
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert!(output.stdout.starts_with(b"HELD: "), "{output:?}");
+            assert_eq!(machine.snapshot()?, before);
+        }
         let mut ids = if archive {
             Vec::new()
         } else {
@@ -528,6 +596,89 @@ fn quiet_period_depends_on_recipient_and_priority() -> io::Result<()> {
 }
 
 #[test]
+fn a_pause_makes_new_mail_routine_unless_the_sender_uses_during_pause() -> io::Result<()> {
+    let reader = ("reader", INBOX, 1_usize);
+    let worker = ("worker:reader/helper", "s00000000003", 2_usize);
+    let program = &["--urgent", "--program=check"][..];
+    let urgent = &["--urgent"][..];
+    let during = &["--during-pause"][..];
+    let routine_program = &["--program=check", "--during-pause"][..];
+    let urgent_program = &["--program=check", "--during-pause", "--urgent"][..];
+    let paused = || Some(json!({}));
+    let paused_director = (worker.0, worker.1, reader.2);
+    for ((to, inbox, row), text, flags, pause, priority, waits) in [
+        (reader, "report", urgent, paused(), "routine", true),
+        (reader, "URGENT: report", &[], paused(), "routine", true),
+        (
+            reader,
+            "report",
+            &["--urgent", "--human"],
+            paused(),
+            "routine",
+            true,
+        ),
+        (reader, "report", during, paused(), "urgent", false),
+        (reader, "report", routine_program, paused(), "urgent", false),
+        (
+            reader,
+            "report",
+            program,
+            Some(Value::Null),
+            "urgent",
+            false,
+        ),
+        (reader, "report", program, None, "urgent", false),
+        (reader, "report", routine_program, None, "routine", false),
+        (reader, "report", urgent_program, None, "urgent", false),
+        (reader, "report", &[], None, "routine", false),
+        (reader, "report", during, None, "routine", false),
+        (reader, "report", urgent, None, "urgent", false),
+        (
+            reader,
+            "report",
+            &["--urgent", "--during-pause"],
+            None,
+            "urgent",
+            false,
+        ),
+        (worker, "report", program, paused(), "urgent", false),
+        (paused_director, "report", urgent, paused(), "urgent", false),
+    ] {
+        let machine = Machine::new(&[])?;
+        if let Some(value) = pause {
+            let path = machine.0.path().join("staff.json");
+            let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            staff["rows"][row]["paused"] = value;
+            fs::write(path, staff.to_string())?;
+        }
+        let output = machine.send(to, text).args(flags).output()?;
+        let id = saved(&output)?;
+        let files = entries(&machine.mailbox(inbox).join("new"))?;
+        assert_eq!(files.len(), 1);
+        let mail: Value = serde_json::from_slice(&fs::read(&files[0])?)?;
+        assert_eq!(mail["priority"], priority);
+        let delay = if priority == "urgent" { 0 } else { 900_000 };
+        let due = due_time(&files[0])?;
+        assert_eq!(due, sent_time(&mail)? + delay);
+        let suffix = ", waits for the end of the pause";
+        let answer = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(answer.contains(suffix), waits, "{output:?}");
+        if inbox == INBOX {
+            let time = Timestamp::from_millisecond(due)
+                .map_err(io::Error::other)?
+                .to_zoned(TimeZone::UTC);
+            let time = time.strftime("%Y-%m-%d %H:%M");
+            let pause = if waits { suffix } else { "" };
+            assert_eq!(
+                answer,
+                format!("SAVED: {id} for reader, due {time} UTC, not live{pause}\n")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn routine_mail_uses_the_earliest_future_routine_due_time() -> io::Result<()> {
     let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=5760")])?;
     let folder = machine.mailbox(INBOX).join("new");
@@ -571,7 +722,7 @@ fn a_program_without_a_conversation_has_no_reply_address() -> io::Result<()> {
     let send = |body: &str| {
         machine
             .send("reader", body)
-            .args(["--program", "night-check", "--urgent"])
+            .args(["--program", "tools/Writer.py", "--urgent"])
             .env_remove("CODEX_THREAD_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .output()
@@ -583,12 +734,12 @@ fn a_program_without_a_conversation_has_no_reply_address() -> io::Result<()> {
         json!({
             "id": id, "to": "reader", "recipient": INBOX, "sent_at": mail["sent_at"],
             "priority": "urgent", "body": "report",
-            "from": {"name": "night-check", "identity": {"kind": "unavailable", "reason": "service_notice"}}
+            "from": {"name": "writer-program", "identity": {"kind": "unavailable", "reason": "service_notice"}}
         })
     );
     for (count, heading) in [
-        (1, "Sender: night-check"),
-        (2, "Grouped messages: 2 from night-check"),
+        (1, "Sender: writer-program"),
+        (2, "Grouped messages: 2 from writer-program"),
     ] {
         if count == 2 {
             saved(&send("report")?)?;
@@ -645,21 +796,95 @@ fn a_program_keeps_the_conversation_of_the_starting_agent() -> io::Result<()> {
 }
 
 #[test]
+fn program_files_give_sender_names() -> io::Result<()> {
+    let long = "a".repeat(48);
+    let suffixed = format!("{long}-program");
+    for (value, name) in [
+        ("/tools/Night-Check.py", "night-check"),
+        ("../bin/check.sh", "check"),
+        ("bin/check_1", "check_1"),
+        ("bin/.tool-wrapped.sh", "tool"),
+        ("Upper", "upper"),
+        ("Package/__main__.py", "package"),
+        ("__main__.py", "runner"),
+        (".tool-wrapped", "tool"),
+        ("night-check", "night-check"),
+        ("writer", "writer-program"),
+        ("previous", "previous-program"),
+        ("helper", "helper-program"),
+        ("retired", "retired-program"),
+        ("away", "away-program"),
+        (long.as_str(), suffixed.as_str()),
+    ] {
+        let machine = Machine::new(&[])?;
+        let root = machine.0.path();
+        let folder = root.join("Runner");
+        fs::create_dir(&folder)?;
+        let staff = root.join("staff.json");
+        let rows = fs::read_to_string(&staff)?
+            .replace("previous", "Previous")
+            .replace("helper", "Helper")
+            .replace("backup", &long);
+        fs::write(staff, rows)?;
+        let output = machine
+            .send("reader", "report")
+            .current_dir(folder)
+            .args(["--program", value])
+            .output()?;
+        saved(&output)?;
+        assert_eq!(
+            only_message(&machine)?["from"]["name"],
+            format!("{name}, started by writer"),
+            "{value}"
+        );
+    }
+    Ok(())
+}
+
+fn check_invalid_starter(machine: &Machine, output: &Output) -> io::Result<()> {
+    let paths = entries(&machine.mailbox("s00000000005").join("new"))?;
+    assert_eq!(paths.len(), 1);
+    let notice: Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
+    let reason = "CODEX_THREAD_ID has an invalid ID.";
+    assert_eq!(
+        notice["body"],
+        format!("Not delivered to reader: {reason}\n\nreport")
+    );
+    assert_eq!(
+        notice["from"],
+        json!({
+            "name": "cargo-courier, started by one for reader",
+            "identity": {"kind": "unavailable", "reason": "service_notice"}
+        })
+    );
+    let id = notice["id"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing ID"))?;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("REFUSED: {reason} The text is in the mail of monitor: {id}\n")
+    );
+    assert!(!machine.mailbox(INBOX).try_exists()?, "{output:?}");
+    Ok(())
+}
+
+#[test]
 fn invalid_program_calls_save_no_mail() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     fs::create_dir(machine.state())?;
     fs::write(machine.state().join("settings-notice"), "notice")?;
-    let path = machine.0.path().join("staff.json");
-    fs::write(
-        &path,
-        fs::read_to_string(&path)?.replace("previous", "Previous"),
-    )?;
     let before = machine.snapshot()?;
     let send = || machine.send("reader", "report");
     for name in [
         "",
-        "Upper",
+        "/",
+        "..",
         "two words",
+        "tool.tar.gz",
+        ".tool.py-wrapped",
+        "user",
+        "/tools/User.sh",
+        "/tools/CARGO-COURIER.exe",
         "a,b",
         &"a".repeat(49),
         "cargo-courier",
@@ -668,28 +893,41 @@ fn invalid_program_calls_save_no_mail() -> io::Result<()> {
         refused(&output);
         assert_eq!(machine.snapshot()?, before, "{name}");
     }
+    let path_bytes = OsStr::from_bytes(b"private-dir/secret-file\xff.py");
+    let inline = OsStr::from_bytes(b"--program=private-dir/secret-file\xff.py");
     for output in [
+        send()
+            .args(["--program", "private-dir/secret-file!.py"])
+            .output()?,
+        send()
+            .arg("--program=private-dir/secret-file!.py")
+            .output()?,
+        send().arg("--program").arg(path_bytes).output()?,
+        send().arg(inline).output()?,
+        machine
+            .command(&["send", "--to", "--program=private-dir/secret-file.py"])
+            .output()?,
+        machine.command(&["status"]).arg(inline).output()?,
         send().arg("--program").output()?,
         send()
             .args(["--program", "one", "--program", "two"])
             .output()?,
-        send()
-            .env("CODEX_THREAD_ID", "bad id")
-            .arg("--program=one")
-            .output()?,
     ] {
         refused(&output);
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for part in ["private-dir", "secret-file", ".py"] {
+                assert!(!text.contains(part), "{output:?}");
+            }
+        }
         assert_eq!(machine.snapshot()?, before);
     }
-    for name in ["writer", "previous", "helper", "retired", "away"] {
-        let output = send().args(["--program", name]).output()?;
-        refused(&output);
-        assert!(!machine.state().join("mailboxes").try_exists()?, "{name}");
-        assert_eq!(
-            fs::metadata(machine.state().join("settings-notice"))?.len(),
-            0
-        );
-    }
+    let output = send()
+        .env("CODEX_THREAD_ID", "bad id")
+        .arg("--program=one")
+        .output()?;
+    refused(&output);
+    check_invalid_starter(&machine, &output)?;
     for name in ["check_1", &"a".repeat(48)] {
         saved(&send().args(["--program", name]).output()?)?;
     }
@@ -704,10 +942,10 @@ fn urgent_copies_count_by_program_across_conversations() -> io::Result<()> {
         command.arg("--urgent");
         command
     };
-    saved(&urgent().arg("--program=one").output()?)?;
+    saved(&urgent().arg("--program=bin/One.sh").output()?)?;
     saved(
         &urgent()
-            .arg("--program=one")
+            .arg("--program=tools/one.py")
             .env_remove("CODEX_THREAD_ID")
             .output()?,
     )?;

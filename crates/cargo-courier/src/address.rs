@@ -12,12 +12,34 @@ use crate::constants::PROGRAM;
 use crate::constants::SEND_HINT;
 use crate::constants::STAFF_PREFIX;
 use crate::constants::USER;
+use crate::constants::WORKER_HINT;
+use crate::constants::WORKER_PREFIX;
 use crate::identity;
 use crate::identity::IdentityError;
 use crate::identity::NativeId;
 use crate::identity::StaffId;
 
-/// A recipient that the crate can deliver to. A prefix is valid in upper or lower case.
+pub(crate) enum Destination<'a> {
+    Individual(Address),
+    Worker { unit: &'a str, name: &'a str },
+}
+
+impl<'a> TryFrom<&'a str> for Destination<'a> {
+    type Error = AddressError;
+
+    fn try_from(text: &'a str) -> Result<Self, Self::Error> {
+        let Some(path) = without_prefix(text, WORKER_PREFIX) else {
+            return Address::try_from(text).map(Self::Individual);
+        };
+        let (unit, name) = path
+            .split_once('/')
+            .filter(|(unit, name)| !unit.is_empty() && !name.is_empty() && !name.contains('/'))
+            .ok_or(AddressError::InvalidWorker)?;
+        Ok(Self::Worker { unit, name })
+    }
+}
+
+/// An individual address without a unit qualifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Address {
     /// A current or former name of a staff member.
@@ -74,6 +96,8 @@ impl Display for Address {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum AddressError {
+    #[error("invalid worker address. {WORKER_HINT}")]
+    InvalidWorker,
     #[error(transparent)]
     Identity(#[from] IdentityError),
     /// A conversation address whose ID has another form, such as `undefined`.

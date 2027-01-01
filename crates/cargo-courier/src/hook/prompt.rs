@@ -15,9 +15,11 @@ use super::event;
 use crate::constants;
 use crate::constants::LOCK;
 use crate::constants::NEW;
+use crate::identity::Priority;
 use crate::mailbox;
 use crate::mailbox::LockMode;
 use crate::mailbox::MAILBOXES_FOLDER;
+use crate::mailbox::MailName;
 use crate::mailbox::QUIET_UNTIL;
 use crate::message::Timestamp;
 use crate::outcome;
@@ -44,16 +46,22 @@ fn mailbox_path(id: &str) -> Result<PathBuf, Problem> {
         .join(id))
 }
 
-pub(super) fn stop(id: &str) -> Result<(), Problem> {
+// The caller holds the mailbox lock from end_turn.
+pub(super) fn stop(id: &str, permit_second: bool) -> Result<(), Problem> {
     let folder = mailbox_path(id)?;
     let new = folder.join(NEW);
-    let path = folder.join(SIGNALED);
-    // Most turns end without unread mail. Check only the names with one signal.
-    for (name, state) in signals::records(&signals::read_state(&path)?) {
-        if state == SignalState::Once && waiting(&new.join(name))? {
-            let _guard = mailbox::lock(&folder.join(LOCK), LockMode::Create)?;
-            return permit_second_signal(&folder, &new, &path);
+    let mut text = String::new();
+    for (name, state) in signals::records(&signals::read_state(&folder.join(SIGNALED))?) {
+        if waiting(&new.join(name))? {
+            if permit_second && state == SignalState::Once {
+                SignalState::Again.append(name, &mut text);
+            } else {
+                state.append(name, &mut text);
+            }
         }
+    }
+    if !text.is_empty() {
+        publish(&folder, TEMPORARY_RESET, SIGNALED, &text)?;
     }
     Ok(())
 }
@@ -65,27 +73,28 @@ fn waiting(path: &Path) -> Result<bool, Problem> {
     }
 }
 
-fn permit_second_signal(folder: &Path, new: &Path, path: &Path) -> Result<(), Problem> {
-    let mut text = String::new();
+pub(crate) fn reset_after_batch(id: &str, partial: bool) -> Result<(), Problem> {
+    if partial {
+        return reset(id, QuietTime::Keep);
+    }
+    // A pause holds routine mail. An urgent file can still wait after an archive error.
+    let folder = mailbox_path(id)?;
+    let _guard = mailbox::lock(&folder.join(LOCK), LockMode::Create)?;
+    let records = signals::read_state(&folder.join(SIGNALED))?;
+    let mut urgent = String::new();
     let mut changed = false;
-    for (name, state) in signals::records(&signals::read_state(path)?) {
-        if !waiting(&new.join(name))? {
-            continue;
-        }
-        if state == SignalState::Once {
+    for (name, state) in signals::records(&records) {
+        if MailName::try_from(name).is_ok_and(|mail| mail.priority == Priority::Routine) {
             changed = true;
-            SignalState::Again.append(name, &mut text);
         } else {
-            state.append(name, &mut text);
+            state.append(name, &mut urgent);
         }
     }
     if changed {
-        publish(folder, TEMPORARY_RESET, SIGNALED, &text)?;
+        publish(&folder, TEMPORARY_RESET, SIGNALED, &urgent)?;
     }
     Ok(())
 }
-
-pub(crate) fn reset_after_batch(id: &str) -> Result<(), Problem> { reset(id, QuietTime::Keep) }
 
 pub(super) fn reset(id: &str, quiet: QuietTime) -> Result<(), Problem> {
     let folder = mailbox_path(id)?;

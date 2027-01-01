@@ -10,6 +10,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
+#[cfg(target_os = "linux")]
+use jiff::Timestamp;
+#[cfg(target_os = "linux")]
+use jiff::tz::TimeZone;
+use serde_json::Value;
+use serde_json::json;
 use support::entries;
 use support::machine::INBOX;
 use support::machine::Machine;
@@ -129,6 +135,82 @@ fn quiet_time_leaves_routine_mail_in_new() -> io::Result<()> {
     Ok(())
 }
 
+fn urgent_file(machine: &Machine) -> io::Result<PathBuf> {
+    let id = saved(
+        &machine
+            .send("reader", "urgent")
+            .arg("--during-pause")
+            .output()?,
+    )?;
+    let suffix = format!("-urgent-{id}");
+    entries(&machine.mailbox(INBOX).join("new"))?
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(&suffix))
+        .ok_or_else(|| io::Error::other("missing urgent mail"))
+}
+
+#[test]
+fn a_paused_reader_keeps_routine_mail_and_reads_only_announcements() -> io::Result<()> {
+    let machine = Machine::new(&[])?;
+    let path = machine.0.path().join("staff.json");
+    let staff = fs::read(&path)?;
+    let mut paused: Value = serde_json::from_slice(&staff)?;
+    paused["rows"][1]["paused"] = json!({});
+    fs::write(&path, paused.to_string())?;
+    let read = || -> io::Result<String> {
+        let output = machine.command(&["read"]).output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stderr, [] as [u8; 0]);
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    assert_eq!(read()?, "No due mail.\n");
+    fs::write(&path, &staff)?;
+    let routine = deliver(&machine, "earlier mail", 1)?;
+    let original = fs::read(&routine)?;
+    fs::write(&path, paused.to_string())?;
+    assert_eq!(
+        read()?,
+        "No due mail.\n1 message waits for the end of the pause.\n"
+    );
+    assert_eq!(fs::read(&routine)?, original);
+
+    let future = deliver(&machine, "later mail", u64::MAX)?;
+    let later = fs::read(&future)?;
+    let urgent = urgent_file(&machine)?;
+    let bytes = fs::read(&urgent)?;
+    let (_, suffix) = urgent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once('-'))
+        .ok_or_else(|| io::Error::other("missing due time"))?;
+    let delayed = urgent.with_file_name(format!("{}-{suffix}", u64::MAX));
+    fs::rename(&urgent, &delayed)?;
+    let id = saved(
+        &machine
+            .send("reader", "announcement")
+            .arg("--during-pause")
+            .output()?,
+    )?;
+    let text = read()?;
+    assert!(text.contains("announcement"), "{text}");
+    assert_eq!(text.matches("Delivery ID:").count(), 1);
+    assert!(
+        text.ends_with(&format!(
+            "Delivery ID: {id}\n2 messages wait for the end of the pause.\n"
+        )),
+        "{text}"
+    );
+    assert_eq!(fs::read(&routine)?, original);
+    assert_eq!(fs::read(&future)?, later);
+    assert_eq!(fs::read(delayed)?, bytes);
+
+    fs::write(path, staff)?;
+    let output = read_batch(&machine, &[&routine], &[])?;
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("end of the pause"));
+    assert_eq!(fs::read(future)?, later);
+    Ok(())
+}
+
 #[test]
 fn read_orders_due_mail_by_time_then_id_and_leaves_future_mail() -> io::Result<()> {
     let machine = Machine::new(&[])?;
@@ -164,26 +246,71 @@ fn read_stops_at_each_batch_limit() -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn block_archive(folder: &Path, file: &Path) -> io::Result<()> {
+    let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+    let name = file
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing name"))?;
+    // Cover a read that crosses midnight.
+    for date in [today, today.tomorrow().map_err(io::Error::other)?] {
+        fs::create_dir_all(folder.join("read").join(date.to_string()).join(name))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_urgent_conflict(machine: &Machine, routine: &Path) -> io::Result<()> {
+    let folder = machine.mailbox(INBOX);
+    let urgent = urgent_file(machine)?;
+    block_archive(&folder, &urgent)?;
+    let signaled = folder.join("signaled");
+    let name = |file: &Path| {
+        file.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| io::Error::other("missing name"))
+    };
+    let expected = format!("{} twice\n", name(&urgent)?);
+    fs::write(&signaled, format!("{}\n{expected}", name(routine)?))?;
+    let read = || -> io::Result<()> {
+        let output = machine.command(&["read"]).output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(!output.stderr.is_empty(), "{output:?}");
+        assert!(urgent.try_exists()? && routine.try_exists()?);
+        assert_eq!(fs::read_to_string(&signaled)?, expected);
+        Ok(())
+    };
+    read()?;
+    let first = signaled.metadata()?.ino();
+    read()?;
+    assert_eq!(signaled.metadata()?.ino(), first);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn reset_requires_an_archive_move_and_due_names_after_a_batch_limit() -> io::Result<()> {
+fn read_resets_signals_for_held_mail_or_a_partial_batch() -> io::Result<()> {
     enum Case {
         ArchiveConflict,
+        Partial,
         Future,
         PausedRoutine,
         PausedUrgent,
+        PausedConflict,
     }
     for case in [
         Case::ArchiveConflict,
+        Case::Partial,
         Case::Future,
         Case::PausedRoutine,
         Case::PausedUrgent,
+        Case::PausedConflict,
     ] {
         let machine = Machine::new(&[("batch.messages=8", "batch.messages=1")])?;
         let folder = machine.mailbox(INBOX);
         let first = deliver(&machine, "first", 1)?;
         if matches!(case, Case::PausedUrgent) {
             saved(&machine.send("reader", "urgent").arg("--urgent").output()?)?;
-        } else {
+        } else if !matches!(case, Case::PausedConflict) {
             let due = if matches!(case, Case::Future) {
                 u64::MAX
             } else {
@@ -191,37 +318,51 @@ fn reset_requires_an_archive_move_and_due_names_after_a_batch_limit() -> io::Res
             };
             deliver(&machine, "routine", due)?;
         }
-        if matches!(case, Case::PausedRoutine | Case::PausedUrgent) {
+        if matches!(
+            case,
+            Case::PausedRoutine | Case::PausedUrgent | Case::PausedConflict
+        ) {
             let staff = machine.0.path().join("staff.json");
             let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&staff)?)?;
             record["rows"][1]["paused"] = serde_json::json!({});
             fs::write(staff, record.to_string())?;
         }
+        if matches!(case, Case::PausedConflict) {
+            check_urgent_conflict(&machine, &first)?;
+            continue;
+        }
         let signaled = folder.join("signaled");
         let quiet = folder.join("quiet-until");
-        fs::write(&signaled, "old\n")?;
+        if matches!(case, Case::PausedRoutine | Case::PausedUrgent) {
+            let name = first
+                .file_name()
+                .ok_or_else(|| io::Error::other("missing name"))?;
+            fs::write(&signaled, format!("{} twice\n", name.to_string_lossy()))?;
+        } else {
+            fs::write(&signaled, "old\n")?;
+        }
         fs::write(&quiet, "1")?;
         let original = signaled.metadata()?.ino();
         let deadline = quiet.metadata()?.ino();
         if matches!(case, Case::ArchiveConflict) {
-            let today = jiff::Timestamp::now()
-                .to_zoned(jiff::tz::TimeZone::UTC)
-                .date();
-            let name = first
-                .file_name()
-                .ok_or_else(|| io::Error::other("missing name"))?;
-            // Cover a read that crosses midnight.
-            for date in [today, today.tomorrow().map_err(io::Error::other)?] {
-                fs::create_dir_all(folder.join("read").join(date.to_string()).join(name))?;
-            }
+            block_archive(&folder, &first)?;
             let output = machine.command(&["read"]).output()?;
             assert!(output.status.success(), "{output:?}");
             assert!(!output.stderr.is_empty(), "{output:?}");
             assert!(first.try_exists()?);
+        } else if matches!(case, Case::PausedRoutine | Case::PausedUrgent) {
+            let output = machine.command(&["read"]).output()?;
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(text.contains("urgent"), matches!(case, Case::PausedUrgent));
+            assert!(first.try_exists()?);
         } else {
             read_batch(&machine, &[&first], &[])?;
         }
-        if matches!(case, Case::PausedRoutine | Case::PausedUrgent) {
+        if matches!(
+            case,
+            Case::Partial | Case::PausedRoutine | Case::PausedUrgent
+        ) {
             assert_ne!(signaled.metadata()?.ino(), original);
             assert_eq!(fs::read_to_string(signaled)?, "");
         } else {
@@ -309,7 +450,7 @@ fn read_moves_damage_and_retries_unreadable_mail_without_using_a_batch_place() -
 }
 
 #[test]
-fn read_refuses_conflicting_or_unknown_codex_identities_without_moving_mail() -> io::Result<()> {
+fn read_leaves_mail_in_place_on_identity_or_staff_errors() -> io::Result<()> {
     let machine = Machine::new(&[])?;
     for name in ["reader", "writer"] {
         saved(&machine.send(name, "draft").arg("--urgent").output()?)?;
@@ -341,6 +482,17 @@ fn read_refuses_conflicting_or_unknown_codex_identities_without_moving_mail() ->
             assert_eq!(&entries(folder)?, files);
             assert_eq!(&fs::read(&files[0])?, bytes);
         }
+    }
+    let staff = machine.0.path().join("staff.json");
+    fs::rename(&staff, machine.0.path().join("unavailable"))?;
+    fs::create_dir(staff)?;
+    let output = machine.command(&["read"]).output()?;
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("staff.json"));
+    for (folder, bytes, files) in pending {
+        assert_eq!(entries(&folder)?, files);
+        assert_eq!(fs::read(&files[0])?, bytes);
     }
     Ok(())
 }

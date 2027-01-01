@@ -1,4 +1,4 @@
-//! Read the hook event and start the waiter for its conversation.
+//! Route the hook event to the conversation owner.
 
 use std::env;
 use std::io;
@@ -9,12 +9,15 @@ use std::process::ExitCode;
 use std::process::Stdio;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use super::agent;
 use super::constants::GENERATED_PREFIXES;
 use super::prompt;
 use super::prompt::QuietTime;
+use super::worker;
+use super::worker::ContextEvent;
 use crate::cli::arguments::Arguments;
 use crate::cli::output;
 use crate::config::SettingFault;
@@ -25,31 +28,79 @@ use crate::constants::PROGRAM;
 use crate::constants::WAIT;
 use crate::identity::Family;
 use crate::identity::NativeId;
+use crate::mailbox::Mailbox;
 use crate::notice;
 use crate::outcome;
 use crate::outcome::Problem;
 use crate::routing::Staff;
 use crate::routing::StaffMatch;
+use crate::routing::StaffRow;
 use crate::wait::constants::SIGNAL_END;
 
+pub(super) type LoadSettings = fn() -> Result<Settings, SettingFault>;
+
 #[derive(Deserialize)]
-struct HookEvent {
-    session_id: String,
-    #[serde(flatten)]
-    event:      Event,
+struct HookInput {
+    session_id:      String,
+    hook_event_name: EventName,
+    #[serde(default)]
+    source:          StartSource,
+    prompt:          Option<String>,
+    agent_id:        Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "hook_event_name")]
-enum Event {
-    SessionStart {
-        #[serde(default)]
-        source: StartSource,
-    },
-    UserPromptSubmit {
-        prompt: String,
-    },
+enum EventName {
+    SessionStart,
+    UserPromptSubmit,
+    PostToolUse,
+    PostToolUseFailure,
     Stop,
+    Interrupt,
+    StopFailure,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "HookInput")]
+enum HookEvent {
+    Helper,
+    Main {
+        session_id: String,
+        event:      Event,
+    },
+}
+
+enum Event {
+    SessionStart(StartSource),
+    UserPromptSubmit(String),
+    PostToolUse,
+    PostToolUseFailure,
+    Stop,
+    Aborted,
+}
+
+impl TryFrom<HookInput> for HookEvent {
+    type Error = &'static str;
+
+    fn try_from(input: HookInput) -> Result<Self, Self::Error> {
+        if input.agent_id.is_some() {
+            return Ok(Self::Helper);
+        }
+        let event = match input.hook_event_name {
+            EventName::SessionStart => Event::SessionStart(input.source),
+            EventName::UserPromptSubmit => {
+                Event::UserPromptSubmit(input.prompt.ok_or("missing prompt")?)
+            },
+            EventName::PostToolUse => Event::PostToolUse,
+            EventName::PostToolUseFailure => Event::PostToolUseFailure,
+            EventName::Stop => Event::Stop,
+            EventName::Interrupt | EventName::StopFailure => Event::Aborted,
+        };
+        Ok(Self::Main {
+            session_id: input.session_id,
+            event,
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -101,8 +152,8 @@ pub(super) fn report(error: &Problem) {
     output::error(outcome::one_line(&format!("{PROGRAM} hook: {error}")));
 }
 
-pub(crate) fn run(args: &Arguments, settings: Result<Settings, SettingFault>) -> ExitCode {
-    match start(args, settings) {
+pub(crate) fn run(args: &Arguments, load: LoadSettings) -> ExitCode {
+    match start(args, load) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report(&error);
@@ -111,7 +162,17 @@ pub(crate) fn run(args: &Arguments, settings: Result<Settings, SettingFault>) ->
     }
 }
 
-fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(), Problem> {
+pub(super) fn load_settings(
+    load: LoadSettings,
+    conversation: &NativeId,
+) -> Result<Settings, Problem> {
+    load().map_err(|fault| {
+        notice::settings(&fault, Ok(conversation.clone()));
+        Problem::refuse(fault)
+    })
+}
+
+fn start(args: &Arguments, load: LoadSettings) -> Result<(), Problem> {
     args.read(&[])?.no_words()?;
     let mut input = Vec::new();
     io::stdin()
@@ -120,34 +181,96 @@ fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(
         .map_err(|error| outcome::failed("read hook event from stdin", error))?;
     let input: HookEvent = serde_json::from_slice(&input)
         .map_err(|error| Problem::Refused(format!("invalid hook JSON: {error}")))?;
+    let HookEvent::Main { session_id, event } = input else {
+        return Ok(());
+    };
     let parent =
         rustix::process::getppid().ok_or_else(|| Problem::refuse("missing parent process"))?;
     let (family, pid) = agent::caller(parent.as_raw_nonzero().get())?;
-    let conversation = NativeId::new(family, &input.session_id).map_err(Problem::refuse)?;
-    let settings = settings.map_err(|fault| {
-        notice::settings(&fault, Ok(conversation.clone()));
-        Problem::refuse(fault)
-    });
+    let conversation = NativeId::new(family, &session_id).map_err(Problem::refuse)?;
+    match event {
+        Event::PostToolUse => return worker::tool(&conversation, ContextEvent::PostToolUse, load),
+        Event::PostToolUseFailure => {
+            return worker::tool(&conversation, ContextEvent::PostToolUseFailure, load);
+        },
+        Event::Aborted | Event::Stop => {
+            let normal = matches!(event, Event::Stop);
+            let staff = Staff::load()?;
+            let StaffMatch::Unique(row) = staff.conversation(&conversation)? else {
+                if normal {
+                    let _ = load_settings(load, &conversation);
+                }
+                return Ok(());
+            };
+            if normal && row.is_worker() {
+                let settings = load_settings(load, &conversation);
+                return worker::stop(&staff, row, conversation, settings);
+            }
+            let update = end_turn(row, normal && family == Family::Claude);
+            if !normal {
+                return update;
+            }
+            if let Err(error) = update {
+                report(&error);
+            }
+            let settings = load_settings(load, &conversation);
+            return start_waiter(row, family, pid, &event, settings);
+        },
+        _ => {},
+    }
+    let settings = load_settings(load, &conversation);
     // Codex submits the first prompt immediately. Two resets can signal the same mail twice.
     if family == Family::Codex
-        && let Event::SessionStart {
-            source: StartSource::Startup | StartSource::Resume | StartSource::Clear,
-        } = input.event
+        && matches!(
+            event,
+            Event::SessionStart(StartSource::Startup | StartSource::Resume | StartSource::Clear)
+        )
     {
         return Ok(());
     }
     let staff = Staff::load()?;
-    let StaffMatch::Unique(row) = staff.member(&conversation)? else {
+    let StaffMatch::Unique(row) = staff.conversation(&conversation)? else {
         return Ok(());
     };
+    if row.is_worker() {
+        return match event {
+            Event::UserPromptSubmit(_) => worker::prompt(row, pid, settings),
+            _ => Ok(()),
+        };
+    }
+    start_waiter(row, family, pid, &event, settings)
+}
+
+fn end_turn(row: &StaffRow, permit_second: bool) -> Result<(), Problem> {
+    let _guard = Mailbox::open(&row.id)?.end_turn()?;
+    if row.is_worker() {
+        return Ok(());
+    }
+    prompt::stop(&row.id.to_string(), permit_second)
+}
+
+fn start_waiter(
+    row: &StaffRow,
+    family: Family,
+    pid: i32,
+    event: &Event,
+    settings: Result<Settings, Problem>,
+) -> Result<(), Problem> {
     let id = row.id.to_string();
+    if matches!(event, Event::UserPromptSubmit(_))
+        && let Err(error) = Mailbox::open(&row.id)
+            .and_then(|mailbox| mailbox.begin_turn(pid).map_err(Problem::from))
+    {
+        report(&error);
+    }
     let program =
         env::current_exe().map_err(|error| outcome::failed("find the program path", error))?;
     let mut waiter = Command::new(&program);
     waiter.args([WAIT, &family.to_string(), &id]);
-    let update = match input.event {
-        Event::SessionStart { .. } => prompt::reset(&id, QuietTime::Keep),
-        Event::UserPromptSubmit { prompt } => match PromptOrigin::from(prompt.as_str()) {
+    let update = match event {
+        Event::SessionStart(_) => prompt::reset(&id, QuietTime::Keep),
+        Event::PostToolUse | Event::PostToolUseFailure | Event::Aborted => return Ok(()),
+        Event::UserPromptSubmit(text) => match PromptOrigin::from(text.as_str()) {
             PromptOrigin::Waiter => Ok(()),
             PromptOrigin::Program => prompt::reset(&id, QuietTime::Keep),
             PromptOrigin::User => {
@@ -157,11 +280,7 @@ fn start(args: &Arguments, settings: Result<Settings, SettingFault>) -> Result<(
                 prompt::reset(&id, quiet)
             },
         },
-        Event::Stop => match family {
-            Family::Claude => prompt::stop(&id),
-            // Codex can still have the first signal in its queue.
-            Family::Codex => Ok(()),
-        },
+        Event::Stop => Ok(()),
     };
     if let Err(error) = update {
         report(&error);

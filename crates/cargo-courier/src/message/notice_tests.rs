@@ -58,6 +58,7 @@ fn message(last: u8, from: Sender, sent: &str, body: &str) -> StoredMessage {
         sent_at: Timestamp::try_from(sent).unwrap(),
         priority: Priority::Routine,
         body: body.to_owned(),
+        key: None,
     }
 }
 

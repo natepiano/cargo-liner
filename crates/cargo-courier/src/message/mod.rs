@@ -1,6 +1,7 @@
 //! The record of one stored message and the facts that decide its delivery.
 
 mod constants;
+mod key;
 pub(crate) mod notice;
 #[cfg(test)]
 #[allow(
@@ -12,6 +13,7 @@ mod timestamp;
 mod urgency;
 
 use constants::STARTED_BY;
+pub(crate) use key::MessageKey;
 use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
@@ -22,6 +24,14 @@ use crate::identity::MessageId;
 use crate::identity::NativeId;
 use crate::identity::Priority;
 use crate::identity::StaffId;
+
+pub(crate) fn priority_prefix_bytes() -> u64 {
+    constants::DIRECTOR_URGENT_PREFIXES
+        .iter()
+        .map(|word| word.len() as u64)
+        .max()
+        .unwrap_or_default()
+}
 
 /// One message for one recipient, as the mailbox keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +45,12 @@ pub(crate) struct StoredMessage {
     pub(crate) sent_at:   Timestamp,
     pub(crate) priority:  Priority,
     pub(crate) body:      String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "key::read_key"
+    )]
+    pub(crate) key:       Option<MessageKey>,
 }
 
 /// The original sender. A program that delivers the message is never the sender.
@@ -54,7 +70,7 @@ impl From<NativeId> for Sender {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SenderKind<'a> {
     Agent,
     Program(&'a str),
@@ -85,6 +101,42 @@ impl Sender {
 
     pub(crate) fn delivery_service() -> Self {
         Self::started_by(PROGRAM, Self::program("an unknown caller".to_owned()))
+    }
+
+    pub(crate) fn failure_notice(mut self, to: &str) -> Self {
+        let end = self.name.find(STARTED_BY).unwrap_or(self.name.len());
+        let recipient = if to.chars().count() <= 200
+            && !to.contains(char::is_control)
+            && !to.contains(STARTED_BY)
+        {
+            format!(" for {to}")
+        } else {
+            // The colon keeps a literal address distinct from a shortened address.
+            let prefix: String = to
+                .chars()
+                .take(32)
+                .take_while(|ch| !ch.is_control() && *ch != ',')
+                .collect();
+            let hash = key::fnv1a(to.bytes());
+            format!(" for: {prefix}…{hash:016x}")
+        };
+        self.name.insert_str(end, &recipient);
+        Self::started_by(PROGRAM, self)
+    }
+
+    // Exclude the starting agent from the owner of a failure notice key.
+    pub(crate) fn key_owner(&self) -> SenderKind<'_> {
+        match self.kind() {
+            SenderKind::Program(PROGRAM) => {
+                let owner = self
+                    .name
+                    .match_indices(STARTED_BY)
+                    .nth(1)
+                    .map_or(self.name.as_str(), |(end, _)| &self.name[..end]);
+                SenderKind::Program(owner)
+            },
+            kind => kind,
+        }
     }
 
     pub(crate) fn kind(&self) -> SenderKind<'_> {
@@ -154,6 +206,7 @@ mod tests {
     fn stored(message_id: MessageId, from: Sender) -> StoredMessage {
         StoredMessage {
             id: message_id,
+            key: None,
             from,
             to: "director".to_owned(),
             recipient: StaffId::try_from("s0a1b2c3d4e5").unwrap(),
