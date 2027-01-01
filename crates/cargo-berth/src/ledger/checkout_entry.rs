@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::fs::DirEntry;
 use std::fs::File;
 use std::io;
 use std::io::BufReader;
+use std::io::Error;
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -24,12 +26,12 @@ use super::birth_mark::BirthMark;
 use super::birth_mark::Registration;
 use super::checkout_names;
 use super::checkout_names::CHECKOUTS;
+use super::checkout_names::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
 use super::checkout_names::IDENTITY;
+use super::checkout_names::LEDGER_DIRECTORY_NAME;
+use super::checkout_names::LEGACY_BASELINE;
 use super::checkout_names::LINKED;
-use super::constants::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
-use super::constants::LEDGER_DIRECTORY_NAME;
-use super::constants::LEGACY_BASELINE;
-use super::constants::WORKTREE_ID_FILE_NAME;
+use super::checkout_names::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
 use super::identity::RecordedIdentity;
 use super::publication;
@@ -63,7 +65,7 @@ struct CheckoutIdentity {
     mark: BirthMark,
 }
 
-fn children(directory: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+fn children(directory: &Path) -> io::Result<impl Iterator<Item = io::Result<DirEntry>>> {
     let items = match fs::read_dir(directory) {
         Ok(items) => Some(items),
         Err(error) if error.kind() == ErrorKind::NotFound && missing(directory) => None,
@@ -334,7 +336,7 @@ impl CheckoutEntry {
         let unregistered = &mut repairs.unregistered;
         let legacy = ledger.join(LINKED);
         let mut legacy_failed = false;
-        let failure = |path: &Path, error: io::Error| (path.to_owned(), error.to_string());
+        let failure = |path: &Path, error: Error| (path.to_owned(), error.to_string());
         for link in wrong_links {
             if let Err(error) = fs::remove_file(&link) {
                 repairs.failures.push(failure(&link, error));
@@ -444,7 +446,7 @@ impl CheckoutEntry {
         let mut wrong_links = Vec::new();
         for folder in [CHECKOUTS, LINKED] {
             let directory = ledger.join(folder);
-            let failed = |error: io::Error| (directory.clone(), error.to_string());
+            let failed = |error: Error| (directory.clone(), error.to_string());
             for item in children(&directory).map_err(failed)? {
                 let item = item.map_err(failed)?;
                 let kind = item.file_type().map_err(failed)?;
@@ -738,6 +740,7 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     use super::CheckoutEntry;
     use super::Registration;
@@ -759,7 +762,7 @@ mod tests {
         );
     }
 
-    fn assert_repairs(repairs: &super::CheckoutRepairs, failed: Option<&std::path::Path>) {
+    fn assert_repairs(repairs: &super::CheckoutRepairs, failed: Option<&Path>) {
         assert!(repairs.unregistered.is_empty());
         assert_eq!(repairs.failures.len(), usize::from(failed.is_some()));
         if let Some(path) = failed {

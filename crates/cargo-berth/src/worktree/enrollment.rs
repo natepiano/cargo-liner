@@ -17,6 +17,7 @@ use super::liveness::WorktreeEnrollmentCandidate;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
+use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::drift;
 use crate::drift::WorkingTreeFingerprint;
@@ -174,8 +175,7 @@ impl EnrollmentFootprint {
         reservation_id: ReservationId,
     ) -> WorktreeEnrollmentFailure {
         let (scope, _) = self.scopes.first_and_rest();
-        let argument =
-            crate::coordination_identity::shell_quote(&format!("file:{}", scope.path.as_str()));
+        let argument = coordination_identity::shell_quote(&format!("file:{}", scope.path.as_str()));
         let diagnostic = format!(
             "Cannot publish the run marker. {error}. The claim remains active. \
              In this checkout, run `CARGO_BERTH_RUN={run} cargo-berth check \

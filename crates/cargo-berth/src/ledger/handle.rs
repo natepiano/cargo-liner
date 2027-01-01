@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
 
+use super::checkout_names::LEDGER_DIRECTORY_NAME;
 use super::compaction;
 use super::constants;
 use super::constants::CREATE_REPLACEMENT_JOURNAL;
@@ -25,7 +26,6 @@ use super::constants::JOURNAL_COMPACTION_REFUSAL_FILE_NAME;
 use super::constants::JOURNAL_COMPACTION_THRESHOLD_BYTES;
 use super::constants::JOURNAL_FILE_NAME;
 use super::constants::JOURNAL_REINITIALIZATION_TEMPORARY_FILE_NAME;
-use super::constants::LEDGER_DIRECTORY_NAME;
 use super::constants::LOCK_FILE_NAME;
 use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;

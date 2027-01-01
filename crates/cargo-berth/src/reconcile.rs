@@ -104,6 +104,7 @@ use crate::ledger;
 use crate::ledger::BypassOccurrenceTime;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::CheckoutEntry;
+use crate::ledger::CheckoutRepairs;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
@@ -1930,7 +1931,7 @@ struct ReconciliationAction {
     uncovered_paths:               UncoveredPaths,
     unread_holders:                UnreadHolders,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
-    repairs:                       ledger::CheckoutRepairs,
+    repairs:                       CheckoutRepairs,
     repository_root:               PathBuf,
     object_reader:                 OperationObjectReader,
     retention_repairs:             Vec<ReservationRetentionRefRepair>,

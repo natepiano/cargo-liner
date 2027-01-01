@@ -2,12 +2,6 @@
 
 use std::time::Duration;
 
-pub(super) use super::checkout_names::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
-pub(super) use super::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
-pub(super) use super::checkout_names::LEDGER_DIRECTORY_NAME;
-pub(crate) use super::checkout_names::LEGACY_BASELINE;
-pub(crate) use super::checkout_names::WORKTREE_ID_FILE_NAME;
-
 // file names
 pub(super) const COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX: &str = "retiring";
 /// An empty file that exists after `git::keep_commits_of_earlier_ends` was complete.
