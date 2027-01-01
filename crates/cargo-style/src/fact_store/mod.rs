@@ -9,6 +9,7 @@ mod store;
 
 pub(crate) use self::cells::CachedCells;
 pub(crate) use self::cells::CellRow;
+pub(crate) use self::cells::CellSnapshot;
 pub(crate) use self::code_identities::BlobCodeIdentity;
 pub(crate) use self::code_identities::CachedCodeIdentity;
 pub(crate) use self::follow_memos::FollowMemo;
