@@ -6,7 +6,6 @@ use serde::Serialize;
 use super::history;
 use super::push_state::PushUrlSetting;
 use super::remote_info;
-use super::remote_info::GitOrigin;
 use super::remote_info::RemoteInfo;
 use super::remote_info::RemoteResolveContext;
 use super::remote_info::UpstreamRemote;
@@ -21,6 +20,7 @@ use crate::project::git::constants::GIT_CONFIG_REMOTE_PREFIX;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_PATTERN;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_SUFFIX;
 use crate::project::git::constants::GIT_GET_REGEXP_ARG;
+use crate::project::git::constants::GIT_REMOTE_COMMAND;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
 use crate::project::git::head_state;
 use crate::project::git::probes;
@@ -55,6 +55,20 @@ pub(crate) enum FirstCommit {
     #[default]
     AwaitingProbe,
     Probed(CommitDate),
+}
+
+/// Whether a project is a plain clone or a fork (has an "upstream" remote).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum GitOrigin {
+    /// The remote configuration could not be read.
+    Unreadable,
+    /// A local-only repo (no origin remote).
+    Local,
+    /// A plain git clone (has "origin" remote).
+    Clone,
+    /// A fork (has an "upstream" remote).
+    Fork,
 }
 
 /// Repo-level metadata: state that is the same across every checkout of
@@ -129,7 +143,7 @@ impl RepoInfo {
 
         let remotes = (|| {
             let (remote_names, pushurls) = run_independent_probes(
-                || remote_info::list_remote_names(&repo_root),
+                || list_remote_names(&repo_root),
                 || list_remote_pushurls(&repo_root),
             );
             let remote_names = remote_names?;
@@ -169,6 +183,16 @@ impl RepoInfo {
             local_main_branch,
         })
     }
+}
+
+fn list_remote_names(repo_root: &Path) -> Result<Vec<String>, GitReadError> {
+    let output = support::git_output_logged(repo_root, "remote", &[GIT_REMOTE_COMMAND])?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 /// Batch-read every `remote.<name>.pushurl` value with a single
