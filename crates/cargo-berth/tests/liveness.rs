@@ -112,6 +112,7 @@ mod lock_contention;
 #[path = "support/timing.rs"]
 mod timing;
 
+use std::error::Error;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs::File;
@@ -5353,6 +5354,44 @@ fn lost_identity_requires_a_readable_matching_mark() {
 }
 
 #[test]
+fn first_check_moves_the_install_27_directory() -> Result<(), Box<dyn Error>> {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir()?;
+    let lane = parent.path().join("lane");
+    GIT.add_worktree_without_hooks(root, &lane, "lane", "HEAD");
+    set_registration_time(&lane, 123);
+    let admin = linked_worktree_administrative_directory(&lane);
+    let files = fixtures::checkout_files(&admin)?;
+    let id = "00000000-0000-7000-8000-000000000123";
+    files.write_id(id)?;
+    fs::write(&files.legacy_identity, id)?;
+    let baseline = files.baseline()?;
+    fs::write(&baseline, "saved")?;
+    let entry = files.identity.parent().ok_or("missing entry")?;
+    let old = root.join(".git/cargo-berth/worktrees/lane");
+    fs::create_dir_all(old.parent().ok_or("missing parent")?)?;
+    fs::rename(entry, &old)?;
+
+    let check = run_berth(&lane, &["check", "file:first.txt", "--json"]);
+    assert_success(&check);
+    let answer = json_output(&check);
+    let acquisition = &answer["payload"]["data"]["acquisition"];
+    assert_eq!(acquisition["marker_publication"]["status"], "published");
+    assert_eq!(files.entry_id()?, id);
+    assert_eq!(fs::read_to_string(baseline)?, "saved");
+    assert_eq!(fs::canonicalize(old)?, entry.canonicalize()?);
+    assert!(!files.legacy_marker.try_exists()?);
+    assert_eq!(
+        fs::read_to_string(files.marker()?)?.trim(),
+        acquisition["coordination_run_id"]
+            .as_str()
+            .ok_or("missing run")?
+    );
+    Ok(())
+}
+
+#[test]
 fn complete_pass_moves_install_27_and_repairs_an_interrupted_move() {
     let repository = initialized_repository();
     let root = repository.path();
@@ -5717,6 +5756,7 @@ fn git_identity_migrates_again_after_rollback_and_marker_retirement_still_works(
 
 enum RegistrationName {
     Free,
+    FreeWithEntry,
     ReusedByFirstCaller,
     ReusedByOtherCheckout,
     ReusedWithoutIdentity,
@@ -5742,6 +5782,10 @@ fn renamed_registration(name: &RegistrationName, first: impl FnOnce(&Path, &Path
     let baseline = files.baseline().expect("find the baseline");
     fs::write(&baseline, "original").expect("save the baseline");
     let marker = files.marker().expect("find the entry marker");
+    // Give the first edit the same migrated entry with either writer.
+    if matches!(name, RegistrationName::FreeWithEntry) && !marker.exists() {
+        fs::rename(&files.legacy_marker, &marker).expect("prepare the entry for the first edit");
+    }
     assert!(!files.legacy_marker.exists());
     let renamed = admin.with_file_name("new-name");
     fs::rename(&admin, &renamed).expect("rename the registration");
@@ -5752,7 +5796,10 @@ fn renamed_registration(name: &RegistrationName, first: impl FnOnce(&Path, &Path
     .expect("repair the pointer");
 
     let replacement = parent.path().join("replacement/lane");
-    if !matches!(name, RegistrationName::Free) {
+    if !matches!(
+        name,
+        RegistrationName::Free | RegistrationName::FreeWithEntry
+    ) {
         GIT.add_worktree_without_hooks(root, &replacement, "replacement", "HEAD");
         assert_eq!(
             linked_worktree_administrative_directory(&replacement),
@@ -5762,6 +5809,7 @@ fn renamed_registration(name: &RegistrationName, first: impl FnOnce(&Path, &Path
     let caller = match name {
         RegistrationName::ReusedByFirstCaller => &replacement,
         RegistrationName::Free
+        | RegistrationName::FreeWithEntry
         | RegistrationName::ReusedByOtherCheckout
         | RegistrationName::ReusedWithoutIdentity => &lane,
     };
@@ -5798,31 +5846,34 @@ fn first_held_check_recovers_the_renamed_registration() {
 
 #[test]
 fn first_edit_hook_keeps_the_run_after_a_registration_rename() {
-    renamed_registration(&RegistrationName::Free, |root, lane, reservation| {
-        let claims = fixtures::journal_events(root, "claim");
-        let edit = serde_json::json!({
-            "tool_name": "Edit",
-            "cwd": lane,
-            "session_id": "fresh-edit",
-            "tool_input": {"file_path": lane.join("next.txt")},
-        });
-        let answer = fixtures::spawn_hook_verb(
-            Path::new(BERTH_EXECUTABLE),
-            lane,
-            "pre-tool-use",
-            edit.to_string().as_bytes(),
-            &AmbientHarnessSession::Absent,
-        )
-        .expect("run the first edit hook");
-        assert_success(&answer);
-        assert_eq!(fixtures::journal_events(root, "claim"), claims);
-        let widen = fixtures::journal_events(root, "widen")
-            .pop()
-            .expect("the edit must widen the original reservation");
-        assert_eq!(widen["reservation_id"], reservation);
-        assert_eq!(widen["actor"]["run"], FIRST_RUN);
-        assert_eq!(widen["added_scopes"][0]["path"], "next.txt");
-    });
+    renamed_registration(
+        &RegistrationName::FreeWithEntry,
+        |root, lane, reservation| {
+            let claims = fixtures::journal_events(root, "claim");
+            let edit = serde_json::json!({
+                "tool_name": "Edit",
+                "cwd": lane,
+                "session_id": "fresh-edit",
+                "tool_input": {"file_path": lane.join("next.txt")},
+            });
+            let answer = fixtures::spawn_hook_verb(
+                Path::new(BERTH_EXECUTABLE),
+                lane,
+                "pre-tool-use",
+                edit.to_string().as_bytes(),
+                &AmbientHarnessSession::Absent,
+            )
+            .expect("run the first edit hook");
+            assert_success(&answer);
+            assert_eq!(fixtures::journal_events(root, "claim"), claims);
+            let widen = fixtures::journal_events(root, "widen")
+                .pop()
+                .expect("the edit must widen the original reservation");
+            assert_eq!(widen["reservation_id"], reservation);
+            assert_eq!(widen["actor"]["run"], FIRST_RUN);
+            assert_eq!(widen["added_scopes"][0]["path"], "next.txt");
+        },
+    );
 }
 
 #[test]

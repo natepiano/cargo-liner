@@ -75,6 +75,7 @@ use crate::ledger::LedgerCommittedActionOutcome;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionOutcome;
 use crate::ledger::MarkerObservation;
+use crate::ledger::MarkerRestore;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::RefusedVerb;
 use crate::ledger::ReleaseSource;
@@ -736,16 +737,20 @@ impl HeldCheckAcquisition {
     }
 
     fn publish_if_current(&self, context: &WorktreeContext) -> CoordinationRunMarkerPublication {
-        match context.restore_marker_if_current(
+        let reason = match context.restore_marker_if_current(
             self.worktree_id,
             self.coordination_run_id,
             self.observed,
         ) {
-            Ok(true) => CoordinationRunMarkerPublication::Published,
-            Ok(false) => CoordinationRunMarkerPublication::Unavailable {
-                diagnostic: "The run marker changed during the check.".to_owned(),
-            },
-            Err(error) => Err(error).into(),
+            Ok(MarkerRestore::Published) => return CoordinationRunMarkerPublication::Published,
+            Ok(MarkerRestore::Changed) => "The run marker changed during the check.",
+            Ok(MarkerRestore::Unreadable) => "The check could not read the run marker.",
+            Ok(MarkerRestore::OtherGitRun) => "The Git marker names another run.",
+            Ok(MarkerRestore::DamagedGit) => "The Git marker contains an invalid run ID.",
+            Err(error) => return Err(error).into(),
+        };
+        CoordinationRunMarkerPublication::Unavailable {
+            diagnostic: reason.to_owned(),
         }
     }
 }

@@ -842,7 +842,6 @@ mod cost_tests {
     use crate::ids::WorktreeId;
     use crate::ledger;
     use crate::ledger::AnswerSubject;
-    use crate::ledger::CheckoutEntry;
     use crate::ledger::ClaimSource;
     use crate::ledger::CoordinationRunMarkerRemoval;
     use crate::ledger::EditAuthorization;
@@ -879,7 +878,9 @@ mod cost_tests {
     #[test]
     fn held_publication_preserves_a_newer_run() -> Result<(), Box<dyn Error>> {
         held_publication_after(MarkerChange::DuringSync(CoordinationRunId::new()))?;
+        held_publication_after(MarkerChange::DuringReplacement(CoordinationRunId::new()))?;
         held_publication_after(MarkerChange::SameRun)?;
+        held_publication_after(MarkerChange::ChangedSource)?;
         held_publication_after(MarkerChange::Replacement(CoordinationRunId::new()))
     }
 
@@ -905,6 +906,8 @@ mod cost_tests {
     #[derive(Clone, Copy)]
     enum MarkerChange {
         SameRun,
+        ChangedSource,
+        DuringReplacement(CoordinationRunId),
         Replacement(CoordinationRunId),
         Release,
         SessionlessReleaseAfterRead,
@@ -979,7 +982,13 @@ mod cost_tests {
                 );
                 (Some(session), mapped)
             },
-            MarkerChange::Replacement(_) | MarkerChange::Release => (Some(session), mapped),
+            MarkerChange::DuringReplacement(_) => {
+                context.publish_coordination_run_marker(worktree, CoordinationRunId::new())?;
+                (Some(session), mapped)
+            },
+            MarkerChange::ChangedSource | MarkerChange::Replacement(_) | MarkerChange::Release => {
+                (Some(session), mapped)
+            },
         };
         session::with_test_harness_session(session, || {
             exercise_held_publication(
@@ -1067,17 +1076,25 @@ mod cost_tests {
                 assert_eq!(acquisition["marker_publication"]["status"], "published");
                 assert_eq!(context.observe_marker(worktree), observed);
             },
+            MarkerChange::ChangedSource => {
+                context.move_marker_to_git(worktree)?;
+                let current = context.observe_marker(worktree);
+                assert_ne!(current, observed);
+                assert!(current.names(run));
+            },
             MarkerChange::Replacement(next) => {
                 context.publish_coordination_run_marker(worktree, next)?;
             },
             MarkerChange::Release => release()?,
             MarkerChange::SessionlessReleaseAfterRead
             | MarkerChange::RestoreAfterRelease
-            | MarkerChange::DuringSync(_) => {},
+            | MarkerChange::DuringSync(_)
+            | MarkerChange::DuringReplacement(_) => {},
         }
-        let (acquisition, _) = if let MarkerChange::DuringSync(next) = change {
-            let entry = CheckoutEntry::for_context(context)?;
-            let marker = entry.run_marker(worktree);
+        let (acquisition, _) = if let MarkerChange::DuringSync(next)
+        | MarkerChange::DuringReplacement(next) = change
+        {
+            let marker = context.test_entry_marker(worktree)?;
             let result = sync_tests::replace_marker_during_sync(marker.clone(), next, || {
                 held.publish(context)
             });
@@ -1112,13 +1129,15 @@ mod cost_tests {
             ));
             return Ok(());
         }
-        if matches!(change, MarkerChange::SameRun) {
+        if matches!(change, MarkerChange::SameRun | MarkerChange::ChangedSource) {
             assert_eq!(answer["marker_publication"]["status"], "published");
             return Ok(());
         }
         assert!(match (change, marker) {
             (
-                MarkerChange::Replacement(next) | MarkerChange::DuringSync(next),
+                MarkerChange::Replacement(next)
+                | MarkerChange::DuringSync(next)
+                | MarkerChange::DuringReplacement(next),
                 ExistingCoordinationRun::Present(id),
             ) => id == next,
             (
@@ -1163,8 +1182,8 @@ mod cost_tests {
                 return Err("missing first run".into());
             };
             let publication_directory = if field == "marker_publication" {
-                CheckoutEntry::for_context(context)?
-                    .run_marker(worktree)
+                context
+                    .test_entry_marker(worktree)?
                     .parent()
                     .ok_or("missing entry")?
                     .to_owned()

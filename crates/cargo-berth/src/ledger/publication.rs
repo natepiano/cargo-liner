@@ -4,6 +4,7 @@ use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
+use std::io::Result as IoResult;
 use std::io::Write;
 use std::path::Path;
 
@@ -30,6 +31,11 @@ pub(crate) fn replace(
     bytes: &[u8],
 ) -> Result<(), FileOperationError> {
     StagedFile::write(path, temporary_path, bytes)?.commit(directory)
+}
+
+pub(super) enum FileCreation {
+    Created,
+    Occupied,
 }
 
 /// Discard a temporary file if its writer cancels publication or encounters an error.
@@ -64,16 +70,18 @@ impl<'a> StagedFile<'a> {
     }
 
     /// Attach a complete file only if another writer has not already filled the gap.
-    pub(super) fn create(self, directory: &Path) -> Result<bool, FileOperationError> {
+    pub(super) fn create(self, directory: &Path) -> Result<FileCreation, FileOperationError> {
         match fs::hard_link(self.temporary, self.path) {
             Ok(()) => {},
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                return Ok(FileCreation::Occupied);
+            },
             Err(error) => return Err(FileOperationError::new("create the file", self.path, error)),
         }
         let path = self.path;
         drop(self);
         sync_directory(directory, path)?;
-        Ok(true)
+        Ok(FileCreation::Created)
     }
 
     pub(super) fn commit(mut self, directory: &Path) -> Result<(), FileOperationError> {
@@ -112,7 +120,7 @@ fn sync_file(file: &File, destination: &Path, path: &Path) -> Result<(), FileOpe
         .map_err(FileOperationError::at(operation, path))
 }
 
-pub(super) fn sync_parent(directory: &Path) -> std::io::Result<()> {
+pub(super) fn sync_parent(directory: &Path) -> IoResult<()> {
     #[cfg(test)]
     sync_tests::observe(directory, sync_tests::SyncStep::Directory)?;
     File::open(directory)?.sync_all()
@@ -132,7 +140,7 @@ fn sync_directory(directory: &Path, path: &Path) -> Result<(), FileOperationErro
     sync_open_directory(&parent, path).map_err(directory_error("sync"))
 }
 
-pub(super) fn sync_open_directory(folder: &File, path: &Path) -> std::io::Result<()> {
+pub(super) fn sync_open_directory(folder: &File, path: &Path) -> IoResult<()> {
     #[cfg(test)]
     sync_tests::observe(path, sync_tests::SyncStep::Directory)?;
     #[cfg(not(test))]

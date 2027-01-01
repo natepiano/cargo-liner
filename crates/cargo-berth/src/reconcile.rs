@@ -9857,6 +9857,7 @@ mod tests {
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
     use crate::ledger::LedgerTransactionOutcome;
+    use crate::ledger::MarkerRestore;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationJudgingBranch;
     use crate::ledger::ScopeKind;
@@ -9987,7 +9988,10 @@ mod tests {
         };
         // The held check restores the sibling run before the pass takes the lock.
         let observed = context.observe_marker(worktree);
-        assert!(context.restore_marker_if_current(worktree, active, observed)?);
+        assert_eq!(
+            context.restore_marker_if_current(worktree, active, observed)?,
+            MarkerRestore::Published
+        );
         let mut committed = foreign_claim(4, "cover", ScopeKind::File)?;
         committed.actor.worktree = worktree;
         committed.actor.run = cover;

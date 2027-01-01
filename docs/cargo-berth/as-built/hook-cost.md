@@ -973,7 +973,7 @@ Each read tries Git, then the entry, then Git again if both paths were absent.
 A matching marker needs no temporary file, sync, rename or entry cleanup.
 If another writer wins the hard link for a missing marker, the check repeats the marker read once.
 The entry writer checks the registration and entry directory before it stages a replacement.
-The held check takes no extra lock, lists no directories and starts no extra Git process.
+The ordinary held check takes no extra lock, lists no directories and starts no extra Git process.
 Only creation needs the ledger lock for identity lookup.
 Creation lists no shared directories and reads no other entry.
 The first claim also runs a complete pass. That pass reads the registered identities independently of creation.
@@ -998,7 +998,11 @@ These counts exclude Git discovery, the journal and the lock.
 | Git marker opens | 2 | 0 |
 | Entry marker opens | 2 | 0 |
 
-Only a hard link to `commondir` requires a search for another registration of the same file.
+A `commondir` file with more than one hard link requires a search for another registration of the same file.
+Each lookup lists the Git registrations and checks the other `commondir` files.
+Even a backup hard link increases these scans from three to four per held edit.
+The table excludes those scans.
+Locked migration reads live reservations when a Git marker remains. It checks the entry path once after Git removal.
 The complete pass lists the registrations, entries and compatibility links once.
 If it finds an old folder, it reads the Git identities before it moves any files.
 The measurements above predate these changes.

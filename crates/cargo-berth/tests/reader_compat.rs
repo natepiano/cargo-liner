@@ -21,6 +21,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
+use std::time::Duration;
 
 use reader_compat_hooks::HookResponseEvent;
 use reader_compat_hooks::begin_bash_with;
@@ -170,6 +171,18 @@ fn board_keeps_the_active_git_marker_with_a_damaged_entry() -> TestResult {
     Ok(())
 }
 
+fn require_claim_publication(output: &Output, context: &str) -> TestResult {
+    require_readable(output, context)?;
+    let answer: Value = serde_json::from_slice(&output.stdout)?;
+    let data = &answer["payload"]["data"];
+    let acquisition = data.get("acquisition").unwrap_or(data);
+    assert_eq!(
+        acquisition["marker_publication"]["status"], "published",
+        "{answer}"
+    );
+    Ok(())
+}
+
 /// The first reader command must use the run before any board call can repair it.
 fn continue_published_run(
     root: &Path,
@@ -181,9 +194,12 @@ fn continue_published_run(
     let run = original["actor"]["run"].as_str().ok_or("missing run")?;
     assert_eq!(fs::read_to_string(&markers.entry)?.trim(), run);
     let reader = reader_executable()?;
+    let before = journal_events(root, "claim").len();
     let next = run_reader(&reader, checkout, &["claim", "file:next.txt", "--json"])?;
     require_readable(&next, "continue the published run")?;
-    let claim = journal_events(root, "claim").pop().ok_or("missing claim")?;
+    let claims = journal_events(root, "claim");
+    assert_eq!(claims.len(), before + 1);
+    let claim = &claims[before];
     assert_eq!(claim["scopes"][0]["path"], "next.txt");
     assert_eq!(claim["actor"]["run"], run);
     assert_eq!(claim["actor"]["worktree"], original["actor"]["worktree"]);
@@ -208,7 +224,7 @@ fn install_27_keeps_open_run_after_real_row_b_publication() -> TestResult {
         root,
         &["claim", "--reservation", &id, "file:writer.txt", "--json"],
     )?;
-    require_readable(&publication, "publish the main checkout run")?;
+    require_claim_publication(&publication, "publish the main checkout run")?;
     continue_published_run(root, root, &root.join(".git"), &claim)
 }
 
@@ -226,18 +242,27 @@ fn interrupted_marker_migration_keeps_the_selected_run() -> TestResult {
     let repository = fixture_repository()?;
     let root = repository.path();
     git(root, &["checkout", "--quiet", "-b", "work"])?;
-    let markers = RollbackMarkers::main(root)?;
-    let run = fs::read_to_string(&markers.entry)?;
-    fs::write(&markers.git, &run)?;
+    let files = fixtures::checkout_files(&root.join(".git"))?;
+    let markers = RollbackMarkers {
+        entry: files.marker()?,
+        git:   files.legacy_marker,
+    };
+    let run = include_str!("fixtures/reader_compat/run-id").trim();
+    fs::write(&markers.entry, run)?;
+    fs::write(&markers.git, run)?;
     let reader = reader_executable()?;
+    let before = journal_events(root, "claim").len();
     let next = run_reader(&reader, root, &["claim", "file:next.txt", "--json"])?;
     require_readable(&next, "claim after the interrupted copy")?;
-    let claim = journal_events(root, "claim").pop().ok_or("missing claim")?;
-    assert_eq!(claim["actor"]["run"], run.trim());
+    let claims = journal_events(root, "claim");
+    assert_eq!(claims.len(), before + 1);
+    let claim = &claims[before];
+    assert_eq!(claim["scopes"][0]["path"], "next.txt");
+    assert_eq!(claim["actor"]["run"], run);
     let board = run_reader(Path::new(BUILT_EXECUTABLE), root, &["board", "--json"])?;
     require_readable(&board, "finish the interrupted migration")?;
     assert!(!markers.git.try_exists()?);
-    assert_eq!(fs::read_to_string(markers.entry)?.trim(), run.trim());
+    assert_eq!(fs::read_to_string(markers.entry)?.trim(), run);
     Ok(())
 }
 
@@ -352,7 +377,7 @@ fn rollback_retirement_does_not_revive_a_run() -> TestResult {
         root,
         &["claim", "--reservation", &id, "file:writer.txt", "--json"],
     )?;
-    require_readable(&selected, "publish the run before rollback")?;
+    require_claim_publication(&selected, "publish the run before rollback")?;
     assert_eq!(fs::read(&markers.entry)?, run);
     assert!(!markers.git.try_exists()?);
     git(root, &["add", "claimed.txt"])?;
@@ -435,13 +460,13 @@ fn linked_claim(
     let admin = root.join(".git/worktrees").join(name);
     // Install 27 needs a fractional modification time to read a linked identity.
     fs::File::open(admin.join("commondir"))?
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(123))?;
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(123))?;
     let first = run_reader(
         Path::new(BUILT_EXECUTABLE),
         &linked,
         &["claim", "--path", &format!("file:{file}"), "--json"],
     )?;
-    require_readable(&first, "claim the file in the linked checkout")?;
+    require_claim_publication(&first, "claim the file in the linked checkout")?;
     let original = fixtures::journal_events(root, "claim")
         .pop()
         .ok_or("missing linked claim")?;
@@ -579,6 +604,11 @@ impl LinkedClaim {
         let entry = marker.parent().ok_or("missing entry directory")?;
         if entry.is_file() {
             // Restore access before asking the writer to recreate the missing marker.
+            assert!(
+                !fixtures::checkout_files(&self.admin)?
+                    .legacy_marker
+                    .try_exists()?
+            );
             assert_eq!(fs::read_to_string(entry)?, "damaged");
             fs::remove_file(entry)?;
             fs::rename(entry.with_file_name("saved"), entry)?;

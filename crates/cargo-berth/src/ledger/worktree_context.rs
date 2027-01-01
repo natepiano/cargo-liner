@@ -16,10 +16,8 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
+use rustix::fs as unix_fs;
 use rustix::fs::AtFlags;
-use rustix::fs::linkat;
-use rustix::fs::renameat;
-use rustix::fs::unlinkat;
 use uuid::Uuid;
 
 use super::birth_mark::Registration;
@@ -37,6 +35,7 @@ use super::error::LedgerError;
 use super::identity::IdentityLookup;
 use super::journal::WorktreeAdministrativeLocator;
 use super::publication;
+use super::publication::FileCreation;
 use crate::config::ConfigurationLookup;
 use crate::ids::CoordinationRunId;
 use crate::ids::WorktreeId;
@@ -158,14 +157,31 @@ pub(crate) enum MarkerObservation {
     Unreadable(MarkerSource),
 }
 
-enum MarkerUpdate {
-    Current,
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum MarkerRestore {
+    Published,
     Changed,
+    Unreadable,
+    OtherGitRun,
+    DamagedGit,
+}
+
+enum MarkerUpdate {
+    Stop(MarkerRestore),
     Create,
+    Repair,
     Replace,
 }
 
 impl MarkerObservation {
+    fn restore_result(self, run: CoordinationRunId) -> MarkerRestore {
+        match self {
+            Self::Unreadable(_) => MarkerRestore::Unreadable,
+            Self::Present(_, current) if current == run => MarkerRestore::Published,
+            _ => MarkerRestore::Changed,
+        }
+    }
+
     pub(crate) fn names(self, run: CoordinationRunId) -> bool {
         matches!(self, Self::Present(_, found) if found == run)
     }
@@ -548,27 +564,27 @@ impl WorktreeContext {
         worktree: WorktreeId,
         run: CoordinationRunId,
         observed: MarkerObservation,
-    ) -> Result<bool, LedgerError> {
+    ) -> Result<MarkerRestore, LedgerError> {
         // A held check takes no lock. Never stage a replacement for its own run.
         if observed.names(run) {
-            return Ok(self.observe_marker(worktree).names(run));
+            return Ok(self.observe_marker(worktree).restore_result(run));
         }
         // Only a lock holder can remove a marker that an older program wrote in Git.
-        if matches!(
-            observed,
-            MarkerObservation::Present(MarkerSource::Git, _)
-                | MarkerObservation::Malformed(MarkerSource::Git)
-                | MarkerObservation::Unreadable(_)
-        ) {
-            return Ok(false);
+        match observed {
+            MarkerObservation::Present(MarkerSource::Git, _) => {
+                return Ok(MarkerRestore::OtherGitRun);
+            },
+            MarkerObservation::Malformed(MarkerSource::Git) => {
+                return Ok(MarkerRestore::DamagedGit);
+            },
+            MarkerObservation::Unreadable(_) => return Ok(MarkerRestore::Unreadable),
+            _ => {},
         }
         let entry = CheckoutEntry::for_context(self)?;
         self.update_marker(&entry, worktree, run, || {
             let current = self.observe_marker(worktree);
-            Ok(if current.names(run) {
-                MarkerUpdate::Current
-            } else if current != observed {
-                MarkerUpdate::Changed
+            Ok(if current != observed {
+                MarkerUpdate::Stop(current.restore_result(run))
             } else if current == MarkerObservation::Absent {
                 MarkerUpdate::Create
             } else {
@@ -582,7 +598,7 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
         should_publish: impl Fn() -> Result<bool, LedgerError>,
-    ) -> Result<bool, LedgerError> {
+    ) -> Result<MarkerRestore, LedgerError> {
         let directory = self.administrative_directory();
         let registration = Registration::read(directory, self.worktree_kind())?;
         let entry = CheckoutEntry::registered(self.common_git_directory(), registration)?;
@@ -593,7 +609,7 @@ impl WorktreeContext {
             || !entry.identity_path().is_file()
         {
             if !should_publish()? {
-                return Ok(false);
+                return Ok(MarkerRestore::Changed);
             }
             ResolvedCheckout {
                 context: self,
@@ -606,7 +622,7 @@ impl WorktreeContext {
             Ok(if should_publish()? {
                 MarkerUpdate::Replace
             } else {
-                MarkerUpdate::Changed
+                MarkerUpdate::Stop(MarkerRestore::Changed)
             })
         })
     }
@@ -621,13 +637,23 @@ impl WorktreeContext {
             .map(drop)
     }
 
+    pub(super) fn create_missing_marker(
+        &self,
+        entry: &CheckoutEntry,
+        id: WorktreeId,
+        run: CoordinationRunId,
+    ) -> Result<(), LedgerError> {
+        self.update_marker(entry, id, run, || Ok(MarkerUpdate::Repair))
+            .map(drop)
+    }
+
     fn update_marker(
         &self,
         entry: &CheckoutEntry,
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
         decide: impl FnOnce() -> Result<MarkerUpdate, LedgerError>,
-    ) -> Result<bool, LedgerError> {
+    ) -> Result<MarkerRestore, LedgerError> {
         let marker_path = entry.run_marker(worktree_id);
         let temporary_path = marker_path.with_extension(format!("{}.tmp", Uuid::now_v7()));
         let staged = publication::StagedFile::write(
@@ -637,16 +663,22 @@ impl WorktreeContext {
         )
         .map_err(LedgerError::Io)?;
         match decide()? {
-            MarkerUpdate::Current => return Ok(true),
-            MarkerUpdate::Changed => return Ok(false),
-            MarkerUpdate::Create => {
-                let created = staged.create(entry.directory()).map_err(LedgerError::Io)?;
-                return Ok(created || self.observe_marker(worktree_id).names(coordination_run_id));
+            MarkerUpdate::Stop(result) => return Ok(result),
+            action @ (MarkerUpdate::Create | MarkerUpdate::Repair) => {
+                return match staged.create(entry.directory()).map_err(LedgerError::Io)? {
+                    FileCreation::Created => Ok(MarkerRestore::Published),
+                    FileCreation::Occupied if matches!(action, MarkerUpdate::Repair) => {
+                        Ok(MarkerRestore::Changed)
+                    },
+                    FileCreation::Occupied => Ok(self
+                        .observe_marker(worktree_id)
+                        .restore_result(coordination_run_id)),
+                };
             },
             MarkerUpdate::Replace => {},
         }
         staged.commit(entry.directory()).map_err(LedgerError::Io)?;
-        Ok(true)
+        Ok(MarkerRestore::Published)
     }
 
     /// Malformed text ends the search even when another path has a valid marker.
@@ -809,10 +841,10 @@ impl WorktreeContext {
             if rustix::fs::statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir())
             {
-                unlinkat(&folder, name, AtFlags::REMOVEDIR)?;
+                unix_fs::unlinkat(&folder, name, AtFlags::REMOVEDIR)?;
                 return folder.sync_all();
             }
-            match renameat(&folder, name, &folder, private.as_str()) {
+            match unix_fs::renameat(&folder, name, &folder, private.as_str()) {
                 Err(rustix::io::Errno::NOENT) => return Ok(()),
                 other => other?,
             }
@@ -822,12 +854,12 @@ impl WorktreeContext {
                 .as_ref()
                 .map_or(true, |text| text.trim().parse().is_ok_and(active));
             if restore {
-                match linkat(&folder, private.as_str(), &folder, name, AtFlags::empty()) {
+                match unix_fs::linkat(&folder, private.as_str(), &folder, name, AtFlags::empty()) {
                     Err(rustix::io::Errno::EXIST) => {},
                     other => other?,
                 }
             }
-            unlinkat(&folder, private.as_str(), AtFlags::empty())?;
+            unix_fs::unlinkat(&folder, private.as_str(), AtFlags::empty())?;
             folder.sync_all()?;
             result.map(drop)
         };
@@ -992,6 +1024,7 @@ mod tests {
     use super::GIT_DIRECTORY_NAME;
     use super::GitFileLocation;
     use super::LEDGER_DIRECTORY_NAME;
+    use super::MarkerRestore;
     use super::MarkerUpdate;
     use super::RegisteredWorktreeAvailability;
     use super::WorktreeContext;
@@ -1262,6 +1295,13 @@ mod tests {
     }
 
     impl WorktreeContext {
+        pub(crate) fn test_entry_marker(
+            &self,
+            worktree: WorktreeId,
+        ) -> Result<PathBuf, LedgerError> {
+            self.entry_marker(worktree)
+        }
+
         pub(crate) fn move_marker_to_git(&self, worktree: WorktreeId) -> io::Result<()> {
             let entry = CheckoutEntry::for_context(self).map_err(io::Error::other)?;
             entry.prepare()?;
@@ -1487,7 +1527,7 @@ mod tests {
                     context.publish_coordination_run_marker(id, replacement)?;
                     Ok(MarkerUpdate::Create)
                 })?;
-                assert!(!restored);
+                assert_eq!(restored, MarkerRestore::Changed);
             } else {
                 publish(replacement)?;
             }

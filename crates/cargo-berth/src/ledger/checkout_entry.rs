@@ -9,15 +9,14 @@ use std::io;
 use std::io::BufReader;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::os::unix::fs::symlink;
+use std::os::unix;
 use std::path::Path;
 use std::path::PathBuf;
 
+use rustix::fs as unix_fs;
 use rustix::fs::AtFlags;
 use rustix::fs::Mode;
 use rustix::fs::OFlags;
-use rustix::fs::openat;
-use rustix::fs::unlinkat;
 use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
@@ -34,6 +33,7 @@ use super::checkout_names::LEGACY_BASELINE;
 use super::checkout_names::LINKED;
 use super::checkout_names::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
+use super::handle::Ledger;
 use super::identity::RecordedIdentity;
 use super::publication;
 use super::worktree_context::WorktreeContext;
@@ -103,11 +103,23 @@ fn registrations(common: &Path) -> io::Result<HashMap<PathBuf, Registration>> {
     Ok(registrations)
 }
 
-fn read_marker_file(path: &Path) -> io::Result<Option<String>> {
+enum MarkerFile {
+    Absent,
+    Damaged,
+    Present(CoordinationRunId, String),
+}
+
+fn read_marker_file(path: &Path) -> io::Result<MarkerFile> {
     match path.symlink_metadata() {
-        Ok(file) if file.is_file() => fs::read_to_string(path).map(Some),
+        Ok(file) if file.is_file() => {
+            let text = fs::read_to_string(path)?;
+            Ok(match text.trim().parse() {
+                Ok(run) => MarkerFile::Present(run, text),
+                Err(_) => MarkerFile::Damaged,
+            })
+        },
         Ok(_) => Err(Error::other("the run marker must be a regular file")),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(MarkerFile::Absent),
         Err(error) => Err(error),
     }
 }
@@ -133,8 +145,15 @@ impl ResolvedCheckout<'_> {
     ) -> Result<(), LedgerError> {
         let git = self.context.git_marker();
         let failure = |error| LedgerError::io("move the Git run marker", &git, error);
-        let Some(text) = read_marker_file(&git).map_err(failure)? else {
-            return Ok(());
+        let (run, text) = match read_marker_file(&git).map_err(failure)? {
+            MarkerFile::Absent => return Ok(()),
+            MarkerFile::Damaged => {
+                return match migration {
+                    MarkerMigration::Maintenance(_) => Ok(()),
+                    MarkerMigration::Selection => Err(failure(Error::other("invalid run marker"))),
+                };
+            },
+            MarkerFile::Present(run, text) => (run, text),
         };
         let directory = self.context.administrative_directory();
         if let RecordedIdentity::Present(id) = RecordedIdentity::git(directory)?
@@ -142,33 +161,37 @@ impl ResolvedCheckout<'_> {
         {
             return Err(failure(Error::other("the Git identity changed")));
         }
-        let Ok(run) = text.trim().parse::<CoordinationRunId>() else {
-            // Only the sweep can discard a malformed marker.
-            return match migration {
-                MarkerMigration::Maintenance(_) => Ok(()),
-                MarkerMigration::Selection => Err(failure(Error::other("invalid run marker"))),
-            };
-        };
         let path = entry.run_marker(self.id);
         let saved = read_marker_file(&path)
             .map_err(LedgerError::io_at("read the entry run marker", &path))?;
-        let saved_run = saved.as_deref().and_then(|value| value.trim().parse().ok());
-        if let MarkerMigration::Maintenance(active) = migration
-            && (!active(self.id, run)
-                || saved_run.is_some_and(|other| other != run && active(self.id, other)))
-        {
+        let live = match migration {
+            MarkerMigration::Selection => self.has_active_run(run)?,
+            MarkerMigration::Maintenance(active) => {
+                let conflict = matches!(saved, MarkerFile::Present(other, _)
+                    if other != run && active(self.id, other));
+                if conflict {
+                    return Ok(());
+                }
+                active(self.id, run)
+            },
+        };
+        if !live && matches!(migration, MarkerMigration::Maintenance(_)) {
+            // The sweep removes inactive markers after maintenance.
             return Ok(());
         }
         entry.verify(self.context, self.registration, &self.expected())?;
-        if saved.as_deref().map(str::trim) == Some(text.trim()) {
-            publication::sync_existing(&entry.0, &path).map_err(LedgerError::Io)?;
-        } else {
-            self.context.copy_marker(entry, self.id, run)?;
-        }
-        let copy = fs::read_to_string(&path)
-            .map_err(LedgerError::io_at("verify the entry run marker", &path))?;
-        if copy.trim() != text.trim() {
-            return Err(failure(Error::other("the entry run changed")));
+        // A locked selection removes an ended Git run without publishing it over a live entry.
+        if live {
+            if matches!(saved, MarkerFile::Present(_, ref value) if value.trim() == text.trim()) {
+                publication::sync_existing(&entry.0, &path).map_err(LedgerError::Io)?;
+            } else {
+                self.context.copy_marker(entry, self.id, run)?;
+            }
+            let copy = fs::read_to_string(&path)
+                .map_err(LedgerError::io_at("verify the entry run marker", &path))?;
+            if copy.trim() != text.trim() {
+                return Err(failure(Error::other("the entry run changed")));
+            }
         }
         let folder = self.registration.open_checked(directory).map_err(failure)?;
         let name = COORDINATION_RUN_MARKER_FILE_NAME;
@@ -178,14 +201,19 @@ impl ResolvedCheckout<'_> {
         if current != text {
             return Err(failure(Error::other("the Git run changed")));
         }
-        unlinkat(&folder, name, AtFlags::empty()).map_err(|error| failure(error.into()))?;
+        unix_fs::unlinkat(&folder, name, AtFlags::empty())
+            .map_err(|error| failure(error.into()))?;
         publication::sync_open_directory(&folder, &git)
-            .map_err(LedgerError::io_at("sync the Git directory", directory))
+            .map_err(LedgerError::io_at("sync the Git directory", directory))?;
+        // Install 27 can remove the entry after its Git write. Never replace a newer entry.
+        if live && missing(&path) {
+            self.context.create_missing_marker(entry, self.id, run)?;
+        }
+        Ok(())
     }
 
     /// A quick claim can precede the first complete pass over install 27 files.
     pub(super) fn prepare_publication(self, entry: &CheckoutEntry) -> Result<(), LedgerError> {
-        let directory = self.context.administrative_directory();
         if self.needs_migration() {
             let expected = self.expected();
             match entry.observe(expected.mark)? {
@@ -196,20 +224,66 @@ impl ResolvedCheckout<'_> {
                 },
             }
             entry.verify(self.context, self.registration, &expected)?;
-            if self.registration != Registration::Main {
-                let ledger = self.context.ledger_directory();
-                if !self.registration.link_matches(self.context) {
-                    self.registration
-                        .install_link(&ledger, directory)
-                        .map_err(LedgerError::io_at("link the checkout entry", directory))?;
-                }
-                let parent = ledger.join(LINKED);
-                publication::sync_parent(&parent)
-                    .map_err(LedgerError::io_at("sync the checkout links", &parent))?;
-            }
             entry.sync_parents(self.context)?;
+            if self.registration != Registration::Main
+                && !self.registration.link_matches(self.context)
+            {
+                // A later complete pass retries link maintenance and reports any failure.
+                drop(self.restore_link());
+            }
         }
         self.migrate_marker(entry, MarkerMigration::Selection)
+    }
+
+    fn has_active_run(self, run: CoordinationRunId) -> Result<bool, LedgerError> {
+        let reservations = Ledger::for_command_check(self.context)
+            .read_validated_live_reservations()?
+            .map_err(|error| {
+                LedgerError::io(
+                    "check active runs",
+                    &self.context.journal_path(),
+                    Error::other(error),
+                )
+            })?;
+        Ok(reservations
+            .iter()
+            .any(|r| r.is_active_for_coordination_run_and_worktree(run, self.id)))
+    }
+
+    fn restore_link(self) -> io::Result<()> {
+        let ledger = self.context.ledger_directory();
+        let directory = self.context.administrative_directory();
+        let source = CheckoutEntry(link_path(&ledger, directory)?);
+        if !missing(&source.0) && !source.0.symlink_metadata()?.is_symlink() {
+            // Leave other owners and unknown files for the complete pass.
+            for item in fs::read_dir(&source.0)? {
+                let item = item?;
+                let name = item.file_name();
+                let owned = item.file_type()?.is_file()
+                    && if name == IDENTITY {
+                        source.read()? == self.expected()
+                    } else {
+                        CheckoutEntry::file_owner(&name.to_string_lossy()) == Some(self.id)
+                    };
+                if !owned {
+                    return Err(Error::other("the old directory needs a complete pass"));
+                }
+            }
+            let mut identities = HashMap::new();
+            source.sort_files(
+                &ledger,
+                &HashMap::from([(self.id, self.registration)]),
+                &|_| true,
+                &mut HashSet::new(),
+                &mut identities,
+            )?;
+            if identities.contains_key(&self.id) {
+                fs::remove_file(source.identity_path())?;
+                fs::remove_dir(&source.0)?;
+            }
+        }
+        self.registration.install_link(&ledger, directory)?;
+        publication::sync_parent(&ledger.join(LINKED))
     }
 
     fn remove_git_identity(self) {
@@ -222,7 +296,7 @@ impl ResolvedCheckout<'_> {
             && file_at(&folder, WORKTREE_ID_FILE_NAME)
                 .and_then(io::read_to_string)
                 .is_ok_and(|text| text.trim().parse::<WorktreeId>().ok() == Some(self.id))
-            && unlinkat(&folder, WORKTREE_ID_FILE_NAME, AtFlags::empty()).is_ok()
+            && unix_fs::unlinkat(&folder, WORKTREE_ID_FILE_NAME, AtFlags::empty()).is_ok()
         {
             drop(entry.baseline_path(directory, self.id));
         }
@@ -241,7 +315,7 @@ pub(super) fn file_at(folder: &File, name: &str) -> io::Result<File> {
     if name == "commondir" || name == COORDINATION_RUN_MARKER_FILE_NAME {
         flags |= OFlags::NOFOLLOW;
     }
-    Ok(openat(folder, name, flags, Mode::empty())?.into())
+    Ok(unix_fs::openat(folder, name, flags, Mode::empty())?.into())
 }
 
 impl Registration {
@@ -262,7 +336,7 @@ impl Registration {
         let parent = ledger.join(LINKED);
         fs::create_dir_all(&parent)?;
         let temporary = parent.join(format!(".{}.tmp", Uuid::now_v7()));
-        symlink(self.entry(Path::new("..")), &temporary)?;
+        unix::fs::symlink(self.entry(Path::new("..")), &temporary)?;
         if let Err(error) = fs::rename(&temporary, link) {
             drop(fs::remove_file(temporary));
             return Err(error);
@@ -343,7 +417,7 @@ impl CheckoutEntry {
         self.0.join(checkout_names::baseline(id))
     }
 
-    pub(crate) fn run_marker(&self, id: WorktreeId) -> PathBuf {
+    pub(super) fn run_marker(&self, id: WorktreeId) -> PathBuf {
         self.0.join(checkout_names::marker(id))
     }
 
@@ -888,8 +962,10 @@ mod tests {
     use super::WorktreeContext;
     use crate::ids::CoordinationRunId;
     use crate::ids::WorktreeId;
+    use crate::ledger::JOURNAL_FILE_NAME;
     use crate::ledger::LEGACY_BASELINE;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
+    use crate::ledger::constants::REPO_INSTANCE_ID_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::publication::sync_tests;
     use crate::ledger::publication::sync_tests::SyncStep;
@@ -916,10 +992,18 @@ mod tests {
     #[test]
     fn migration_retries_each_failed_sync() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
-        let id = WorktreeId::new();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reader_compat");
+        let id = fs::read_to_string(fixture.join("worktree-id"))?
+            .trim()
+            .parse()?;
+        let old: CoordinationRunId = fs::read_to_string(fixture.join("run-id"))?.trim().parse()?;
         let (context, git, marker) = WorktreeContext::for_cover_test(root.path(), id)?;
+        fs::copy(fixture.join(JOURNAL_FILE_NAME), context.journal_path())?;
+        fs::copy(
+            fixture.join(REPO_INSTANCE_ID_FILE_NAME),
+            context.ledger_directory().join(REPO_INSTANCE_ID_FILE_NAME),
+        )?;
         let entry = CheckoutEntry::for_context(&context)?;
-        let old = CoordinationRunId::new();
         let next = CoordinationRunId::new();
         let checkout = ResolvedCheckout {
             context: &context,
@@ -950,6 +1034,17 @@ mod tests {
             assert!(!git.try_exists()?);
             assert_eq!(fs::read_to_string(&marker)?.trim(), next.to_string());
         }
+        // Stop after Git removal. An inactive Git run must never displace the active entry.
+        fs::write(&marker, old.to_string())?;
+        fs::write(&git, next.to_string())?;
+        let (result, steps) = sync_tests::record(
+            context.administrative_directory(),
+            Some(SyncStep::Directory),
+            || context.publish_coordination_run_marker(id, old),
+        );
+        assert!(result.is_err());
+        assert_eq!(steps, [SyncStep::Directory]);
+        assert_eq!(fs::read_to_string(marker)?.trim(), old.to_string());
         Ok(())
     }
 
