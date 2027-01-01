@@ -113,10 +113,10 @@ fn read_marker_file(path: &Path) -> IoResult<MarkerFile> {
     match path.symlink_metadata() {
         Ok(file) if file.is_file() => {
             let text = fs::read_to_string(path)?;
-            Ok(match text.trim().parse() {
-                Ok(run) => MarkerFile::Present(run, text),
-                Err(_) => MarkerFile::Damaged,
-            })
+            Ok(text
+                .trim()
+                .parse()
+                .map_or(MarkerFile::Damaged, |run| MarkerFile::Present(run, text)))
         },
         Ok(_) => Err(Error::other("the run marker must be a regular file")),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(MarkerFile::Absent),
