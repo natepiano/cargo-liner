@@ -1105,10 +1105,15 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   During drift, `HolderWorktrees` can include time that holder checks spend waiting for the status of the caller's worktree.
 - `passes` lists decisions in order, with the `reason` and elapsed `ms` for each decision.
   Each decision in `reconcile_with_open_ledger_once` counts as one reconciliation pass.
-  Outside reconciliation, only claim and drift decisions that repeat because a file decision changed count.
+  The Git gate counts each validation of a prepared update and each validation of a committed audit as one pass.
+  A retry adds another pass. One committed hook can audit several updates.
+  Outside reconciliation and the gate, only claim and drift decisions that repeat because a file decision changed count.
   Each independent sequence starts with `First`. The first entry always says `First`, even if capacity recovery starts it.
   Count entries for passes. Count entries with a reason other than `First` for repeats.
-  The gate has no timer for its decisions. A `reference-transaction` call can show an empty list after one or more passes.
+  A pass has `"stopped": true` if it still ran when the recorder took the snapshot.
+  For example, the gate can reach its deadline during validation.
+  In that case, `ms` measures time from the start of the pass to the snapshot.
+  The recorder omits `stopped` for completed passes.
   You cannot use `scope_comparisons` to count gate passes because the gate skips these comparisons.
   A line without `passes` comes from an older program.
 - `remote_reads` lists each attempted branch read once. The recorder omits an empty list.
@@ -1199,7 +1204,7 @@ A comparison that requires Git adds three clock reads and one short lock for the
 Each Git fallback adds the clock reads for its Git processes.
 Each complete pass adds four clock reads for `IdentityFiles`.
 The recorder checks whether the process has initialized the mutex in `OnceLock`. It saves and restores the reason on the current thread.
-An untimed file decision checks only the reason. A timed decision adds two clock reads and one mutex acquisition.
+An untimed file decision checks only the reason. A timed decision adds two clock reads and two mutex acquisitions.
 A remote result adds one mutex acquisition and no clock read.
 Each comparison with matching proof refs takes the mutex again, even for a repeat comparison.
 The recorder searches cached maps, copies proof names and shares commit IDs.

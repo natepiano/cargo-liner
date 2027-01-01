@@ -59,6 +59,7 @@ use crate::ledger::SkippedDeferral;
 use crate::ledger::SkippedIntegrationHoldSet;
 use crate::ledger::SkippedOrderingEdge;
 use crate::ledger::WorktreeContext;
+use crate::pass_times::DecisionTime;
 use crate::reconcile;
 use crate::reconcile::GateReconciliation;
 use crate::reconcile::GateReconciliationAction;
@@ -321,6 +322,7 @@ pub(super) fn evaluate_updates<StandAside>(
                 journal_mutation_actor.worktree_id,
                 journal_mutation_actor.coordination_run_id,
                 |state| {
+                    let _time = DecisionTime::start();
                     let observation = GenerationBoundReconciliation::new(state, repository);
                     let update = match select(state, observation.repository()) {
                         Ok(update) => update,
@@ -1006,11 +1008,49 @@ impl GatePurpose {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+    use std::sync::Once;
+
     use super::GateError;
+    use super::GatePreparationRejection;
+    use super::GatePurpose;
+    use super::ReferenceTransactionPhase;
     use super::skipped_holds;
+    use crate::config::BerthConfig;
+    use crate::git::RepositorySnapshot;
     use crate::ids::ReservationId;
+    use crate::ledger;
+    use crate::ledger::Ledger;
+    use crate::pass_times::PassTimes;
     use crate::reconcile::GateReconciliationError;
     use crate::reconcile::ReconcileError;
+
+    #[test]
+    fn gate_records_a_lost_race_when_the_journal_changes() -> Result<(), Box<dyn Error>> {
+        let directory = ledger::scratch_repository();
+        let root = directory.path();
+        Ledger::initialize(root)?;
+        let repository = RepositorySnapshot::discover(root)?;
+        let purpose = GatePurpose::Hook {
+            phase:             ReferenceTransactionPhase::Prepared,
+            issuing_directory: root.to_owned(),
+        };
+        let journal = repository.context().journal_path();
+        let replacement = Once::new();
+        PassTimes::enable();
+        let result =
+            super::evaluate_updates(&repository, &BerthConfig::default(), &purpose, |_, _| {
+                replacement.call_once(|| ledger::replace_journal(&journal));
+                Err(GatePreparationRejection::NoGatedUpdate(()))
+            })?;
+        assert!(matches!(result, Err(())));
+        let record = serde_json::to_value(PassTimes::snapshot())?;
+        let passes = record["passes"].as_array().ok_or("missing passes")?;
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[0]["reason"], "First");
+        assert_eq!(passes[1]["reason"], "LostRace");
+        Ok(())
+    }
 
     #[test]
     fn gate_protects_batch_heads_before_a_failed_replay_append()
@@ -1019,8 +1059,8 @@ mod tests {
             let repository = super::RepositorySnapshot::discover(root)?;
             let config = super::BerthConfig::default();
             let target = config.repository_trunk()?;
-            let purpose = super::GatePurpose::Hook {
-                phase:             super::ReferenceTransactionPhase::Prepared,
+            let purpose = GatePurpose::Hook {
+                phase:             ReferenceTransactionPhase::Prepared,
                 issuing_directory: root.to_owned(),
             };
             let result = super::evaluate_updates::<()>(&repository, &config, &purpose, |_, _| {

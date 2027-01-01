@@ -2777,6 +2777,7 @@ fn gate_reports_a_deferred_reconciliation_repair_once() {
 
 #[cfg(debug_assertions)]
 mod slow_calls {
+    use std::error::Error;
     use std::fs;
     use std::path::Path;
     use std::process::Output;
@@ -2788,7 +2789,9 @@ mod slow_calls {
     use serde_json::to_vec;
 
     use super::BERTH_EXECUTABLE;
+    use super::HOOK_WORKTREE;
     use super::PROJECTION_HISTORY;
+    use super::RUN_ENVIRONMENT;
     use super::SESSION_ENVIRONMENT;
     use super::assert_success;
     use super::berth_command;
@@ -3004,6 +3007,34 @@ mod slow_calls {
             line["status_reads"].as_u64().is_some_and(|count| count > 0),
             "{line}"
         );
+    }
+
+    #[test]
+    fn a_trunk_commit_records_one_pass_in_each_gate_phase() -> Result<(), Box<dyn Error>> {
+        let repository = HOOK_WORKTREE.instantiate();
+        let root = repository.path();
+        let commit = fixtures::git_command(BERTH_EXECUTABLE)
+            .current_dir(root)
+            .args(["commit", "--allow-empty", "-m", "advance main"])
+            .env_remove(RUN_ENVIRONMENT)
+            .env_remove(SESSION_ENVIRONMENT)
+            .env_remove("CARGO_BERTH_BYPASS")
+            .env(SLOW_CALL_LIMIT_ENVIRONMENT, "0")
+            .output()?;
+        assert_success(&commit);
+        let lines = records(root);
+        let phases = lines
+            .iter()
+            .filter(|line| line["call"] == "__reference-transaction")
+            .collect::<Vec<_>>();
+        let [prepared, committed] = phases.as_slice() else {
+            return Err(format!("expected two gate records, got {phases:?}").into());
+        };
+        for phase in [prepared, committed] {
+            crate::support::assert_passes(phase, &["First"]);
+            assert!(phase["passes"][0].get("stopped").is_none());
+        }
+        Ok(())
     }
 
     #[test]
