@@ -37,6 +37,7 @@ use super::visible_rows::VisibleRow;
 use crate::ci::CiRun;
 use crate::ci::CiStatus;
 use crate::config::NonRustInclusion;
+use crate::http::RepositoryDescription;
 use crate::lint::LintRuns;
 use crate::project;
 use crate::project::AbsolutePath;
@@ -46,6 +47,7 @@ use crate::project::CratesIoRelease;
 use crate::project::DiskMeasurement;
 use crate::project::DisplayPath;
 use crate::project::EntryRepository;
+use crate::project::GitHubDescription;
 use crate::project::GitRepo;
 use crate::project::GitStatus;
 use crate::project::HeadBranch;
@@ -2930,9 +2932,13 @@ impl ProjectList {
         &mut self,
         path: &Path,
         stars: u64,
-        description: Option<String>,
+        description: RepositoryDescription,
     ) {
         if let Some(repo) = self.ensure_git_repo_for(path) {
+            let description = match description {
+                RepositoryDescription::NotProvided => GitHubDescription::NotProvided,
+                RepositoryDescription::Text(text) => GitHubDescription::Text(text),
+            };
             repo.github_info.store(stars, description);
         }
     }

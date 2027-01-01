@@ -125,6 +125,7 @@ pub(crate) use git::git_repo_root;
 pub(crate) use git::parse_owner_repo;
 pub(crate) use git::resolve_common_git_dir;
 pub(crate) use git::resolve_git_dir;
+pub(crate) use git_repo::GitHubDescription;
 pub(crate) use git_repo::GitHubInfo;
 pub(crate) use git_repo::GitRepo;
 pub(crate) use git_repo::RepositoryProbe;

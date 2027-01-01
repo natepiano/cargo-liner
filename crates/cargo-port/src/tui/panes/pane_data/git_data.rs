@@ -29,6 +29,7 @@ use crate::project;
 use crate::project::CommitDate;
 use crate::project::Comparison;
 use crate::project::FirstCommit;
+use crate::project::GitHubDescription;
 use crate::project::GitHubInfo;
 use crate::project::HeadBranch;
 use crate::project::PinnedCommit;
@@ -553,7 +554,10 @@ impl<'a> GithubDescriptionSource<'a> {
         match self {
             Self::AwaitingRemotes | Self::AwaitingReply => DescriptionState::Pending,
             Self::NoGithubRemote => DescriptionState::KnownEmpty,
-            Self::Reply(info) => DescriptionState::from(info.description.clone()),
+            Self::Reply(info) => match &info.description {
+                GitHubDescription::NotProvided => DescriptionState::KnownEmpty,
+                GitHubDescription::Text(text) => DescriptionState::from(Some(text.clone())),
+            },
         }
     }
 }
