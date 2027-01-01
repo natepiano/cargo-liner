@@ -250,6 +250,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Covers skip known runs without active work in the checkout (List 7478).
+  Retirement reads each marker before it renames a matching file.
+
 - Linked worktrees now use all settings from the main worktree when its configuration file exists. A stale limit or a damaged linked file no longer blocks claims or first edits (List 7581).
 - After a squash, a local edit to a regular file that only the target changed no longer keeps the last stale reservation open. The board explains why a reservation stays open and how to end it (List 7343).
 - The stale scan keeps the last reservation for a checkout and target while the target lacks committed changes outside the reserved files (List 7343).

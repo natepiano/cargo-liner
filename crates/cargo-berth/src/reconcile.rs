@@ -5946,6 +5946,26 @@ fn waiting_cover_targets(
     waiting
 }
 
+enum CoverRun {
+    Existing(CoordinationRunId),
+    New(CoordinationRunId),
+}
+
+impl CoverRun {
+    fn select(
+        context: &WorktreeContext,
+        worktree: WorktreeId,
+        reservations: &RetainedReservationSet,
+    ) -> Result<Self, LedgerError> {
+        Ok(
+            match context.cover_coordination_run(worktree, reservations)? {
+                ExistingCoordinationRun::Present(run) => Self::Existing(run),
+                ExistingCoordinationRun::Absent => Self::New(CoordinationRunId::new()),
+            },
+        )
+    }
+}
+
 fn append_cover_for_branch(
     reservations: &RetainedReservationSet,
     context: &WorktreeContext,
@@ -6009,10 +6029,16 @@ fn append_cover_for_branch(
     let JournalOperation::Claim { reservation_id, .. } = &operation else {
         return Err(CoverFailure::UnexpectedOperation);
     };
-    let (run, publish) = match context.existing_coordination_run(identity.id) {
-        Ok(ExistingCoordinationRun::Present(run)) => (run, false),
-        Ok(ExistingCoordinationRun::Absent) => (CoordinationRunId::new(), true),
-        Err(error) => return Err(CoverFailure::RunMarker(error.to_string())),
+    let run = match CoverRun::select(context, identity.id, reservations)
+        .map_err(|error| CoverFailure::RunMarker(error.to_string()))?
+    {
+        CoverRun::Existing(run) => run,
+        CoverRun::New(run) => {
+            plan.action
+                .cover_marker_publications
+                .push((context.clone(), identity.id, run));
+            run
+        },
     };
     plan.cover_actors.insert(
         *reservation_id,
@@ -6025,13 +6051,6 @@ fn append_cover_for_branch(
         worktree_id:         identity.id,
         coordination_run_id: run,
     });
-    if publish {
-        plan.action
-            .cover_marker_publications
-            .push((context.clone(), identity.id, run));
-    }
-    // The proof of a new cover reads the released reservations of each worktree.
-    reservations.require_complete_history();
     plan.operations.push(operation);
     // The next pass observes the new claim before it can end a reservation.
     Ok(CoverState::Pending)
@@ -9714,6 +9733,8 @@ impl ReconcileError {
 
 #[cfg(test)]
 pub(crate) use tests::ChangedFileFixture;
+#[cfg(test)]
+pub(crate) use tests::cover_events;
 
 #[cfg(test)]
 mod tests {
@@ -9723,6 +9744,7 @@ mod tests {
     use std::collections::HashSet;
     use std::error::Error;
     use std::ffi::OsStr;
+    use std::fs;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
     use std::sync::OnceLock;
@@ -9734,6 +9756,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::CONCURRENT_HOLDER_OBSERVATIONS;
+    use super::CoverRun;
     use super::CoverState;
     use super::ForeignHolderRead;
     use super::HistoricalIntegrationCandidateDiscovery;
@@ -9828,6 +9851,53 @@ mod tests {
                 .compare(&target, || merges.paths(&trunk, &target))
                 .is_ok_and(<[_]>::is_empty)
         );
+        Ok(())
+    }
+
+    pub(crate) fn cover_events() -> Result<[JournalEvent; 3], serde_json::Error> {
+        let [claim, checkpoint] = checkpoint_events()?;
+        let mut sibling = foreign_claim(3, "sibling", ScopeKind::File)?;
+        sibling.actor.worktree = claim.actor.worktree;
+        Ok([claim, checkpoint, sibling])
+    }
+
+    #[test]
+    fn a_cover_requires_local_activity_for_a_known_run() -> Result<(), Box<dyn Error>> {
+        let root = TempDir::new()?;
+        let [claim, checkpoint, sibling] = cover_events()?;
+        let worktree = claim.actor.worktree;
+        let run = claim.actor.run;
+        let (context, marker, entry) = WorktreeContext::for_cover_test(root.path(), worktree)?;
+        fs::write(&marker, run.to_string())?;
+        let select = |events: &[JournalEvent]| -> Result<_, Box<dyn Error>> {
+            let reservations = RetainedReservationSet::replay(events)?;
+            Ok(CoverRun::select(&context, worktree, &reservations)?)
+        };
+        let transfer = journal_event(
+            2,
+            &json!({
+                "op": "rebind_worktree", "reservation_id": RESERVATION_ID,
+                "previous_worktree_id": worktree, "current_worktree_id": WorktreeId::new(),
+                "current_worktree_root": "/other",
+                "current_worktree_administrative_locator": "worktrees/other",
+            }),
+        )?;
+        assert!(
+            matches!(select(&[claim.clone(), transfer])?, CoverRun::New(_)),
+            "a transferred reservation cannot supply the local cover run"
+        );
+        let mut events = vec![claim, checkpoint];
+        assert!(matches!(select(&events)?, CoverRun::New(_)));
+        events.push(sibling);
+        assert!(matches!(select(&events)?, CoverRun::Existing(id) if id == run));
+
+        let local = CoordinationRunId::new();
+        events.last_mut().ok_or("missing sibling")?.actor.run = local;
+        fs::write(&entry, local.to_string())?;
+        assert!(matches!(select(&events)?, CoverRun::Existing(id) if id == local));
+        fs::remove_file(marker)?;
+        fs::write(entry, CoordinationRunId::new().to_string())?;
+        assert!(matches!(select(&events)?, CoverRun::New(_)));
         Ok(())
     }
 

@@ -382,7 +382,17 @@ If both files are absent, the reader checks Git again in case publication moved 
 
 cargo-berth writes the Git marker first. It then tries to remove the entry marker.
 If removal fails, the Git marker still takes priority.
-Retirement checks both paths.
+Retirement reads the entry first, then Git. It attempts a rename only if the marker names the released run.
+A publisher can replace the file between the read and the rename.
+Retirement checks the renamed file again to avoid deleting another run's marker.
+
+A new cover can reuse a run with an active reservation in this checkout.
+If Git names a known run without active work here, the cover checks the entry for an active run.
+If the entry is missing, the cover checks Git again in case a publisher moved the marker.
+Only a Git marker lets a cover reuse a run without retained history.
+After 24 hours, compaction can remove the last record of an ended run and make it look unused.
+An unreadable marker stops the cover claim. Reconciliation creates no run in this case.
+If the search ends without an error or a usable run, reconciliation creates a run and publishes its marker.
 
 A sweep keeps the marker of an active run when cargo-berth can verify the checkout identity.
 Without an identity, the sweep removes the Git marker and does not touch the entry.

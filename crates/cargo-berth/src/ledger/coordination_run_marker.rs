@@ -1,11 +1,64 @@
-//! Content-based retirement of one worktree's coordination-run marker.
+//! Run marker selection for covers and retirement of run markers.
 
 use std::fs;
+use std::io;
 use std::io::ErrorKind;
+use std::ops::ControlFlow;
+use std::path::Path;
 use std::path::PathBuf;
 
 use super::error::LedgerError;
+use super::worktree_context::ExistingCoordinationRun;
+use super::worktree_context::MarkerSource;
+use super::worktree_context::WorktreeContext;
 use crate::ids::CoordinationRunId;
+use crate::ids::WorktreeId;
+use crate::reservation::RetainedReservationSet;
+
+impl WorktreeContext {
+    /// Only Git can supply a run that has no retained history.
+    pub(crate) fn cover_coordination_run(
+        &self,
+        worktree: WorktreeId,
+        reservations: &RetainedReservationSet,
+    ) -> Result<ExistingCoordinationRun, LedgerError> {
+        self.probe_cover(worktree, reservations, |path| fs::read_to_string(path))
+    }
+
+    fn probe_cover(
+        &self,
+        worktree: WorktreeId,
+        reservations: &RetainedReservationSet,
+        mut read: impl FnMut(&Path) -> io::Result<String>,
+    ) -> Result<ExistingCoordinationRun, LedgerError> {
+        // A transfer changes the worktree of a reservation. The cover needs released
+        // reservations from all worktrees or it can mistake an ended run for an unused run.
+        reservations.require_complete_history();
+        self.probe_marker_sources(worktree, ExistingCoordinationRun::Absent, |source, path| {
+            let text = read(path)?;
+            let Ok(run) = text.trim().parse() else {
+                return Ok(ControlFlow::Break(ExistingCoordinationRun::Absent));
+            };
+            let mut history = reservations
+                .iter()
+                .filter(|record| record.actor().run == run)
+                .peekable();
+            let known = history.peek().is_some();
+            if history
+                .any(|record| record.is_active_for_coordination_run_and_worktree(run, worktree))
+            {
+                return Ok(ControlFlow::Break(ExistingCoordinationRun::Present(run)));
+            }
+            Ok(match source {
+                MarkerSource::Git if !known => {
+                    ControlFlow::Break(ExistingCoordinationRun::Present(run))
+                },
+                MarkerSource::Git => ControlFlow::Continue(()),
+                MarkerSource::Entry => ControlFlow::Break(ExistingCoordinationRun::Absent),
+            })
+        })
+    }
+}
 
 /// A coordination-run marker atomically detached for content-based retirement.
 pub(super) struct DetachedCoordinationRunMarker {
@@ -172,5 +225,48 @@ impl DetachedCoordinationRunMarker {
             },
         }
         self.remove()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::ExistingCoordinationRun;
+    use super::WorktreeContext;
+    use crate::ids::CoordinationRunId;
+    use crate::reconcile;
+    use crate::reservation::RetainedReservationSet;
+
+    #[test]
+    fn a_cover_retries_git_after_publication_over_a_stale_marker() -> Result<(), Box<dyn Error>> {
+        let root = TempDir::new()?;
+        let [claim, checkpoint, mut sibling] = reconcile::cover_events()?;
+        let worktree = claim.actor.worktree;
+        let (context, git, entry) = WorktreeContext::for_cover_test(root.path(), worktree)?;
+        let active = CoordinationRunId::new();
+        sibling.actor.run = active;
+        fs::write(&git, claim.actor.run.to_string())?;
+        fs::write(&entry, active.to_string())?;
+        let reservations = RetainedReservationSet::replay(&[claim, checkpoint, sibling])?;
+        let mut probes = Vec::new();
+        let found = context.probe_cover(worktree, &reservations, |path| {
+            probes.push(path.to_owned());
+            let text = fs::read_to_string(path);
+            if probes.len() == 1 {
+                fs::write(&git, active.to_string())?;
+                fs::remove_file(&entry)?;
+            }
+            text
+        })?;
+        assert!(
+            matches!(found, ExistingCoordinationRun::Present(run) if run == active),
+            "the cover must keep the published run"
+        );
+        assert_eq!(probes, [git.clone(), entry, git]);
+        Ok(())
     }
 }

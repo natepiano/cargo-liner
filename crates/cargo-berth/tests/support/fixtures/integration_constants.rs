@@ -31,6 +31,8 @@ pub const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 pub(super) const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 /// The start of the name of each pending marker in the common Git directory.
 pub const PENDING_PREFIX: &str = "cargo-berth-pending-bypass-";
+/// The file that holds the coordination run ID in the Git administrative directory.
+pub const RUN_MARKER_FILE_NAME: &str = "cargo-berth-run-id";
 
 // reservations
 /// A valid reservation ID that no fixture journal records.

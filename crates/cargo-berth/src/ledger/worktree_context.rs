@@ -6,7 +6,7 @@ use std::fs;
 use std::fs::FileType;
 use std::io;
 use std::io::ErrorKind;
-use std::iter;
+use std::ops::ControlFlow;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -139,6 +139,12 @@ pub(crate) struct WorktreeContext {
     shared_ledger_directory:  SharedLedgerDirectory,
     administrative_locator:   WorktreeAdministrativeLocator,
     worktree_kind:            WorktreeKind,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MarkerSource {
+    Git,
+    Entry,
 }
 
 /// The usable coordination run already published by a checkout.
@@ -463,20 +469,33 @@ impl WorktreeContext {
         CheckoutEntry::for_context(self).run_marker(worktree_id)
     }
 
-    /// A publisher can replace the Git marker and remove the entry between the first two probes.
     pub(super) fn probe_marker<T>(
         &self,
         worktree_id: WorktreeId,
         absent: T,
         mut probe: impl FnMut(&Path) -> io::Result<T>,
     ) -> Result<T, LedgerError> {
-        let paths = iter::once(self.git_marker())
-            .chain(iter::once_with(|| self.entry_marker(worktree_id)))
-            .chain(iter::once_with(|| self.git_marker()));
+        self.probe_marker_sources(worktree_id, absent, |_, path| {
+            probe(path).map(ControlFlow::Break)
+        })
+    }
+
+    /// A publisher can replace the Git marker and remove the entry between the first two probes.
+    pub(super) fn probe_marker_sources<T>(
+        &self,
+        worktree_id: WorktreeId,
+        absent: T,
+        mut probe: impl FnMut(MarkerSource, &Path) -> io::Result<ControlFlow<T>>,
+    ) -> Result<T, LedgerError> {
         let operation = "read the coordination-run marker";
-        for path in paths {
-            match probe(&path) {
-                Ok(value) => return Ok(value),
+        for source in [MarkerSource::Git, MarkerSource::Entry, MarkerSource::Git] {
+            let path = match source {
+                MarkerSource::Git => self.git_marker(),
+                MarkerSource::Entry => self.entry_marker(worktree_id),
+            };
+            match probe(source, &path) {
+                Ok(ControlFlow::Break(value)) => return Ok(value),
+                Ok(ControlFlow::Continue(())) => {},
                 Err(error) if error.kind() == ErrorKind::NotFound => {},
                 Err(error) => return Err(LedgerError::io(operation, &path, error)),
             }
@@ -528,18 +547,19 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         released_run_id: CoordinationRunId,
     ) -> Result<CoordinationRunMarkerRemoval, LedgerError> {
-        let entry = Self::retire_entry_marker(self.entry_marker(worktree_id), released_run_id);
-        let git = Self::retire_marker(self.git_marker(), released_run_id);
+        let entry =
+            Self::retire_marker_if_matching(self.entry_marker(worktree_id), released_run_id);
+        let git = Self::retire_marker_if_matching(self.git_marker(), released_run_id);
         let entry = entry?;
         Ok(CoordinationRunMarkerRemoval::combined(git?, entry))
     }
 
-    fn retire_entry_marker(
+    fn retire_marker_if_matching(
         path: PathBuf,
         released_run_id: CoordinationRunId,
     ) -> Result<CoordinationRunMarkerRemoval, LedgerError> {
-        // Restoring another run could recreate its entry marker after a publisher wrote the
-        // Git marker and removed the entry marker.
+        // A stop after the rename could hide another run's marker.
+        // Restoration could recreate an entry that a publisher removed.
         let marker = match fs::read_to_string(&path) {
             Ok(marker) => marker,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -568,6 +588,7 @@ impl WorktreeContext {
         path: PathBuf,
         released_run_id: CoordinationRunId,
     ) -> Result<CoordinationRunMarkerRemoval, LedgerError> {
+        // A publisher can replace the marker between the read and the rename.
         match Self::detach_coordination_run_marker(path)? {
             CoordinationRunMarkerAtRetirement::AlreadyAbsent => {
                 Ok(CoordinationRunMarkerRemoval::AlreadyAbsent)
@@ -733,6 +754,7 @@ mod tests {
     use super::GIT_DIRECTORY_NAME;
     use super::GitFileLocation;
     use super::LEDGER_DIRECTORY_NAME;
+    use super::RegisteredWorktreeAvailability;
     use super::WorktreeContext;
     use super::read_git_administrative_layout;
     use super::read_git_directory_file;
@@ -1000,6 +1022,25 @@ mod tests {
         );
     }
 
+    impl WorktreeContext {
+        pub(crate) fn for_cover_test(
+            root: &Path,
+            worktree: WorktreeId,
+        ) -> Result<(Self, PathBuf, PathBuf), Box<dyn Error>> {
+            let git = root.join(GIT_DIRECTORY_NAME);
+            fs::create_dir(&git)?;
+            let RegisteredWorktreeAvailability::Readable(context) =
+                Self::from_registered_root(root, &git.canonicalize()?)?
+            else {
+                return Err("missing checkout".into());
+            };
+            CheckoutEntry::for_context(&context).prepare()?;
+            let git = context.git_marker();
+            let entry = context.entry_marker(worktree);
+            Ok((context, git, entry))
+        }
+    }
+
     fn main_context(root: &Path) -> Result<WorktreeContext, LedgerError> {
         WorktreeContext::build_registered(
             root,
@@ -1091,7 +1132,8 @@ mod tests {
         let git = context.git_marker();
         let entry = context.entry_marker(id);
         CheckoutEntry::for_context(&context).prepare()?;
-        let directory = File::open(entry.parent().ok_or("missing entry directory")?)?;
+        let entry_directory = File::open(entry.parent().ok_or("missing entry directory")?)?;
+        let git_directory = File::open(context.administrative_directory())?;
         let removed = CoordinationRunMarkerRemoval::Removed;
         let different = CoordinationRunMarkerRemoval::PreservedDifferentRun;
         let malformed = CoordinationRunMarkerRemoval::PreservedMalformed;
@@ -1109,22 +1151,39 @@ mod tests {
             fs::write(&git, primary)?;
             fs::write(&entry, fallback)?;
             // A rename changes the directory time even if a hard link restores the same inode.
-            directory.set_modified(UNIX_EPOCH)?;
+            entry_directory.set_modified(UNIX_EPOCH)?;
+            git_directory.set_modified(UNIX_EPOCH)?;
             assert_eq!(
                 context.remove_coordination_run_marker(id, released)?,
                 expected
             );
-            if fallback != same {
-                assert_eq!(directory.metadata()?.modified()?, UNIX_EPOCH);
-            }
-            for (path, contents) in [(&git, primary), (&entry, fallback)] {
+            for (path, contents, directory) in [
+                (&git, primary, &git_directory),
+                (&entry, fallback, &entry_directory),
+            ] {
                 if contents == same {
                     assert!(!path.try_exists()?);
                 } else {
+                    assert_eq!(
+                        directory.metadata()?.modified()?,
+                        UNIX_EPOCH,
+                        "retirement changed the directory of a preserved marker at {}",
+                        path.display()
+                    );
                     assert_eq!(fs::read_to_string(path)?, contents);
                 }
             }
         }
+        fs::write(&entry, same)?;
+        fs::write(&git, [0xff])?;
+        git_directory.set_modified(UNIX_EPOCH)?;
+        assert!(
+            context
+                .remove_coordination_run_marker(id, released)
+                .is_err()
+        );
+        assert!(!entry.try_exists()?);
+        assert_eq!(git_directory.metadata()?.modified()?, UNIX_EPOCH);
         Ok(())
     }
 
