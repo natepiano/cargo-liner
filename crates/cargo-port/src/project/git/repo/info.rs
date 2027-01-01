@@ -210,11 +210,11 @@ fn list_remote_pushurls(repo_root: &Path) -> Result<HashMap<String, String>, Git
             GIT_CONFIG_REMOTE_PUSHURL_PATTERN,
         ],
     )?;
-    let stdout = match output {
+    let git_stdout = match output {
         GitAnswer::No => return Ok(map),
-        GitAnswer::Yes(output) => output,
+        GitAnswer::Yes(git_stdout) => git_stdout,
     };
-    for line in stdout.lines() {
+    for line in git_stdout.lines() {
         let Some((key, value)) = line.split_once(' ') else {
             continue;
         };
