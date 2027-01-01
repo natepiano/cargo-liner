@@ -817,6 +817,7 @@ mod cost_tests {
 
     #[test]
     fn held_publication_preserves_a_newer_run() -> Result<(), Box<dyn Error>> {
+        held_publication_after(MarkerChange::DuringSync(CoordinationRunId::new()))?;
         held_publication_after(MarkerChange::SameRun)?;
         held_publication_after(MarkerChange::Replacement(CoordinationRunId::new()))
     }
@@ -832,12 +833,22 @@ mod cost_tests {
         )
     }
 
+    #[test]
+    fn board_removes_a_sessionless_restore_after_release() -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::board_removes_a_sessionless_restore_after_release",
+            || held_publication_after(MarkerChange::RestoreAfterRelease),
+        )
+    }
+
     #[derive(Clone, Copy)]
     enum MarkerChange {
         SameRun,
         Replacement(CoordinationRunId),
         Release,
         SessionlessReleaseAfterRead,
+        RestoreAfterRelease,
+        DuringSync(CoordinationRunId),
     }
 
     fn release_held_run(
@@ -846,6 +857,7 @@ mod cost_tests {
         worktree: WorktreeId,
         run: CoordinationRunId,
         reservation_id: ReservationId,
+        expected: CoordinationRunMarkerRemoval,
     ) -> Result<(), Box<dyn Error>> {
         let outcome = ledger.transact(worktree, run, |_| {
             TransactionValidation::<()>::Append(Box::new(JournalOperation::Release {
@@ -855,7 +867,7 @@ mod cost_tests {
         })?;
         assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));
         let removed = context.remove_coordination_run_marker(worktree, run)?;
-        assert_eq!(removed, CoordinationRunMarkerRemoval::Removed);
+        assert_eq!(removed, expected);
         Ok(())
     }
 
@@ -883,8 +895,14 @@ mod cost_tests {
             .ok_or("missing claim")?;
         let worktree = actor.worktree;
         let run = actor.run;
-        let release = || release_held_run(&ledger, context, worktree, run, reservation_id);
         let (session, selection) = match change {
+            MarkerChange::RestoreAfterRelease => {
+                assert_eq!(
+                    context.remove_coordination_run_marker(worktree, run)?,
+                    CoordinationRunMarkerRemoval::Removed
+                );
+                (None, CheckReservationSelection::Explicit(reservation_id))
+            },
             MarkerChange::SessionlessReleaseAfterRead => {
                 (None, CheckReservationSelection::Explicit(reservation_id))
             },
@@ -892,70 +910,153 @@ mod cost_tests {
                 context.move_marker_to_entry(worktree)?;
                 (Some(session), mapped)
             },
-            MarkerChange::Replacement(_) | MarkerChange::Release => (Some(session), mapped),
+            MarkerChange::Replacement(_) | MarkerChange::DuringSync(_) | MarkerChange::Release => {
+                (Some(session), mapped)
+            },
         };
         session::with_test_harness_session(session, || {
-            let scopes = DeclaredReservationScopeSet::parse(
-                vec![PathBuf::from(HELD_PATH)],
-                ScopeKind::File,
-            )?;
-            let recovery = RecoveryCommandLine::try_from(
-                [BINARY_NAME, "check", HELD_PATH]
-                    .into_iter()
-                    .map(Into::into)
-                    .collect::<Vec<_>>(),
-            )?;
-            let inputs = CheckInputs::read(&ledger, context, scopes)
-                .map_err(|error| format!("{:?}", error.into_output(context)))?;
-            if matches!(change, MarkerChange::SessionlessReleaseAfterRead) {
-                assert!(matches!(
-                    inputs.identity.caller.edit_authorization(),
-                    EditAuthorization::Marker { .. }
-                ));
-                release()?;
-            }
-            let decision = inputs
-                .decide(&repository, selection, &recovery)
-                .map_err(|error| format!("{:?}", error.into_output(context)))?;
-            let CheckAcquisitionDecision::HeldBySelectedReservation(held) = decision.acquisition
-            else {
-                return Err("expected a held reservation".into());
-            };
-            match change {
-                MarkerChange::SameRun => {
-                    let parallel = check_with_selection(root, HELD_PATH, mapped)?;
-                    assert_eq!(parallel.exit_code(), BerthExit::Clear, "{parallel:?}");
-                    let envelope = serde_json::to_value(parallel)?;
-                    let acquisition = &envelope["payload"]["data"]["acquisition"];
-                    assert_eq!(acquisition["marker_publication"]["status"], "published");
-                },
-                MarkerChange::Replacement(next) => {
-                    context.publish_coordination_run_marker(worktree, next)?;
-                },
-                MarkerChange::Release => release()?,
-                MarkerChange::SessionlessReleaseAfterRead => {},
-            }
-            let (acquisition, _) = held.publish(context);
-            let answer = serde_json::to_value(acquisition)?;
-            assert_eq!(answer["kind"], "already_held");
-            assert_eq!(answer["coordination_run_id"], run.to_string());
-            let marker = context.existing_coordination_run(worktree)?;
-            if matches!(change, MarkerChange::SameRun) {
-                assert_eq!(answer["marker_publication"]["status"], "published");
-                return Ok(());
-            }
-            assert!(match (change, marker) {
-                (MarkerChange::Replacement(next), ExistingCoordinationRun::Present(id)) =>
-                    id == next,
-                (
-                    MarkerChange::Release | MarkerChange::SessionlessReleaseAfterRead,
-                    ExistingCoordinationRun::Absent,
-                ) => true,
-                _ => false,
-            });
-            assert_eq!(answer["marker_publication"]["status"], "unavailable");
-            Ok(())
+            exercise_held_publication(
+                change,
+                &repository,
+                &ledger,
+                selection,
+                worktree,
+                run,
+                reservation_id,
+            )
         })
+    }
+
+    fn exercise_held_publication(
+        change: MarkerChange,
+        repository: &RepositorySnapshot,
+        ledger: &Ledger,
+        selection: CheckReservationSelection,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        reservation_id: ReservationId,
+    ) -> Result<(), Box<dyn Error>> {
+        let context = repository.context();
+        let root = context.repository_root();
+        let mapped = CheckReservationSelection::SessionMappingOrNew;
+        let release = || {
+            release_held_run(
+                ledger,
+                context,
+                worktree,
+                run,
+                reservation_id,
+                CoordinationRunMarkerRemoval::Removed,
+            )
+        };
+        let scopes =
+            DeclaredReservationScopeSet::parse(vec![PathBuf::from(HELD_PATH)], ScopeKind::File)?;
+        let recovery = RecoveryCommandLine::try_from(
+            [BINARY_NAME, "check", HELD_PATH]
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+        )?;
+        let mut inputs = CheckInputs::read(ledger, context, scopes)
+            .map_err(|error| format!("{:?}", error.into_output(context)))?;
+        if matches!(change, MarkerChange::RestoreAfterRelease) {
+            assert_eq!(inputs.identity.marker, ledger::MarkerObservation::Absent);
+            inputs.identity.caller = ledger::ResolvedEditAuthorization::for_edit_authorization(
+                worktree,
+                EditAuthorization::Environment {
+                    coordination_run_id: run,
+                    worktree_id:         worktree,
+                },
+            );
+            release_held_run(
+                ledger,
+                context,
+                worktree,
+                run,
+                reservation_id,
+                CoordinationRunMarkerRemoval::AlreadyAbsent,
+            )?;
+        }
+        if matches!(change, MarkerChange::SessionlessReleaseAfterRead) {
+            assert!(matches!(
+                inputs.identity.caller.edit_authorization(),
+                EditAuthorization::Marker { .. }
+            ));
+            release()?;
+        }
+        let decision = inputs
+            .decide(repository, selection, &recovery)
+            .map_err(|error| format!("{:?}", error.into_output(context)))?;
+        let CheckAcquisitionDecision::HeldBySelectedReservation(held) = decision.acquisition else {
+            return Err("expected a held reservation".into());
+        };
+        match change {
+            MarkerChange::SameRun => {
+                let parallel = check_with_selection(root, HELD_PATH, mapped)?;
+                assert_eq!(parallel.exit_code(), BerthExit::Clear, "{parallel:?}");
+                let envelope = serde_json::to_value(parallel)?;
+                let acquisition = &envelope["payload"]["data"]["acquisition"];
+                assert_eq!(acquisition["marker_publication"]["status"], "published");
+            },
+            MarkerChange::Replacement(next) => {
+                context.publish_coordination_run_marker(worktree, next)?;
+            },
+            MarkerChange::Release => release()?,
+            MarkerChange::SessionlessReleaseAfterRead
+            | MarkerChange::RestoreAfterRelease
+            | MarkerChange::DuringSync(_) => {},
+        }
+        let (acquisition, _) = if let MarkerChange::DuringSync(next) = change {
+            let result =
+                sync_tests::replace_marker_during_sync(context, next, || held.publish(context));
+            for item in fs::read_dir(context.administrative_directory())? {
+                assert!(!item?.file_name().to_string_lossy().ends_with(".tmp"));
+            }
+            result
+        } else {
+            held.publish(context)
+        };
+        let answer = serde_json::to_value(acquisition)?;
+        assert_held_marker(change, context, worktree, run, &answer)
+    }
+
+    fn assert_held_marker(
+        change: MarkerChange,
+        context: &WorktreeContext,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        answer: &Value,
+    ) -> Result<(), Box<dyn Error>> {
+        assert_eq!(answer["kind"], "already_held");
+        assert_eq!(answer["coordination_run_id"], run.to_string());
+        let marker = context.existing_coordination_run(worktree)?;
+        if matches!(change, MarkerChange::RestoreAfterRelease) {
+            assert_eq!(answer["marker_publication"]["status"], "published");
+            assert!(matches!(marker, ExistingCoordinationRun::Present(id) if id == run));
+            board_settlements(context.repository_root())?;
+            assert!(matches!(
+                context.existing_coordination_run(worktree)?,
+                ExistingCoordinationRun::Absent
+            ));
+            return Ok(());
+        }
+        if matches!(change, MarkerChange::SameRun) {
+            assert_eq!(answer["marker_publication"]["status"], "published");
+            return Ok(());
+        }
+        assert!(match (change, marker) {
+            (
+                MarkerChange::Replacement(next) | MarkerChange::DuringSync(next),
+                ExistingCoordinationRun::Present(id),
+            ) => id == next,
+            (
+                MarkerChange::Release | MarkerChange::SessionlessReleaseAfterRead,
+                ExistingCoordinationRun::Absent,
+            ) => true,
+            _ => false,
+        });
+        assert_eq!(answer["marker_publication"]["status"], "unavailable");
+        Ok(())
     }
 
     #[test]

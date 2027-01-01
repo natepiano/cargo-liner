@@ -383,52 +383,46 @@ If both files are absent, the reader checks Git again in case publication moved 
 cargo-berth writes the Git marker first. It then tries to remove the entry marker.
 If removal fails, the Git marker still takes priority.
 Retirement reads the entry first, then Git. It attempts a rename only if the marker names the released run.
-A publisher can replace the file between the read and the rename.
-Retirement checks the renamed file again to avoid deleting another run's marker.
+A write between the read and rename can put another run's marker in the retirement file.
+Retirement restores it unless the process stops first. Use the restore command below if the marker stays hidden.
 
 A new cover can reuse a run with an active reservation in this checkout.
 If Git names a known run without active work here, the cover checks the entry for an active run.
 If the entry is missing, the cover checks Git again in case a publisher moved the marker.
 Only a Git marker lets a cover reuse a run without retained history.
 After 24 hours, compaction can remove the last record of an ended run and make it look unused.
-An unreadable marker stops the cover claim. Reconciliation creates no run in this case.
-If the search ends without an error or a usable run, reconciliation creates a run and publishes its marker.
+An unreadable marker stops cover selection.
+If no run qualifies, reconciliation creates a cover run.
+Before publication, it checks the marker again under the lock. It keeps another active local run's marker and the new cover record.
+A cover can still overwrite a marker that another command writes between this read and the rename.
 
-A sweep keeps the marker of an active run when cargo-berth can verify the checkout identity.
+A sweep keeps an active marker when it can verify the checkout.
 If the identity is missing, the sweep removes only the Git marker.
 If the program cannot verify the identity, the sweep keeps both markers.
 
 Plain claims and enrollment publish the marker before they release the ledger lock.
-A held check with an existing identity takes no ledger lock for marker publication.
-An edit hook must answer while another command holds the lock.
-A wait can cause the hook to time out and stop a valid edit.
+A held check with an existing identity publishes without the ledger lock. A lock wait can cause an edit hook timeout.
 
 The check saves the marker when it identifies the caller.
 It skips publication if the session index reports a different selection.
-Otherwise, it reads the marker again just before the write.
-It writes if both reads agree on the location, run and read result.
-It also writes if the second read names the selected run.
-This lets two checks of the same run both report `published`.
-If the check skips the write, it keeps the held answer and reports `unavailable` for the marker.
+Otherwise, it writes and syncs a temporary file. It reads the marker again just before the rename.
+It publishes if both reads agree on location, run and result, or if the second read names the selected run.
+A skipped write retains the held answer and reports `unavailable`.
 
-Start command 1 before command 2 in each case.
+Start command 1 first.
 Session `s` selects run A. Its only active reservation `R` declares `held.txt`.
 Use `CARGO_BERTH_SESSION_ID=s` for the check and release of A.
-Session `t` selects active run B. Its reservation declares `other.txt`.
+Run B also has active work here.
 
 | Command 1 | Command 2 | Order | Result |
 |---|---|---|---|
 | `cargo-berth check file:held.txt --json` | `cargo-berth release R --abandon --why finished --json` | Release finishes after session publication and before the second read. Both reads find no marker. | The check restores released A. |
 | Same check | Same release | Release finishes after session publication and before the second read. Both reads find active B. | Release preserves B. The check replaces B with released A. |
 | Same check | Same release | Release finishes after the last read of A and before the rename. | Release removes A. The rename restores A. |
-| Same check | `CARGO_BERTH_SESSION_ID=t cargo-berth check file:other.txt --json` | The second check publishes B after the first check's last read and before its rename. | The first check replaces B with A. |
-| `cargo-berth board --json` | `cargo-berth check --reservation RB file:held.txt --json` | The board selects cover C. The held check publishes B. The board commits C and publishes C. | C replaces B. B stays active. |
-| `cargo-berth claim file:shared.rs --reservation RB --after RH --overlap-why "existing ordering" --json` | `cargo-berth board --json` | The repeated claim finishes reconciliation. New checkout work requires a cover. The board selects C. The claim adds no scopes or ordering records and publishes B. The board commits C and publishes C. | C replaces B. B stays active. |
+| Same check | A held check, plain claim or cover for B | The second command publishes B between the last read and rename. | A replaces B. |
+| Restore A without a session | Same release | Release finishes after the reservation read and before the second marker read. Both reads find no marker or both find B. | The check restores released A, even over B. |
 
-For both cover cases, start without either marker. Active reservation `RB` in run B protects a different target from the cover.
-Run the check or claim for B without a session and with `CARGO_BERTH_RUN=B`.
-For the check, `RB` declares `held.txt`. For the claim, repeat the original arguments.
-The check and the repeated claim each publish B without changing the journal or session index.
+A plain claim can also select a new run before the lock and overwrite a marker that a held check restores during the wait.
 
 The held check can report `clear`, `already_held` and `published`.
 A later check that uses released A reports `invalid_input` and `stale_marker_run` with exit code 5.
@@ -439,7 +433,7 @@ Verify the active reservation and restore its marker as described below. Never r
 If the only run marker is missing or unreadable, an open reservation alone cannot identify the caller.
 Without a session mapping or an explicit run, the caller stays unidentified.
 cargo-berth never guesses the run from the ledger.
-A plain claim can start a second run while the original reservation stays active.
+A plain claim can start a second run.
 
 Before rollback, run `cargo-berth board` and verify the links under `cargo-berth/worktrees/`.
 Keep the Git registration names unchanged during rollback.
@@ -447,11 +441,16 @@ An unreadable entry can hide the run marker.
 If the checkout identity is unreadable, repair it first as described under “Damaged checkout entry”.
 If the checkout still has its original ID, restore the missing run marker with these steps.
 
-1. Verify the original run and active reservation ID.
+1. Verify the original run A and active reservation ID.
 2. Choose a file that the reservation itself declares. A file that only drift added can cause a `Widen` record.
 3. Use a shell without a conflicting session mapping in that checkout.
 4. Run `CARGO_BERTH_RUN=<run> cargo-berth check --reservation <id> file:<path> --json`.
 5. Verify `already_held`, the original reservation ID and run, and `published` for the marker.
+6. Run `cargo-berth board --json` after the restore.
+
+If another run N is active here, a successful restore replaces N's marker with A's marker.
+Use explicit run and reservation IDs for N.
+If N presented its identity, the check refuses the restore. Finish N or move its work to another checkout before you retry.
 
 `CARGO_BERTH_RUN` therefore outranks the marker, but not a valid session
 mapping. A successful command can still report that its mapping was not
@@ -797,7 +796,8 @@ Reusing a removed registration’s whole second and inode can transfer its open 
 
 A complete pass moves each readable install 27 directory to its free entry path.
 It replaces the old path with a relative link that install 27 can follow.
-The pass syncs the entry and verifies the link, ID and mark before it removes the Git identity.
+The pass syncs each entry and then each shared directory once.
+A shared sync failure keeps all Git identities. Otherwise, the pass verifies each link, ID and mark before removal.
 A failed move or an occupied path preserves the old directory and Git identity.
 The next pass retries incomplete work.
 The sweep keeps entries with a registered mark or an open reservation.

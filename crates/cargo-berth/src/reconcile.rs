@@ -127,7 +127,6 @@ use crate::ledger::ObservedReservationSet;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::RecoverableReconciliationAppendFailures;
-use crate::ledger::RegistrationMarks;
 use crate::ledger::ReplayPosition;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::ReservationScope;
@@ -9404,18 +9403,23 @@ impl ReconciliationAction {
         active_holders: &[ActiveHolder],
         cover_marker_publications: &[(WorktreeContext, WorktreeId, CoordinationRunId)],
     ) -> Result<(), ReconcileError> {
-        for marker_context in marker_contexts {
-            marker_context.sweep_coordination_run_marker(|worktree_id, coordination_run_id| {
-                active_holders.iter().any(|active_holder| {
-                    active_holder.worktree_id == worktree_id
-                        && active_holder.coordination_run_id == coordination_run_id
-                })
-            })?;
+        let active = |worktree, run| {
+            active_holders
+                .iter()
+                .any(|holder| holder.worktree_id == worktree && holder.coordination_run_id == run)
+        };
+        let mut result = Ok(());
+        for context in marker_contexts {
+            result = result.and(context.sweep_coordination_run_marker(active));
         }
-        for (context, worktree_id, run) in cover_marker_publications {
-            context.publish_coordination_run_marker(*worktree_id, *run)?;
+        for (context, worktree, run) in cover_marker_publications {
+            let publication = context.publish_marker_if(*worktree, *run, || {
+                Ok(!matches!(context.existing_coordination_run(*worktree)?,
+                    ExistingCoordinationRun::Present(current) if current != *run && active(*worktree, current)))
+            });
+            result = result.and(publication.map(drop));
         }
-        Ok(())
+        result.map_err(ReconcileError::from)
     }
 
     fn commit_repairs(
@@ -9445,22 +9449,21 @@ impl ReconciliationAction {
             .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?;
         {
             let _step = GateStep::IdentityFiles.enter();
-            let marks = RegistrationMarks::default();
-            CheckoutEntry::move_legacy(&self.common_git_directory);
-            let mut registered = HashSet::new();
-            for item in &self.marker_contexts {
-                item.repair_entry(&mut registered, &marks);
-            }
-
-            CheckoutEntry::sweep(&self.common_git_directory, &registered, &marks, |id| {
-                reservations.iter().any(|reservation| {
-                    reservation.actor().worktree == id
-                        && !matches!(
-                            reservation.lifecycle(),
-                            ReservationLifecycle::Released { .. }
-                        )
-                })
-            });
+            CheckoutEntry::repair_all(
+                &self.common_git_directory,
+                self.marker_contexts
+                    .iter()
+                    .filter_map(WorktreeMarkerSweepContext::resolved_checkout),
+                |id| {
+                    reservations.iter().any(|reservation| {
+                        reservation.actor().worktree == id
+                            && !matches!(
+                                reservation.lifecycle(),
+                                ReservationLifecycle::Released { .. }
+                            )
+                    })
+                },
+            );
         }
         Self::finish_cover_markers(
             &self.marker_contexts,
@@ -9894,6 +9897,85 @@ mod tests {
         fs::remove_file(marker)?;
         fs::write(entry, CoordinationRunId::new().to_string())?;
         assert!(matches!(select(&events)?, CoverRun::New(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_cover_keeps_a_run_restored_after_selection() -> Result<(), Box<dyn Error>> {
+        let root = TempDir::new()?;
+        let [claim, mut release, mut sibling] = cover_events()?;
+        release.operation = JournalOperation::Release {
+            reservation_id: RESERVATION_ID.parse()?,
+            release:        super::JournalRelease::new(ReleaseDisposition::Integrated, None),
+        };
+        let JournalOperation::Claim { target, .. } = &mut sibling.operation else {
+            return Err("missing sibling claim".into());
+        };
+        *target = Some(Box::new(serde_json::from_value(json!({
+            "target": IntegrationTarget::from_branch_argument("other")?,
+            "source": "claim_argument",
+        }))?));
+        let worktree = claim.actor.worktree;
+        let active = CoordinationRunId::new();
+        sibling.actor.run = active;
+        let (context, marker, _) = WorktreeContext::for_cover_test(root.path(), worktree)?;
+        fs::write(&marker, claim.actor.run.to_string())?;
+        let mut events = vec![claim, release, sibling];
+        let reservations = RetainedReservationSet::replay(&events)?;
+        let CoverRun::New(cover) = CoverRun::select(&context, worktree, &reservations)? else {
+            return Err("expected a new cover run".into());
+        };
+        // The held check restores the sibling run before the pass takes the lock.
+        let observed = context.observe_marker(worktree);
+        assert!(context.restore_marker_if_current(worktree, active, observed)?);
+        let mut committed = foreign_claim(4, "cover", ScopeKind::File)?;
+        committed.actor.worktree = worktree;
+        committed.actor.run = cover;
+        events.push(committed);
+        let holders = super::active_reservation_holders(&RetainedReservationSet::replay(&events)?);
+        let sweep = super::WorktreeMarkerSweepContext::for_main_test(context.clone(), worktree);
+        super::ReconciliationAction::finish_cover_markers(
+            &[sweep],
+            &holders,
+            &[(context, worktree, cover)],
+        )?;
+        assert_eq!(fs::read_to_string(marker)?.trim(), active.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_sweep_still_sweeps_other_checkouts_and_publishes_covers()
+    -> Result<(), Box<dyn Error>> {
+        let root = TempDir::new()?;
+        let worktree = WorktreeId::new();
+        let checkout = |name: &str| -> Result<_, Box<dyn Error>> {
+            let path = root.path().join(name);
+            fs::create_dir(&path)?;
+            WorktreeContext::for_cover_test(&path, worktree)
+        };
+        let (first_context, first, _) = checkout("first")?;
+        let (second_context, second, _) = checkout("second")?;
+        let (ended_context, ended, _) = checkout("ended")?;
+        let (publication, cover, _) = checkout("cover")?;
+        fs::write(&first, [0xff])?;
+        fs::write(second, [0xff])?;
+        fs::write(&ended, CoordinationRunId::new().to_string())?;
+        let sweeps = [first_context, second_context, ended_context]
+            .map(|context| super::WorktreeMarkerSweepContext::for_main_test(context, worktree));
+        let run = CoordinationRunId::new();
+        let error = super::ReconciliationAction::finish_cover_markers(
+            &sweeps,
+            &[],
+            &[(publication, worktree, run)],
+        )
+        .err()
+        .ok_or("expected the first error")?;
+        assert!(!ended.try_exists()?);
+        assert_eq!(fs::read_to_string(cover)?.trim(), run.to_string());
+        assert!(
+            error.to_string().contains(&first.display().to_string()),
+            "{error}"
+        );
         Ok(())
     }
 

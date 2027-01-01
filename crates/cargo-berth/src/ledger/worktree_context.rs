@@ -524,24 +524,51 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
     ) -> Result<(), LedgerError> {
+        self.publish_marker_if(worktree_id, coordination_run_id, || Ok(true))
+            .map(drop)
+    }
+
+    pub(crate) fn restore_marker_if_current(
+        &self,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        observed: MarkerObservation,
+    ) -> Result<bool, LedgerError> {
+        self.publish_marker_if(worktree, run, || {
+            let current = self.observe_marker(worktree);
+            Ok(current == observed || current.names(run))
+        })
+    }
+
+    pub(crate) fn publish_marker_if(
+        &self,
+        worktree_id: WorktreeId,
+        coordination_run_id: CoordinationRunId,
+        should_publish: impl FnOnce() -> Result<bool, LedgerError>,
+    ) -> Result<bool, LedgerError> {
         let marker_path = self.git_marker();
         let publication_attempt_id = Uuid::now_v7();
         let temporary_path = self.administrative_directory.0.join(format!(
             "{COORDINATION_RUN_MARKER_FILE_NAME}.{coordination_run_id}.{publication_attempt_id}.tmp"
         ));
-        publication::replace(
-            &self.administrative_directory.0,
+        let staged = publication::StagedFile::write(
             &marker_path,
             &temporary_path,
             format!("{coordination_run_id}\n").as_bytes(),
         )
         .map_err(LedgerError::Io)?;
+        if !should_publish()? {
+            return Ok(false);
+        }
+        staged
+            .commit(self.administrative_directory())
+            .map_err(LedgerError::Io)?;
         // Git takes priority if removal fails. A later sweep tries to remove an ended run's copy.
         // Retirement removes the copy only if it names the released run.
         if let Ok(entry) = self.entry_marker(worktree_id) {
             drop(fs::remove_file(entry));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Malformed text ends the search even when another path has a valid marker.
@@ -675,12 +702,34 @@ impl WorktreeContext {
         path: PathBuf,
         active_run_matches: impl Fn(CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        if fs::read_to_string(&path)
-            .ok()
-            .and_then(|marker| marker.trim().parse::<CoordinationRunId>().ok())
-            .is_some_and(&active_run_matches)
-        {
-            return Ok(());
+        match fs::read_to_string(&path) {
+            Ok(marker)
+                if marker
+                    .trim()
+                    .parse::<CoordinationRunId>()
+                    .is_ok_and(&active_run_matches) =>
+            {
+                return Ok(());
+            },
+            Ok(_) => {},
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            // A malformed directory cannot hold a marker. Never rename a replacement file.
+            Err(error) if error.kind() == ErrorKind::IsADirectory => {
+                fs::remove_dir(&path)
+                    .map_err(LedgerError::io_at("remove the marker directory", &path))?;
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| LedgerError::io("find the marker parent", &path, error))?;
+                return publication::sync_parent(parent)
+                    .map_err(LedgerError::io_at("sync the marker directory", parent));
+            },
+            Err(error) => {
+                return Err(LedgerError::io(
+                    "read the checkout run marker",
+                    &path,
+                    error,
+                ));
+            },
         }
         match Self::detach_coordination_run_marker(path)? {
             CoordinationRunMarkerAtRetirement::AlreadyAbsent => Ok(()),
@@ -1177,6 +1226,23 @@ mod tests {
         assert!(context.remove_coordination_run_marker(id, run).is_err());
         assert!(!context.git_marker().try_exists()?);
         assert_eq!(fs::read_to_string(entry.join("child"))?, "keep");
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_does_not_rename_an_unreadable_marker() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let context = main_context(root.path())?;
+        let marker = context.git_marker();
+        fs::write(&marker, [0xff])?;
+        let directory = File::open(root.path())?;
+        directory.set_modified(UNIX_EPOCH)?;
+        assert!(context.sweep_unidentified_git_marker().is_err());
+        assert_eq!(directory.metadata()?.modified()?, UNIX_EPOCH);
+        assert_eq!(fs::read(&marker)?, [0xff]);
+        fs::write(&marker, "damaged")?;
+        context.sweep_unidentified_git_marker()?;
+        assert!(!marker.try_exists()?);
         Ok(())
     }
 

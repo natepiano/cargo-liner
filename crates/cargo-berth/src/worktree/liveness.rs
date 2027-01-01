@@ -44,8 +44,8 @@ use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
+use crate::ledger::BirthMark;
 use crate::ledger::CanonicalWorktreeRoot;
-use crate::ledger::CheckoutEntry;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
@@ -162,15 +162,18 @@ pub(crate) struct WorktreeMarkerSweepContext {
 }
 
 impl WorktreeMarkerSweepContext {
-    pub(crate) fn repair_entry(
-        &self,
-        registered: &mut HashSet<PathBuf>,
-        marks: &RegistrationMarks,
-    ) {
-        if let RegisteredWorktreeIdentity::Resolved(id, mark) = self.identity {
-            CheckoutEntry::repair(&self.context, id, marks);
-            mark.checkout(&self.context)
-                .retain(&self.context, registered, marks);
+    #[cfg(test)]
+    pub(crate) fn for_main_test(context: WorktreeContext, id: WorktreeId) -> Self {
+        Self {
+            context,
+            identity: RegisteredWorktreeIdentity::Resolved(id, BirthMark::Main),
+        }
+    }
+
+    pub(crate) fn resolved_checkout(&self) -> Option<(&WorktreeContext, WorktreeId, BirthMark)> {
+        match self.identity {
+            RegisteredWorktreeIdentity::Resolved(id, mark) => Some((&self.context, id, mark)),
+            RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable => None,
         }
     }
 

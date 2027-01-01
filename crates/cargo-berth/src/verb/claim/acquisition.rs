@@ -726,13 +726,17 @@ impl HeldCheckAcquisition {
     }
 
     fn publish_if_current(&self, context: &WorktreeContext) -> CoordinationRunMarkerPublication {
-        let current = context.observe_marker(self.worktree_id);
-        if current != self.observed && !current.names(self.coordination_run_id) {
-            return CoordinationRunMarkerPublication::Unavailable {
+        match context.restore_marker_if_current(
+            self.worktree_id,
+            self.coordination_run_id,
+            self.observed,
+        ) {
+            Ok(true) => CoordinationRunMarkerPublication::Published,
+            Ok(false) => CoordinationRunMarkerPublication::Unavailable {
                 diagnostic: "The run marker changed during the check.".to_owned(),
-            };
+            },
+            Err(error) => Err(error).into(),
         }
-        publish_coordination_run_marker(context, self.worktree_id, self.coordination_run_id)
     }
 }
 
@@ -4450,6 +4454,7 @@ mod tests {
     use crate::ledger::ScopeKind;
     use crate::ledger::WorktreeContext;
     use crate::ledger::publication::sync_tests;
+    use crate::ledger::publication::sync_tests::MarkerSync;
     use crate::reconcile;
     use crate::scope::DeclaredReservationScopeSet;
     use crate::session;
@@ -4461,6 +4466,13 @@ mod tests {
 
     #[test]
     fn plain_claim_publishes_before_unlock() -> Result<(), Box<dyn Error>> {
+        for outcome in [MarkerSync::Succeed, MarkerSync::Fail] {
+            plain_claim_marker_write(outcome)?;
+        }
+        Ok(())
+    }
+
+    fn plain_claim_marker_write(outcome: MarkerSync) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let git = GitDriver {
@@ -4507,15 +4519,35 @@ mod tests {
                 .map(Into::into)
                 .collect::<Vec<_>>(),
         )?;
-        let result = sync_tests::require_locked_marker(&context, || {
+        let result = sync_tests::require_locked_marker(&context, outcome, || {
             session::with_test_harness_session(None, || {
                 super::acquire_new(root, request, &recovery, &mut observations)
             })
         })??;
+        let Enrollment::Enrolled(ClaimExecution::Claimed {
+            reservation_id,
+            coordination_run_id,
+            marker_publication,
+            ..
+        }) = result
+        else {
+            return Err("missing claim".into());
+        };
         assert!(matches!(
-            result,
-            Enrollment::Enrolled(ClaimExecution::Claimed { .. })
+            (outcome, marker_publication),
+            (
+                MarkerSync::Succeed,
+                super::CoordinationRunMarkerPublication::Published
+            ) | (
+                MarkerSync::Fail,
+                super::CoordinationRunMarkerPublication::Unavailable { .. }
+            )
         ));
+        let events = Ledger::for_command_check(&context).journal_events_for_test()?;
+        assert!(events.iter().any(|event| {
+            event.actor.run == coordination_run_id
+                && matches!(&event.operation, super::JournalOperation::Claim { reservation_id: id, .. } if *id == reservation_id)
+        }));
         Ok(())
     }
 }
