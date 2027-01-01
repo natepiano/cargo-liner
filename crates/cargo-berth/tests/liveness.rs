@@ -77,6 +77,7 @@ use liveness_fixtures::reservation_id;
 use liveness_fixtures::run_berth;
 use liveness_fixtures::run_berth_with_session;
 
+use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::IntegrationRepository;
 use crate::fixtures::SECOND_RUN;
@@ -5759,6 +5760,29 @@ fn first_held_check_recovers_the_renamed_registration() {
             "renamed",
         );
         assert_success(&check);
+    });
+}
+
+#[test]
+fn first_edit_hook_keeps_the_run_after_a_registration_rename() {
+    renamed_registration(&RegistrationName::Free, |root, lane, _| {
+        let claims = fixtures::journal_events(root, "claim");
+        let edit = serde_json::json!({
+            "tool_name": "Edit",
+            "cwd": lane,
+            "session_id": "renamed",
+            "tool_input": {"file_path": lane.join("lane")},
+        });
+        let answer = fixtures::spawn_hook_verb(
+            Path::new(BERTH_EXECUTABLE),
+            lane,
+            "pre-tool-use",
+            edit.to_string().as_bytes(),
+            &AmbientHarnessSession::Absent,
+        )
+        .expect("run the first edit hook");
+        assert_success(&answer);
+        assert_eq!(fixtures::journal_events(root, "claim"), claims);
     });
 }
 

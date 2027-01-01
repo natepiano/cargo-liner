@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They show target changes when both commits use the same known proof ref.
 
 - When Git has no run marker, marker readers check the checkout entry (List 7478).
-  Publication tries to remove the entry marker. Retirement removes only a marker for the released run.
+  A held check keeps a matching marker in place. It restores a missing marker only if the path stays free.
+  Replacement tries to remove the entry marker. Retirement removes only a marker for the released run.
   A sweep tries to remove inactive or malformed markers.
 
 - Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).

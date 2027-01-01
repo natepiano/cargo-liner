@@ -380,7 +380,7 @@ This version reads the entry so an open run survives rollback from a version
 that stores its marker there. A malformed Git marker prevents fallback.
 If both files are absent, the reader checks Git again in case publication moved the marker.
 
-cargo-berth writes the Git marker first. It then tries to remove the entry marker.
+When cargo-berth replaces a run, it writes the Git marker first. It then tries to remove the entry marker.
 If removal fails, the Git marker still takes priority.
 Retirement reads the entry first, then Git. It attempts a rename only if the marker names the released run.
 A write between the read and rename can put another run's marker in the retirement file.
@@ -406,10 +406,14 @@ A held check with an existing identity publishes without the ledger lock. A lock
 
 The held check saves the marker when it identifies the caller.
 It skips publication if the session index reports a different selection.
-Otherwise, it writes and syncs a temporary file. It reads the marker again just before the rename.
-It publishes if both reads agree on location, run and result, or if the second read names the selected run.
-A skipped write retains the held answer and reports `unavailable`.
-For held checks and new covers, the interval starts at the last Git marker read, even if the reader then checks the entry.
+If the first read names the selected run, the check reads again without writing a file.
+Otherwise, it writes and syncs a temporary file before the second read.
+
+- If the second read names the selected run, the check reports `published` and keeps the marker in place.
+- If both reads find no marker, the check creates a hard link from the temporary file to the Git marker path.
+  If another writer occupies that path first, the check reads again and reports `published` only for the selected run.
+- If both reads find the same other marker at the same location, the check replaces it.
+- If the marker changes to a different run or disappears, the check reports `unavailable` and keeps the held answer.
 
 Start command 1 first.
 Session `s` selects run A. Its only active reservation `R` declares `held.txt`.
@@ -420,8 +424,9 @@ Run B also has active work here.
 |---|---|---|---|
 | `cargo-berth check file:held.txt --json` | `cargo-berth release R --abandon --why finished --json` | Release finishes after session publication and before the second read. Both reads find no marker. | The check restores released A. |
 | Same check | Same release | Release finishes after session publication and before the second read. Both reads find active B. | Release preserves B. The check replaces B with released A. |
-| Same check | Same release | Release finishes between the last Git marker read and the rename. | Release removes A. The rename restores A. |
-| Same check | A held check or plain claim for B, or a new cover C | Command 2 publishes after the last Git marker read and before the rename. | A replaces B or C. |
+| Same check | Same release | Both reads find A. Release removes A after the second read. | The check leaves A absent. |
+| Same check | A held check or plain claim for B, or a new cover C | Both reads find no marker. Command 2 publishes before the link. | The check preserves B or C. |
+| Same check | A plain claim for C | Both reads find B. The claim publishes C before the rename. | A replaces C. |
 | Restore A without a session | Same release | Release finishes after the reservation read and before the second marker read. Both reads find no marker or both find B. | The check restores released A, even over B. |
 
 The held check can report `clear`, `already_held` and `published`.
@@ -831,6 +836,14 @@ Restore the ledger folder as a whole. A partial restore can separate a reservati
 
 A rename or a move on the same disk is not a copy.
 A copy keeps the main identity and any Git identities.
+For an independent main checkout, save the ledger before you remove any marker.
+After you verify that the copy needs no inherited run, remove both possible markers from the copy only.
+
+- `.git/cargo-berth/main-worktree/run-<identity>` for the ID in `main-worktree/identity.json`
+- `.git/cargo-berth-run-id` if present
+
+Keep the identity and journal together. Removing a marker does not release a reservation.
+
 A linked checkout without a matching entry or Git identity receives a new identity.
 Preserved modification times and links cannot transfer an identity.
 An open reservation keeps its holder until recovery. The same rule applies when a tool replaces `commondir`.
@@ -854,11 +867,35 @@ Check the new holder and the active run before you resume work.
 ### Return to install 27
 
 1. Stop commands and hooks that write to the repository.
-2. Verify each active identity, birth mark and run against the journal.
-3. Save the complete ledger and the Git registration directories.
-4. Restore the verified install 27 program from revision `9fd44be0915fc95dd133a2353ad7f2b8823737db`.
-5. Run `cargo-berth board --json` in each active checkout.
-6. Compare the reservation IDs, checkout IDs, run IDs and lifecycle states before you resume work.
+2. Check read access to each checkout entry and its files.
+3. Run `cargo-berth board --json` once with the current program for a complete pass.
+4. Repair any reported entry failures before you continue.
+5. Verify each linked checkout's `worktrees/<name>` link under the ledger.
+6. Compare each active identity, registration time and run with the journal.
+7. Resolve conflicting markers before you change programs.
+8. Save the complete ledger and the Git registration directories.
+9. Restore install 27 on natedev with the Bash command below.
+10. Run `cargo-berth board --json` in each active checkout.
+11. Compare the reservation IDs, checkout IDs, run IDs and lifecycle states before you resume work.
+
+```bash
+(
+  set -euo pipefail
+  rev=9fd44be0915fc95dd133a2353ad7f2b8823737db
+  saved=/session/worktree-29/unit/way_back/cargo-berth.${rev:0:9}
+  live="$HOME/.cargo/bin/cargo-berth"
+  test -x "$saved"
+  expected=e0ab86b9c7eccc7d1d92ba0457e12103c3b4b1b179b6ba061860acf5760e8fa9
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+  printf '%s  %s\n' "$expected" "$saved" | sha256sum --check -
+  tmp=$(mktemp "$live.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  cp -p -- "$saved" "$tmp"
+  cmp -- "$saved" "$tmp"
+  mv -fT -- "$tmp" "$live"
+  sha256sum "$saved" "$live"
+)
+```
 
 Do not rename a Git directory during rollback.
 Do not remove a checkout and reuse its name during rollback.

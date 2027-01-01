@@ -968,16 +968,20 @@ A held edit reads the identity for authorization and for the Bash baseline.
 Each migrated lookup tries Git, reads the entry and checks Git metadata again.
 Each linked lookup reads both times and the inode together and checks the entry directory for a symbolic link.
 A Git identity requires a second registration check. Ordinary lookup reads no link and lists no directories.
-Marker cleanup checks the registration and entry directory again.
+An ordinary held check reads the marker at selection and again before publication.
+Each read tries Git, then the entry, then Git again if both paths were absent.
+A matching marker needs no temporary file, sync, rename or entry cleanup.
+If another writer wins the hard link for a missing marker, the check repeats the marker read once.
+Marker replacement still checks the registration and entry directory for cleanup.
 Only creation needs the ledger lock for identity lookup.
 Creation lists no shared directories and reads no other entry.
 The first claim also runs a complete pass. That pass reads the registered identities independently of creation.
-A held edit uses 12 path operations for identity and cleanup.
+A held edit with a matching Git marker uses 10 path operations for identity. Replacement adds two for cleanup.
 The ordinary creation path uses 19 before publication costs.
 The complete pass lists each resolved entry to check the owners of its files.
 These counts exclude Git discovery, the journal and the lock.
 
-| Path operation | Held edit | New linked identity |
+| Path operation | Held edit with Git marker replacement | New linked identity |
 | --- | ---: | ---: |
 | Registration metadata | 3 | 5 |
 | Entry directory checks | 3 | 5 |

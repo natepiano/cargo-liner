@@ -157,6 +157,13 @@ pub(crate) enum MarkerObservation {
     Unreadable(MarkerSource),
 }
 
+enum MarkerUpdate {
+    Current,
+    Changed,
+    Create,
+    Replace,
+}
+
 impl MarkerObservation {
     pub(crate) fn names(self, run: CoordinationRunId) -> bool {
         matches!(self, Self::Present(_, found) if found == run)
@@ -541,9 +548,21 @@ impl WorktreeContext {
         run: CoordinationRunId,
         observed: MarkerObservation,
     ) -> Result<bool, LedgerError> {
-        self.publish_marker_if(worktree, run, || {
+        // A held check takes no lock. Never stage a replacement for its own run.
+        if observed.names(run) {
+            return Ok(self.observe_marker(worktree).names(run));
+        }
+        self.update_marker(worktree, run, || {
             let current = self.observe_marker(worktree);
-            Ok(current == observed || current.names(run))
+            Ok(if current.names(run) {
+                MarkerUpdate::Current
+            } else if current != observed {
+                MarkerUpdate::Changed
+            } else if current == MarkerObservation::Absent {
+                MarkerUpdate::Create
+            } else {
+                MarkerUpdate::Replace
+            })
         })
     }
 
@@ -552,6 +571,21 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
         should_publish: impl FnOnce() -> Result<bool, LedgerError>,
+    ) -> Result<bool, LedgerError> {
+        self.update_marker(worktree_id, coordination_run_id, || {
+            Ok(if should_publish()? {
+                MarkerUpdate::Replace
+            } else {
+                MarkerUpdate::Changed
+            })
+        })
+    }
+
+    fn update_marker(
+        &self,
+        worktree_id: WorktreeId,
+        coordination_run_id: CoordinationRunId,
+        decide: impl FnOnce() -> Result<MarkerUpdate, LedgerError>,
     ) -> Result<bool, LedgerError> {
         let marker_path = self.git_marker();
         let publication_attempt_id = Uuid::now_v7();
@@ -564,8 +598,16 @@ impl WorktreeContext {
             format!("{coordination_run_id}\n").as_bytes(),
         )
         .map_err(LedgerError::Io)?;
-        if !should_publish()? {
-            return Ok(false);
+        match decide()? {
+            MarkerUpdate::Current => return Ok(true),
+            MarkerUpdate::Changed => return Ok(false),
+            MarkerUpdate::Create => {
+                let created = staged
+                    .create(self.administrative_directory())
+                    .map_err(LedgerError::Io)?;
+                return Ok(created || self.observe_marker(worktree_id).names(coordination_run_id));
+            },
+            MarkerUpdate::Replace => {},
         }
         staged
             .commit(self.administrative_directory())
@@ -907,7 +949,6 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::COORDINATION_RUN_MARKER_FILE_NAME;
     use super::CheckoutEntry;
     use super::CoordinationRunMarkerAtRetirement;
     use super::CoordinationRunMarkerRemoval;
@@ -916,6 +957,7 @@ mod tests {
     use super::GIT_DIRECTORY_NAME;
     use super::GitFileLocation;
     use super::LEDGER_DIRECTORY_NAME;
+    use super::MarkerUpdate;
     use super::RegisteredWorktreeAvailability;
     use super::WorktreeContext;
     use super::read_git_administrative_layout;
@@ -1379,46 +1421,42 @@ mod tests {
     #[test]
     fn detached_marker_retirement_preserves_a_concurrent_publication()
     -> Result<(), Box<dyn std::error::Error>> {
-        let repository = test_support::scratch_repository();
-        let worktree_context =
-            WorktreeContext::discover(repository.path()).expect("worktree should be discovered");
-        let worktree_id = WorktreeId::new();
-        let released_run_id = CoordinationRunId::new();
-        let replacement_run_id = CoordinationRunId::new();
-        worktree_context
-            .publish_coordination_run_marker(worktree_id, released_run_id)
-            .expect("released run marker should publish");
-        let marker_at_retirement =
-            WorktreeContext::detach_coordination_run_marker(worktree_context.git_marker())
-                .expect("marker should detach");
-        let detached_marker = match marker_at_retirement {
-            CoordinationRunMarkerAtRetirement::Detached(detached_marker) => detached_marker,
-            CoordinationRunMarkerAtRetirement::AlreadyAbsent => {
-                return Err(std::io::Error::other(
-                    "published marker must be present for retirement",
-                )
-                .into());
-            },
-        };
-        worktree_context
-            .publish_coordination_run_marker(worktree_id, replacement_run_id)
-            .expect("replacement run marker should publish");
-
-        let removal = detached_marker
-            .retire(released_run_id)
-            .expect("detached marker should retire");
-
-        assert_eq!(removal, CoordinationRunMarkerRemoval::Removed);
-        assert_eq!(
-            fs::read_to_string(
-                worktree_context
-                    .administrative_directory()
-                    .join(COORDINATION_RUN_MARKER_FILE_NAME)
-            )
-            .expect("replacement marker should remain")
-            .trim(),
-            replacement_run_id.to_string()
-        );
+        let root = tempfile::tempdir()?;
+        let id = WorktreeId::new();
+        let (context, git, entry) = WorktreeContext::for_cover_test(root.path(), id)?;
+        let released = CoordinationRunId::new();
+        let replacement = CoordinationRunId::new();
+        for path in [&git, &entry] {
+            let publish = |run| -> Result<(), Box<dyn Error>> {
+                context.publish_coordination_run_marker(id, run)?;
+                if path == &entry {
+                    context.move_marker_to_entry(id)?;
+                }
+                Ok(())
+            };
+            publish(released)?;
+            let CoordinationRunMarkerAtRetirement::Detached(detached) =
+                WorktreeContext::detach_coordination_run_marker(path.to_owned())?
+            else {
+                return Err("missing marker at retirement".into());
+            };
+            if path == &git {
+                // Another publisher fills the gap after the held check's last read.
+                let restored = context.update_marker(id, released, || {
+                    context.publish_coordination_run_marker(id, replacement)?;
+                    Ok(MarkerUpdate::Create)
+                })?;
+                assert!(!restored);
+            } else {
+                publish(replacement)?;
+            }
+            assert_eq!(
+                detached.retire(released)?,
+                CoordinationRunMarkerRemoval::Removed
+            );
+            assert_eq!(fs::read_to_string(path)?.trim(), replacement.to_string());
+            fs::remove_file(path)?;
+        }
         Ok(())
     }
 }

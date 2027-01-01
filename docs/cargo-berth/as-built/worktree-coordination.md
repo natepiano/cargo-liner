@@ -66,7 +66,7 @@ An unreadable registration stops entry removal. Quick edits skip the sweep.
 | `repo-instance-id` | Identifies the ledger's repository instance. |
 | `<entry>/identity.json` | Checkout identity with the registration time for a linked checkout. |
 | `cargo-berth-run-id` | Run marker in the Git directory. Removal uses a `retiring` suffix. |
-| `<entry>/run-<identity>` | Run marker that a later version can leave in the entry. |
+| `<entry>/run-<identity>` | A held check keeps this marker in place when it names the selected run. |
 | `<entry>/bash-<identity>.json` | Bash comparison baseline and its lock. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received, and the facts of each incursion line. `hook-told-repository.json` has the `holder_unread` alerts that the repository received. |

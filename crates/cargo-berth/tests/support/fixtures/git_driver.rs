@@ -120,14 +120,12 @@ impl GitDriver {
 
     /// Run git without running any hook, and assert it succeeded.
     ///
-    /// Only for a fixture step whose hooked form changes no `cargo-berth` state, as
-    /// a gate test proves for each kind: a configuration commit on a trunk with no
-    /// reservation
-    /// (`hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged`), and
-    /// a switch to a new or existing branch
-    /// (`hooked_branch_switches_of_the_recovery_fixture_leave_berth_state_unchanged`).
-    /// Any other setup commit keeps its hooks: the post-commit drift check records it,
-    /// even with no reservation in the ledger.
+    /// Use this for a configuration commit on an unreserved trunk after init saves the identity.
+    /// The gate test checks that the hooks keep the same files and contents.
+    /// See `hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged`.
+    /// The recovery fixture can also switch to a new or existing branch.
+    /// See `hooked_branch_switches_of_the_recovery_fixture_leave_berth_state_unchanged`.
+    /// Keep the hooks for other setup commits. The first commit can create a checkout identity.
     ///
     /// A test can also call this function for a Git step that `cargo-berth` must not see.
     /// The test then checks how a later command finds that step.

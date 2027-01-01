@@ -9915,7 +9915,6 @@ mod tests {
         let worktree = claim.actor.worktree;
         let run = claim.actor.run;
         let (context, marker, entry) = WorktreeContext::for_cover_test(root.path(), worktree)?;
-        fs::write(&marker, run.to_string())?;
         let select = |events: &[JournalEvent]| -> Result<_, Box<dyn Error>> {
             let reservations = RetainedReservationSet::replay(events)?;
             Ok(CoverRun::select(&context, worktree, &reservations)?)
@@ -9929,14 +9928,19 @@ mod tests {
                 "current_worktree_administrative_locator": "worktrees/other",
             }),
         )?;
-        assert!(
-            matches!(select(&[claim.clone(), transfer])?, CoverRun::New(_)),
-            "a transferred reservation cannot supply the local cover run"
-        );
-        let mut events = vec![claim, checkpoint];
-        assert!(matches!(select(&events)?, CoverRun::New(_)));
-        events.push(sibling);
-        assert!(matches!(select(&events)?, CoverRun::Existing(id) if id == run));
+        let transferred = [claim.clone(), transfer];
+        let mut events = vec![claim, checkpoint, sibling];
+        for path in [&entry, &marker] {
+            fs::write(path, run.to_string())?;
+            assert!(
+                matches!(select(&transferred)?, CoverRun::New(_)),
+                "a transferred reservation cannot supply the local cover run"
+            );
+            assert!(matches!(select(&events[..2])?, CoverRun::New(_)));
+            assert!(matches!(select(&events)?, CoverRun::Existing(id) if id == run));
+            fs::remove_file(path)?;
+        }
+        fs::write(&marker, run.to_string())?;
 
         let local = CoordinationRunId::new();
         events.last_mut().ok_or("missing sibling")?.actor.run = local;
@@ -9969,7 +9973,7 @@ mod tests {
         let worktree = claim.actor.worktree;
         let active = CoordinationRunId::new();
         sibling.actor.run = active;
-        let (context, marker, _) = WorktreeContext::for_cover_test(root.path(), worktree)?;
+        let (context, marker, entry) = WorktreeContext::for_cover_test(root.path(), worktree)?;
         fs::write(&marker, claim.actor.run.to_string())?;
         let mut events = vec![claim, release, sibling];
         let reservations = RetainedReservationSet::replay(&events)?;
@@ -9985,12 +9989,19 @@ mod tests {
         events.push(committed);
         let holders = super::active_reservation_holders(&RetainedReservationSet::replay(&events)?);
         let sweep = super::WorktreeMarkerSweepContext::for_main_test(context.clone(), worktree);
-        super::ReconciliationAction::finish_cover_markers(
-            &[sweep],
-            &holders,
-            &[(context, worktree, cover)],
-        )?;
-        assert_eq!(fs::read_to_string(marker)?.trim(), active.to_string());
+        let publications = [(context, worktree, cover)];
+        for path in [&marker, &entry] {
+            if path == &entry {
+                fs::rename(&marker, &entry)?;
+            }
+            super::ReconciliationAction::finish_cover_markers(
+                std::slice::from_ref(&sweep),
+                &holders,
+                &publications,
+            )?;
+            assert_eq!(fs::read_to_string(path)?.trim(), active.to_string());
+        }
+        assert!(!marker.try_exists()?);
         Ok(())
     }
 

@@ -3,6 +3,7 @@
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 
@@ -60,6 +61,19 @@ impl<'a> StagedFile<'a> {
         write_temporary_file(&mut file, temporary, bytes)?;
         sync_file(&file, path, temporary)?;
         Ok(staged)
+    }
+
+    /// Attach a complete file only if another writer has not already filled the gap.
+    pub(super) fn create(self, directory: &Path) -> Result<bool, FileOperationError> {
+        match fs::hard_link(self.temporary, self.path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(FileOperationError::new("create the file", self.path, error)),
+        }
+        let path = self.path;
+        drop(self);
+        sync_directory(directory, path)?;
+        Ok(true)
     }
 
     pub(super) fn commit(mut self, directory: &Path) -> Result<(), FileOperationError> {

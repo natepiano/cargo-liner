@@ -958,9 +958,14 @@ mod cost_tests {
                 context.move_marker_to_entry(worktree)?;
                 (Some(session), mapped)
             },
-            MarkerChange::Replacement(_) | MarkerChange::DuringSync(_) | MarkerChange::Release => {
+            MarkerChange::DuringSync(_) => {
+                assert_eq!(
+                    context.remove_coordination_run_marker(worktree, run)?,
+                    CoordinationRunMarkerRemoval::Removed
+                );
                 (Some(session), mapped)
             },
+            MarkerChange::Replacement(_) | MarkerChange::Release => (Some(session), mapped),
         };
         session::with_test_harness_session(session, || {
             exercise_held_publication(
@@ -1032,6 +1037,7 @@ mod cost_tests {
             ));
             release()?;
         }
+        let observed = inputs.identity.marker;
         let decision = inputs
             .decide(repository, selection, &recovery)
             .map_err(|error| format!("{:?}", error.into_output(context)))?;
@@ -1045,6 +1051,7 @@ mod cost_tests {
                 let envelope = serde_json::to_value(parallel)?;
                 let acquisition = &envelope["payload"]["data"]["acquisition"];
                 assert_eq!(acquisition["marker_publication"]["status"], "published");
+                assert_eq!(context.observe_marker(worktree), observed);
             },
             MarkerChange::Replacement(next) => {
                 context.publish_coordination_run_marker(worktree, next)?;
@@ -1142,7 +1149,21 @@ mod cost_tests {
             };
             let first = check()?;
             assert_eq!(first.exit_code(), BerthExit::Clear, "{first:?}");
+            let context = repository.context();
+            let worktree = ledger::read_worktree_identity(context)?;
+            let ExistingCoordinationRun::Present(run) =
+                context.existing_coordination_run(worktree)?
+            else {
+                return Err("missing first run".into());
+            };
             let counter = WorkCounter::start();
+            if field == "marker_publication" {
+                let (result, steps) = sync_tests::record(&publication_directory, None, check);
+                let envelope = serde_json::to_value(result?)?;
+                let publication = &envelope["payload"]["data"]["acquisition"][field];
+                assert_eq!(publication["status"], "published");
+                assert_eq!(steps, [] as [SyncStep; 0]);
+            }
             for (fail_at, status, expected_steps) in [
                 (Some(SyncStep::File), "unavailable", &[SyncStep::File][..]),
                 (
@@ -1152,6 +1173,9 @@ mod cost_tests {
                 ),
                 (None, "published", &[SyncStep::File, SyncStep::Directory]),
             ] {
+                if field == "marker_publication" {
+                    context.remove_coordination_run_marker(worktree, run)?;
+                }
                 let (result, steps) = sync_tests::record(&publication_directory, fail_at, check);
                 let result = result?;
                 assert_eq!(result.exit_code(), BerthExit::Clear, "{result:?}");
