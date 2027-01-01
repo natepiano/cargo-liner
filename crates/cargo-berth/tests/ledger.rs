@@ -2799,10 +2799,10 @@ mod slow_calls {
     use super::run_berth_with_session;
     use crate::fixtures;
     use crate::fixtures::AmbientHarnessSession;
+    use crate::fixtures::SLOW_CALL_LIMIT_ENVIRONMENT;
     use crate::git::TestProcessGroup;
 
     const SESSION: &str = "projection-size";
-    const LIMIT_ENVIRONMENT: &str = "CARGO_BERTH_SLOW_CALL_MS";
     const RECORD: &str = ".git/cargo-berth/slow-calls.jsonl";
 
     fn measured(root: &Path, arguments: &[&str], input: &[u8]) -> Output {
@@ -2810,7 +2810,7 @@ mod slow_calls {
             berth_command(BERTH_EXECUTABLE)
                 .current_dir(root)
                 .args(arguments)
-                .env(LIMIT_ENVIRONMENT, "0")
+                .env(SLOW_CALL_LIMIT_ENVIRONMENT, "0")
                 .env("CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY", root)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -2917,7 +2917,7 @@ mod slow_calls {
             .args(arguments)
             .current_dir(root)
             .env(SESSION_ENVIRONMENT, SESSION)
-            .env(LIMIT_ENVIRONMENT, "0")
+            .env(SLOW_CALL_LIMIT_ENVIRONMENT, "0")
             .output()
             .expect("run check with the recorder");
         assert_eq!(actual, expected);
@@ -2934,14 +2934,16 @@ mod slow_calls {
             command
                 .current_dir(root)
                 .args(["board", "--json"])
-                .env(LIMIT_ENVIRONMENT, "0");
+                .env(SLOW_CALL_LIMIT_ENVIRONMENT, "0");
             let (output, events) = fixtures::capture_git_events(&mut command, &trace)
                 .expect("run the board with Git tracing");
             assert_success(&output);
             let lines = records(root);
             assert_eq!(lines.len(), count);
             let line = lines.last().expect("a measurement");
-            assert_eq!(line.as_object().expect("object").len(), 16);
+            assert_eq!(line.as_object().expect("object").len(), 17);
+            crate::support::assert_passes(line, &["First"]);
+            assert!(line.get("remote_reads").is_none());
             assert_eq!(line["call"], "board");
             let slowest = &line["slowest_git"];
             let operation = slowest["operation"].as_str().expect("Git operation");

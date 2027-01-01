@@ -17,14 +17,21 @@ use serde::Serialize;
 use crate::constants::NO_REMOTE_READ_ENVIRONMENT;
 use crate::edge::EdgeJudgingTarget;
 use crate::edge::RepositorySnapshot;
+use crate::edge::TargetObservation;
 use crate::gate_timing::GateStep;
 use crate::git;
+use crate::git::GitError;
 use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
 use crate::git::RemoteReadDeadline;
 use crate::git::UpstreamFetchError;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::IntegrationTarget;
+use crate::pass_times::BeforeRead;
+use crate::pass_times::PassTimes;
+use crate::pass_times::UpdatedTarget;
+use crate::reservation;
 
 /// Whether a caller may read target branches from their remotes.
 #[derive(Clone, Copy)]
@@ -164,6 +171,13 @@ impl Display for UnreadTargetUpstream {
     }
 }
 
+/// The release transaction supplies its last observation with the request.
+#[derive(Debug)]
+pub(crate) struct ReleaseRead {
+    pub(crate) target: IntegrationTarget,
+    before:            BeforeRead,
+}
+
 /// What one pass knows about the upstreams that its merged reservations depend on.
 ///
 /// Here, a pass is one call of `reconcile_with_open_ledger` and the `read_target` call that can
@@ -171,7 +185,7 @@ impl Display for UnreadTargetUpstream {
 #[derive(Clone, Default)]
 pub(crate) struct TargetUpstreams {
     /// Branches that this pass read from their remotes.
-    read:       BTreeSet<IntegrationTarget>,
+    read:       BTreeMap<IntegrationTarget, UpdatedTarget>,
     /// Merged reservations that stay open, because nothing confirmed their branch.
     awaiting:   BTreeMap<IntegrationTarget, BTreeSet<ReservationId>>,
     /// Branches with no upstream whose local ref ended a reservation.
@@ -187,7 +201,12 @@ impl TargetUpstreams {
     /// again.
     pub(crate) fn for_next_pass(&self) -> Self {
         Self {
-            read:       self.read.clone(),
+            // Only the requesting pass compares the two observations.
+            read:       self
+                .read
+                .keys()
+                .map(|target| (target.clone(), UpdatedTarget::default()))
+                .collect(),
             awaiting:   self
                 .unread
                 .iter()
@@ -248,16 +267,20 @@ impl TargetUpstreams {
         }
     }
 
-    /// Whether only a read of the remote can confirm a merge into this branch.
-    pub(crate) fn awaits_read(
+    /// Use the proof from the release transaction that requests the read.
+    pub(crate) fn release_read(
         &self,
         objects: &OperationObjectReader,
         target: &IntegrationTarget,
-    ) -> bool {
-        matches!(
-            self.confirmation(objects, target),
-            TargetConfirmation::AwaitsRead
-        )
+        tip: Option<&GitObjectId>,
+    ) -> Option<ReleaseRead> {
+        let TargetConfirmation::AwaitsRead = self.confirmation(objects, target) else {
+            return None;
+        };
+        Some(ReleaseRead {
+            target: target.clone(),
+            before: BeforeRead::observed(objects, target, tip),
+        })
     }
 
     fn confirmation(
@@ -268,7 +291,7 @@ impl TargetUpstreams {
         match IntegrationProofRef::resolve(objects, target.short_name()) {
             Ok(IntegrationProofRef::LocalOnly(_)) => TargetConfirmation::LocalOnly,
             Ok(proof) if !proof.is_remote() => TargetConfirmation::Confirmed,
-            Ok(_) | Err(_) if self.read.contains(target) => TargetConfirmation::Confirmed,
+            Ok(_) | Err(_) if self.read.contains_key(target) => TargetConfirmation::Confirmed,
             Ok(_) | Err(_) => TargetConfirmation::AwaitsRead,
         }
     }
@@ -282,7 +305,11 @@ impl TargetUpstreams {
 
     /// Read every awaited branch once.
     /// The reads run together and share the deadline of this pass.
-    pub(crate) fn read_awaited(&mut self, repository_root: &Path) -> UpstreamReadOutcome {
+    pub(crate) fn read_awaited(
+        &mut self,
+        repository_root: &Path,
+        before: impl Fn(&IntegrationTarget) -> BeforeRead,
+    ) -> UpstreamReadOutcome {
         if self.awaiting.is_empty() {
             return UpstreamReadOutcome::Unchanged;
         }
@@ -303,31 +330,73 @@ impl TargetUpstreams {
         });
         let mut outcome = UpstreamReadOutcome::Unchanged;
         for answer in answers {
-            match answer {
-                Ok(target) => {
-                    self.read.insert(target);
-                    outcome = UpstreamReadOutcome::Updated;
-                },
+            match self.record_read(answer, &before) {
+                Ok(()) => outcome = UpstreamReadOutcome::Updated,
                 Err(unread) => self.unread.push(unread),
             }
         }
         outcome
     }
 
+    fn record_read(
+        &mut self,
+        answer: Result<IntegrationTarget, UnreadTargetUpstream>,
+        before: impl FnOnce(&IntegrationTarget) -> BeforeRead,
+    ) -> Result<(), UnreadTargetUpstream> {
+        let target = answer.inspect_err(|failure| {
+            if !matches!(failure.reason, UnreadTargetReason::ReadsDisabled) {
+                PassTimes::failed_read();
+            }
+        })?;
+        let observation = UpdatedTarget::record(before(&target));
+        self.read.insert(target, observation);
+        Ok(())
+    }
+
+    pub(crate) fn compare_awaited(
+        &self,
+        objects: &OperationObjectReader,
+        after: &RepositorySnapshot,
+    ) {
+        for (target, read) in &self.read {
+            if let Some(TargetObservation::Resolved(commit)) = after.targets().get(target) {
+                read.compare(objects, target, commit);
+            }
+        }
+    }
+
+    /// Compare the first available proof even when a later release check rejects it.
+    pub(crate) fn current_trunk(
+        &self,
+        objects: &OperationObjectReader,
+        target: &IntegrationTarget,
+    ) -> Result<GitObjectId, GitError> {
+        reservation::current_trunk(objects, target.short_name()).inspect(|commit| {
+            if let Some(read) = self.read.get(target) {
+                read.compare(objects, target, commit);
+            }
+        })
+    }
+
     /// Read one branch, unless this pass already failed to read it.
     pub(crate) fn read_target(
         &mut self,
         repository_root: &Path,
-        target: &IntegrationTarget,
+        request: ReleaseRead,
     ) -> Result<(), UnreadTargetUpstream> {
-        if let Some(unread) = self.unread.iter().find(|unread| unread.target == *target) {
+        if let Some(unread) = self
+            .unread
+            .iter()
+            .find(|unread| unread.target == request.target)
+        {
             return Err(unread.clone());
         }
         let _step = GateStep::RemoteRead.enter();
         let deadline = self.deadline();
-        self.read
-            .insert(read_upstream(repository_root, target, deadline)?);
-        Ok(())
+        self.record_read(
+            read_upstream(repository_root, &request.target, deadline),
+            |_| request.before,
+        )
     }
 
     fn deadline(&mut self) -> RemoteReadDeadline {
@@ -431,6 +500,7 @@ mod tests {
 
     use tempfile::tempdir;
 
+    use super::BeforeRead;
     use super::TargetUpstreams;
     use super::UnreadTargetReason;
     use super::UnreadTargetUpstream;
@@ -530,7 +600,7 @@ mod tests {
         upstreams.awaiting.insert(target, BTreeSet::from([id]));
 
         assert!(matches!(
-            upstreams.read_awaited(root.path()),
+            upstreams.read_awaited(root.path(), |_| BeforeRead::Unknown),
             UpstreamReadOutcome::Unchanged
         ));
         assert!(started.elapsed() < Duration::from_millis(900));

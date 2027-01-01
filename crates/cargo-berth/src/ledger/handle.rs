@@ -1,5 +1,6 @@
 //! The shared-ledger handle and the validation-controlled transactions it drives.
 
+use std::cell::Cell;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -97,6 +98,7 @@ use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::output::EngineAnswerOccasion;
+use crate::pass_times::PassReason;
 use crate::reservation::LiveReservationFacts;
 use crate::reservation::RecordedTarget;
 use crate::reservation::Reservation;
@@ -2174,6 +2176,7 @@ impl Ledger {
             self.take_or_prepare_journal(repo_instance_id, policy)
         })?;
         let journal = Journal::open_existing(&self.paths.journal)?;
+        let reason = Cell::new(PassReason::current());
         let (lock, journal_preparation, (_, decision)) = preparation::prepare_with_lock(
             &self.paths.lock,
             contention_tolerance,
@@ -2190,10 +2193,16 @@ impl Ledger {
                     // `validate` can run Git, so a projection retry must not repeat it.
                     // Call `validate` again if `history_request()` requests missing history
                     // or if `decision_still_current` returns false.
-                    let decision = validate(&preparation.replay, repo_instance_id);
+                    let decision = {
+                        let _reason = reason.get().enter();
+                        validate(&preparation.replay, repo_instance_id)
+                    };
                     if preparation.replay.history_request() == HistoryRequest::Satisfied {
                         return Ok::<_, LedgerError>((mappings, decision));
                     }
+                    // MissingHistory wins because still_current runs only after
+                    // HistoryRequest::Satisfied.
+                    reason.set(PassReason::MissingHistory);
                 }
             },
             |preparation, (mappings, _)| {
@@ -2206,13 +2215,22 @@ impl Ledger {
                     .status(&metadata, preparation.replay.end_offset)
                     != JournalReplaySourceStatus::Current
                 {
+                    reason.set(PassReason::LostRace);
                     return Ok(false);
                 }
                 let generation = preparation.replay.generation;
                 journal.advance_repairing_tail(&mut preparation.replay)?;
-                Ok(preparation.replay.generation == generation
-                    && *mappings == SessionMappingVersion::read(&self.paths.directory)?
-                    && decision_still_current())
+                if preparation.replay.generation != generation
+                    || *mappings != SessionMappingVersion::read(&self.paths.directory)?
+                {
+                    reason.set(PassReason::LostRace);
+                    return Ok(false);
+                }
+                let current = decision_still_current();
+                if !current {
+                    reason.set(PassReason::FileDecision);
+                }
+                Ok(current)
             },
         )?;
         let mut replay = journal_preparation.replay;
@@ -3045,6 +3063,7 @@ mod tests {
     use super::MAXIMUM_JOURNAL_RECORD_BYTES;
     use super::MUTATING_VERB_CONTENTION_TOLERANCE;
     use super::PROJECTION_READ_ATTEMPTS;
+    use super::PassReason;
     use super::PreparedOperationSessionChange;
     use super::REPLACED_JOURNAL_READ_ATTEMPTS;
     use super::ReplayAfterAppend;
@@ -4035,6 +4054,9 @@ mod tests {
                 },
                 |_, _| {
                     attempts += 1;
+                    if attempts > 1 {
+                        assert_eq!(PassReason::current(), PassReason::FileDecision);
+                    }
                     protection.begin_preparation();
                     let prepared = protection.decide(&path);
                     if attempts == 1 {
@@ -4091,6 +4113,7 @@ mod tests {
                     .expect("intervening event should append");
                 TransactionValidation::<()>::Append(Box::new(stale.clone()))
             } else {
+                assert_eq!(PassReason::current(), PassReason::LostRace);
                 assert_eq!(u64::from(state.generation()), 1);
                 TransactionValidation::Append(Box::new(fresh.clone()))
             }
@@ -4181,6 +4204,20 @@ mod tests {
         fs::remove_file(&marker)?;
         assert_eq!(pass(&complete, AppendedRecords::Absent)?, (true, false));
         assert_eq!(pass(&complete, AppendedRecords::Present)?, (true, true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_for_complete_history_repeats_the_decision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_repository, ledger, _, _) = ledger_with_unloaded_reservation()?;
+        let mut reasons = Vec::new();
+        ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |state| {
+            reasons.push(PassReason::current());
+            let _ = state.coordination_events();
+            TransactionValidation::Reject(())
+        })?;
+        assert_eq!(reasons, [PassReason::First, PassReason::MissingHistory]);
         Ok(())
     }
 

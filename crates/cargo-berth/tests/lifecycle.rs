@@ -253,6 +253,18 @@ const RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
 const CONFLICT_SESSION: &str = "conflict-session";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
+#[cfg(debug_assertions)]
+fn slow_record(root: &Path) -> Value {
+    let records = fs::read_to_string(root.join(".git/cargo-berth/slow-calls.jsonl"))
+        .expect("read measurements");
+    serde_json::from_str(records.lines().last().expect("measurement")).expect("decode measurement")
+}
+
+#[cfg(debug_assertions)]
+fn assert_repeat(root: &Path, reason: &str) {
+    support::assert_passes(&slow_record(root), &["First", reason]);
+}
+
 mod integration_cover {
     use std::fs;
     use std::path::PathBuf;
@@ -270,7 +282,9 @@ mod integration_cover {
         let lane = repo.lane("cover-lane", "integration");
         let claimed = repo.claim(&lane, "file:lane.txt", FIRST_RUN, None);
         fixtures::assert_success(&claimed);
-        let _ = repo.board();
+        let _ = repo.measured_board();
+        #[cfg(debug_assertions)]
+        super::assert_repeat(repo.root(), "NewCover");
         let covers = repo.cover_claims();
         assert_eq!(covers.len(), 1, "one cover is created for integration");
         assert_eq!(
@@ -3064,6 +3078,7 @@ mod merge_extent {
     use super::SESSION_MAPPING_PATH;
     use super::THIRD_RUN;
     use super::age_claims;
+    use super::integration_templates;
     use super::integration_templates::ACTIVE_AFTER_OUTSTANDING_PHASE;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_SUFFIX;
@@ -3148,6 +3163,8 @@ mod merge_extent {
     use crate::fixtures::RESERVATION_OPEN_EXIT_CODE;
     use crate::fixtures::RESERVATION_UNJUDGED_EXIT_CODE;
     use crate::fixtures::SECOND_RUN;
+    #[cfg(debug_assertions)]
+    use crate::fixtures::SLOW_CALL_LIMIT_ENVIRONMENT;
     use crate::fixtures::UNKNOWN_RESERVATION_ID;
     use crate::fixtures::USAGE_ERROR_EXIT_CODE;
     use crate::fixtures::berth_command;
@@ -3204,6 +3221,13 @@ mod merge_extent {
     enum LaneMerge {
         MergeCommit,
         FastForward,
+    }
+
+    fn measured_call(checkout: &Path, arguments: &[&str], run: &str) -> Output {
+        let mut command = integration_templates::berth_for_run(checkout, arguments, run);
+        #[cfg(debug_assertions)]
+        command.env(SLOW_CALL_LIMIT_ENVIRONMENT, "0");
+        command.output().expect("run command with measurements")
     }
 
     #[test]
@@ -5293,6 +5317,29 @@ mod merge_extent {
             GIT.run(self.fixture.trunk(), ["remote", "set-url", "origin", url]);
         }
 
+        fn measured_board(&self, result: &str, target: &str) -> Value {
+            let root = self.fixture.trunk();
+            let output = measured_call(root, &["board", "--json"], THIRD_RUN);
+            succeed(&output);
+            #[cfg(debug_assertions)]
+            {
+                let record = super::slow_record(root);
+                assert_eq!(
+                    record["remote_reads"],
+                    serde_json::json!([{"result": result, "target": target}])
+                );
+                let expected: &[&str] = if result == "Updated" {
+                    &["First", "RemoteRead"]
+                } else {
+                    &["First"]
+                };
+                crate::support::assert_passes(&record, expected);
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = (result, target);
+            json(&output)
+        }
+
         fn tracked_commit(&self) -> String {
             GIT.stdout(self.fixture.trunk(), ["rev-parse", "origin/main"])
         }
@@ -5326,7 +5373,7 @@ mod merge_extent {
         let merge = merged.tracked_commit();
         merged.move_remote(&merged.before);
 
-        merged.assert_stage(&board(merged.fixture.trunk()), "outstanding");
+        merged.assert_stage(&merged.measured_board("Updated", "Moved"), "outstanding");
         assert_eq!(merged.tracked_commit(), merged.before);
 
         GIT.run(
@@ -5334,7 +5381,7 @@ mod merge_extent {
             ["push", "--quiet", "origin", "main"],
         );
         assert_eq!(merged.tracked_commit(), merge);
-        merged.assert_stage(&board(merged.fixture.trunk()), "released");
+        merged.assert_stage(&merged.measured_board("Updated", "Unchanged"), "released");
     }
 
     #[test]
@@ -5344,7 +5391,7 @@ mod merge_extent {
         let origin = merged.origin.path().to_str().expect("origin path");
         merged.set_remote_url(&format!("{origin}/missing"));
 
-        let observed = board(trunk);
+        let observed = merged.measured_board("Failed", "Unknown");
         merged.assert_stage(&observed, "outstanding");
         let open = format!(
             "{UNREAD_MAIN} Merged reservations on it stay open for now. When Git can read the remote, run `cargo-berth board`. Cause: git fetch at"
@@ -5457,7 +5504,7 @@ mod merge_extent {
                 fixture.holder.to_str().expect("holder path"),
             ],
         );
-        let release = || berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+        let release = || measured_call(trunk, &["release", &id, "--json"], THIRD_RUN);
 
         let missing = format!("{origin_path}/missing");
         GIT.run(trunk, ["remote", "set-url", "origin", &missing]);
@@ -5468,6 +5515,15 @@ mod merge_extent {
         GIT.run(trunk, ["remote", "set-url", "origin", origin_path]);
         GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
         let lost = release();
+        #[cfg(debug_assertions)]
+        {
+            let record = super::slow_record(trunk);
+            crate::support::assert_passes(&record, &["First"]);
+            assert_eq!(
+                record["remote_reads"],
+                serde_json::json!([{"result": "Updated", "target": "Moved"}])
+            );
+        }
         assert_eq!(
             lost.status.code(),
             Some(USAGE_ERROR_EXIT_CODE),
@@ -6258,10 +6314,23 @@ mod merge_extent {
         merged.push_from_another_clone();
         merged.assert_only_the_local_target_has_the_work();
 
-        let released = merged.release();
+        let released = measured_call(
+            &merged.fixture.holder,
+            &["release", &merged.id, "--json"],
+            FIRST_RUN,
+        );
         succeed(&released);
         assert_eq!(json(&released)["status"], "integrated");
         let trunk = merged.fixture.trunk();
+        #[cfg(debug_assertions)]
+        {
+            let record = super::slow_record(trunk);
+            crate::support::assert_passes(&record, &["First", "RemoteRead"]);
+            assert_eq!(
+                record["remote_reads"],
+                json!([{"result": "Updated", "target": "Moved"}])
+            );
+        }
         assert_eq!(
             commit_of(trunk, "refs/remotes/origin/main"),
             commit_of(trunk, "main")
@@ -9278,7 +9347,9 @@ mod merge_extent {
         let (repo, id, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
 
-        let saved = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+        let saved = measured_call(&holder, &["release", &id, "--json"], FIRST_RUN);
+        #[cfg(debug_assertions)]
+        super::assert_repeat(repo.root(), "ReleaseCheckpoint");
         let saved = assert_release_answer(&saved, RESERVATION_OPEN_EXIT_CODE, "open");
         assert_eq!(saved["payload"]["data"]["status"], "checkpointed");
         assert!(saved["payload"].get("cause").is_none(), "{saved}");
@@ -13455,12 +13526,14 @@ mod merge_extent {
         limit_to_one_reservation(&fixture);
         let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
         age_claims(fixture.trunk());
-        let acquired = berth(
+        let acquired = measured_call(
             &fixture.outsider,
             &["claim", "file:new.rs", "--run", SECOND_RUN, "--json"],
             SECOND_RUN,
         );
         succeed(&acquired);
+        #[cfg(debug_assertions)]
+        super::assert_repeat(fixture.trunk(), "ClaimCapacity");
         assert!(json(&acquired)["message"].as_str().is_some_and(|message| {
             message.contains(&format!("Automatically released reservation {id}:"))
         }));
@@ -13807,7 +13880,7 @@ mod merge_extent {
     fn board_command_counts(fixture: &Repository, name: &str) -> (Value, BTreeMap<String, usize>) {
         let mut command = berth_command(BERTH);
         #[cfg(debug_assertions)]
-        command.env("CARGO_BERTH_SLOW_CALL_MS", "0");
+        command.env(SLOW_CALL_LIMIT_ENVIRONMENT, "0");
         traced_board(fixture, name, &mut command)
     }
 
@@ -13861,16 +13934,8 @@ mod merge_extent {
     }
 
     #[cfg(debug_assertions)]
-    fn scope_record(fixture: &Repository) -> Value {
-        let records = fs::read_to_string(fixture.trunk().join(".git/cargo-berth/slow-calls.jsonl"))
-            .expect("read board measurements");
-        serde_json::from_str(records.lines().last().expect("board measurement"))
-            .expect("decode board measurement")
-    }
-
-    #[cfg(debug_assertions)]
     fn scope_counts(fixture: &Repository) -> (u64, u64) {
-        let record = scope_record(fixture);
+        let record = super::slow_record(fixture.trunk());
         let comparisons = record["scope_comparisons"]
             .as_u64()
             .expect("scope comparisons");
@@ -13906,12 +13971,12 @@ mod merge_extent {
         // The first board call records the merge extent. Both later calls reuse it.
         board(trunk);
         let mut command = berth_command(BERTH);
-        command.env_remove("CARGO_BERTH_SLOW_CALL_MS");
+        command.env_remove(SLOW_CALL_LIMIT_ENVIRONMENT);
         let (without, _) = traced_board(&fixture, "without-record", &mut command);
         let (with, counts) = board_command_counts(&fixture, "several-bases");
         assert_eq!(with, without);
         assert_eq!(counts.get(SCOPE_DIFF), Some(&1));
-        let record = scope_record(&fixture);
+        let record = super::slow_record(fixture.trunk());
         let entries = &record["scope_fallbacks"];
         assert_eq!(entries.as_array().map(Vec::len), Some(1));
         assert_eq!(entries[0]["reason"], "SeveralMergeBases");
@@ -14044,7 +14109,7 @@ mod merge_extent {
             .env_remove("CARGO_BERTH_TEST_RETRY")
             .env_remove("CARGO_BERTH_TEST_DIRTY_FILE");
         #[cfg(debug_assertions)]
-        command.env("CARGO_BERTH_SLOW_CALL_MS", "0");
+        command.env(SLOW_CALL_LIMIT_ENVIRONMENT, "0");
         if matches!(retry, ScopeRetry::FileOnly) {
             let journal = fixture.trunk().join(JOURNAL_PATH);
             fs::copy(&journal, trace.with_extension("before"))

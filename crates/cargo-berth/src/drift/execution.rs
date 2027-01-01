@@ -101,6 +101,7 @@ use crate::output::CommandVerb;
 use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
+use crate::pass_times::DecisionTime;
 use crate::reconcile;
 use crate::reconcile::ForeignHolderRead;
 use crate::reconcile::ObservedReservationsStatus;
@@ -2188,6 +2189,7 @@ fn transact_classification(
         journal_mutation_actor.worktree_id,
         journal_mutation_actor.coordination_run_id,
         |state| {
+            let _time = DecisionTime::file_retry();
             validate_classification(
                 context,
                 state,

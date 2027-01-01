@@ -42,6 +42,7 @@ mod ledger;
 mod output;
 #[cfg(test)]
 mod output_contract;
+mod pass_times;
 mod presentation;
 mod reconcile;
 mod recovery;

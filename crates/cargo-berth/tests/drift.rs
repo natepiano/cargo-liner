@@ -8505,11 +8505,12 @@ mod slow_logs {
     use serde_json::Value;
 
     use super::*;
+    use crate::fixtures::SLOW_CALL_LIMIT_ENVIRONMENT;
     use crate::git::CommandDeadlineExt as _;
     use crate::git::TestProcessGroup;
 
     pub(super) const LIMITS: [(&str, &str); 2] = [
-        ("CARGO_BERTH_SLOW_CALL_MS", "0"),
+        (SLOW_CALL_LIMIT_ENVIRONMENT, "0"),
         ("CARGO_BERTH_SLOW_LOG_MS", "0"),
     ];
 
@@ -8602,6 +8603,7 @@ mod slow_logs {
         assert!(context.contains(&fixture.subject_id), "{report}");
         let call = last_call(root)?;
         assert!(call["git_logs"].is_array(), "{call}");
+        crate::support::assert_passes(&call, &["First", "Incursion"]);
         assert_eq!(hook("second")?, report);
         let repeated = last_call(root)?;
         assert!(repeated.get("git_logs").is_none(), "{repeated}");

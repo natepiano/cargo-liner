@@ -96,6 +96,8 @@ use crate::output::CoordinationRunMarkerPublication;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::output::TargetView;
+use crate::pass_times::DecisionTime;
+use crate::pass_times::PassReason;
 use crate::reconcile;
 use crate::reconcile::DisjointEditProof;
 use crate::reconcile::ReconciliationReport;
@@ -151,6 +153,7 @@ impl ClaimCapacityRecovery {
         ledger: &Ledger,
         config: &BerthConfig,
     ) -> Result<(), ClaimError> {
+        let _reason = PassReason::ClaimCapacity.enter();
         let report = reconcile::reconcile_for_claim_capacity(repository, ledger, config)
             .map_err(|error| ClaimError::CapacityRecovery(Box::new(error)))?;
         self.reports.push(report);
@@ -1667,6 +1670,7 @@ fn transact_first_touch(
         validation_context.worktree_id,
         coordination_run_id,
         |state| {
+            let _time = DecisionTime::file_retry();
             if let FirstTouchConflictHandling::ProtectFreePaths(protection) =
                 &validation_context.conflict_handling
             {
