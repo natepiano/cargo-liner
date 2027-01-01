@@ -29,19 +29,20 @@ Nanoseconds have nine digits. A rename preserves the entry. The journal keeps th
 
 The reader checks the registration before lookup and again before accepting a Git identity.
 Ordinary lookup reads no link and lists no directories.
+Only a hard link to `commondir` requires a search for another registration with the same device and inode.
 The Git marker sweep checks the registration through the same directory descriptor that it uses for removal.
 A symbolic link at the entry path prevents migration and cleanup.
 
-The locked pass selects install 27 files by the Git identity in each filename. Current files take priority.
+The locked pass reads each owner from the filename or `identity.json`.
+A readable regular file at the destination takes priority. An unreadable Git identity stops the move.
 It replaces or removes stale links at `worktrees/<name>` and keeps the relative link for install 27.
 It verifies the entry and link after the shared syncs, before it removes the Git identity.
 During rollback, do not rename Git directories or reuse a removed checkout name.
 Install 27 cannot recover whole-second identities without the Git file.
 
-Locked creation and the complete pass restore copies with preserved times, including whole seconds.
-One current registration and one unowned entry must share the modification time. The compatibility link must connect them.
-The program updates a whole-second inode before it moves the entry.
-Creation issues a new ID if this match fails. The pass removes stale links and keeps entries with open reservations.
+A copy keeps the main identity. A linked checkout without a matching entry or Git identity receives a new ID.
+A rename or a move on the same disk keeps the entry.
+The pass removes stale links and saves each open holder without a registration under `checkouts/<identity>/`.
 Verify the work in the replacement checkout. Run `cargo-berth resolve <id> --recovered` there.
 The pass also moves idle Bash baselines. The hook uses the old baseline if the move fails.
 

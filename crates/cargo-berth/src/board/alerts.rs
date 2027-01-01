@@ -158,6 +158,10 @@ pub(super) enum BoardAlert {
         #[serde(skip)]
         cause:                CoverCause,
     },
+    HolderWithoutCheckout {
+        reservation_id: ReservationId,
+        recovery:       String,
+    },
     /// A failed branch observation retains the preceding protection evidence.
     MergeExtentUnavailable {
         /// The holder whose merge surface cannot currently be derived.
@@ -285,6 +289,7 @@ impl BoardAlert {
     pub(super) const fn reservation_ids(&self) -> &[ReservationId] {
         match self {
             Self::TargetMissing { reservation_id, .. }
+            | Self::HolderWithoutCheckout { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. }
             | Self::LostIntegrationEvidence { reservation_id, .. }
             | Self::OrphanedOutstanding { reservation_id, .. }
@@ -344,6 +349,7 @@ pub(super) fn board_alert_detail(alert: &BoardAlert) -> String {
             waiting_reservations,
             cause,
         } => alert::target_uncovered_detail(target, waiting_reservations, cause),
+        BoardAlert::HolderWithoutCheckout { recovery, .. } => recovery.clone(),
         BoardAlert::MergeExtentUnavailable {
             reservation_id,
             failure,
@@ -689,6 +695,14 @@ fn board_alert(
             cause:                cause.clone(),
             target:               target.clone(),
             waiting_reservations: waiting_reservations.clone(),
+        },
+        Alert::HolderWithoutCheckout {
+            reservation_id,
+            recovery,
+            ..
+        } => BoardAlert::HolderWithoutCheckout {
+            reservation_id: *reservation_id,
+            recovery:       recovery.clone(),
         },
         Alert::MergeExtentUnavailable {
             reservation_id,

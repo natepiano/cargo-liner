@@ -156,8 +156,9 @@ enum RegisteredWorktreeLocation {
 
 /// One worktree context and identity observed for marker retention in this pass.
 pub(crate) struct WorktreeMarkerSweepContext {
-    context:  WorktreeContext,
-    identity: RegisteredWorktreeIdentity,
+    attachment: WorktreeBranchAttachment,
+    context:    WorktreeContext,
+    identity:   RegisteredWorktreeIdentity,
 }
 
 impl WorktreeMarkerSweepContext {
@@ -165,8 +166,33 @@ impl WorktreeMarkerSweepContext {
     pub(crate) fn for_main_test(context: WorktreeContext, id: WorktreeId) -> Self {
         Self {
             context,
+            attachment: WorktreeBranchAttachment::Unreported,
             identity: RegisteredWorktreeIdentity::Resolved(id, crate::ledger::Registration::Main),
         }
+    }
+
+    pub(crate) fn recovery_message(all: &[Self], reservation: &Reservation) -> String {
+        let root: &Path = reservation.worktree_root().as_ref();
+        let candidate = all.iter().find(|item| matches!(
+            (&item.attachment, reservation.head_snapshot()),
+            (WorktreeBranchAttachment::Attached(branch), ClaimHeadSnapshot::Branch { full_ref, .. }) if branch == full_ref
+        )).or_else(|| all.iter().find(|item| item.context.repository_root() == root));
+        let location = match candidate {
+            Some(item) => {
+                let path = item.context.repository_root().display();
+                match item.resolved_checkout() {
+                    Some(checkout) => format!("checkout {} at {path}", checkout.id),
+                    None => format!("the checkout at {path}"),
+                }
+            },
+            None => "the right checkout".to_owned(),
+        };
+        let id = reservation.id();
+        let old = reservation.actor().worktree;
+        let root = root.display();
+        format!(
+            "The holder of open reservation {id} has no checkout. The old checkout was {old} at {root}. A copy or restore can leave the new checkout without its own identity. Verify the work. Run `cargo-berth resolve {id} --recovered` in {location}."
+        )
     }
 
     pub(crate) fn administrative_directory(&self) -> &Path {
@@ -203,10 +229,7 @@ impl WorktreeMarkerSweepContext {
             RegisteredWorktreeIdentity::Unavailable => return Ok(()),
         };
         if mark
-            .verify(
-                self.context.administrative_directory(),
-                self.context.worktree_kind(),
-            )
+            .verify(self.context.administrative_directory())
             .is_err()
         {
             return Ok(());
@@ -645,8 +668,9 @@ impl WorktreeRegistry {
                     context, identity, ..
                 } if context.common_git_directory() == common_git_directory => {
                     Some(WorktreeMarkerSweepContext {
-                        context:  context.clone(),
-                        identity: *identity,
+                        attachment: registration.attachment.clone(),
+                        context:    context.clone(),
+                        identity:   *identity,
                     })
                 },
                 RegisteredWorktreeLocation::Discovered { .. }
@@ -1026,7 +1050,11 @@ mod tests {
                 matches!(identity, super::RegisteredWorktreeIdentity::Resolved(found, _) if found == id)
             );
             Ok((
-                super::WorktreeMarkerSweepContext { context, identity },
+                super::WorktreeMarkerSweepContext {
+                    context,
+                    identity,
+                    attachment: super::WorktreeBranchAttachment::Unreported,
+                },
                 directory,
                 id,
                 run,

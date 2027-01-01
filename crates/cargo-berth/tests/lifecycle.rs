@@ -527,6 +527,34 @@ mod integration_cover {
     }
 
     #[test]
+    fn a_new_cover_gets_its_marker_when_the_entry_list_fails() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        fixtures::assert_success(&repo.run(&repo.integration, &["board", "--json"]));
+        let lane = repo.lane("cover-lane", "integration");
+        fixtures::assert_success(&repo.claim(&lane, "file:lane.txt", FIRST_RUN, None));
+        let marker =
+            linked_checkout::administrative_directory(&repo.integration).join(RUN_MARKER_FILE_NAME);
+        assert!(!marker.try_exists()?);
+        let entries = repo.root().join(".git/cargo-berth/checkouts");
+        let saved = entries.metadata()?.permissions();
+        fs::set_permissions(&entries, fs::Permissions::from_mode(0o300))?;
+        let failed = repo.run(repo.root(), &["board", "--json"]);
+        fs::set_permissions(&entries, saved)?;
+        assert!(!failed.status.success());
+        let claims = repo.cover_claims();
+        let [cover] = claims.as_slice() else {
+            return Err("expected one cover".into());
+        };
+        let run = cover["actor"]["run"].as_str().ok_or("missing run")?;
+        assert_eq!(fs::read_to_string(&marker)?.trim(), run);
+        let _ = repo.board();
+        assert_eq!(fs::read_to_string(marker)?.trim(), run);
+        Ok(())
+    }
+
+    #[test]
     fn cover_uses_existing_marker_and_unmapped_session_respects_its_held_paths() {
         for existing_marker in [false, true] {
             let repo =

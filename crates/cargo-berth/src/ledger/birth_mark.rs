@@ -49,6 +49,33 @@ impl Registration {
         if !metadata.is_file() {
             return Err(io::Error::other("commondir must be a file"));
         }
+        if metadata.nlink() > 1 {
+            let folder = path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(|| io::Error::other("missing registration directory"))?;
+            for item in fs::read_dir(folder)? {
+                let item = item?;
+                let other = item.path().join("commondir");
+                if other == path || item.file_type()?.is_file() {
+                    continue;
+                }
+                match fs::metadata(&other) {
+                    Ok(found) if found.dev() == metadata.dev() && found.ino() == metadata.ino() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "{} and {} share one file. Write one of these files again as its own file.",
+                                path.display(),
+                                other.display()
+                            ),
+                        ));
+                    },
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {},
+                }
+            }
+        }
         let birth = metadata
             .created()
             .map_err(|_| Self::missing_birth(path))?
@@ -68,10 +95,13 @@ impl Registration {
     }
 
     pub(super) fn missing_birth(path: &Path) -> io::Error {
-        io::Error::other(format!(
-            "No birth time for {}. cargo-berth cannot work on this disk.",
-            path.display()
-        ))
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "No birth time for {}. cargo-berth cannot work on this disk.",
+                path.display()
+            ),
+        )
     }
 
     pub(crate) const fn mark(self) -> BirthMark {

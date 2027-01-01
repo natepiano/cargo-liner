@@ -210,27 +210,28 @@ pub(crate) fn execute(
             },
             Err(error) => return error.into_output(CommandVerb::Claim),
         };
-    let ClaimRequest {
-        reservation_selection,
-        target: _,
-        declared_scopes: _,
-        source: _,
-        purpose: _,
-        coordination_run_selection: _,
-        phase_start: _,
-        overlap_authorization: _,
-        answer_recovery,
-    } = &claim_request;
-    let answer_recovery = answer_recovery.clone();
-    let reservation_selection = *reservation_selection;
+    let answer_recovery = claim_request.answer_recovery.clone();
+    let reservation_selection = claim_request.reservation_selection;
     let target_upstreams = reconciliation_report.target_upstreams.clone();
     let mut observations = ClaimObservations {
         report:            &mut reconciliation_report,
         capacity_recovery: ClaimCapacityRecovery::default(),
         caller_alerts:     None,
     };
+    let outcome = acquire(claim_request, recovery_command_line, &mut observations);
+    let recovery = observations.report.blocked_recovery(|id| match &outcome {
+        Ok(Enrollment::Enrolled(ClaimExecution::Blocked { conflicts, .. })) => {
+            conflicts.iter().any(|c| c.reservation_id == id)
+        },
+        Ok(Enrollment::Enrolled(ClaimExecution::IncompleteAnswer { rejection, .. })) => {
+            rejection.conflicts.iter().any(|c| c.reservation_id == id)
+        },
+        Err(ClaimError::CoordinationIdentity(reason)) => reason.reservation_ids().contains(&id),
+        Err(ClaimError::HolderUnread(refusal)) => refusal.reservations.contains(&id),
+        _ => false,
+    });
     let answer = claim_acquisition_output(
-        acquire(claim_request, recovery_command_line, &mut observations),
+        outcome,
         reservation_selection,
         &answer_recovery,
         recovery_command_line,
@@ -245,6 +246,7 @@ pub(crate) fn execute(
         Some(alerts) => alerts.show_on(answer),
         None => answer,
     }
+    .with_caller_alerts(recovery)
     .with_blocking_holder_notices(&reconciliation_report);
     let output = reconciliation_report.into_output(answer);
     capacity_recovery

@@ -969,10 +969,25 @@ Each migrated lookup tries Git, reads the entry and checks Git metadata again.
 Each linked lookup reads both times and the inode together and checks the entry directory for a symbolic link.
 A Git identity requires a second registration check. Ordinary lookup reads no link and lists no directories.
 Marker cleanup checks the registration and entry directory again.
-Only creation and copy recovery need the ledger lock for identity lookup.
-Creation lists the entries and reads their JSON marks because the directory names omit modification times.
-Only a possible match needs a registration scan during creation.
-The complete pass indexes current registrations and unowned entries once. A missing identity causes no additional scan during marker cleanup.
+Only creation needs the ledger lock for identity lookup.
+Creation lists no shared directories and reads no other entry.
+The first claim also runs a complete pass. That pass reads the registered identities independently of creation.
+A held edit uses 12 path operations for identity and cleanup.
+The ordinary creation path uses 20 before publication costs and the scan of its own directory.
+These counts exclude Git discovery, the journal and the lock.
+
+| Path operation | Held edit | New linked identity |
+| --- | ---: | ---: |
+| Registration metadata | 3 | 5 |
+| Entry directory checks | 3 | 6 |
+| Git identity opens | 2 | 2 |
+| Git identity metadata | 2 | 2 |
+| Entry identity opens | 2 | 3 |
+| Checks for a missing entry identity | 0 | 2 |
+
+Only a hard link to `commondir` requires a search for another registration of the same file.
+The complete pass lists the registrations, entries and compatibility links once.
+If it finds an old folder, it reads the Git identities before it moves any files.
 The measurements above predate these changes.
 
 ### Post-Bash hook in daily use

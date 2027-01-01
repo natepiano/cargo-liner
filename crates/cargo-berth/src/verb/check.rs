@@ -103,6 +103,8 @@ enum CheckDecisionError {
     ReservationReplay(ReservationReplayError),
     /// The process identity is stale or belongs to another worktree.
     CoordinationIdentity(CoordinationIdentityRejection),
+    /// A copied marker or session can still name the old holder.
+    DisplacedRun(CoordinationIdentityRejection),
     /// More than one reservation declares the edit and the caller has not selected an owner.
     AmbiguousEditHookOwners(Vec<PhaseReservationCandidate>),
 }
@@ -129,7 +131,7 @@ impl CheckDecisionError {
             Self::ReservationReplay(error) => {
                 OutputEnvelope::replay_failure(CommandVerb::Check, &context.journal_path(), &error)
             },
-            Self::CoordinationIdentity(rejection) => {
+            Self::CoordinationIdentity(rejection) | Self::DisplacedRun(rejection) => {
                 OutputEnvelope::coordination_identity_rejected(CommandVerb::Check, rejection)
             },
             Self::AmbiguousEditHookOwners(candidates) => {
@@ -227,6 +229,14 @@ fn execute_after_read(
             ledger,
             repository,
             check_request,
+            recovery_command_line,
+            &mut capacity_recovery,
+        ),
+        Err(CheckDecisionError::DisplacedRun(_)) => reconcile_and_retry(
+            ledger,
+            repository,
+            check_request.declared_scopes,
+            selection,
             recovery_command_line,
             &mut capacity_recovery,
         ),
@@ -349,8 +359,14 @@ fn reconcile_and_retry(
         ) {
             Ok(decision) => decision,
             Err(error) => {
+                let recovery = match &error {
+                    CheckDecisionError::DisplacedRun(reason) => reconciliation_report
+                        .blocked_recovery(|id| reason.reservation_ids().contains(&id)),
+                    _ => Vec::new(),
+                };
                 return error
                     .into_output(repository.context())
+                    .with_caller_alerts(recovery)
                     .with_alerts(reconciliation_report.alerts)
                     .with_retention_maintenance(&reconciliation_report.retention_maintenance)
                     .with_automatic_releases(&reconciliation_report.settlements);
@@ -390,7 +406,12 @@ fn reconcile_and_retry(
                     }
                     alerts.show_on(answer)
                 },
-                Err(refusal) => OutputEnvelope::holder_unread(CommandVerb::Check, refusal),
+                Err(refusal) => {
+                    let recovery = reconciliation_report
+                        .blocked_recovery(|id| refusal.reservations.contains(&id));
+                    OutputEnvelope::holder_unread(CommandVerb::Check, refusal)
+                        .with_caller_alerts(recovery)
+                },
             }
         } else {
             refusal::record(
@@ -400,11 +421,18 @@ fn reconcile_and_retry(
                 &retried_decision.scopes,
                 &retried_decision.conflicts,
             );
+            let recovery = reconciliation_report.blocked_recovery(|id| {
+                retried_decision
+                    .conflicts
+                    .iter()
+                    .any(|c| c.reservation_id == id)
+            });
             OutputEnvelope::blocked_check(
                 retried_decision.scopes,
                 retried_decision.conflicts,
                 retried_decision.approver,
             )
+            .with_caller_alerts(recovery)
         };
     output
         .with_blocking_holder_notices(&reconciliation_report)
@@ -626,12 +654,26 @@ impl CheckInputs {
             path_case,
         );
         let reservations = reservations.with_acting_head_containment(acting_head_containment);
-        validate_caller(
+        if let Err(error) = validate_caller(
             &reservations,
             caller_identity,
             worktree_context,
             recovery_command_line,
-        )?;
+        ) {
+            // A copy can retain the Git marker of a run that still holds this path.
+            if let CheckDecisionError::CoordinationIdentity(
+                rejection @ (CoordinationIdentityRejection::StaleMarkerRun { .. }
+                | CoordinationIdentityRejection::SessionWorktreeMismatch(_)),
+            ) = &error
+                && reservations.iter().any(|r| {
+                    r.is_active_for_coordination_run(caller_identity.coordination_run_id)
+                        && r.worktree_root().as_ref() == worktree_context.repository_root()
+                })
+            {
+                return Err(CheckDecisionError::DisplacedRun(rejection.clone()));
+            }
+            return Err(error);
+        }
         let resolved_edit_authorization = edit_authorization?;
         let conflicts =
             reservations.conflicts_for_edit(&scopes, resolved_edit_authorization, path_case);

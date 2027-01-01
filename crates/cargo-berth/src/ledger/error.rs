@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -33,6 +34,12 @@ pub(crate) struct FileOperationError {
 
 impl FileOperationError {
     fn with_repair(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let kind = self.source.kind();
+        if matches!(kind, ErrorKind::Unsupported | ErrorKind::InvalidInput)
+            && self.path.as_ref().is_some_and(|p| p.ends_with("commondir"))
+        {
+            return Display::fmt(&self.source, f);
+        }
         self.fmt(f)?;
         match self.path.as_deref() {
             Some(path) if path.ends_with(IDENTITY) => f.write_str(". Restore access to this entry. If it is damaged, restore the matching identity.json from a verified backup."),

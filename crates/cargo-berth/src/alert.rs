@@ -177,6 +177,13 @@ pub(crate) enum Alert {
         #[serde(skip)]
         cause:                CoverCause,
     },
+    /// An open reservation has no registered checkout.
+    HolderWithoutCheckout {
+        #[serde(skip)]
+        caller:         bool,
+        reservation_id: ReservationId,
+        recovery:       String,
+    },
     /// A failed branch observation retains protection until the repository can answer again.
     MergeExtentUnavailable {
         /// The reservation whose last successful surface remains protected.
@@ -281,13 +288,20 @@ impl Alert {
 
     /// These alerts address the caller that can change the files.
     pub(crate) const fn for_caller(&self) -> bool {
-        matches!(self, Self::HolderUnread { .. } | Self::UncoveredWork { .. })
+        matches!(
+            self,
+            Self::HolderUnread { .. }
+                | Self::UncoveredWork { .. }
+                | Self::HolderWithoutCheckout { caller: true, .. }
+        )
     }
 
     /// A failed target read takes precedence over a failed holder read.
     pub(crate) const fn concerns_holder(&self, target: &TargetObservation) -> bool {
         match self {
-            Self::OrphanedOutstanding(_) | Self::HolderUnread { .. } => true,
+            Self::OrphanedOutstanding(_)
+            | Self::HolderWithoutCheckout { .. }
+            | Self::HolderUnread { .. } => true,
             Self::MergeExtentUnavailable { .. } => matches!(target, TargetObservation::Resolved(_)),
             _ => false,
         }
@@ -319,24 +333,7 @@ impl Alert {
     }
 
     /// Return the reservation whose retained state keeps this alert active.
-    fn reservation_id(&self) -> ReservationId {
-        match self {
-            Self::TargetMissing { reservation_id, .. }
-            | Self::UncoveredWork { reservation_id, .. }
-            | Self::MergeExtentUnavailable { reservation_id, .. } => *reservation_id,
-            Self::TargetUncovered {
-                waiting_reservations,
-                ..
-            } => waiting_reservations[0],
-            Self::HolderUnread { reservations, .. } => reservations[0],
-            Self::LostIntegrationEvidence(lost_integration_evidence_alert) => {
-                lost_integration_evidence_alert.reservation_id
-            },
-            Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
-                orphaned_outstanding_alert.reservation_id
-            },
-        }
-    }
+    const fn reservation_id(&self) -> ReservationId { self.reservation_ids()[0] }
 
     /// Keep a shared alert while at least one reservation still waits.
     pub(crate) fn retain_reservations(&mut self, keep: impl Fn(ReservationId) -> bool) -> bool {
@@ -364,6 +361,7 @@ impl Alert {
         match self {
             Self::TargetMissing { reservation_id, .. }
             | Self::UncoveredWork { reservation_id, .. }
+            | Self::HolderWithoutCheckout { reservation_id, .. }
             | Self::MergeExtentUnavailable { reservation_id, .. } => {
                 std::slice::from_ref(reservation_id)
             },
@@ -383,20 +381,13 @@ impl Alert {
 
     /// Count the git queries that established this orphan recovery verdict.
     pub(crate) const fn recovery_evidence_query_count(&self) -> u64 {
-        match self {
-            Self::TargetMissing { .. }
-            | Self::TargetUncovered { .. }
-            | Self::MergeExtentUnavailable { .. }
-            | Self::HolderUnread { .. }
-            | Self::UncoveredWork { .. }
-            | Self::LostIntegrationEvidence(_) => 0,
-            Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
-                match orphaned_outstanding_alert.branch_ref_status {
-                    BranchRefStatus::Present { .. } => 4,
-                    BranchRefStatus::Missing { .. } => 3,
-                    BranchRefStatus::Detached => 2,
-                }
-            },
+        let Self::OrphanedOutstanding(orphan) = self else {
+            return 0;
+        };
+        match orphan.branch_ref_status {
+            BranchRefStatus::Present { .. } => 4,
+            BranchRefStatus::Missing { .. } => 3,
+            BranchRefStatus::Detached => 2,
         }
     }
 
@@ -423,6 +414,9 @@ impl Alert {
                 "Integration target {} lacks a current cover",
                 target.short_name()
             ),
+            Self::HolderWithoutCheckout { reservation_id, .. } => {
+                format!("The holder of reservation {reservation_id} has no checkout.")
+            },
             Self::MergeExtentUnavailable { reservation_id, .. } => format!(
                 "cargo-berth could not observe the merge extent of reservation {reservation_id}, which keeps its previous protection"
             ),
@@ -466,6 +460,7 @@ impl Display for Alert {
                 waiting_reservations,
                 cause,
             )),
+            Self::HolderWithoutCheckout { recovery, .. } => formatter.write_str(recovery),
             Self::MergeExtentUnavailable {
                 reservation_id,
                 failure,

@@ -118,40 +118,33 @@ impl IdentityLookup {
         kind: WorktreeKind,
     ) -> Result<Self, LedgerError> {
         let registration = Registration::read(directory, kind)?;
-        Self::lookup(common, directory, kind, registration)
+        Self::lookup(common, directory, registration)
     }
 
     fn lookup(
         common: &Path,
         directory: &Path,
-        kind: WorktreeKind,
         registration: Registration,
     ) -> Result<Self, LedgerError> {
         let git = read_git_identity(directory);
         let entry = CheckoutEntry::registered(common, registration)?;
+        let from_git = |id| {
+            registration.verify(directory)?;
+            Ok(Self::Found(id, registration))
+        };
         match git {
-            Ok(id) => return Self::from_git(directory, kind, registration, id),
+            Ok(id) => return from_git(id),
             Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {},
             Err(error) => return Err(error),
         }
-        let observed = entry.observe(registration.mark());
+        let saved = entry.observe(registration.mark());
         if let RecordedIdentity::Present(id) = RecordedIdentity::after_not_found(directory)? {
-            return Self::from_git(directory, kind, registration, id);
+            return from_git(id);
         }
-        Ok(match observed? {
+        Ok(match saved? {
             RecordedIdentity::Present(id) => Self::Found(id, registration),
             RecordedIdentity::Absent => Self::Missing(registration),
         })
-    }
-
-    fn from_git(
-        directory: &Path,
-        kind: WorktreeKind,
-        registration: Registration,
-        id: WorktreeId,
-    ) -> Result<Self, LedgerError> {
-        registration.verify(directory, kind)?;
-        Ok(Self::Found(id, registration))
     }
 }
 
@@ -279,9 +272,8 @@ fn create_after_wait(
     mark: Registration,
 ) -> Result<WorktreeId, LedgerError> {
     let directory = context.administrative_directory();
-    let kind = context.worktree_kind();
-    mark.verify(directory, kind)?;
-    match IdentityLookup::lookup(context.common_git_directory(), directory, kind, mark)? {
+    mark.verify(directory)?;
+    match IdentityLookup::lookup(context.common_git_directory(), directory, mark)? {
         IdentityLookup::Found(id, _) => Ok(id),
         IdentityLookup::Missing(_) => CheckoutEntry::create(context, mark),
     }
@@ -461,14 +453,9 @@ mod tests {
             directory.join(WORKTREE_ID_FILE_NAME),
             WorktreeId::new().to_string(),
         )?;
-        let error = super::IdentityLookup::lookup(
-            common.path(),
-            &directory,
-            WorktreeKind::Linked,
-            registration,
-        )
-        .err()
-        .ok_or("the lookup accepted a replacement")?;
+        let error = super::IdentityLookup::lookup(common.path(), &directory, registration)
+            .err()
+            .ok_or("the lookup accepted a replacement")?;
         assert!(
             error
                 .to_string()

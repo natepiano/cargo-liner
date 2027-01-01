@@ -288,6 +288,28 @@ impl ReconciliationReport {
             })
     }
 
+    /// Give the caller the recovery for each reservation that blocks this request.
+    pub(crate) fn blocked_recovery(
+        &mut self,
+        blocks: impl Fn(ReservationId) -> bool,
+    ) -> Vec<Alert> {
+        self.alerts
+            .extract_if(.., |alert| {
+                if let Alert::HolderWithoutCheckout {
+                    caller,
+                    reservation_id,
+                    ..
+                } = alert
+                    && blocks(*reservation_id)
+                {
+                    *caller = true;
+                    return true;
+                }
+                false
+            })
+            .collect()
+    }
+
     /// State each merge that blocks requested files only because the remote did not confirm it.
     pub(crate) fn unconfirmed_merges(&self, conflicts: &[ReservationConflict]) -> Vec<String> {
         conflicts
@@ -9306,6 +9328,7 @@ fn reservation_alerts(
     repository_snapshot: &RepositorySnapshot,
     confirmed_lost_evidence: &[ReservationId],
     unregistered: &HashSet<WorktreeId>,
+    contexts: &[WorktreeMarkerSweepContext],
 ) -> Result<Vec<Alert>, ReconcileError> {
     let mut alerts = Vec::new();
     for reservation in reservations.iter() {
@@ -9322,10 +9345,7 @@ fn reservation_alerts(
         }
         // Released reservations no longer refresh merge extents, but their integration
         // evidence must still report when the proof for released work is lost.
-        if matches!(
-            reservation.lifecycle(),
-            ReservationLifecycle::Released { .. }
-        ) {
+        if !reservation.is_unreleased() {
             continue;
         }
         let target = repository_snapshot.recorded_target(reservation.id());
@@ -9345,20 +9365,18 @@ fn reservation_alerts(
             });
         }
         let id = reservation.id();
-        if unregistered.contains(&reservation.actor().worktree)
-            && repository_snapshot
-                .reservation(id)
-                .is_ok_and(|holder| holder.worktree_liveness == WorktreeLiveness::Unknown)
+        let old = reservation.actor().worktree;
+        if unregistered.contains(&old)
+            && !contexts
+                .iter()
+                .filter_map(WorktreeMarkerSweepContext::resolved_checkout)
+                .any(|checkout| checkout.id == old)
         {
-            let root = reservation.worktree_root();
-            let failure = format!(
-                "Reservation {id} has no registered holder at {root}. Verify the surviving work. Run `cargo-berth resolve {id} --recovered` in the checkout with that work"
-            );
-            alerts.push(Alert::MergeExtentUnavailable {
+            alerts.push(Alert::HolderWithoutCheckout {
+                caller:         false,
                 reservation_id: id,
-                failure,
+                recovery:       WorktreeMarkerSweepContext::recovery_message(contexts, reservation),
             });
-            continue;
         }
         let merge_extent = reservation.merge_extent();
         if let MergeExtent::Unavailable { failure, .. } = merge_extent
@@ -9467,21 +9485,17 @@ impl ReconciliationAction {
                     .iter()
                     .filter_map(WorktreeMarkerSweepContext::resolved_checkout),
                 |id| {
-                    reservations.iter().any(|reservation| {
-                        reservation.actor().worktree == id
-                            && !matches!(
-                                reservation.lifecycle(),
-                                ReservationLifecycle::Released { .. }
-                            )
-                    })
+                    reservations
+                        .iter()
+                        .any(|r| r.actor().worktree == id && r.is_unreleased())
                 },
             )
         };
         if repair.is_err() {
             self.marker_contexts
                 .retain(|item| item.administrative_directory() == self.common_git_directory);
-            self.cover_marker_publications.retain(|(context, _, _)| {
-                context.administrative_directory() == self.common_git_directory
+            self.cover_marker_publications.retain(|(context, id, _)| {
+                ledger::read_worktree_identity(context).is_ok_and(|current| current == *id)
             });
         }
         let markers = Self::finish_cover_markers(
@@ -9520,6 +9534,7 @@ impl ReconciliationAction {
             &self.repository_snapshot,
             &self.confirmed_lost_evidence,
             &self.unregistered,
+            &self.marker_contexts,
         )?;
         alerts.extend(self.covers.alerts(reservations));
         for alert_subject in self.alert_subjects {

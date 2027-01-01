@@ -784,7 +784,10 @@ The main checkout uses `main-worktree/identity.json`.
 A linked checkout uses `checkouts/<birth-seconds>-<nanoseconds>-<inode>/identity.json`.
 One metadata read of `commondir` gives its birth time, inode and modification time.
 The directory name uses the birth time with nine digits for nanoseconds. The JSON mark still uses the modification time.
-A different JSON mark stops lookup. Only copy recovery can update the mark.
+A different JSON mark stops lookup.
+If the file has more than one hard link, cargo-berth checks the other registrations in this repository.
+If two registrations share a file, write one copy again as a separate file.
+A hard link outside the registrations causes no error.
 Without a birth time, cargo-berth reports the path and cannot work on this disk.
 On Linux, programs cannot set the birth time or preserve it on a new file.
 On macOS, programs can set it. A clone or a `ditto` copy can preserve it.
@@ -792,17 +795,21 @@ A false match also requires the same inode number.
 
 The reader checks the registration, then Git, then the entry, then Git again.
 It checks the registration again before it accepts a Git identity.
-Only creation and copy recovery need the ledger lock for identity lookup.
+Only creation needs the ledger lock for identity lookup.
 If the registration changes during the wait, run the command again.
 
-A complete pass uses each Git identity to select markers and baselines from all real install 27 directories.
-It keeps newer destination files. The Git identity takes priority over a different saved identity.
-The pass saves an old folder under `checkouts/<identity>/` while an open reservation needs it.
+A complete pass checks the real install 27 directories and entries without registrations.
+A failed Git identity read stops migration before the pass changes these folders.
+The filename or `identity.json` identifies the owner.
+The pass moves files to the entry of the Git owner. A readable regular file at the destination takes priority.
+Without a Git owner, the pass saves files for open reservations under `checkouts/<identity>/`.
+It removes files of other known owners. It removes unidentified files only when no file must stay.
 It repairs relative links at `worktrees/<name>` for install 27 and removes stale links even for checkouts without identities.
 It syncs each entry and each shared directory before it verifies the link, entry and Git identity.
 A shared sync failure keeps all Git identities. The next pass retries incomplete moves.
 The sweep keeps registered entries and open holders.
-A failed registration or entry listing prevents linked marker, entry and link removal.
+A failed registration or entry listing stops the linked marker sweep.
+The pass still publishes a new cover marker for a verified checkout.
 The sweep checks the registration before it examines the entry marker.
 Git marker cleanup and Git identity removal use the same directory descriptor as their registration check.
 A directory rename cannot redirect these operations.
@@ -816,22 +823,25 @@ If the rename fails, the hook uses the old file while it exists.
 
 ### Repository copies
 
+A rename or a move on the same disk is not a copy.
 A copy keeps the main identity and any Git identities.
-Preserve the modification times of `commondir` and the relative links.
-Locked creation and the complete pass decide all matches together.
-Automatic recovery requires one registration and one unregistered entry with the same modification time.
-The old link must point to that entry. An unreadable candidate prevents a certain match.
-The program updates the whole-second inode before the move. A later command can resume the move.
-A replacement with the exact time and link of a removed checkout can look like a copy.
-
-A missing time, a shared time or an incorrect link normally gives the checkout a new identity.
-The pass removes stale links. An open reservation keeps its previous entry.
-Use the same recovery steps if a tool replaces `commondir` and changes its modification time.
+A linked checkout without a matching entry or Git identity receives a new identity.
+Preserved modification times and links cannot transfer an identity.
+The old reservation keeps its holder until recovery. The same rule applies when a tool replaces `commondir`.
 
 1. Run `cargo-berth board --json`.
-2. Match each reservation and old checkout to the surviving work.
-3. Run `cargo-berth resolve <id> --recovered` in the checkout that contains that work.
-4. Verify the holder and the active run before you resume work.
+2. Match the old checkout and the reservation to the surviving work.
+3. Verify the branch and the commits in Git.
+
+On Hana, the producer and the showrunner decide after the Git proof. In other repositories, the showrunner decides.
+After a copy to another disk, run this command for each open reservation of a linked checkout.
+Use the checkout that contains the verified work.
+
+```sh
+cargo-berth resolve <id> --recovered
+```
+
+Check the new holder and the active run before you resume work.
 
 ### Return to install 27
 
