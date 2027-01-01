@@ -939,6 +939,7 @@ cargo-berth board --json
 
 3. Repair any entry failures. Run the board again if a Git identity remains after a sweep.
 4. Define and run this read-only check. It reads each claim actor and applies later holder changes in journal order.
+   The board can show `unknown` for a previously renamed registration, but the link, identity and marker prove ownership for install 27.
 
 ```bash
 check_holders() {
@@ -1029,6 +1030,7 @@ check_holders
    Stop if any failed row has `conflict` set to false.
    Both markers must name different active runs in the same checkout.
    Resolve one checkout at a time. Repeat step 4 after each selection.
+   If another active run blocks the claim, stop and ask its holder to finish or move work to another checkout.
    Ask the holder to identify the intended row and a new, uncovered file that the work needs.
    Stop if either answer remains uncertain. The claim widens that reservation.
    Run this command in the checkout from the selected row. Repeat the check after selection.

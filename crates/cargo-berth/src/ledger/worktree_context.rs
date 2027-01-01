@@ -1014,6 +1014,7 @@ mod tests {
     use std::fs;
     use std::fs::File;
     use std::io;
+    use std::io::Result as IoResult;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -1308,7 +1309,7 @@ mod tests {
             self.entry_marker(worktree)
         }
 
-        pub(crate) fn move_marker_to_git(&self, worktree: WorktreeId) -> io::Result<()> {
+        pub(crate) fn move_marker_to_git(&self, worktree: WorktreeId) -> IoResult<()> {
             let entry = CheckoutEntry::for_context(self).map_err(io::Error::other)?;
             entry.prepare()?;
             fs::rename(entry.run_marker(worktree), self.git_marker())
