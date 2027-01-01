@@ -20,10 +20,7 @@ const CODEX_INBOX: &str = "s00000000009";
 const THREAD: &str = "00000000-0000-4000-8000-000000000009";
 
 fn recording_machine(exit_code: u8) -> io::Result<Machine> {
-    let machine = Machine::new(&[
-        ("session_batch_minutes=15", "session_batch_minutes=1440"),
-        ("size.short.seconds=30", "size.short.seconds=3600"),
-    ])?;
+    let machine = Machine::new(&[("session_batch_minutes=15", "session_batch_minutes=1440")])?;
     let script = machine.0.path().join("codex");
     fs::write(
         &script,

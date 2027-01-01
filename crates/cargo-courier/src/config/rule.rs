@@ -13,7 +13,7 @@ pub(super) fn count(text: &str, max: u64) -> Result<u64, String> {
     Ok(value)
 }
 
-pub(super) fn delay_ms(text: &str) -> Result<u64, String> {
+pub(crate) fn delay_ms(text: &str) -> Result<u64, String> {
     let invalid = || format!("expected at least {MIN_BATCH_MINUTES} minutes within the time range");
     let minutes = text.parse::<f64>().map_err(|_| invalid())?;
     if minutes < MIN_BATCH_MINUTES {

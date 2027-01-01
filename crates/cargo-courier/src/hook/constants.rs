@@ -1,7 +1,7 @@
 //! Prefixes for prompts from Claude Code.
 
-/// Claude Code writes these prefixes. In the tools repository, `catch_up.py` reads a longer list
-/// from `scripts/production/nate_turns.py`. Change shared prefixes in both lists.
+/// Claude Code writes these prefixes. The tools repository has a longer list for `catch_up.py`.
+/// Change shared prefixes in both lists.
 pub(super) const GENERATED_PREFIXES: &[&str] = &[
     "<cross-session-message",
     "<task-notification",

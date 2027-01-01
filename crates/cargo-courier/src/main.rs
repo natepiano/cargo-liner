@@ -17,10 +17,16 @@ mod constants;
 #[cfg(target_os = "linux")]
 mod hook;
 mod identity;
+mod journal;
+mod limited_command;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/machine.rs"]
+mod machine;
 mod mailbox;
 mod message;
 mod notice;
 mod outcome;
+mod phone_alert;
 mod read;
 mod routing;
 mod send;

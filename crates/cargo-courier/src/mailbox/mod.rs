@@ -5,7 +5,10 @@ mod lock;
 mod name;
 mod quiet;
 mod repeat_guard;
+mod repeat_key;
 mod store;
+mod text;
+mod turn;
 
 use std::fs::File;
 use std::io;
@@ -20,13 +23,19 @@ pub(crate) use listing::entries;
 pub(crate) use listing::files;
 pub(crate) use lock::LockMode;
 pub(crate) use lock::lock;
+use name::KeyMark;
 pub(crate) use name::MailName;
 #[cfg(target_os = "linux")]
 pub(crate) use quiet::QUIET_UNTIL;
 pub(crate) use quiet::QuietPeriod;
+pub(crate) use repeat_key::ArchiveDates;
+pub(crate) use repeat_key::KeyMatch;
+pub(crate) use repeat_key::KeyWindow;
+pub(crate) use repeat_key::MailFolder;
 pub(crate) use store::Delivery;
 use store::MailError;
 pub(crate) use store::StoreResult;
+pub(crate) use text::MailText;
 
 use crate::cli::output;
 use crate::constants::DAMAGED;
@@ -50,8 +59,40 @@ pub(crate) struct Mailbox {
 }
 
 impl Mailbox {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn owner(&self) -> &StaffId { &self.owner }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_mail(owner: &StaffId) -> Result<bool, Problem> {
+        let path = state_root()
+            .map_err(Problem::refuse)?
+            .join(MAILBOXES_FOLDER)
+            .join(owner.to_string())
+            .join(NEW);
+        for item in files(&path)? {
+            let (_, entry) = item?;
+            if entry.file_type()?.is_file() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn archive_path(&self, date: &str, name: &MailName) -> PathBuf {
+        self.root.join(READ).join(date).join(name.to_string())
+    }
+
     pub(crate) fn full_mark(&self, priority: Priority) -> PathBuf {
         self.root.join(format!("full-notice-{priority}"))
+    }
+
+    pub(crate) fn for_status(owner: StaffId) -> Result<Self, Problem> {
+        let root = state_root()
+            .map_err(Problem::refuse)?
+            .join(MAILBOXES_FOLDER)
+            .join(owner.to_string());
+        Ok(Self { root, owner })
     }
 
     pub(crate) fn open(owner: &StaffId) -> Result<Self, Problem> {
@@ -112,7 +153,9 @@ impl Mailbox {
         })?;
         let message: StoredMessage = serde_json::from_slice(&bytes)
             .map_err(|error| MailError::Damaged(error.to_string()))?;
-        let matches_name = message.id == name.id && message.priority == name.priority;
+        let matches_name = message.id == name.id
+            && message.priority == name.priority
+            && KeyMark::for_message(&message) == Ok(name.mark);
         if !matches_name || message.recipient != self.owner {
             return Err(MailError::Damaged(
                 "the message does not match its mailbox or file name".to_owned(),
@@ -128,6 +171,15 @@ impl Mailbox {
         let destination = damaged.join(name.to_string());
         durable::move_file(source, &destination)?;
         Ok(destination)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inspect(&self, name: &MailName) -> io::Result<StoredMessage> {
+        self.load(name, &self.path(name))
+            .map_err(|error| match error {
+                MailError::System(error) => error,
+                MailError::Damaged(reason) => io::Error::other(reason),
+            })
     }
 
     pub(crate) fn read(&self, name: &MailName) -> io::Result<StoredMessage> {

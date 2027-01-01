@@ -4,12 +4,33 @@ use std::fmt::Formatter;
 
 use crate::identity::MessageId;
 use crate::identity::Priority;
+use crate::message::SenderKind;
+use crate::message::StoredMessage;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum KeyMark {
+    Unkeyed,
+    Hash(u64),
+}
+
+impl KeyMark {
+    pub(super) fn for_message(message: &StoredMessage) -> Result<Self, &'static str> {
+        let Some(key) = &message.key else {
+            return Ok(Self::Unkeyed);
+        };
+        let SenderKind::Program(program) = message.from.key_owner() else {
+            return Err("only program mail can have a key");
+        };
+        Ok(Self::Hash(key.mark(program)))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct MailName {
     pub(crate) due:      u64,
     pub(crate) id:       MessageId,
     pub(crate) priority: Priority,
+    pub(super) mark:     KeyMark,
 }
 
 impl TryFrom<&str> for MailName {
@@ -21,9 +42,27 @@ impl TryFrom<&str> for MailName {
         if due.starts_with('+') || (due.len() > 1 && due.starts_with('0')) {
             return Err(());
         }
+        let (id, mark) = match id.split_at_checked(36).ok_or(())? {
+            (id, "") => (id, KeyMark::Unkeyed),
+            (id, suffix) => {
+                let hex = suffix.strip_prefix('-').ok_or(())?;
+                if hex.len() != 16
+                    || !hex
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                {
+                    return Err(());
+                }
+                (
+                    id,
+                    KeyMark::Hash(u64::from_str_radix(hex, 16).map_err(|_| ())?),
+                )
+            },
+        };
         Ok(Self {
-            due:      due.parse().map_err(|_| ())?,
-            id:       MessageId::try_from(id).map_err(|_| ())?,
+            mark,
+            due: due.parse().map_err(|_| ())?,
+            id: MessageId::try_from(id).map_err(|_| ())?,
             priority: Priority::try_from(priority).map_err(|_| ())?,
         })
     }
@@ -31,7 +70,11 @@ impl TryFrom<&str> for MailName {
 
 impl Display for MailName {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}-{}-{}", self.due, self.priority, self.id)
+        write!(f, "{}-{}-{}", self.due, self.priority, self.id)?;
+        if let KeyMark::Hash(hash) = self.mark {
+            write!(f, "-{hash:016x}")?;
+        }
+        Ok(())
     }
 }
 
@@ -61,7 +104,16 @@ mod tests {
 
     #[test]
     fn only_canonical_names_are_mail() {
+        let marked = format!("1-urgent-{VERSION_7}-0123456789abcdef");
+        assert_eq!(
+            MailName::try_from(marked.as_str()).unwrap().to_string(),
+            marked
+        );
         for name in [
+            format!("1-urgent-{VERSION_7}-0123456789abcdeF"),
+            format!("1-urgent-{VERSION_7}-0123456789abcde"),
+            format!("1-urgent-{VERSION_7}-0123456789abcdef0"),
+            format!("1-urgent-{VERSION_7}-"),
             format!("1-routine-{VERSION_4}"),
             format!("1-other-{VERSION_7}"),
             format!("+1-urgent-{VERSION_7}"),

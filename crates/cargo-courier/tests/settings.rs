@@ -63,20 +63,27 @@ fn notices(machine: &Machine, recipient: &str, count: usize) -> io::Result<Vec<P
 fn both_commands_name_each_missing_or_invalid_setting() -> io::Result<()> {
     for (file, key, value, invalid) in [
         ("send.conf", "courier.batch.messages", "8", "zero"),
+        (
+            "send.conf",
+            "courier.alert.phone_command",
+            "~/alert --channel mail",
+            "",
+        ),
         ("send.conf", "producer_batch_minutes", "15", "0.0009"),
         ("send.conf", "session_batch_minutes", "15", "0"),
         ("send.conf", "session_batch_minutes", "15", "5000000000"),
         ("send_repeat_guard.conf", "window_seconds", "1800", "0"),
         ("send_repeat_guard.conf", "repeat_count", "3", "2"),
         ("send.conf", "courier.batch.bytes", "32768", "4095"),
-        ("waits.conf", "size.short.seconds", "30", "0"),
+        ("waits.conf", "size.short.seconds", "3600", "0"),
+        ("waits.conf", "stall_alert.minutes", "5", "0"),
         ("user_zone.conf", "zone", "UTC", "Invalid/Zone"),
         ("machines.conf", "remote.hosts", "elsewhere.invalid", ""),
     ] {
         let line = format!("{key}={value}\n");
         for replacement in [String::new(), format!("{key}={invalid}\n")] {
             let machine = Machine::new(&[(&line, &replacement)])?;
-            let expected = if file == "waits.conf" && replacement.is_empty() {
+            let expected = if key == "size.short.seconds" && replacement.is_empty() {
                 fs::remove_file(machine.0.path().join("conf").join(file))?;
                 ExpectedFault::MissingFile
             } else {
@@ -216,7 +223,7 @@ fn settings_notices_name_only_valid_programs() -> io::Result<()> {
     for (program, caller, ambiguous) in [
         ("night-check", "night-check, started by writer", false),
         ("night-check", address.as_str(), true),
-        ("helper", "an unknown caller", false),
+        ("bin/Helper.py", "helper-program, started by writer", false),
     ] {
         let machine = Machine::new(&[("zone=UTC", "zone=Invalid/Zone")])?;
         if ambiguous {
@@ -228,19 +235,28 @@ fn settings_notices_name_only_valid_programs() -> io::Result<()> {
             )?;
         }
         let mut command = machine.send("reader", "report");
-        command.args(["--program", program]);
+        command.args(["--program", program, "--urgent"]);
         fault(
             &machine,
             command,
             "user_zone.conf",
             ExpectedFault::Key("zone"),
         )?;
-        let paths = notices(&machine, DUTY, 1)?;
-        let mail: serde_json::Value = serde_json::from_slice(&fs::read(&paths[0])?)?;
-        assert_eq!(
-            mail["from"]["name"],
-            format!("cargo-courier, started by {caller}")
-        );
+        for path in notices(&machine, DUTY, 2)? {
+            let mail: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            let expected = if mail["body"]
+                .as_str()
+                .is_some_and(|body| body.starts_with("Not delivered to "))
+            {
+                caller.replacen(", started by ", " for reader, started by ", 1)
+            } else {
+                caller.to_owned()
+            };
+            assert_eq!(
+                mail["from"]["name"],
+                format!("cargo-courier, started by {expected}")
+            );
+        }
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ use crate::identity::MachineName;
 use crate::identity::Priority;
 use crate::zone::Zone;
 
+pub(crate) const MAX_BODY_BYTES: u64 = 16_384;
 const SEND: &str = "send.conf";
 
 #[derive(Clone, Copy)]
@@ -24,6 +25,8 @@ pub(crate) struct Settings {
     pub(crate) zone:              Zone,
     pub(crate) producer_delay_ms: u64,
     pub(crate) session_delay_ms:  u64,
+    #[cfg(target_os = "linux")]
+    pub(crate) stall_minutes:     u64,
     pub(crate) signal_seconds:    u64,
     pub(crate) window_seconds:    u64,
     pub(crate) repeat_count:      u64,
@@ -38,14 +41,32 @@ fn host_key(host: &str) -> String { host.split('.').next().unwrap_or(host).to_as
 
 fn host_name() -> String { host_key(&rustix::system::uname().nodename().to_string_lossy()) }
 
+pub(crate) fn phone_command() -> Result<String, SettingFault> {
+    SettingReader::open(&directory()?, SEND, &host_name())?.phone_command()
+}
+
+pub(crate) fn command_seconds() -> Result<u64, SettingFault> {
+    SettingReader::open(&directory()?, "waits.conf", &host_name())?
+        .count("size.short.seconds", u64::MAX)
+}
+
 pub(crate) fn notice_duty() -> Result<String, SettingFault> {
     SettingReader::open(&directory()?, SEND, &host_name())?.duty()
 }
 
+// A fault in another setting must not cancel the delay of the alert holder.
+pub(crate) fn notice_delay(key: &str) -> u64 {
+    directory()
+        .and_then(|folder| {
+            SettingReader::open(&folder, SEND, &host_name())?.parse(key, rule::delay_ms)
+        })
+        .unwrap_or_default()
+}
+
 fn directory() -> Result<PathBuf, SettingFault> {
     constants::settings_directory().map_err(|error| SettingFault {
-        file:   SEND,
-        detail: error.to_string(),
+        context: SEND.to_owned(),
+        cause:   Box::new(error),
     })
 }
 
@@ -54,7 +75,7 @@ impl Settings {
         let folder = directory()?;
         let host = host_name();
         let send = SettingReader::open(&folder, SEND, &host)?;
-        let body_bytes = send.count("courier.message.body_bytes", 16_384)?;
+        let body_bytes = send.count("courier.message.body_bytes", MAX_BODY_BYTES)?;
         let batch = Limits {
             messages: send.count("courier.batch.messages", 32)?,
             bytes:    send.parse("courier.batch.bytes", |text| {
@@ -74,6 +95,7 @@ impl Settings {
         let routine = limits(Priority::Routine)?;
         let urgent = limits(Priority::Urgent)?;
         let duty = send.duty()?;
+        send.phone_command()?;
         let producer_delay_ms = send.parse("producer_batch_minutes", rule::delay_ms)?;
         let session_delay_ms = send.parse("session_batch_minutes", rule::delay_ms)?;
         let guard = SettingReader::open(&folder, "send_repeat_guard.conf", &host)?;
@@ -85,12 +107,13 @@ impl Settings {
             }
             Ok(n)
         })?;
-        let signal_seconds = SettingReader::open(&folder, "waits.conf", &host)?
-            .count("size.short.seconds", u64::MAX)?;
+        let waits = SettingReader::open(&folder, "waits.conf", &host)?;
+        let signal_seconds = waits.count("size.short.seconds", u64::MAX)?;
+        let stall_minutes = waits.count("stall_alert.minutes", u64::MAX)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = stall_minutes;
         let zone = SettingReader::open(&folder, "user_zone.conf", &host)?
-            .parse("zone", |name| {
-                Zone::read(name, &constants::zone_folders()).map_err(|error| error.to_string())
-            })?;
+            .parse("zone", |name| Zone::read(name, &constants::zone_folders()))?;
         let machines = SettingReader::open(&folder, "machines.conf", &host)?;
         let mut aliases = HashMap::new();
         let mut local_hosts = Vec::new();
@@ -103,17 +126,19 @@ impl Settings {
             }
         }
         Ok(Self {
+            body_bytes,
+            batch,
+            zone,
             producer_delay_ms,
             session_delay_ms,
+            #[cfg(target_os = "linux")]
+            stall_minutes,
             signal_seconds,
             window_seconds,
             repeat_count,
             duty,
-            body_bytes,
-            batch,
             routine,
             urgent,
-            zone,
             aliases,
             hosts: local_hosts,
         })

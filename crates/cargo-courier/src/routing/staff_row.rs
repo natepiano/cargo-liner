@@ -1,8 +1,10 @@
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
+use crate::config;
 use crate::config::Settings;
 use crate::constants::SEND_HINT;
 use crate::identity::Family;
@@ -24,22 +26,63 @@ struct MemberFolder {
     state:   Value,
 }
 
+#[derive(Default, Deserialize, Eq, PartialEq)]
+#[serde(from = "Option<IgnoredAny>")]
+pub(crate) enum Pause {
+    #[default]
+    Inactive,
+    Active,
+}
+
+impl From<Option<IgnoredAny>> for Pause {
+    fn from(value: Option<IgnoredAny>) -> Self {
+        if value.is_some() {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct StaffRow {
-    pub(crate) id:   StaffId,
-    pub(crate) name: String,
-    kind:            String,
+    pub(crate) id:     StaffId,
+    pub(crate) name:   String,
     #[serde(default)]
-    former_names:    Vec<String>,
+    pub(crate) paused: Pause,
+    kind:              String,
     #[serde(default)]
-    current_session: String,
+    former_names:      Vec<String>,
     #[serde(default)]
-    duties:          Vec<String>,
-    family:          Option<Family>,
-    home:            Option<String>,
-    launch_folder:   Option<LaunchFolder>,
-    worktree:        Option<MemberFolder>,
-    doc:             Option<MemberFolder>,
+    current_session:   String,
+    #[serde(default)]
+    duties:            Vec<String>,
+    #[serde(default)]
+    pub(super) parent: Parent,
+    family:            Option<Family>,
+    home:              Option<String>,
+    launch_folder:     Option<LaunchFolder>,
+    worktree:          Option<MemberFolder>,
+    doc:               Option<MemberFolder>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(from = "Value")]
+pub(super) enum Parent {
+    Director(StaffId),
+    #[default]
+    Missing,
+}
+
+impl From<Value> for Parent {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::String(id) => {
+                StaffId::try_from(id.as_str()).map_or(Self::Missing, Self::Director)
+            },
+            _ => Self::Missing,
+        }
+    }
 }
 
 enum AgentFamily {
@@ -54,12 +97,20 @@ pub(crate) enum CodexAccount<'a> {
 }
 
 impl StaffRow {
-    pub(super) fn holds(&self, duty: &str) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.worktree
             .as_ref()
             .is_none_or(|tree| tree.state != "removed")
             && self.doc.as_ref().is_none_or(|doc| doc.state != "wrapped")
-            && self.duties.iter().any(|name| name == duty)
+    }
+
+    pub(super) fn holds(&self, duty: &str) -> bool {
+        self.active() && self.duties.iter().any(|name| name == duty)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn session(&self, family: Family) -> Result<NativeId, &'static str> {
+        NativeId::new(family, &self.current_session).map_err(|_| "invalid current session")
     }
 
     pub(super) fn named(&self, name: &str) -> bool {
@@ -71,7 +122,7 @@ impl StaffRow {
                 .any(|former| former.to_lowercase() == key)
     }
 
-    pub(super) fn owns(&self, id: &NativeId) -> bool {
+    pub(crate) fn owns(&self, id: &NativeId) -> bool {
         let (NativeId::Claude(session) | NativeId::Codex(session)) = id;
         if self.current_session != *session {
             return false;
@@ -117,7 +168,11 @@ impl StaffRow {
 
     fn base_kind(&self) -> &str { self.kind.strip_prefix("test_").unwrap_or(&self.kind) }
 
-    pub(super) fn is_worker(&self) -> bool { self.base_kind() == "worker" }
+    pub(crate) fn is_worker(&self) -> bool { self.base_kind() == "worker" }
+
+    pub(crate) fn pause_holds_mail(&self) -> bool {
+        self.paused == Pause::Active && !self.is_worker()
+    }
 
     pub(crate) fn delay_ms(&self, settings: &Settings) -> u64 {
         if self.base_kind() == "producer" {
@@ -125,6 +180,15 @@ impl StaffRow {
         } else {
             settings.session_delay_ms
         }
+    }
+
+    pub(crate) fn notice_delay(&self) -> u64 {
+        let key = if self.base_kind() == "producer" {
+            "producer_batch_minutes"
+        } else {
+            "session_batch_minutes"
+        };
+        config::notice_delay(key)
     }
 
     pub(crate) fn role(&self) -> RecipientRole {

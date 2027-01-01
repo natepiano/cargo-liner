@@ -1,4 +1,4 @@
-//! Wait for mail without loading settings or other commands.
+//! Wait for mail and report unread messages.
 
 mod codex;
 pub(crate) mod constants;
@@ -6,6 +6,7 @@ mod direct;
 mod mail;
 mod pages;
 pub(crate) mod signals;
+mod unread;
 mod waiter;
 
 pub(crate) use direct::RecipientState;

@@ -1,5 +1,8 @@
 //! The two texts that a recipient reads. Each one shows the original sender of each message.
 
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
 use super::Sender;
 use super::SenderIdentity;
 use super::StoredMessage;
@@ -23,6 +26,17 @@ pub(crate) fn single(message: &StoredMessage, zone: &Zone) -> String {
     let mut lines = body_lines(message);
     lines.splice(1..1, [sender_lines(message), sent_line(message, zone)]);
     format!("{}\n\n{DELIVERY_LABEL} {}", lines.join("\n"), message.id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn oversized(message: &StoredMessage, zone: &Zone, path: &Path) -> String {
+    format!(
+        "{}\n{}\nThis message is too long for this place. Read its text in the file {}.\n\n{DELIVERY_LABEL} {}",
+        sender_lines(message),
+        sent_line(message, zone),
+        path.display(),
+        message.id
+    )
 }
 
 /// The text of several messages, in the order of the batch.

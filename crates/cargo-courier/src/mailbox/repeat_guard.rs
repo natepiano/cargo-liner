@@ -7,8 +7,7 @@ use SenderIdentity::Unavailable;
 
 use super::MailName;
 use super::Mailbox;
-use super::entries;
-use super::files;
+use super::listing;
 use crate::config::Settings;
 use crate::constants::READ;
 use crate::identity::Priority;
@@ -17,7 +16,6 @@ use crate::message::SenderIdentity;
 use crate::message::SenderKind;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
-use crate::outcome;
 
 pub(super) enum RepeatDecision {
     Hold,
@@ -65,19 +63,14 @@ impl<'a> RepeatGuard<'a> {
         }
         let zone = &self.settings.zone;
         let dates = zone.date(self.start)..=zone.date(self.end);
-        for entry in entries(&mailbox.root.join(READ))? {
-            let entry = entry?;
-            if let Some(date) = super::archive_date(&entry)
-                && dates.contains(&date)
-                && outcome::at("inspect", &entry.path(), entry.file_type())?.is_dir()
-            {
-                for item in files(&entry.path())? {
-                    let (name, file) = item?;
-                    if self.candidate(&name) && file.file_type().is_ok_and(|kind| kind.is_file()) {
-                        self.count(mailbox, &name, &file.path());
-                        if self.remaining == 0 {
-                            return Ok(RepeatDecision::Hold);
-                        }
+        for folder in listing::archives(&mailbox.root.join(READ), |date| dates.contains(&date))? {
+            let (_, folder) = folder?;
+            for item in listing::files(&folder.path())? {
+                let (name, file) = item?;
+                if self.candidate(&name) && file.file_type().is_ok_and(|kind| kind.is_file()) {
+                    self.count(mailbox, &name, &file.path());
+                    if self.remaining == 0 {
+                        return Ok(RepeatDecision::Hold);
                     }
                 }
             }
