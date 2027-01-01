@@ -735,41 +735,45 @@ fn next_holds_only_the_ticket_with_a_missing_decision() -> TestResult<()> {
     fs::write(&first, pending)?;
     fs::rename(&second, root.join("listed.md"))?;
     let path = directory.join("state.json");
-    let inputs: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let select = |inputs: &Value| {
-        fs::write(&path, serde_json::to_vec(inputs)?)?;
-        let state = tempfile::tempdir_in(root)?;
-        next(root, &directory, unit, state.path())
-    };
+    let inputs = fs::read(&path)?;
+    let state = tempfile::tempdir_in(root)?;
+    let select = || next(root, &directory, unit, state.path());
     let findings = [
         "5978a30219723fc3",
         "1ea79f21fc74ffee",
         "cee9c572f3be1526",
         "2d5dac7ebcffe03f",
     ];
-    let mut outside = inputs.clone();
-    outside["family_pilot_scopes"]["names"] = json!({"kind":"crates","crates":[]});
-    for settings in [&inputs, &outside] {
-        let reply = select(settings)?;
+    let check_pending = || -> TestResult<()> {
+        let reply = select()?;
         check_hold(&reply, &second, &findings)?;
         let effects = reply["effects"].as_array().ok_or("missing effects")?;
         assert!(
             effects.iter().all(|effect| effect["issue"] != json!(first)),
             "{reply}"
         );
-    }
+        Ok(())
+    };
+    check_pending()?;
+    let mut outside: Value = serde_json::from_slice(&inputs)?;
+    outside["family_pilot_scopes"]["names"] = json!({"kind":"crates","crates":[]});
+    fs::write(&path, serde_json::to_vec(&outside)?)?;
+    check_pending()?;
+    fs::write(&path, inputs)?;
 
     // Ticket 8 builds another finding of the first decision.
     fs::write(&first, saved)?;
-    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    let mut ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute_batch("PRAGMA synchronous=OFF")?;
+    let transaction = ledger.transaction()?;
     let (&shared, held) = findings.split_last().ok_or("missing shared finding")?;
-    ledger.execute(
+    transaction.execute(
         "UPDATE tickets SET finding_ids=?1,
              files=json_array('crates/alpha/src/keep.rs','crates/alpha/src/third.rs')
          WHERE id='7'",
         [serde_json::to_string(held)?],
     )?;
-    ledger.execute(
+    transaction.execute(
         "INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
                               state,branch,checkpoint,created_at,updated_at,proposal,finding_ids)
          SELECT '8',t.unit,'proposal',t.family,t.rule,t.crate,json_array(h.path),'[]',
@@ -778,11 +782,12 @@ fn next_holds_only_the_ticket_with_a_missing_decision() -> TestResult<()> {
          FROM held_findings h JOIN tickets t ON t.id=h.ticket WHERE h.finding_id=?1",
         [shared],
     )?;
-    ledger.execute(
+    transaction.execute(
         "UPDATE held_findings SET build_ticket='8' WHERE finding_id=?1",
         [shared],
     )?;
-    let reply = select(&inputs)?;
+    transaction.commit()?;
+    let reply = select()?;
     check_hold(&reply, &second, held)?;
     assert_eq!(reply["ticket"]["id"], "8", "{reply}");
     assert_eq!(reply["ticket"]["finding_ids"], json!([shared]));
