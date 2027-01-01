@@ -12,6 +12,7 @@ mod repo;
 mod repository_root;
 mod status;
 mod support;
+mod worktree_health;
 mod worktree_status;
 
 pub(crate) use bisect_progress::BisectProgress;
@@ -76,8 +77,8 @@ pub(crate) use support::HeadBranch;
 pub(crate) use support::TrackedRef;
 pub(super) use support::git_answer_logged;
 pub(super) use support::git_output_logged;
+pub(crate) use worktree_health::WorktreeHealth;
+pub(crate) use worktree_health::get_worktree_health;
 pub(crate) use worktree_status::PrimaryWorktreeIdentity;
-pub(crate) use worktree_status::WorktreeHealth;
 pub(crate) use worktree_status::WorktreeStatus;
-pub(crate) use worktree_status::get_worktree_health;
 pub(crate) use worktree_status::get_worktree_status;
