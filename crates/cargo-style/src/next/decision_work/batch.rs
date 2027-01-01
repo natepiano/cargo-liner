@@ -130,6 +130,7 @@ fn deferred_changes<'a>(ordered: &[(&'a str, &'a PlannedChange)]) -> HashSet<&'a
     }
     let mut parts = HashSet::new();
     let mut leaves = HashSet::new();
+    let mut accepted = HashSet::new();
     let mut renamed = HashSet::<&String>::new();
     for &(id, change) in ordered {
         let PlannedChange::Qualified {
@@ -142,14 +143,17 @@ fn deferred_changes<'a>(ordered: &[(&'a str, &'a PlannedChange)]) -> HashSet<&'a
             continue;
         };
         let names = [old.as_str(), new.as_str()];
+        let rename = (owner, old, new);
         if blocked(files)
             || files.iter().any(|file| edited.contains(file))
-            || names.iter().any(|name| parts.contains(name))
-            || owner.split("::").any(|part| leaves.contains(part))
+            || !accepted.contains(&rename)
+                && (names.iter().any(|name| parts.contains(name))
+                    || owner.split("::").any(|part| leaves.contains(part)))
         {
             deferred.insert(id);
             continue;
         }
+        accepted.insert(rename);
         leaves.extend(names);
         parts.extend(owner.split("::").chain(names));
         renamed.extend(files);
@@ -422,6 +426,7 @@ mod tests {
         let original = qualified("Kind", "Old", "Current");
         for (first, second) in [
             (&change, file_move(SECOND, "src/meter.rs")),
+            (&original, qualified("Kind", "Current", "Latest")),
             (&original, qualified("::Kind", "Current", "Latest")),
             (&original, qualified("Kind", "Other", "Current")),
             (&original, qualified("nested::Kind", "Current", "Latest")),
@@ -459,7 +464,15 @@ mod tests {
             }
         }
         let other_binding = PlannedChange::Binding(vec![FIRST.to_owned()]);
-        for (left, right) in [(&binding, &other_binding), (&original, &second)] {
+        let mut repeated = qualified("Kind", "Old", "Current");
+        if let PlannedChange::Qualified { files, .. } = &mut repeated {
+            files[0] = SECOND.to_owned();
+        }
+        for (left, right) in [
+            (&binding, &other_binding),
+            (&original, &second),
+            (&original, &repeated),
+        ] {
             let mut pair = [("left", left), ("right", right)];
             for _ in 0..2 {
                 assert!(deferred_changes(&pair).is_empty());
