@@ -1666,18 +1666,21 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             let workers = sync_tests::count_workers(|| {
                 Migration::run(jobs.iter_mut().collect(), |job| {
-                    let mut arrived = arrivals.lock().unwrap_or_else(PoisonError::into_inner);
-                    *arrived += 1;
-                    ready.notify_all();
-                    let (arrived, timeout) = ready
-                        .wait_timeout_while(
-                            arrived,
-                            deadline.saturating_duration_since(Instant::now()),
-                            |count| *count < CONCURRENT_CHECKOUT_MIGRATIONS,
-                        )
-                        .unwrap_or_else(PoisonError::into_inner);
-                    drop(arrived);
-                    if !timeout.timed_out() {
+                    let timed_out = {
+                        let mut arrived = arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+                        *arrived += 1;
+                        ready.notify_all();
+                        ready
+                            .wait_timeout_while(
+                                arrived,
+                                deadline.saturating_duration_since(Instant::now()),
+                                |count| *count < CONCURRENT_CHECKOUT_MIGRATIONS,
+                            )
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .1
+                            .timed_out()
+                    };
+                    if !timed_out {
                         assert!(finished.send(job.checkout.id).is_ok());
                     }
                     Ok(())
