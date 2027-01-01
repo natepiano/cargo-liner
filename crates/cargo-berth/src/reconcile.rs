@@ -198,6 +198,7 @@ use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeMarkerSweepContext;
 use crate::worktree::WorktreeRegistry;
 use crate::worktree::WorktreeRelocation;
+use crate::worktree::liveness::CheckoutRecovery;
 use crate::worktree::liveness::WorktreeEnrollmentCandidate;
 use crate::worktree::liveness::WorktreeLivenessObservation;
 use crate::worktree::liveness::WorktreeRegistryError;
@@ -9369,15 +9370,13 @@ fn reservation_alerts(
         let id = reservation.id();
         let old = reservation.actor().worktree;
         if unregistered.contains(&old)
-            && !contexts
-                .iter()
-                .filter_map(WorktreeMarkerSweepContext::resolved_checkout)
-                .any(|checkout| checkout.id == old)
+            && let CheckoutRecovery::Candidate(candidate) =
+                WorktreeMarkerSweepContext::recovery_candidate(contexts, reservation)
         {
             alerts.push(Alert::HolderWithoutCheckout {
                 caller:         false,
                 reservation_id: id,
-                recovery:       WorktreeMarkerSweepContext::recovery_message(contexts, reservation),
+                recovery:       candidate.recovery_message(reservation),
             });
         }
         let merge_extent = reservation.merge_extent();

@@ -7261,7 +7261,7 @@
               "type": "object"
             },
             {
-              "description": "An open reservation has no registered checkout.",
+              "description": "A checkout matches the missing holder's branch, path, or registration name.",
               "properties": {
                 "data": {
                   "properties": {

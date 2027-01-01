@@ -163,6 +163,11 @@ pub(crate) struct WorktreeMarkerSweepContext {
     identity:   RegisteredWorktreeIdentity,
 }
 
+pub(crate) enum CheckoutRecovery<'a> {
+    Candidate(&'a WorktreeMarkerSweepContext),
+    NoCandidate,
+}
+
 impl WorktreeMarkerSweepContext {
     #[cfg(test)]
     pub(crate) const fn for_main_test(context: WorktreeContext, id: WorktreeId) -> Self {
@@ -173,21 +178,38 @@ impl WorktreeMarkerSweepContext {
         }
     }
 
-    pub(crate) fn recovery_message(all: &[Self], reservation: &Reservation) -> String {
+    pub(crate) fn recovery_candidate<'a>(
+        all: &'a [Self],
+        reservation: &Reservation,
+    ) -> CheckoutRecovery<'a> {
+        if all
+            .iter()
+            .filter_map(Self::resolved_checkout)
+            .any(|c| c.id == reservation.actor().worktree)
+        {
+            return CheckoutRecovery::NoCandidate;
+        }
         let root: &Path = reservation.worktree_root().as_ref();
-        let candidate = all.iter().find(|item| matches!(
-            (&item.attachment, reservation.head_snapshot()),
-            (WorktreeBranchAttachment::Attached(branch), ClaimHeadSnapshot::Branch { full_ref, .. }) if branch == full_ref
-        )).or_else(|| all.iter().find(|item| item.context.repository_root() == root));
-        let location = candidate.map_or_else(
-            || "the right checkout".to_owned(),
-            |item| {
-                let path = item.context.repository_root().display();
-                item.resolved_checkout().map_or_else(
-                    || format!("the checkout at {path}"),
-                    |checkout| format!("checkout {} at {path}", checkout.id),
-                )
-            },
+        all.iter()
+            .find(|item| matches!(
+                (&item.attachment, reservation.head_snapshot()),
+                (WorktreeBranchAttachment::Attached(branch), ClaimHeadSnapshot::Branch { full_ref, .. }) if branch == full_ref
+            ))
+            .or_else(|| all.iter().find(|item| item.context.repository_root() == root))
+            .or_else(|| {
+                all.iter().find(|item| {
+                    item.context.administrative_locator() == reservation.worktree_locator()
+                })
+            })
+            .map_or(CheckoutRecovery::NoCandidate, CheckoutRecovery::Candidate)
+    }
+
+    pub(crate) fn recovery_message(&self, reservation: &Reservation) -> String {
+        let root: &Path = reservation.worktree_root().as_ref();
+        let path = self.context.repository_root().display();
+        let location = self.resolved_checkout().map_or_else(
+            || format!("the checkout at {path}"),
+            |checkout| format!("checkout {} at {path}", checkout.id),
         );
         let id = reservation.id();
         let old = reservation.actor().worktree;

@@ -177,7 +177,7 @@ pub(crate) enum Alert {
         #[serde(skip)]
         cause:                CoverCause,
     },
-    /// An open reservation has no registered checkout.
+    /// A checkout matches the missing holder's branch, path, or registration name.
     HolderWithoutCheckout {
         #[serde(skip)]
         caller:         bool,

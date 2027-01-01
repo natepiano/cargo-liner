@@ -45,6 +45,7 @@ use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reservation::ActingHeadContainment;
+use crate::reservation::Reservation;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationReplayError;
@@ -54,6 +55,9 @@ use crate::scope::PathCaseError;
 use crate::session;
 use crate::uncovered_work;
 use crate::unread_holder;
+use crate::worktree::WorktreeMarkerSweepContext;
+use crate::worktree::WorktreeRegistry;
+use crate::worktree::liveness::CheckoutRecovery;
 
 /// How a check treats files that the selected reservation declares.
 #[derive(Clone, Copy)]
@@ -667,12 +671,21 @@ impl CheckInputs {
             // A copy can retain a marker or session from another path.
             if let CheckDecisionError::CoordinationIdentity(rejection, ids) = &mut error
                 && let Some(run) = rejection.displaced_run()
+                && let Ok(registry) = WorktreeRegistry::read(&repository)
             {
+                let contexts =
+                    registry.marker_sweep_contexts(worktree_context.common_git_directory());
                 ids.extend(
                     reservations
                         .iter()
                         .filter(|r| r.is_active_for_coordination_run(run))
-                        .map(crate::reservation::Reservation::id),
+                        .filter(|r| {
+                            matches!(
+                                WorktreeMarkerSweepContext::recovery_candidate(&contexts, r),
+                                CheckoutRecovery::Candidate(_)
+                            )
+                        })
+                        .map(Reservation::id),
                 );
             }
             return Err(error);

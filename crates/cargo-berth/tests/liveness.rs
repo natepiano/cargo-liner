@@ -3337,6 +3337,7 @@ fn release_names_the_replacement_checkout_and_recorded_holder()
     let (other, _, other_id) = claimed_lane(root, parent.path(), "other", 123, SECOND_RUN);
     commit_file(&other, "other", "work", "keep the other reservation open");
     remove_lane(root, &other);
+    GIT.add_worktree_without_hooks(root, &other, "other-replacement", "HEAD");
     let repeated = run_berth(root, &["release", id]);
     assert_eq!(repeated.status.code(), Some(USAGE_ERROR_EXIT_CODE));
     let text = String::from_utf8(repeated.stdout)?;
@@ -4740,22 +4741,18 @@ fn claimed_lane(
     (lane, entry_id(&admin), reservation_id(&claim))
 }
 
-fn edit_file(parent: &Path, work: &Path, file: &str) -> Output {
-    let input = parent.join("edit.json");
-    fs::write(
-        &input,
-        serde_json::json!({
-            "tool_name": "Edit", "cwd": work, "tool_input": {"file_path": work.join(file)}
-        })
-        .to_string(),
+fn edit_file(work: &Path, file: &str) -> Output {
+    let input = serde_json::json!({
+        "tool_name": "Edit", "cwd": work, "tool_input": {"file_path": work.join(file)}
+    });
+    fixtures::spawn_hook_verb(
+        Path::new(BERTH_EXECUTABLE),
+        work,
+        "pre-tool-use",
+        input.to_string().as_bytes(),
+        &AmbientHarnessSession::Absent,
     )
-    .expect("write the hook input");
-    berth_command(BERTH_EXECUTABLE)
-        .args(["hook", "pre-tool-use"])
-        .current_dir(work)
-        .stdin(File::open(input).expect("open the hook input"))
-        .output()
-        .expect("run the edit hook")
+    .expect("run the edit hook")
 }
 
 fn repair_board(root: &Path, path: &Path) -> Value {
@@ -4824,7 +4821,7 @@ fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
             work.to_str().expect("read the path"),
         ],
     );
-    let refused = edit_file(&copy, &work, "work");
+    let refused = edit_file(&work, "work");
     assert_eq!(refused.status.code(), Some(2));
     let text = String::from_utf8(refused.stderr).expect("read the refusal");
     let current = entry_id(&linked_worktree_administrative_directory(&work));
@@ -4838,10 +4835,25 @@ fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
         "Automatically released reservation {ended}: berth retired this orphan"
     )));
     assert!(!text.contains("--override"));
+    // Only the registration name still matches after Git detaches HEAD at the new path.
+    GIT.run_without_hooks(&work, ["switch", "--detach"]);
     let board = run_berth(&main, &["board", "--json"]);
     assert_success(&board);
     let answer = json_output(&board);
     let data = &answer["payload"]["data"];
+    assert!(
+        data["alerts"]["entries"]
+            .as_array()
+            .expect("read alerts")
+            .iter()
+            .any(|alert| {
+                alert["kind"] == "holder_without_checkout"
+                    && alert["reservation_id"] == id
+                    && alert["recovery"].as_str().is_some_and(|message| {
+                        message.contains(&format!("in checkout {current} at {}.", work.display()))
+                    })
+            })
+    );
     assert_eq!(
         board_reservation_snapshot(data, &ended)["lifecycle"]["disposition"]["kind"],
         "retired_orphan"
@@ -4865,6 +4877,11 @@ fn a_copy_with_distinct_times_keeps_open_work_beside_an_unfinished_entry() {
         claimed_lane(root, parent.path(), "main", 123, FIRST_RUN),
         claimed_lane(root, parent.path(), "ended", 1000, SECOND_RUN),
     ];
+    // Other checkouts see the observed merge extent of each lane.
+    for ((lane, _, _), name) in lanes.iter().zip(["main", "ended"]) {
+        fs::write(lane.join(name), "work").expect("change the claimed file");
+    }
+    complete_pass(root);
     assert_ne!(main, lanes[0].1);
     assert_ne!(main, lanes[1].1);
     assert_ne!(lanes[0].1, lanes[1].1);
@@ -4988,8 +5005,9 @@ fn only_a_second_registration_with_the_same_file_blocks_lookup() {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir().expect("create a parent");
-    let (x, old, _) = claimed_lane(root, parent.path(), "x", 123, FIRST_RUN);
+    let (x, old, id) = claimed_lane(root, parent.path(), "x", 123, FIRST_RUN);
     let a = linked_worktree_administrative_directory(&x).join("commondir");
+    fs::write(x.join("x"), "work").expect("change the claimed file");
     fs::hard_link(&a, parent.path().join("backup")).expect("link the backup");
     complete_pass(&x);
     assert_eq!(entry_id(a.parent().expect("find X")), old);
@@ -5028,12 +5046,13 @@ fn only_a_second_registration_with_the_same_file_blocks_lookup() {
         assert_eq!(check.status.code(), Some(1));
         let response = json_output(&check);
         assert_eq!(response["status"], "blocked_by_overlap");
+        assert_eq!(response["blocked_by"], serde_json::json!([id]));
         assert!(
             !response["payload"]["alerts"]
                 .to_string()
                 .contains("checkout_repair_failed")
         );
-        let edit = edit_file(parent.path(), &y, "x");
+        let edit = edit_file(&y, "x");
         assert_eq!(edit.status.code(), Some(2));
         assert!(!String::from_utf8_lossy(&edit.stderr).contains("unrelated"));
     });
