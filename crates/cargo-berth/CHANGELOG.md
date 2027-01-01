@@ -9,7 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The ledger uses the birth time and inode of `commondir`. After a copy, use `cargo-berth resolve <id> --recovered` for each open reservation of a linked checkout (List 7478).
+- The ledger uses the birth time and inode of `commondir`. After a copy, check each open reservation of a linked checkout (List 7478).
+  Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+  If it does, run `cargo-berth resolve <id> --recovered` there.
+  If it does not, restore the old checkout.
 
 - Slow calls record pass times, reasons and remote read results (List 7534).
   They show target changes when both commits use the same known proof ref.

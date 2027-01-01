@@ -614,7 +614,10 @@ The checkout's HEAD must equal or descend from the reservation's last recorded c
 If Git cannot confirm this, the checkout does not qualify.
 The recovery message names the qualifying checkout. Removal alone gives no such alert.
 In `payload.alerts[]`, `data.reservation_id` identifies the reservation.
-The string `data.recovery` names the old checkout and gives the command `cargo-berth resolve <id> --recovered`.
+The string `data.recovery` names the old checkout and the possible replacement.
+Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+If it does, run `cargo-berth resolve <id> --recovered` there.
+If it does not, restore the old checkout.
 Board alerts put `reservation_id` and `recovery` beside `kind`.
 
 When a harness hook drives the verb, the alerts it states are routed by the invoking

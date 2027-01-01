@@ -245,7 +245,7 @@ impl WorktreeMarkerSweepContext {
         let old = reservation.actor().worktree;
         let root = root.display();
         format!(
-            "The holder of open reservation {id} has no checkout. The old checkout was {old} at {root}. A copy or restore can leave the new checkout without its own identity. Verify the work. Run `cargo-berth resolve {id} --recovered` in {location}."
+            "The holder of open reservation {id} has no checkout. The old checkout was {old} at {root}. A copy or restore can leave the new checkout without its own identity. Verify that {location} contains the work of this reservation, also the work without a commit. If it does, run `cargo-berth resolve {id} --recovered` there. If it does not, restore the old checkout."
         )
     }
 
