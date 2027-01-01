@@ -51,6 +51,28 @@ enum GitIgnoreRules {
     Unreadable,
 }
 
+impl GitIgnoreRules {
+    fn load(root: &Path, file: &Path, path_case: GitPathCase) -> Self {
+        let mut builder = GitignoreBuilder::new(root);
+        if builder
+            .case_insensitive(matches!(path_case, GitPathCase::Insensitive))
+            .is_err()
+        {
+            return Self::Unreadable;
+        }
+        match std::fs::metadata(file) {
+            Ok(_) => {
+                if builder.add(file).is_some() {
+                    return Self::Unreadable;
+                }
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(_) => return Self::Unreadable,
+        }
+        builder.build().map_or(Self::Unreadable, Self::Known)
+    }
+}
+
 #[derive(Debug)]
 enum GlobalIgnoreFile {
     Configured(PathBuf),
@@ -260,28 +282,6 @@ impl CheckoutEventVisibility {
             parent = child;
         }
         GitEventRefresh::Required
-    }
-}
-
-impl GitIgnoreRules {
-    fn load(root: &Path, file: &Path, path_case: GitPathCase) -> Self {
-        let mut builder = GitignoreBuilder::new(root);
-        if builder
-            .case_insensitive(matches!(path_case, GitPathCase::Insensitive))
-            .is_err()
-        {
-            return Self::Unreadable;
-        }
-        match std::fs::metadata(file) {
-            Ok(_) => {
-                if builder.add(file).is_some() {
-                    return Self::Unreadable;
-                }
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => {},
-            Err(_) => return Self::Unreadable,
-        }
-        builder.build().map_or(Self::Unreadable, Self::Known)
     }
 }
 
