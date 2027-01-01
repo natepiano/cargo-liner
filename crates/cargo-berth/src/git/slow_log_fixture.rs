@@ -20,6 +20,10 @@ pub(super) fn with_slow_logs(name: &str, check: impl FnOnce() -> FixtureResult) 
     if env::var(CHILD).as_deref() == Ok(name) {
         return check();
     }
+    run_child(name, |_| {})
+}
+
+pub(super) fn run_child(name: &str, configure: impl FnOnce(&mut Command)) -> FixtureResult {
     let mut command = Command::new(env::current_exe()?);
     #[cfg(target_os = "macos")]
     {
@@ -46,6 +50,7 @@ pub(super) fn with_slow_logs(name: &str, check: impl FnOnce() -> FixtureResult) 
     {
         command.env_remove(variable);
     }
+    configure(&mut command);
     let output = command
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

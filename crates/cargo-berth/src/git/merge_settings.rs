@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
@@ -18,6 +19,8 @@ use gix::Repository;
 use gix::bstr::BString;
 use gix::bstr::ByteSlice as _;
 use gix::config::File;
+use gix::config::Source;
+use gix::config::file::SectionRef;
 use gix::index::entry::Mode;
 use serde::Deserialize;
 use serde::Serialize;
@@ -38,6 +41,7 @@ use super::constants::UNCERTAIN_ATTRIBUTE_ENVIRONMENT;
 use super::constants::UNCERTAIN_ENVIRONMENT;
 use super::constants::UNCERTAIN_LOG_ENVIRONMENT;
 use super::constants::UNRELATED_SECTIONS;
+use super::constants::UNUSED_LOG_OVERRIDES;
 use super::reachability::BranchMergeSession;
 use super::read;
 use super::read::RepositoryRead;
@@ -117,7 +121,7 @@ pub(super) fn log_settings(repository: &Repository) -> Result<[u8; 32], Uncertai
     {
         return Err(UncertainSetting);
     }
-    let mut inputs = SettingInputs::default();
+    let mut inputs = SettingInputs::for_log();
     inputs.git_program()?;
     inputs.repository_configuration(repository)?;
     for name in LOG_PATHSPEC_ENVIRONMENT {
@@ -142,15 +146,32 @@ impl AnswerForm {
     };
 }
 
+#[derive(Default, Eq, PartialEq)]
+enum AnswerKind {
+    #[default]
+    Merge,
+    Log,
+}
+
 /// The name and the content of each setting, in one stable order.
 #[derive(Default)]
-struct SettingInputs(Vec<(PathBuf, BString)>);
+struct SettingInputs {
+    entries: Vec<(PathBuf, BString)>,
+    kind:    AnswerKind,
+}
 
 impl SettingInputs {
-    fn digest(&self) -> [u8; 32] { Sha256::digest(format!("{:?}", self.0).as_bytes()).into() }
+    const fn for_log() -> Self {
+        Self {
+            entries: Vec::new(),
+            kind:    AnswerKind::Log,
+        }
+    }
+
+    fn digest(&self) -> [u8; 32] { Sha256::digest(format!("{:?}", self.entries).as_bytes()).into() }
 
     fn add(&mut self, name: impl Into<PathBuf>, content: impl Into<Vec<u8>>) {
-        self.0.push((name.into(), content.into().into()));
+        self.entries.push((name.into(), content.into().into()));
     }
 
     fn answer_form(&mut self, answer_form: AnswerForm) {
@@ -174,17 +195,19 @@ impl SettingInputs {
         {
             return Err(UncertainSetting);
         }
-        let resolved = fs::canonicalize(&program).map_err(|_| UncertainSetting)?;
-        let mut start = [0; SCRIPT_START.len()];
-        fs::File::open(&resolved)
-            .and_then(|mut file| file.read_exact(&mut start))
-            .map_err(|_| UncertainSetting)?;
-        if start == SCRIPT_START {
-            return Err(UncertainSetting);
-        }
-        let metadata = fs::metadata(&resolved).map_err(|_| UncertainSetting)?;
+        self.add_program(&program)?;
+        Ok(program)
+    }
+
+    fn add_program(&mut self, path: &Path) -> Result<(), UncertainSetting> {
+        let program = GitProgram::resolve(path)?;
+        let identity = match self.kind {
+            AnswerKind::Merge => program,
+            AnswerKind::Log => program.log_identity(),
+        };
+        let metadata = identity.metadata;
         self.add(
-            resolved,
+            identity.resolved,
             format!(
                 "{} {} {} {}",
                 metadata.ino(),
@@ -193,7 +216,7 @@ impl SettingInputs {
                 metadata.mtime_nsec()
             ),
         );
-        Ok(program)
+        Ok(())
     }
 
     fn repository_configuration(
@@ -253,13 +276,59 @@ impl SettingInputs {
             if name == "merge" && header.subsection_name().is_some() {
                 return Err(UncertainSetting);
             }
-            if !UNRELATED_SECTIONS.contains(&name.as_str()) {
+            if UNRELATED_SECTIONS.contains(&name.as_str()) {
+                continue;
+            }
+            if self.kind == AnswerKind::Log && section.meta().source == Source::EnvOverride {
+                self.log_override(&name, &section)?;
+            } else {
                 self.add(name, section.to_bstring());
             }
         }
         if uses_git_dir {
             // Older versions could save a linked worktree answer with the same sections.
             self.add("includeIf gitdir", "main checkout");
+        }
+        Ok(())
+    }
+
+    fn log_override(
+        &mut self,
+        name: &str,
+        section: &SectionRef<'_>,
+    ) -> Result<(), UncertainSetting> {
+        let subsection = section
+            .header()
+            .subsection_name()
+            .map(|value| value.to_str())
+            .transpose()
+            .map_err(|_| UncertainSetting)?;
+        if !UNUSED_LOG_OVERRIDES
+            .iter()
+            .any(|&(group, sub, _)| group == name && sub == subsection)
+        {
+            self.add(name, section.to_bstring());
+            return Ok(());
+        }
+        // gix escapes newlines in values. Keep each original line with its comment and spacing.
+        let bytes = section.to_bstring();
+        let mut lines = bytes.as_slice().split_inclusive(|&byte| byte == b'\n');
+        let header = lines.next().ok_or(UncertainSetting)?;
+        let mut kept = Vec::new();
+        for key in section.body().value_names() {
+            let line = lines.next().ok_or(UncertainSetting)?;
+            if !UNUSED_LOG_OVERRIDES.contains(&(name, subsection, key.as_str())) {
+                if kept.is_empty() {
+                    kept.extend_from_slice(header);
+                }
+                kept.extend_from_slice(line);
+            }
+        }
+        if lines.next().is_some() {
+            return Err(UncertainSetting);
+        }
+        if !kept.is_empty() {
+            self.add(name, kept);
         }
         Ok(())
     }
@@ -273,6 +342,48 @@ impl SettingInputs {
             Err(_) => return Err(UncertainSetting),
         }
         Ok(())
+    }
+}
+
+fn check_binary(path: &Path) -> Result<(), UncertainSetting> {
+    let mut start = [0; SCRIPT_START.len()];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .map_err(|_| UncertainSetting)?;
+    if start == SCRIPT_START {
+        return Err(UncertainSetting);
+    }
+    Ok(())
+}
+
+struct GitProgram {
+    resolved: PathBuf,
+    metadata: Metadata,
+}
+
+impl GitProgram {
+    fn resolve(path: &Path) -> Result<Self, UncertainSetting> {
+        let resolved = fs::canonicalize(path).map_err(|_| UncertainSetting)?;
+        check_binary(&resolved)?;
+        let metadata = fs::metadata(&resolved).map_err(|_| UncertainSetting)?;
+        Ok(Self { resolved, metadata })
+    }
+
+    /// Git puts its own command directory first in PATH for a hook.
+    fn log_identity(self) -> Self {
+        if self.resolved.ends_with("libexec/git-core/git")
+            && let Some(prefix) = self.resolved.ancestors().nth(3)
+            && let Ok(resolved) = fs::canonicalize(prefix.join("bin/git"))
+            && let Ok(metadata) = fs::metadata(&resolved)
+            && metadata.is_file()
+            && metadata.len() == self.metadata.len()
+            && metadata.mtime() == self.metadata.mtime()
+            && metadata.mtime_nsec() == self.metadata.mtime_nsec()
+            && check_binary(&resolved).is_ok()
+        {
+            return Self { resolved, metadata };
+        }
+        self
     }
 }
 
@@ -298,15 +409,215 @@ fn user_attributes() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::fs::File;
+    use std::os::unix::fs as unix_fs;
+    use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use std::time::SystemTime;
+
+    use gix::bstr::BString;
+    use gix::bstr::ByteSlice as _;
+    use sha2::Digest as _;
+    use sha2::Sha256;
 
     use super::AnswerForm;
     use super::MergeSettings;
     use super::SettingInputs;
+    use super::UNRELATED_SECTIONS;
     use super::UncertainSetting;
+    use super::read;
+    use super::read::RepositoryRead;
+    use crate::git::constants::EXECUTE_PERMISSION_BITS;
+    use crate::git::constants::GIT_BINARY;
+    use crate::git::constants::HISTORY_LOG_DIRECTORY;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::reachability::MergeTreeMessages;
+    use crate::git::saved_log::SavedLog;
+    use crate::git::saved_log::SavedReply;
+    use crate::git::slow_log_fixture;
+    use crate::git::timing::LogSave;
+
+    #[test]
+    fn hook_and_agent_share_only_the_log_name() -> FixtureResult {
+        const NAME: &str = "hook_and_agent_share_only_the_log_name";
+        const ROOT: &str = "CARGO_BERTH_LOG_CHECKOUT";
+        const OVERRIDES: [(&str, &str); 10] = [
+            ("GIT_AUTHOR_NAME", "Hook"),
+            ("GIT_AUTHOR_EMAIL", "hook@example.com"),
+            ("GIT_COMMITTER_NAME", "Writer"),
+            ("GIT_COMMITTER_EMAIL", "writer@example.com"),
+            ("GIT_AUTHOR_DATE", "2024-01-01T00:00:00Z"),
+            ("GIT_COMMITTER_DATE", "2024-01-02T00:00:00Z"),
+            ("GIT_EDITOR", "vi"),
+            ("EDITOR", "ed"),
+            ("VISUAL", "vim"),
+            ("TERM", "xterm"),
+        ];
+        slow_log_fixture::with_slow_logs(NAME, || {
+            let Some(path) = env::var_os(ROOT) else {
+                let fixture = PatchEquivalenceFixture::new()?;
+                for count in [0, 1, OVERRIDES.len()] {
+                    slow_log_fixture::run_child(NAME, |command| {
+                        command
+                            .env(ROOT, fixture.root())
+                            .env("GIT_SSH_COMMAND", "ssh");
+                        for (index, (key, value)) in OVERRIDES.into_iter().enumerate() {
+                            if index < count {
+                                command.env(key, value);
+                            } else {
+                                command.env_remove(key);
+                            }
+                        }
+                    })?;
+                }
+                return Ok(());
+            };
+            let root = PathBuf::from(path);
+            let arguments = ["log", "--format=%H", "refs/heads/main", "--"].map(str::to_owned);
+            let log = SavedLog::prepare(&root, &arguments).ok_or("no log name")?;
+            let merge = MergeSettings::present(&root).map_err(|_| "no merge name")?;
+            if env::var_os("GIT_AUTHOR_NAME").is_none() {
+                assert!(matches!(log.save(&merge.0), LogSave::Saved));
+            } else {
+                let SavedReply::Found(reply) = log.reply(&root) else {
+                    return Err("the hook selected another log name".into());
+                };
+                assert_ne!(reply.output.stdout, merge.0);
+            }
+            check_original_names(&root, &merge)
+        })
+    }
+
+    // Rebuild the original entries without the program selector or digest under test.
+    fn check_original_names(root: &Path, merge: &MergeSettings) -> FixtureResult {
+        let RepositoryRead::InProcess(repository) = read::open(root)? else {
+            return Err("no repository".into());
+        };
+        let program = env::split_paths(&env::var_os("PATH").ok_or("no PATH")?)
+            .map(|directory| directory.join(GIT_BINARY))
+            .find(|path| {
+                path.metadata()
+                    .is_ok_and(|file| file.is_file() && file.mode() & EXECUTE_PERMISSION_BITS != 0)
+            })
+            .ok_or("no Git program")?;
+        let resolved = program.canonicalize()?;
+        let file = resolved.metadata()?;
+        let identity = format!(
+            "{} {} {} {}",
+            file.ino(),
+            file.len(),
+            file.mtime(),
+            file.mtime_nsec()
+        );
+        let mut entries = vec![(resolved, BString::from(identity))];
+        for section in repository.config_snapshot().plumbing().sections() {
+            let name = section.header().name().to_str()?.to_ascii_lowercase();
+            if !UNRELATED_SECTIONS.contains(&name.as_str()) {
+                entries.push((name.into(), section.to_bstring()));
+            }
+        }
+        if env::var_os("GIT_AUTHOR_NAME").is_none() {
+            let mut question = Sha256::new();
+            question.update(1_u32.to_le_bytes());
+            question.update(Sha256::digest(format!("{entries:?}")));
+            let head = repository.head_id()?.to_string();
+            for argument in ["log", "--format=%H", &head, "--"] {
+                question.update(argument.len().to_le_bytes());
+                question.update(argument.as_bytes());
+            }
+            let mut name = String::new();
+            for byte in question.finalize() {
+                write!(name, "{byte:02x}")?;
+            }
+            assert!(
+                repository
+                    .common_dir()
+                    .join(HISTORY_LOG_DIRECTORY)
+                    .join(name)
+                    .is_file()
+            );
+        }
+
+        let form = AnswerForm::PRESENT;
+        let mut original = vec![
+            (
+                PathBuf::from("answer version"),
+                BString::from(form.version.to_string()),
+            ),
+            (
+                PathBuf::from("arguments"),
+                BString::from(form.arguments.join(" ")),
+            ),
+        ];
+        original.extend(entries);
+        // The fixture has no attributes in its index or checkout.
+        let user = super::user_attributes().ok_or("user attributes")?;
+        for path in super::installation_directories(&program)
+            .into_iter()
+            .map(|directory| directory.join("etc/gitattributes"))
+            .chain([user, repository.common_dir().join("info/attributes")])
+        {
+            if path.try_exists()? {
+                let bytes = fs::read(&path)?;
+                original.push((path, bytes.into()));
+            }
+        }
+        let digest: [u8; 32] = Sha256::digest(format!("{original:?}")).into();
+        assert_eq!(merge, &MergeSettings(digest));
+        Ok(())
+    }
+
+    #[test]
+    fn only_matching_installed_binaries_share_the_log_name() -> FixtureResult {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path().canonicalize()?;
+        fs::create_dir(root.join("bin"))?;
+        fs::create_dir_all(root.join("libexec/git-core"))?;
+        let binary = root.join("bin/git");
+        let hook = root.join("libexec/git-core/git");
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        fs::write(&hook, b"data")?;
+        File::open(&hook)?.set_modified(time)?;
+        let name = |path: &Path| -> FixtureResult<[u8; 32]> {
+            let mut inputs = SettingInputs::for_log();
+            inputs.add_program(path).map_err(|_| "no Git program")?;
+            Ok(inputs.digest())
+        };
+        let original = name(&hook)?;
+        fs::copy(&hook, &binary)?;
+        File::open(&binary)?.set_modified(time)?;
+        let installed = name(&binary)?;
+        assert_ne!(original, installed);
+        assert_eq!(name(&hook)?, installed);
+        let mut merge = SettingInputs::default();
+        merge.add_program(&hook).map_err(|_| "no hook program")?;
+        assert_eq!(merge.digest(), original);
+        let target = root.join("installed-git");
+        fs::rename(&binary, &target)?;
+        unix_fs::symlink(&target, &binary)?;
+        assert_eq!(name(&hook)?, name(&target)?);
+        File::open(&binary)?.set_modified(time + Duration::from_secs(1))?;
+        assert_eq!(name(&hook)?, original);
+        let precise = time + Duration::from_nanos(1);
+        File::open(&binary)?.set_modified(precise)?;
+        if binary.metadata()?.modified()? == precise {
+            assert_eq!(name(&hook)?, original);
+        }
+        for bytes in [b"extra".as_slice(), b"#!sh"] {
+            fs::write(&binary, bytes)?;
+            File::open(&binary)?.set_modified(time)?;
+            assert_eq!(name(&hook)?, original);
+        }
+        fs::remove_file(binary)?;
+        assert_eq!(name(&hook)?, original);
+        Ok(())
+    }
 
     #[test]
     fn an_include_spelling_that_gix_skips_prevents_saving() -> FixtureResult {

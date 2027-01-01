@@ -71,11 +71,14 @@ use super::reachability::MergeTreeStatus;
 use super::reachability::PathLogRange;
 use super::saved_log;
 use super::saved_log::SavedLog;
+use super::saved_log::SavedReply;
 use super::snapshot::RepositorySnapshot;
 use super::timing;
 use super::timing::LogContext;
 use super::timing::LogKind;
+use super::timing::LogLookup;
 use super::timing::LogReason;
+use super::timing::LogSave;
 use super::timing::PathLogHistory;
 use super::timing::SlowLog;
 use crate::constants::SLOW_LOG_LIMIT;
@@ -1498,9 +1501,16 @@ fn query_log(
     limit: Duration,
 ) -> Result<GitReply, GitError> {
     let saved = SavedLog::prepare(root, arguments);
-    if let Some(reply) = saved.as_ref().and_then(|log| log.reply(root)) {
-        return Ok(reply);
-    }
+    let lookup = match saved.as_ref().map(|log| log.reply(root)) {
+        Some(SavedReply::Found(reply)) => {
+            timing::record_lookup(LogLookup::Found);
+            return Ok(reply);
+        },
+        Some(SavedReply::Missing) => LogLookup::Missing,
+        Some(SavedReply::FailedRead) => LogLookup::FailedRead,
+        None => LogLookup::NotPossible,
+    };
+    timing::record_lookup(lookup);
     let live = saved.as_ref().map_or(arguments, SavedLog::arguments);
     timing::LAST_PROCESS_TIME.set(None);
     let result = command::query(root, live);
@@ -1509,14 +1519,18 @@ fn query_log(
     };
     if elapsed >= limit {
         // Check the settings again after Git finishes. A log can take several seconds.
-        if let (Some(log), Ok(reply)) = (&saved, &result)
+        let save = if let (Some(log), Ok(reply)) = (&saved, &result)
             && reply.output.status.success()
             && SavedLog::prepare(root, live).as_ref() == Some(log)
         {
-            log.save(&reply.output.stdout);
-        }
-        timing::record_log(elapsed, || SlowLog {
+            log.save(&reply.output.stdout)
+        } else {
+            LogSave::NotPossible
+        };
+        timing::record_log(elapsed, save, || SlowLog {
             context,
+            lookup,
+            save,
             elapsed,
             paths,
             commits: commits
@@ -1751,7 +1765,9 @@ mod tests {
     use super::timing::GitWork;
     use super::timing::LogContext;
     use super::timing::LogKind;
+    use super::timing::LogLookup;
     use super::timing::LogReason;
+    use super::timing::LogSave;
     use super::timing::PathLogHistory;
     use super::timing::SlowLog;
     use super::unlanded_commit_paths_fit;
@@ -1792,6 +1808,95 @@ mod tests {
         assert_eq!(read()?, first);
         assert_eq!(timing::LAST_EXIT.get().0, Duration::MAX);
         Ok(first)
+    }
+
+    #[test]
+    fn file_settings_still_select_the_log_name() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("file_settings_still_select_the_log_name", || {
+            let fixture = PatchEquivalenceFixture::new()?;
+            let root = fixture.root();
+            let config = root.join(".git/config");
+            let original = fs::read(&config)?;
+            let args = ["log", "--format=%H", "refs/heads/main", "--"].map(str::to_owned);
+            let name = || SavedLog::prepare(root, &args).ok_or("no log name");
+            for (section, key, first, second) in [
+                ("author", "name", "One", "Two"),
+                ("core", "editor", "ed", "vi"),
+                ("i18n", "logOutputEncoding", "UTF-8", "ISO-8859-1"),
+                ("core", "useReplaceRefs", "true", "false"),
+                ("core", "fileMode", "true", "false"),
+            ] {
+                let set = |value: &str| {
+                    let mut bytes = original.clone();
+                    writeln!(bytes, "\n[{section}]\n{key} = {value}")?;
+                    fs::write(&config, bytes)
+                };
+                set(first)?;
+                let before = name()?;
+                set(second)?;
+                assert!(before != name()?, "{section}.{key}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn slow_log_records_lookup_and_save_outcomes() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("slow_log_records_lookup_and_save_outcomes", || {
+            let fixture = PatchEquivalenceFixture::new()?;
+            let root = fixture.root();
+            let args =
+                ["log", "--format=%H", "refs/heads/main", "--", PRIMARY_PATH].map(str::to_owned);
+            let context = LogContext {
+                kind:    LogKind::UnitWrites,
+                reason:  LogReason::Requested,
+                history: PathLogHistory::Simplified,
+            };
+            let query = || -> FixtureResult {
+                super::query_log(root, &args, 1, context, None, None, Duration::ZERO)?.success()?;
+                Ok(())
+            };
+            query()?;
+            query()?;
+            let directory = root.join(".git").join(HISTORY_LOG_DIRECTORY);
+            let file = fs::read_dir(&directory)?.next().ok_or("no reply")??.path();
+            fs::write(&file, b"damaged")?;
+            query()?;
+            // The temporary write succeeds. The rename cannot replace a directory.
+            fs::remove_file(&file)?;
+            fs::create_dir(&file)?;
+            query()?;
+            fixture.write(".gitmodules", "")?;
+            query()?;
+
+            let record = serde_json::to_value(timing::FinishedGit::snapshot())?;
+            assert_eq!(
+                record["log_lookups"],
+                serde_json::json!({
+                    "Missing": 1, "Found": 1, "FailedRead": 2, "NotPossible": 1
+                })
+            );
+            assert_eq!(
+                record["log_saves"],
+                serde_json::json!({
+                    "Saved": 2, "FailedSave": 1, "NotPossible": 1
+                })
+            );
+            let logs = record["git_logs"].as_array().ok_or("no slow logs")?;
+            assert_eq!(logs.len(), 4);
+            for (lookup, save) in [
+                ("Missing", "Saved"),
+                ("FailedRead", "Saved"),
+                ("FailedRead", "FailedSave"),
+                ("NotPossible", "NotPossible"),
+            ] {
+                assert!(
+                    logs.iter()
+                        .any(|log| log["lookup"] == lookup && log["save"] == save)
+                );
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -2022,7 +2127,9 @@ mod tests {
         let mut finished = timing::FinishedGit::EMPTY;
         for ms in [501, 503, 502, 506, 504, 505, 509, 507, 508] {
             let elapsed = Duration::from_millis(ms);
-            finished.insert_log(elapsed, || SlowLog {
+            finished.insert_log(elapsed, LogSave::Saved, || SlowLog {
+                lookup: LogLookup::Missing,
+                save: LogSave::Saved,
                 context: LogContext {
                     kind:    LogKind::UnitWrites,
                     reason:  LogReason::Requested,
