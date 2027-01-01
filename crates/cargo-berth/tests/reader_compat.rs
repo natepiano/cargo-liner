@@ -34,6 +34,9 @@ use tempfile::TempDir;
 use crate::fixtures::AmbientHarnessSession;
 use crate::fixtures::EXECUTABLE_ENVIRONMENT;
 use crate::fixtures::FixtureCommand;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::OptionalLocks;
 use crate::fixtures::berth_command;
 use crate::fixtures::git_command;
 use crate::fixtures::journal_events;
@@ -191,7 +194,15 @@ fn continue_published_run(
     admin: &Path,
     original: &Value,
 ) -> TestResult {
-    let markers = RollbackMarkers::published(admin)?;
+    continue_run(root, checkout, original, RollbackMarkers::published(admin)?)
+}
+
+fn continue_run(
+    root: &Path,
+    checkout: &Path,
+    original: &Value,
+    markers: RollbackMarkers,
+) -> TestResult {
     let run = original["actor"]["run"].as_str().ok_or("missing run")?;
     assert_eq!(fs::read_to_string(&markers.entry)?.trim(), run);
     let reader = reader_executable()?;
@@ -236,6 +247,60 @@ fn install_27_keeps_linked_run_after_real_publication() -> TestResult {
     let parent = tempfile::tempdir()?;
     let claim = linked_claim(root, parent.path(), "linked", "work", "held.txt")?;
     continue_published_run(root, &claim.linked, &claim.admin, &claim.original)
+}
+
+#[test]
+fn install_27_joins_the_first_locked_edit_before_a_pass() -> TestResult {
+    let repository = tempfile::tempdir()?;
+    let root = repository.path();
+    IntegrationRepository::build_main_template(root, BUILT_EXECUTABLE);
+    let parent = tempfile::tempdir()?;
+    let linked = parent.path().join("linked");
+    let driver = GitDriver {
+        executable:          BUILT_EXECUTABLE,
+        optional_locks:      OptionalLocks::Taken,
+        cleared_environment: &[],
+    };
+    driver.add_worktree_without_hooks(root, &linked, "work", "HEAD");
+    let admin = root.join(".git/worktrees/linked");
+    File::open(admin.join("commondir"))?
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(123))?;
+    let files = fixtures::checkout_files(&admin)?;
+    let old = files.prepare_install_27(root)?;
+    let check = run_reader(
+        Path::new(BUILT_EXECUTABLE),
+        &linked,
+        &["check", "file:first.txt", "--json"],
+    )?;
+    require_claim_publication(&check, "first locked edit")?;
+    let original = journal_events(root, "claim")
+        .pop()
+        .ok_or("missing first claim")?;
+    let markers = RollbackMarkers {
+        entry: files.marker()?,
+        git:   files.legacy_marker,
+    };
+    assert_eq!(fs::read(&markers.git)?, fs::read(&markers.entry)?);
+    assert!(old.symlink_metadata()?.is_dir());
+    continue_run(root, &linked, &original, markers)?;
+    assert!(old.is_symlink());
+    assert_eq!(
+        old.canonicalize()?,
+        files
+            .identity
+            .parent()
+            .ok_or("missing entry")?
+            .canonicalize()?
+    );
+    assert!(!files.legacy_identity.try_exists()?);
+    let claims = journal_events(root, "claim");
+    assert_eq!(claims.len(), 2);
+    assert!(
+        claims
+            .iter()
+            .all(|claim| claim["actor"]["run"] == original["actor"]["run"])
+    );
+    Ok(())
 }
 
 #[test]
@@ -424,6 +489,16 @@ fn publication_selects_the_git_run_after_a_pass_preserves_two_open_runs() -> Tes
     let original = fs::read(&markers.entry)?;
     let board = run_reader(Path::new(BUILT_EXECUTABLE), root, &["board", "--json"])?;
     require_readable(&board, "keep two open runs")?;
+    let answer: Value = serde_json::from_slice(&board.stdout)?;
+    let alerts = answer["payload"]["data"]["alerts"]["entries"]
+        .as_array()
+        .ok_or("missing alerts")?;
+    let path = markers.git.canonicalize()?.display().to_string();
+    assert!(
+        alerts
+            .iter()
+            .any(|alert| { alert["kind"] == "checkout_repair_failed" && alert["path"] == path })
+    );
     assert_eq!(fs::read(&markers.git)?, run);
     assert_eq!(fs::read(&markers.entry)?, original);
     let claim = run_reader(
@@ -445,13 +520,12 @@ struct LinkedClaim {
     original: Value,
 }
 
-fn linked_claim(
+fn add_linked_checkout(
     root: &Path,
     parent: &Path,
     name: &str,
     branch: &str,
-    file: &str,
-) -> TestResult<LinkedClaim> {
+) -> TestResult<(PathBuf, PathBuf)> {
     let linked = parent.join(name);
     let path = linked.to_str().ok_or("the checkout path must be UTF-8")?;
     git(
@@ -462,6 +536,17 @@ fn linked_claim(
     // Install 27 needs a fractional modification time to read a linked identity.
     File::open(admin.join("commondir"))?
         .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(123))?;
+    Ok((linked, admin))
+}
+
+fn linked_claim(
+    root: &Path,
+    parent: &Path,
+    name: &str,
+    branch: &str,
+    file: &str,
+) -> TestResult<LinkedClaim> {
+    let (linked, admin) = add_linked_checkout(root, parent, name, branch)?;
     let first = run_reader(
         Path::new(BUILT_EXECUTABLE),
         &linked,
@@ -549,7 +634,7 @@ fn rollback_recovers_the_binding_after_registration_rename() -> TestResult {
 }
 
 #[test]
-fn rollback_recovers_the_binding_after_entry_read_failure() -> TestResult {
+fn rollback_recovers_the_binding_with_a_git_identity_after_entry_read_failure() -> TestResult {
     with_migrated_claim(|claim, markers| {
         // This reader needs the Git identity when the entire entry becomes unreadable.
         let files = fixtures::checkout_files(&claim.admin)?;
@@ -598,13 +683,11 @@ impl LinkedClaim {
         let id = self.original["reservation_id"]
             .as_str()
             .ok_or("missing reservation")?;
-        let lost = run_reader(reader, &self.linked, &["check", "file:held.txt", "--json"])?;
-        let refusal: Value = serde_json::from_slice(&lost.stdout)?;
-        assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
-        assert_eq!(refusal["blocked_by"], serde_json::json!([id]));
         let entry = marker.parent().ok_or("missing entry directory")?;
         if entry.is_file() {
-            // Restore access before asking the writer to recreate the missing marker.
+            let failed = run_reader(reader, &self.linked, &["check", "file:held.txt", "--json"])?;
+            let refusal: Value = serde_json::from_slice(&failed.stdout)?;
+            assert_eq!(refusal["status"], "ledger_unreadable", "{refusal}");
             assert!(
                 !fixtures::checkout_files(&self.admin)?
                     .legacy_marker
@@ -615,6 +698,10 @@ impl LinkedClaim {
             fs::rename(entry.with_file_name("saved"), entry)?;
             fs::remove_file(marker)?;
         }
+        let lost = run_reader(reader, &self.linked, &["check", "file:held.txt", "--json"])?;
+        let refusal: Value = serde_json::from_slice(&lost.stdout)?;
+        assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+        assert_eq!(refusal["blocked_by"], serde_json::json!([id]));
         assert!(!marker.try_exists()?);
 
         let restored = reader_command(reader, &self.linked)

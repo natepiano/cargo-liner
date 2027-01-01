@@ -1147,6 +1147,15 @@ fn acquire(
     }
 }
 
+impl ClaimCoordinationRunSelection {
+    fn caller(&self, context: &WorktreeContext) -> Result<ResolvedEditAuthorization, LedgerError> {
+        match self {
+            Self::ContinueOrStart => CheckIdentity::claim_caller(context),
+            Self::Specified(_) => ledger::resolve_identity(context),
+        }
+    }
+}
+
 fn acquire_new(
     invocation_directory: &Path,
     claim_request: ClaimRequest,
@@ -1165,7 +1174,7 @@ fn acquire_new(
         answer_recovery: _,
     } = claim_request;
     let worktree_context = WorktreeContext::discover(invocation_directory)?;
-    let resolved_edit_authorization = ledger::resolve_identity(&worktree_context)?;
+    let resolved_edit_authorization = coordination_run_selection.caller(&worktree_context)?;
     let claim_run_validation = coordination_run_selection.resolve(resolved_edit_authorization);
     let actor_run_id = claim_run_validation.actor_run_id();
     let journal_mutation_actor =
@@ -4449,6 +4458,8 @@ fn authorization(
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::fs;
+    use std::path::Path;
     use std::path::PathBuf;
 
     use super::ClaimCapacityRecovery;
@@ -4459,15 +4470,19 @@ mod tests {
     use crate::cli::BINARY_NAME;
     use crate::cli::CliOutputFormat;
     use crate::config::Enrollment;
+    use crate::coordination_identity::PresentedCoordinationRun;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::fixtures;
     use crate::fixtures::GitDriver;
     use crate::fixtures::OptionalLocks;
+    use crate::ids::CoordinationRunId;
+    use crate::ledger;
     use crate::ledger::ClaimSource;
     use crate::ledger::Ledger;
     use crate::ledger::ReservationPurpose;
     use crate::ledger::ScopeKind;
     use crate::ledger::WorktreeContext;
+    use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
     use crate::ledger::publication::sync_tests;
     use crate::ledger::publication::sync_tests::MarkerSync;
     use crate::reconcile;
@@ -4478,6 +4493,47 @@ mod tests {
     use crate::verb::claim::ClaimRequest;
     use crate::verb::claim::ClaimReservationSelection;
     use crate::verb::claim::PhaseStartSelection;
+
+    const GIT: GitDriver = GitDriver {
+        executable:          BINARY_NAME,
+        optional_locks:      OptionalLocks::Taken,
+        cleared_environment: &[],
+    };
+
+    #[test]
+    fn a_locked_claim_restores_a_missing_link_before_git_removal() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fixtures::build_scratch_repository(root, GIT);
+        Ledger::initialize(root)?;
+        let parent = tempfile::tempdir()?;
+        let lane = parent.path().join("lane");
+        GIT.add_worktree_without_hooks(root, &lane, "lane", "HEAD");
+        let context = WorktreeContext::discover(&lane)?;
+        let link = context.ledger_directory().join("worktrees/lane");
+        let git = context
+            .administrative_directory()
+            .join(COORDINATION_RUN_MARKER_FILE_NAME);
+        let selected = CoordinationRunId::new();
+        let run = claim_after_pass(&lane, MarkerSync::Succeed, || {
+            fs::remove_file(&link)?;
+            fs::write(&git, CoordinationRunId::new().to_string())?;
+            Ok(ClaimCoordinationRunSelection::Specified(
+                PresentedCoordinationRun::from_run_argument(selected),
+            ))
+        })?;
+        assert_eq!(run, selected);
+        assert!(link.is_symlink());
+        assert!(!git.try_exists()?);
+        let id = ledger::read_worktree_identity(&context)?;
+        assert!(context.observe_marker(id).names(selected));
+        let marker = context.test_entry_marker(id)?;
+        assert_eq!(
+            link.canonicalize()?,
+            marker.parent().ok_or("missing parent")?
+        );
+        Ok(())
+    }
 
     #[test]
     fn plain_claim_publishes_before_unlock() -> Result<(), Box<dyn Error>> {
@@ -4490,14 +4546,20 @@ mod tests {
     fn plain_claim_marker_write(outcome: MarkerSync) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        let git = GitDriver {
-            executable:          BINARY_NAME,
-            optional_locks:      OptionalLocks::Taken,
-            cleared_environment: &[],
-        };
-        fixtures::build_scratch_repository(root, git);
-        git.run(root, ["switch", "--quiet", "-c", "work"]);
+        fixtures::build_scratch_repository(root, GIT);
+        GIT.run(root, ["switch", "--quiet", "-c", "work"]);
         Ledger::initialize(root)?;
+        claim_after_pass(root, outcome, || {
+            Ok(ClaimCoordinationRunSelection::ContinueOrStart)
+        })?;
+        Ok(())
+    }
+
+    fn claim_after_pass(
+        root: &Path,
+        outcome: MarkerSync,
+        prepare: impl FnOnce() -> Result<ClaimCoordinationRunSelection, Box<dyn Error>>,
+    ) -> Result<CoordinationRunId, Box<dyn Error>> {
         let context = WorktreeContext::discover(root)?;
         let Enrollment::Enrolled(mut report) = reconcile::reconcile_with_upstream_reads(root)?
         else {
@@ -4518,7 +4580,7 @@ mod tests {
             )?,
             source:                     ClaimSource::Explicit,
             purpose:                    ReservationPurpose::NotProvidedByCaller,
-            coordination_run_selection: ClaimCoordinationRunSelection::ContinueOrStart,
+            coordination_run_selection: prepare()?,
             phase_start:                PhaseStartSelection::CurrentHead,
             overlap_authorization:      OverlapAuthorizationRequest::Absent,
             answer_recovery:            ClaimRecoveryCommand {
@@ -4563,6 +4625,6 @@ mod tests {
             event.actor.run == coordination_run_id
                 && matches!(&event.operation, super::JournalOperation::Claim { reservation_id: id, .. } if *id == reservation_id)
         }));
-        Ok(())
+        Ok(coordination_run_id)
     }
 }

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The ledger now stores each checkout's identity, run marker and Bash baseline together (List 7478).
   Renaming a Git folder keeps the run. A held check leaves a matching marker in place.
+  The board reports unreadable markers and duplicate checkout IDs without stopping other checkouts.
+  The repair pass keeps unregistered folders with damaged identity records.
   After a copy, check each open reservation of a linked checkout.
   Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
   If it does, run `cargo-berth resolve <id> --recovered` there.

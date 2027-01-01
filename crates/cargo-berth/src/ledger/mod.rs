@@ -33,6 +33,8 @@ mod worktree_context;
 pub(crate) use authorization::EditAuthorization;
 pub(crate) use authorization::ResolvedEditAuthorization;
 pub(crate) use authorization::ResolvedJournalMutationActor;
+#[cfg(test)]
+pub(crate) use birth_mark::NO_BIRTH_TIME;
 pub(crate) use birth_mark::Registration;
 pub(crate) use checkout_entry::CheckoutEntry;
 pub(crate) use checkout_entry::CheckoutRepairs;

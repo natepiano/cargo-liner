@@ -40,9 +40,56 @@ It syncs the shared directories once per batch before it verifies each entry and
 It copies the active Git marker into the entry unless the entry names another active run.
 It syncs and reads the copy before it verifies the source again through the open Git directory.
 It removes the Git marker and syncs that directory before it removes the Git identity.
-When two active runs disagree, Git supplies the run until a command selects one.
-During rollback, do not rename Git directories or reuse a removed checkout name.
+The board reports conflicting active runs and regular files at link paths as `checkout_repair_failed`.
+After a stop, the earlier run keeps priority only while the Git marker names it.
+After Git removal, both programs select the run in the intact entry if they recover the same checkout ID.
+Install 27 also needs a working link. A whole-second mark without a Git identity gives it another ID, as described below.
+Repeat the command that selects the intended run and verify publication.
+
+A locked command publishes in the entry first.
+It tries to install a missing link for a linked checkout.
+With a matching link or in the main checkout, it removes the Git marker and syncs Git.
+It then restores a missing entry marker without replacing a competing marker.
+Without a working link, it publishes the same run in Git by rename.
+A held check writes only the entry before the first complete pass.
+A cover that finds no marker uses a hard link to preserve a concurrent restore.
+
+Use the same installation order on Linux and macOS.
+
+1. Save the rows and counts from `scripts/check_holders.py` for each repository.
+2. Replace the program by one rename.
+3. Immediately record the IDs from `pgrep -x cargo-berth`. Wait for those processes to end.
+4. Run `cargo-berth board --json` in each repository.
+5. Run the same script again. A larger `no marker` count indicates a loss.
+
+Agent hooks can start the first pass earlier. In Hana the hooks make that pass.
+The Hana showrunner checks for lost markers.
+For a missing marker, use the restore command in “Install the new program” in `operations.md`.
+
+While install 27 and the new program can both run, do not rename a Git registration directory.
+Before you reuse an old checkout name, complete one pass with the new program after removal.
+Run `cargo-berth board --json` and repair any `checkout_repair_failed` alert first.
+Install 27 can follow an old link and overwrite another checkout’s entry.
+Its reservations stay open.
 Install 27 cannot recover whole-second identities without the Git file.
+
+If two registrations use one ID, the pass keeps both registrations and all old files for that ID.
+Identify the copy from the paths in `checkout_repair_failed`.
+Remove the copy’s Git marker and Git Bash baseline.
+Remove only the identity files that the alert identifies for removal in the copy.
+Keep unreadable records and records with other IDs.
+Run `cargo-berth board --json` there and verify the ID.
+An unreadable marker stays in place.
+Restore access or restore that marker from a verified backup.
+An invalid or unreadable `identity.json` keeps the whole unregistered folder.
+Compare it with open reservations before removal.
+Without that file, the pass can remove unidentified files with the folder.
+
+If the whole repair pass fails, the board shows `checkout_repair_failed` and omits `holder_without_checkout`.
+Repair that failure first.
+A cover can remain without a marker.
+A held check can restore the marker automatically when it identifies the caller.
+Other callers must use the restore procedure under “Install the new program” in `operations.md`.
 
 A copy keeps the main identity. A linked checkout without a matching entry or Git identity receives a new ID.
 A rename or a move on the same disk keeps the entry.
@@ -71,7 +118,7 @@ An unreadable registration stops entry removal. Quick edits skip the sweep.
 | `mutation.lock` | The single file lock every mutating verb takes. |
 | `repo-instance-id` | Identifies the ledger's repository instance. |
 | `<entry>/identity.json` | Checkout identity with the registration time for a linked checkout. |
-| `cargo-berth-run-id` | An older program can leave this marker in Git. Readers check it first. |
+| `cargo-berth-run-id` | Readers check Git first. Install 27 and locked commands without a working link write this marker. |
 | `<entry>/run-<identity>` | The writer publishes the run here. A held check keeps a matching marker. |
 | `<entry>/bash-<identity>.json` | Bash comparison baseline and its lock. |
 | `session-identities.json` | Harness session id to reservation id mapping. |

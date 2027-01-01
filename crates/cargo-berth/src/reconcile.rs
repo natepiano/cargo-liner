@@ -9430,6 +9430,7 @@ impl ReconciliationAction {
     }
 
     fn finish_cover_markers(
+        repairs: &mut CheckoutRepairs,
         marker_contexts: &[WorktreeMarkerSweepContext],
         active_holders: &[ActiveHolder],
         cover_marker_publications: &[(WorktreeContext, WorktreeId, CoordinationRunId)],
@@ -9441,15 +9442,17 @@ impl ReconciliationAction {
         };
         let mut result = Ok(());
         for context in marker_contexts {
-            let sweep = context.sweep_coordination_run_marker(active);
-            result = result.and(sweep);
+            context.sweep_coordination_run_marker(repairs, active);
         }
         for (context, worktree, run) in cover_marker_publications {
-            let publication = context.publish_marker_if(*worktree, *run, || {
-                Ok(!matches!(context.existing_coordination_run(*worktree)?,
-                    ExistingCoordinationRun::Present(current) if current != *run && active(*worktree, current)))
+            if repairs.duplicates.contains(worktree)
+                || repairs.blocked.contains(context.administrative_directory())
+            {
+                continue;
+            }
+            let published = context.publish_cover_marker(*worktree, *run, repairs, |current| {
+                active(*worktree, current)
             });
-            let published = publication.map(drop);
             result = result.and(published);
         }
         result.map_err(ReconcileError::from)
@@ -9511,6 +9514,7 @@ impl ReconciliationAction {
             },
         }
         Self::finish_cover_markers(
+            &mut self.repairs,
             &self.marker_contexts,
             &active_reservation_holders(reservations),
             &self.cover_marker_publications,
@@ -9851,6 +9855,7 @@ mod tests {
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
     use crate::ledger;
+    use crate::ledger::CheckoutRepairs;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalActor;
     use crate::ledger::JournalEvent;
@@ -9863,6 +9868,8 @@ mod tests {
     use crate::ledger::ScopeKind;
     use crate::ledger::TransactionValidation;
     use crate::ledger::WorktreeContext;
+    use crate::ledger::publication::sync_tests;
+    use crate::ledger::publication::sync_tests::MarkerStep;
     use crate::output::CommandVerb;
     use crate::reservation::HolderMergeExtentCoverage;
     use crate::reservation::IntegrationEvidenceObservation;
@@ -9998,12 +10005,13 @@ mod tests {
         events.push(committed);
         let holders = super::active_reservation_holders(&RetainedReservationSet::replay(&events)?);
         let sweep = super::WorktreeMarkerSweepContext::for_main_test(context.clone(), worktree);
-        let publications = [(context, worktree, cover)];
+        let publications = [(context.clone(), worktree, cover)];
         for path in [&entry, &marker] {
             if path == &marker {
                 fs::rename(&entry, &marker)?;
             }
             super::ReconciliationAction::finish_cover_markers(
+                &mut CheckoutRepairs::default(),
                 std::slice::from_ref(&sweep),
                 &holders,
                 &publications,
@@ -10011,6 +10019,37 @@ mod tests {
             assert_eq!(fs::read_to_string(path)?.trim(), active.to_string());
         }
         assert!(!entry.try_exists()?);
+        fs::remove_file(&marker)?;
+        let publish = || {
+            super::ReconciliationAction::finish_cover_markers(
+                &mut CheckoutRepairs::default(),
+                std::slice::from_ref(&sweep),
+                &holders,
+                &publications,
+            )
+        };
+        let git = marker.clone();
+        sync_tests::at_marker_step(
+            MarkerStep::Decision,
+            move || assert!(fs::write(git, active.to_string()).is_ok()),
+            publish,
+        )?;
+        assert_eq!(fs::read_to_string(&marker)?.trim(), active.to_string());
+        assert!(context.observe_marker(worktree).names(active));
+        fs::remove_file(marker)?;
+        fs::remove_file(&entry)?;
+        let observed = context.observe_marker(worktree);
+        sync_tests::at_marker_step(
+            MarkerStep::Decision,
+            move || {
+                assert!(matches!(
+                    context.restore_marker_if_current(worktree, active, observed),
+                    Ok(MarkerRestore::Published)
+                ));
+            },
+            publish,
+        )?;
+        assert_eq!(fs::read_to_string(entry)?.trim(), active.to_string());
         Ok(())
     }
 
@@ -10029,24 +10068,25 @@ mod tests {
         let (ended_context, _, ended) = checkout("ended")?;
         let (publication, _, cover) = checkout("cover")?;
         fs::write(&first, [0xff])?;
-        fs::write(second, [0xff])?;
+        fs::write(&second, [0xff])?;
         fs::write(&ended, CoordinationRunId::new().to_string())?;
-        let sweeps = [first_context, second_context, ended_context]
+        let sweeps = [first_context.clone(), second_context, ended_context]
             .map(|context| super::WorktreeMarkerSweepContext::for_main_test(context, worktree));
         let run = CoordinationRunId::new();
-        let error = super::ReconciliationAction::finish_cover_markers(
+        let mut repairs = CheckoutRepairs::default();
+        super::ReconciliationAction::finish_cover_markers(
+            &mut repairs,
             &sweeps,
             &[],
-            &[(publication, worktree, run)],
-        )
-        .err()
-        .ok_or("expected the first error")?;
+            &[(first_context, worktree, run), (publication, worktree, run)],
+        )?;
         assert!(!ended.try_exists()?);
         assert_eq!(fs::read_to_string(cover)?.trim(), run.to_string());
-        assert!(
-            error.to_string().contains(&first.display().to_string()),
-            "{error}"
-        );
+        assert_eq!(repairs.failures.len(), 2);
+        for path in [first, second] {
+            assert!(repairs.failures.iter().any(|(failed, _)| *failed == path));
+            assert_eq!(fs::read(path)?, [0xff]);
+        }
         Ok(())
     }
 

@@ -48,6 +48,28 @@ impl CheckoutFiles {
         )
     }
 
+    /// Start with the real directory and Git identity that install 27 uses.
+    pub(crate) fn prepare_install_27(&self, root: &Path) -> IoResult<PathBuf> {
+        let id = "00000000-0000-7000-8000-000000000123";
+        self.write_id(id)?;
+        self.move_to_install_27(root, "saved")
+    }
+
+    pub(crate) fn move_to_install_27(&self, root: &Path, baseline: &str) -> IoResult<PathBuf> {
+        fs::write(&self.legacy_identity, self.entry_id()?)?;
+        fs::write(self.baseline()?, baseline)?;
+        let name = self
+            .legacy_identity
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let parent = root.join(".git/cargo-berth/worktrees");
+        fs::create_dir_all(&parent)?;
+        let old = parent.join(name);
+        fs::rename(self.identity.parent().ok_or(ErrorKind::InvalidInput)?, &old)?;
+        Ok(old)
+    }
+
     pub(crate) fn entry_id(&self) -> io::Result<String> {
         let saved: EntryIdentity = serde_json::from_slice(&fs::read(&self.identity)?)?;
         Ok(saved.id)
