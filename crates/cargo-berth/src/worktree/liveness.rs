@@ -46,6 +46,7 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::CheckoutRepairs;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
@@ -269,31 +270,38 @@ impl WorktreeMarkerSweepContext {
     /// Sweep a marker against the active holders from the same reconciliation snapshot.
     pub(crate) fn sweep_coordination_run_marker(
         &self,
+        repairs: &mut CheckoutRepairs,
         is_active: impl Fn(WorktreeId, CoordinationRunId) -> bool,
-    ) -> Result<(), LedgerError> {
+    ) {
+        let directory = self.administrative_directory();
+        if repairs.blocked.contains(directory) {
+            return;
+        }
         let (worktree_id, mark) = match self.identity {
             RegisteredWorktreeIdentity::Resolved(id, mark) => (id, mark),
             RegisteredWorktreeIdentity::Missing(saved) => {
                 if matches!(RegisteredWorktreeIdentity::observe(&self.context), RegisteredWorktreeIdentity::Missing(now) if now == saved)
                 {
-                    return self.context.sweep_unidentified_git_marker(saved);
+                    self.context.sweep_unidentified_git_marker(saved, repairs);
                 }
-                return Ok(());
+                return;
             },
-            RegisteredWorktreeIdentity::Unavailable => return Ok(()),
+            RegisteredWorktreeIdentity::Unavailable => return,
         };
-        if mark
-            .verify(self.context.administrative_directory())
-            .is_err()
+        if repairs.duplicates.contains(&worktree_id)
+            || mark.verify(directory).is_err()
+            || mark.checkout(&self.context).check_directory().is_err()
         {
-            return Ok(());
+            return;
         }
-        let entry = mark.checkout(&self.context);
-        if entry.check_directory().is_err() {
-            return Ok(());
-        }
-        self.context
+        for result in self
+            .context
             .sweep_checkout_markers(mark, worktree_id, |run| is_active(worktree_id, run))
+        {
+            if let Err(error) = result {
+                repairs.marker_failure(directory, &error);
+            }
+        }
     }
 }
 
@@ -1076,6 +1084,7 @@ mod tests {
     use crate::git::RepositorySnapshot;
     use crate::ids::GitObjectId;
     use crate::ids::WorktreeKind;
+    use crate::ledger::CheckoutRepairs;
     use crate::ledger::JournalEvent;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
@@ -1131,9 +1140,11 @@ mod tests {
             )?;
         }
         for checkout in [first, second] {
-            checkout.sweep_coordination_run_marker(|id, run| {
+            let mut repairs = CheckoutRepairs::default();
+            checkout.sweep_coordination_run_marker(&mut repairs, |id, run| {
                 (id, run) == (x, first_run) || (id, run) == (y, second_run)
-            })?;
+            });
+            assert_eq!(repairs.failures, [] as [(PathBuf, String); 0]);
         }
         for (directory, run) in [(a, second_run), (b, first_run)] {
             assert_eq!(

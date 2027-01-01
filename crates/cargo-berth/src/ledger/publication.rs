@@ -3,15 +3,21 @@
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::io::Write;
 use std::path::Path;
 
+use rustix::fs as unix_fs;
+use rustix::fs::AtFlags;
+use rustix::fs::Mode;
+use rustix::fs::OFlags;
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::FileOperationError;
+use crate::ids::CoordinationRunId;
 
 fn write_temporary_file(
     file: &mut impl Write,
@@ -31,6 +37,26 @@ pub(crate) fn replace(
     bytes: &[u8],
 ) -> Result<(), FileOperationError> {
     StagedFile::write(path, temporary_path, bytes)?.commit(directory)
+}
+
+/// Keep both writes in the verified Git folder even if another process renames it.
+pub(super) fn replace_in_folder(folder: &File, name: &str, run: CoordinationRunId) -> IoResult<()> {
+    let temporary = format!("{name}.{}.tmp", Uuid::now_v7());
+    let temporary = temporary.as_str();
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let mode = Mode::from_raw_mode(0o666);
+    let mut file = File::from(unix_fs::openat(folder, temporary, flags, mode)?);
+    let mut publish = || -> IoResult<()> {
+        writeln!(file, "{run}")?;
+        file.sync_all()?;
+        unix_fs::renameat(folder, temporary, folder, name)?;
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        drop(unix_fs::unlinkat(folder, temporary, AtFlags::empty()).map_err(Error::from));
+        return Err(error);
+    }
+    folder.sync_all()
 }
 
 pub(super) enum FileCreation {
@@ -202,7 +228,17 @@ pub(crate) mod sync_tests {
         Fail,
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum MarkerStep {
+        Decision,
+        GitRemoval,
+    }
+
     enum SyncTarget {
+        Interleave {
+            step:   MarkerStep,
+            action: Option<Box<dyn FnOnce()>>,
+        },
         Directory {
             path:    PathBuf,
             fail_at: Option<SyncStep>,
@@ -253,8 +289,49 @@ pub(crate) mod sync_tests {
             steps: Vec::new(),
         })));
         let output = action();
-        let steps = PROBE.take().map_or_default(|probe| probe.steps);
+        let steps = PROBE.take().map_or_default(|probe| {
+            assert!(!matches!(
+                probe.target,
+                SyncTarget::Interleave {
+                    action: Some(_),
+                    ..
+                }
+            ));
+            probe.steps
+        });
         (output, steps)
+    }
+
+    pub(crate) fn at_marker_step<T>(
+        step: MarkerStep,
+        action: impl FnOnce() + 'static,
+        publish: impl FnOnce() -> T,
+    ) -> T {
+        let target = SyncTarget::Interleave {
+            step,
+            action: Some(Box::new(action)),
+        };
+        observe_syncs(target, publish).0
+    }
+
+    pub(in crate::ledger) fn marker_step(step: MarkerStep) {
+        let action = PROBE.with_borrow_mut(|probe| {
+            let SyncTarget::Interleave {
+                step: expected,
+                action,
+            } = &mut probe.as_mut()?.target
+            else {
+                return None;
+            };
+            if *expected == step {
+                action.take()
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            action();
+        }
     }
 
     pub(crate) fn replace_marker_during_sync<T>(

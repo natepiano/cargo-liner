@@ -903,6 +903,20 @@ impl Cli {
         status
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_command(verb: &str) -> Result<Box<OutputEnvelope>, String> {
+        let command = Self::try_parse_from([BINARY_NAME, verb, "file:new.rs", "--json"])
+            .map_err(|error| error.to_string())?
+            .command;
+        let format = command.output_format();
+        let CommandOutputOwnership::CallerRendersResponse(output) =
+            command.execute(format, &RecoveryCommandLine::current_process())
+        else {
+            return Err(format!("{verb} did not return an envelope"));
+        };
+        Ok(output)
+    }
+
     fn dispatch(self) -> ExitCode {
         self.command.invocation().select_harness_session();
         if !self.command.prepares_ledger_itself()

@@ -36,6 +36,12 @@ use super::checkout_names::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
 use super::identity::RecordedIdentity;
 use super::publication;
+#[cfg(test)]
+use super::publication::sync_tests;
+#[cfg(test)]
+use super::publication::sync_tests::MarkerStep;
+use super::worktree_context::MarkerRestore;
+use super::worktree_context::MarkerUpdate;
 use super::worktree_context::WorktreeContext;
 use crate::ids::CoordinationRunId;
 use crate::ids::WorktreeId;
@@ -53,8 +59,52 @@ type RepairFailure = (PathBuf, String);
 
 #[derive(Default)]
 pub(crate) struct CheckoutRepairs {
+    pub(crate) duplicates:   HashSet<WorktreeId>,
+    pub(crate) blocked:      HashSet<PathBuf>,
     pub(crate) unregistered: HashSet<WorktreeId>,
     pub(crate) failures:     Vec<RepairFailure>,
+}
+
+impl CheckoutRepairs {
+    fn exclude_blocked(
+        &self,
+        legacy: &Path,
+        registrations: &mut HashMap<PathBuf, Registration>,
+        wrong_links: &mut Vec<PathBuf>,
+    ) -> HashSet<PathBuf> {
+        let mut folders = HashSet::new();
+        for directory in &self.blocked {
+            if registrations.remove(directory) != Some(Registration::Main)
+                && let Some(name) = directory.file_name()
+            {
+                folders.insert(legacy.join(name));
+            }
+        }
+        wrong_links.retain(|link| !folders.contains(link));
+        folders
+    }
+
+    pub(crate) fn marker_failure(&mut self, directory: &Path, error: &LedgerError) {
+        let path = match error {
+            LedgerError::Io(io) => io.path_or(directory),
+            _ => directory,
+        };
+        self.failures.retain(|(existing, _)| existing != path);
+        let failure = format!(
+            "{error}. Restore access or restore the run marker from a verified backup. \
+             Run cargo-berth board again."
+        );
+        self.failures.push((path.to_owned(), failure));
+    }
+}
+
+#[derive(Default)]
+struct CheckoutOwners {
+    git:               HashMap<WorktreeId, Registration>,
+    legacy_git:        HashMap<PathBuf, WorktreeId>,
+    duplicates:        HashSet<WorktreeId>,
+    deferred:          HashSet<WorktreeId>,
+    unknown_git_owner: bool,
 }
 
 /// The ledger directory for a checkout.
@@ -132,11 +182,34 @@ impl ResolvedCheckout<'_> {
             && self.registration.verify(directory).is_ok()
     }
 
+    // A Git marker can hide an unreadable destination. Check both before a cover replaces it.
+    pub(super) fn cover_update(
+        self,
+        keep: impl Fn(CoordinationRunId) -> bool,
+    ) -> Result<MarkerUpdate, LedgerError> {
+        let read = |path: &Path| {
+            read_marker_file(path).map_err(LedgerError::io_at("read the checkout run marker", path))
+        };
+        let git = read(&self.context.git_marker())?;
+        let entry = read(&self.registration.checkout(self.context).run_marker(self.id))?;
+        let selected = match (git, entry) {
+            (MarkerFile::Absent, MarkerFile::Absent) => read(&self.context.git_marker())?,
+            (MarkerFile::Absent, entry) => entry,
+            (git, _) => git,
+        };
+        Ok(match selected {
+            MarkerFile::Absent => MarkerUpdate::Create,
+            MarkerFile::Present(run, _) if keep(run) => MarkerUpdate::Stop(MarkerRestore::Changed),
+            MarkerFile::Present(..) | MarkerFile::Damaged => MarkerUpdate::Replace,
+        })
+    }
+
     /// The ledger lock protects the copy until Git no longer supplies the run.
     fn migrate_marker(
         self,
         entry: &CheckoutEntry,
         active: &impl Fn(WorktreeId, CoordinationRunId) -> bool,
+        can_migrate: bool,
     ) -> Result<(), LedgerError> {
         let git = self.context.git_marker();
         let failure = |error| LedgerError::io("move the Git run marker", &git, error);
@@ -155,8 +228,17 @@ impl ResolvedCheckout<'_> {
         let path = entry.run_marker(self.id);
         let saved = read_marker_file(&path)
             .map_err(LedgerError::io_at("read the entry run marker", &path))?;
-        if matches!(saved, MarkerFile::Present(other, _) if other != run && active(self.id, other))
+        if let MarkerFile::Present(other, _) = &saved
+            && *other != run
+            && active(self.id, *other)
         {
+            return Err(failure(Error::other(format!(
+                "Git selects active run {run}. {} names active run {other}. \
+                 Verify which run owns the work. Use the locked selection in Return to install 27.",
+                path.display()
+            ))));
+        }
+        if !can_migrate || !self.registration.link_matches(self.context) {
             return Ok(());
         }
         entry.verify(self.context, self.registration, &self.expected())?;
@@ -178,12 +260,7 @@ impl ResolvedCheckout<'_> {
         if current != text {
             return Err(failure(Error::other("the Git run changed")));
         }
-        self.remove_git_marker(&folder)?;
-        // Install 27 can remove the entry after its Git write. Never replace a newer entry.
-        if missing(&path) {
-            self.context.create_missing_marker(entry, self.id, run)?;
-        }
-        Ok(())
+        self.remove_git_marker(&folder, entry, run)
     }
 
     /// A quick claim can precede the first complete pass over install 27 files.
@@ -214,14 +291,57 @@ impl ResolvedCheckout<'_> {
         Ok(())
     }
 
-    pub(super) fn remove_git_marker(self, folder: &File) -> Result<(), LedgerError> {
+    pub(super) fn finish_publication(
+        self,
+        entry: &CheckoutEntry,
+        run: CoordinationRunId,
+        decide: impl FnOnce(Self) -> MarkerUpdate,
+    ) -> Result<(), LedgerError> {
+        let linked = self.registration.ensure_link(self.context);
+        let path = self.context.git_marker();
+        if linked && missing(&path) {
+            return Ok(());
+        }
+        let directory = self.context.administrative_directory();
+        let folder = self
+            .registration
+            .open_checked(directory)
+            .map_err(LedgerError::io_at("verify the Git directory", directory))?;
+        if let MarkerUpdate::Stop(_) = decide(self) {
+            return Ok(());
+        }
+        if linked {
+            return self.remove_git_marker(&folder, entry, run);
+        }
+        // Install 27 cannot see the entry. Keep its first choice current.
+        publication::replace_in_folder(&folder, COORDINATION_RUN_MARKER_FILE_NAME, run)
+            .map_err(LedgerError::io_at("publish the Git run marker", &path))
+    }
+
+    fn remove_git_marker(
+        self,
+        folder: &File,
+        entry: &CheckoutEntry,
+        run: CoordinationRunId,
+    ) -> Result<(), LedgerError> {
         let git = self.context.git_marker();
         unix_fs::unlinkat(folder, COORDINATION_RUN_MARKER_FILE_NAME, AtFlags::empty())
             .map_err(|error| LedgerError::io("remove the Git run marker", &git, error.into()))?;
         publication::sync_open_directory(folder, &git).map_err(LedgerError::io_at(
             "sync the Git directory",
             self.context.administrative_directory(),
-        ))
+        ))?;
+        #[cfg(test)]
+        sync_tests::marker_step(MarkerStep::GitRemoval);
+        // Install 27 can remove the entry after its Git write. Never replace a newer entry.
+        let path = entry.run_marker(self.id);
+        match path.symlink_metadata() {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.context.create_missing_marker(entry, self.id, run)
+            },
+            Err(error) => Err(LedgerError::io("verify the entry run marker", &path, error)),
+        }
     }
 
     fn remove_git_identity(self) {
@@ -265,8 +385,34 @@ impl Registration {
                 .is_ok_and(|path| path == self.entry(Path::new("..")))
     }
 
+    fn ensure_link(self, context: &WorktreeContext) -> bool {
+        if self == Self::Main {
+            return true;
+        }
+        let directory = context.administrative_directory();
+        let ledger = context.ledger_directory();
+        let Ok(link) = link_path(&ledger, directory) else {
+            return false;
+        };
+        match fs::read_link(link) {
+            Ok(target) => target == self.entry(Path::new("..")),
+            Err(error) if error.kind() == ErrorKind::NotFound => self
+                .install_link(&ledger, directory)
+                .and_then(|()| publication::sync_parent(&ledger.join(LINKED)))
+                .and_then(|()| publication::sync_parent(&ledger))
+                .is_ok(),
+            Err(_) => false,
+        }
+    }
+
     fn install_link(self, ledger: &Path, directory: &Path) -> IoResult<()> {
         let link = link_path(ledger, directory)?;
+        if link
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err(Error::other("a file blocks the checkout link"));
+        }
         let current = Self::linked(&directory.join("commondir"))?;
         if current != self {
             return Err(io::Error::other("the registration changed"));
@@ -442,18 +588,22 @@ impl CheckoutEntry {
         active: impl Fn(WorktreeId, CoordinationRunId) -> bool,
     ) -> Result<CheckoutRepairs, RepairFailure> {
         let ledger = common.join(LEDGER_DIRECTORY_NAME);
-        let registrations =
+        let mut registrations =
             registrations(common).map_err(|error| (common.join(LINKED), error.to_string()))?;
-        let (old, wrong_links) = Self::old_entries(common, &ledger, &registrations)?;
-        let mut owners = if old.is_empty() {
-            HashMap::new()
-        } else {
-            Self::git_owners(&registrations)?
-        };
+        let (mut old, mut wrong_links) = Self::old_entries(common, &ledger, &registrations)?;
+        let checkouts: Vec<_> = checkouts.collect();
         let mut repairs = CheckoutRepairs::default();
-        let unregistered = &mut repairs.unregistered;
+        let mut owners = Self::git_owners(
+            &ledger,
+            &registrations,
+            &checkouts,
+            !old.is_empty(),
+            &mut repairs,
+        );
         let legacy = ledger.join(LINKED);
-        let mut legacy_failed = false;
+        let blocked = repairs.exclude_blocked(&legacy, &mut registrations, &mut wrong_links);
+        // A missing owner could still need any file in an old directory.
+        let mut legacy_failed = owners.unknown_git_owner && !old.is_empty();
         let failure = |path: &Path, error: Error| (path.to_owned(), error.to_string());
         for link in wrong_links {
             if let Err(error) = fs::remove_file(&link) {
@@ -461,81 +611,108 @@ impl CheckoutEntry {
             }
         }
         let mut identities = HashMap::new();
+        if owners.unknown_git_owner {
+            old.clear();
+        }
         for source in old {
-            if let Err(error) =
-                source.sort_files(&ledger, &owners, &held, unregistered, &mut identities)
-            {
+            if let Err(error) = source.sort_files(
+                &ledger,
+                &mut owners,
+                &held,
+                &mut repairs,
+                &mut identities,
+                blocked.contains(&source.0),
+            ) {
                 legacy_failed |= source.0.starts_with(&legacy);
-                repairs.failures.push(failure(&source.0, error));
+                repairs.failures.push(error);
             }
         }
+        let unregistered = &mut repairs.unregistered;
         let mut pending = Vec::new();
         for checkout in checkouts {
-            owners.remove(&checkout.id);
             let directory = checkout.context.administrative_directory();
-            let entry = checkout.registration.checkout(checkout.context);
-            if registrations.get(directory) != Some(&checkout.registration)
-                || entry.check_directory().is_err()
+            if owners.duplicates.contains(&checkout.id)
+                || registrations.get(directory) != Some(&checkout.registration)
             {
                 continue;
             }
-            if let Err(error) = entry.sort_current(&ledger, checkout.id, &held, unregistered) {
+            owners.git.remove(&checkout.id);
+            let entry = checkout.registration.checkout(checkout.context);
+            if let Err(error) = entry.check_directory() {
                 repairs.failures.push(failure(&entry.0, error));
                 continue;
             }
-            if checkout.needs_migration() {
-                match entry.migrate(checkout, &held, unregistered) {
-                    Ok(()) => pending.push(checkout),
-                    Err(error) => repairs.failures.push(entry.migration_failure(&error)),
-                }
-            } else {
-                if checkout.context.git_marker().is_file() {
-                    pending.push(checkout);
-                }
-                if directory.join(LEGACY_BASELINE).is_file()
-                    && matches!(
-                        RecordedIdentity::git(directory),
-                        Ok(RecordedIdentity::Absent)
-                    )
-                    && entry.read().is_ok_and(|saved| saved == checkout.expected())
-                {
-                    drop(entry.baseline_path(directory, checkout.id));
-                }
-            }
-        }
-        // Keep the old record until the destination contains a durable identity.
-        for (id, sources) in identities {
-            let has_legacy = sources.iter().any(|source| source.starts_with(&legacy));
-            if let Some(owner) = owners.get(&id) {
-                // A prunable registration can have a Git identity without a checkout.
-                let entry = Self(owner.entry(&ledger));
-                if let Err(error) = entry.sync_owner(id, *owner) {
-                    legacy_failed |= has_legacy;
-                    repairs.failures.push(failure(&entry.0, error));
-                    continue;
-                }
-            } else if !pending.iter().any(|checkout| checkout.id == id) {
-                legacy_failed |= has_legacy;
+            if let Err(error) = entry.sort_current(
+                &ledger,
+                checkout.id,
+                &owners.duplicates,
+                &held,
+                unregistered,
+            ) {
+                repairs.failures.push(failure(&entry.0, error));
                 continue;
             }
-            for source in sources {
-                if let Err(error) = fs::remove_dir_all(&source) {
-                    legacy_failed |= source.starts_with(&legacy);
-                    repairs.failures.push(failure(&source, error));
-                }
+            match entry.prepare_migration(checkout, &owners.duplicates, &held, unregistered) {
+                Ok(true) => pending.push(checkout),
+                Ok(false) => {},
+                Err(error) => repairs.failures.push(entry.migration_failure(&error)),
             }
         }
+        Self::finish_sources(
+            &ledger,
+            &owners,
+            identities,
+            &pending,
+            &mut legacy_failed,
+            &mut repairs.failures,
+        );
         Self::restore_links(&ledger, registrations, &mut repairs.failures);
         if let Err(error) = Self::finish_migrations(
             common,
             pending,
             legacy_failed,
+            &owners.deferred,
             &active,
             &mut repairs.failures,
         ) {
             repairs.failures.push(error);
         }
+        repairs.duplicates = owners.duplicates;
         Ok(repairs)
+    }
+
+    fn finish_sources(
+        ledger: &Path,
+        owners: &CheckoutOwners,
+        identities: HashMap<WorktreeId, Vec<PathBuf>>,
+        pending: &[ResolvedCheckout<'_>],
+        legacy_failed: &mut bool,
+        failures: &mut Vec<RepairFailure>,
+    ) {
+        let legacy = ledger.join(LINKED);
+        let failure = |path: &Path, error: Error| (path.to_owned(), error.to_string());
+        // Keep the old record until the destination contains a durable identity.
+        for (id, sources) in identities {
+            let has_legacy = sources.iter().any(|source| source.starts_with(&legacy));
+            if let Some(owner) = owners.git.get(&id) {
+                // A prunable registration can have a Git identity without a checkout.
+                let entry = Self(owner.entry(ledger));
+                if let Err(error) = entry.sync_owner(id, *owner) {
+                    *legacy_failed |= has_legacy;
+                    failures.push(failure(&entry.0, error));
+                    continue;
+                }
+            } else if !pending.iter().any(|checkout| checkout.id == id) {
+                *legacy_failed |= has_legacy;
+                continue;
+            }
+            for source in sources {
+                if let Err(error) = fs::remove_dir_all(&source) {
+                    *legacy_failed |= source.starts_with(&legacy);
+                    failures.push(failure(&source, error));
+                }
+            }
+        }
     }
 
     fn restore_links(
@@ -544,33 +721,169 @@ impl CheckoutEntry {
         failures: &mut Vec<RepairFailure>,
     ) {
         for (directory, registration) in registrations {
+            if registration == Registration::Main {
+                continue;
+            }
+            let Ok(link) = link_path(ledger, &directory) else {
+                continue;
+            };
             let entry = Self(registration.entry(ledger));
-            if registration != Registration::Main
-                && entry.check_directory().is_ok()
+            match link.symlink_metadata() {
+                Ok(metadata) if metadata.is_file() => {
+                    let step = "A file blocks the checkout link. Save the file elsewhere. \
+                                Run cargo-berth board again.";
+                    failures.push((link, String::from(step)));
+                    continue;
+                },
+                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                _ => continue,
+            }
+            if entry.check_directory().is_ok()
                 && entry.identity_path().is_file()
-                && link_path(ledger, &directory).is_ok_and(|link| missing(&link))
                 && let Err(error) = registration.install_link(ledger, &directory)
             {
-                failures.push((directory, error.to_string()));
+                failures.push((link, error.to_string()));
             }
         }
     }
 
     fn git_owners(
+        ledger: &Path,
         registrations: &HashMap<PathBuf, Registration>,
-    ) -> Result<HashMap<WorktreeId, Registration>, RepairFailure> {
-        let mut owners = HashMap::new();
+        checkouts: &[ResolvedCheckout<'_>],
+        has_old: bool,
+        repairs: &mut CheckoutRepairs,
+    ) -> CheckoutOwners {
+        let resolved: HashMap<_, _> = checkouts
+            .iter()
+            .map(|c| (c.context.administrative_directory(), c))
+            .collect();
+        let mut owners = CheckoutOwners::default();
+        let mut first = HashMap::new();
+        let mut duplicates = HashMap::<WorktreeId, Vec<(&Path, Registration)>>::new();
         for (directory, registration) in registrations {
-            if let RecordedIdentity::Present(id) = RecordedIdentity::git(directory)
-                .map_err(|e| (directory.join(WORKTREE_ID_FILE_NAME), e.to_string()))?
-            {
-                registration
-                    .verify(directory)
-                    .map_err(|e| (directory.join("commondir"), e.to_string()))?;
-                owners.insert(id, *registration);
+            let git = directory.join(WORKTREE_ID_FILE_NAME);
+            let saved = resolved
+                .get(directory.as_path())
+                .filter(|c| c.registration == *registration);
+            let identity = if has_old || !missing(&git) {
+                RecordedIdentity::git(directory).map_err(|error| (git, error.to_string()))
+            } else {
+                Ok(RecordedIdentity::Absent)
+            };
+            let from_git = !matches!(&identity, Ok(RecordedIdentity::Absent));
+            let owner = identity.and_then(|identity| {
+                if let RecordedIdentity::Present(id) = identity {
+                    if has_old {
+                        registration
+                            .verify(directory)
+                            .map_err(|e| (directory.join("commondir"), e.to_string()))?;
+                    }
+                    if saved.is_none() {
+                        let entry = Self(registration.entry(ledger));
+                        if let Err(error) = entry.check_directory() {
+                            repairs.failures.push((entry.0, error.to_string()));
+                            repairs.blocked.insert(directory.clone());
+                        }
+                    }
+                    if has_old
+                        && *registration != Registration::Main
+                        && let Ok(path) = link_path(ledger, directory)
+                    {
+                        owners.legacy_git.insert(path, id);
+                    }
+                    owners.git.insert(id, *registration);
+                    return Ok(RecordedIdentity::Present(id));
+                }
+                if let Some(checkout) = saved {
+                    return Ok(RecordedIdentity::Present(checkout.id));
+                }
+                // A prunable registration can have an entry without a live checkout.
+                let entry = Self(registration.entry(ledger));
+                entry
+                    .check_directory()
+                    .map_err(|e| (entry.0.clone(), e.to_string()))?;
+                entry
+                    .observe(registration.mark())
+                    .map_err(|e| (entry.identity_path(), e.to_string()))
+            });
+            let id = match owner {
+                Ok(RecordedIdentity::Present(id)) => id,
+                Ok(RecordedIdentity::Absent) => continue,
+                Err((path, error)) => {
+                    owners.unknown_git_owner |= from_git;
+                    repairs.blocked.insert(directory.clone());
+                    let step = "Restore access or recover the identity from a verified backup. \
+                                Run cargo-berth board again.";
+                    repairs.failures.push((path, format!("{error}. {step}")));
+                    continue;
+                },
+            };
+            let current = (directory.as_path(), *registration);
+            if let Some(previous) = first.insert(id, current) {
+                duplicates
+                    .entry(id)
+                    .or_insert_with(|| vec![previous])
+                    .push(current);
+                owners.git.remove(&id);
+                owners.duplicates.insert(id);
             }
         }
-        Ok(owners)
+        for (id, mut copies) in duplicates {
+            copies.sort_by_key(|(directory, _)| *directory);
+            repairs
+                .blocked
+                .extend(copies.iter().map(|(path, _)| path.to_path_buf()));
+            repairs
+                .failures
+                .push(Self::duplicate_failure(ledger, id, &copies));
+        }
+        owners
+    }
+
+    fn duplicate_failure(
+        ledger: &Path,
+        id: WorktreeId,
+        copies: &[(&Path, Registration)],
+    ) -> RepairFailure {
+        let mut files = Vec::new();
+        let mut first_identity = None;
+        for (directory, registration) in copies {
+            let git = directory.join(WORKTREE_ID_FILE_NAME);
+            let entry = Self(registration.entry(ledger));
+            let saved = entry
+                .check_directory()
+                .map_err(LedgerError::io_at("verify the checkout entry", &entry.0))
+                .and_then(|()| entry.observe(registration.mark()));
+            let records = [
+                (git, RecordedIdentity::git(directory)),
+                (entry.identity_path(), saved),
+            ];
+            for (path, record) in records {
+                match record {
+                    Ok(RecordedIdentity::Absent) => {},
+                    Ok(RecordedIdentity::Present(found)) if found == id => {
+                        files.push(format!(
+                            "Remove {} only if it belongs to the copy.",
+                            path.display()
+                        ));
+                        first_identity.get_or_insert(path);
+                    },
+                    Ok(RecordedIdentity::Present(found)) => {
+                        files.push(format!("Keep {}. It holds ID {found}.", path.display()));
+                    },
+                    Err(error) => files.push(format!("Keep {}. {error}.", path.display())),
+                }
+            }
+        }
+        let path = first_identity.unwrap_or_else(|| ledger.to_owned());
+        let failure = format!(
+            "These registrations share checkout ID {id}. Identify the copy. \
+             In its Git directory only, remove {COORDINATION_RUN_MARKER_FILE_NAME} \
+             and {LEGACY_BASELINE} if present. {} Run cargo-berth board in the copy.",
+            files.join(" ")
+        );
+        (path, failure)
     }
 
     fn old_entries(
@@ -619,29 +932,63 @@ impl CheckoutEntry {
         publication::sync_existing(&self.0, &self.identity_path()).map_err(io::Error::other)
     }
 
+    fn source_owner(
+        &self,
+        file: &DirEntry,
+        owners: &CheckoutOwners,
+    ) -> Result<WorktreeId, RepairFailure> {
+        let failure = |error: Error| {
+            let message = format!(
+                "Cannot read {}. {error}. Compare this folder with the open reservations on the board. \
+                 Remove the folder only when no reservation needs it.",
+                file.path().display()
+            );
+            (self.0.clone(), message)
+        };
+        // Removing a directory at identity.json could destroy unrelated files.
+        if !file.file_type().map_err(failure)?.is_file() {
+            return Err(failure(Error::other(
+                "identity.json must be a regular file",
+            )));
+        }
+        match self.read() {
+            Ok(owner) => Ok(owner.id),
+            Err(error) => owners
+                .legacy_git
+                .get(&self.0)
+                .copied()
+                .filter(|id| !owners.duplicates.contains(id))
+                .ok_or_else(|| failure(error)),
+        }
+    }
+
     fn sort_files(
         &self,
         ledger: &Path,
-        owners: &HashMap<WorktreeId, Registration>,
+        owners: &mut CheckoutOwners,
         held: &impl Fn(WorktreeId) -> bool,
-        unregistered: &mut HashSet<WorktreeId>,
+        repairs: &mut CheckoutRepairs,
         identities: &mut HashMap<WorktreeId, Vec<PathBuf>>,
-    ) -> IoResult<()> {
-        #[derive(Deserialize)]
-        struct Owner {
-            id: WorktreeId,
-        }
-        let files = fs::read_dir(&self.0)?.collect::<IoResult<Vec<_>>>()?;
-        // Read the record before moving any file from this directory.
-        let saved = match files.iter().find(|file| file.file_name() == IDENTITY) {
-            Some(file) if file.file_type()?.is_file() => {
-                serde_json::from_slice::<Owner>(&fs::read(file.path())?)
-                    .ok()
-                    .map(|owner| owner.id)
+        blocked: bool,
+    ) -> Result<(), RepairFailure> {
+        let failure = |error: Error| (self.0.clone(), error.to_string());
+        let files = fs::read_dir(&self.0)
+            .and_then(Iterator::collect::<IoResult<Vec<_>>>)
+            .map_err(failure)?;
+        // A damaged record can hide another checkout's only marker or baseline.
+        let saved = files
+            .iter()
+            .find(|file| file.file_name() == IDENTITY)
+            .map(|file| self.source_owner(file, owners))
+            .transpose();
+        let (saved, blocked) = match saved {
+            Ok(id) => (id, blocked),
+            Err(error) => {
+                repairs.failures.push(error);
+                (None, true)
             },
-            _ => None,
         };
-        let mut keep = false;
+        let mut keep = blocked;
         let mut record = None;
         for file in files {
             let name = file.file_name();
@@ -652,30 +999,39 @@ impl CheckoutEntry {
                 Self::file_owner(&text)
             };
             let Some(id) = id else { continue };
-            let target = if let Some(owner) = owners.get(&id) {
+            // An exchanged directory can hold another checkout's only marker or baseline.
+            if blocked {
+                owners.deferred.insert(id);
+                continue;
+            }
+            if owners.duplicates.contains(&id) {
+                keep = true;
+                continue;
+            }
+            let target = if let Some(owner) = owners.git.get(&id) {
                 if text == IDENTITY {
                     record = Some(id);
                     continue;
                 }
                 Self(owner.entry(ledger))
             } else if held(id) {
-                unregistered.insert(id);
+                repairs.unregistered.insert(id);
                 Self(ledger.join(CHECKOUTS).join(id.to_string()))
             } else {
-                fs::remove_file(file.path())?;
+                fs::remove_file(file.path()).map_err(failure)?;
                 continue;
             };
             if self.0 == target.0 {
                 keep = true;
                 continue;
             }
-            target.receive(&file.path())?;
+            target.receive(&file.path()).map_err(failure)?;
         }
         if !keep {
             if let Some(id) = record {
                 identities.entry(id).or_default().push(self.0.clone());
             } else {
-                fs::remove_dir_all(&self.0)?;
+                fs::remove_dir_all(&self.0).map_err(failure)?;
             }
         }
         Ok(())
@@ -711,6 +1067,7 @@ impl CheckoutEntry {
         common: &Path,
         pending: Vec<ResolvedCheckout<'_>>,
         legacy_failed: bool,
+        deferred: &HashSet<WorktreeId>,
         active: &impl Fn(WorktreeId, CoordinationRunId) -> bool,
         failures: &mut Vec<RepairFailure>,
     ) -> Result<(), RepairFailure> {
@@ -728,19 +1085,17 @@ impl CheckoutEntry {
         sync(&ledger)?;
         sync(common)?;
         for checkout in pending {
-            if !legacy_failed || checkout.registration == Registration::Main {
-                let entry = checkout.registration.checkout(checkout.context);
-                if !checkout.registration.link_matches(checkout.context) {
-                    continue;
-                }
-                if let Err(error) = checkout.migrate_marker(&entry, active) {
-                    failures.push(entry.migration_failure(&error));
-                    continue;
-                }
-                // Keep the old identity while Git still selects a different active run.
-                if missing(&checkout.context.git_marker()) {
-                    checkout.remove_git_identity();
-                }
+            // A deferred folder can hold another active run that needs the entry marker.
+            let can_migrate = (!legacy_failed || checkout.registration == Registration::Main)
+                && !deferred.contains(&checkout.id);
+            let entry = checkout.registration.checkout(checkout.context);
+            if let Err(error) = checkout.migrate_marker(&entry, active, can_migrate) {
+                failures.push(entry.migration_failure(&error));
+                continue;
+            }
+            // Keep the old identity while Git still selects a different active run.
+            if can_migrate && missing(&checkout.context.git_marker()) {
+                checkout.remove_git_identity();
             }
         }
         Ok(())
@@ -754,17 +1109,36 @@ impl CheckoutEntry {
         (path.to_owned(), error.to_string())
     }
 
-    fn migrate(
+    /// Return true when the pass can finish migration after the shared directory sync.
+    fn prepare_migration(
         &self,
         checkout: ResolvedCheckout<'_>,
+        duplicates: &HashSet<WorktreeId>,
         held: &impl Fn(WorktreeId) -> bool,
         unregistered: &mut HashSet<WorktreeId>,
-    ) -> Result<(), LedgerError> {
+    ) -> Result<bool, LedgerError> {
+        if !checkout.needs_migration() {
+            let directory = checkout.context.administrative_directory();
+            if directory.join(LEGACY_BASELINE).is_file()
+                && matches!(
+                    RecordedIdentity::git(directory),
+                    Ok(RecordedIdentity::Absent)
+                )
+                && self.read().is_ok_and(|saved| saved == checkout.expected())
+            {
+                drop(self.baseline_path(directory, checkout.id));
+            }
+            return Ok(checkout.context.git_marker().is_file());
+        }
         let expected = checkout.expected();
         if let RecordedIdentity::Present(id) = self.observe(expected.mark)? {
             if id == expected.id {
-                return publication::sync_existing(&self.0, &self.identity_path())
-                    .map_err(LedgerError::Io);
+                publication::sync_existing(&self.0, &self.identity_path())
+                    .map_err(LedgerError::Io)?;
+                return Ok(true);
+            }
+            if duplicates.contains(&id) {
+                return Ok(false);
             }
             if held(id) {
                 let ledger = checkout.context.ledger_directory();
@@ -776,7 +1150,8 @@ impl CheckoutEntry {
                 unregistered.insert(id);
             }
         }
-        self.publish(&expected)
+        self.publish(&expected)?;
+        Ok(true)
     }
 
     fn publish(&self, identity: &CheckoutIdentity) -> Result<(), LedgerError> {
@@ -812,6 +1187,7 @@ impl CheckoutEntry {
         &self,
         ledger: &Path,
         current: WorktreeId,
+        duplicates: &HashSet<WorktreeId>,
         held: &impl Fn(WorktreeId) -> bool,
         unregistered: &mut HashSet<WorktreeId>,
     ) -> IoResult<()> {
@@ -820,7 +1196,7 @@ impl CheckoutEntry {
             let name = file.file_name();
             let text = name.to_string_lossy();
             if let Some(id) = Self::file_owner(&text) {
-                if id == current {
+                if id == current || duplicates.contains(&id) {
                     continue;
                 }
                 if held(id) {
@@ -892,8 +1268,11 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::fs::File;
+    use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
+    use std::time::Duration;
+    use std::time::UNIX_EPOCH;
 
     use super::CheckoutEntry;
     use super::Registration;
@@ -913,17 +1292,29 @@ mod tests {
     use crate::ledger::constants::REPO_INSTANCE_ID_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::publication::sync_tests;
+    use crate::ledger::publication::sync_tests::MarkerStep;
     use crate::ledger::publication::sync_tests::SyncStep;
     use crate::ledger::test_support;
     use crate::reservation::ReleaseDisposition;
 
     #[test]
-    fn a_missing_birth_time_names_the_disk_and_registration() {
-        let path = std::path::Path::new("/repo/.git/worktrees/lane/commondir");
-        assert_eq!(
-            Registration::missing_birth(path).to_string(),
-            "No birth time for /repo/.git/worktrees/lane/commondir. cargo-berth cannot work on this disk."
-        );
+    fn a_missing_birth_time_names_the_disk_and_registration() -> Result<(), Box<dyn Error>> {
+        let path = Path::new("/repo/.git/worktrees/lane/commondir");
+        for created in [
+            Err(ErrorKind::Unsupported.into()),
+            Ok(UNIX_EPOCH),
+            Ok(UNIX_EPOCH - Duration::from_secs(1)),
+        ] {
+            let Err(error) = Registration::birth_time(path, &created) else {
+                return Err("accepted an invalid birth time".into());
+            };
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(
+                error.to_string(),
+                "No birth time for /repo/.git/worktrees/lane/commondir. cargo-berth cannot work on this disk."
+            );
+        }
+        Ok(())
     }
 
     fn assert_repairs(repairs: &super::CheckoutRepairs, failed: Option<&Path>) {
@@ -979,6 +1370,15 @@ mod tests {
             MarkerRestore::OtherGitRun
         );
         check_selection_syncs(checkout, &entry, old, other, next)?;
+        fs::write(&git, old.to_string())?;
+        let removed = marker.clone();
+        sync_tests::at_marker_step(
+            MarkerStep::GitRemoval,
+            move || assert!(fs::remove_file(removed).is_ok()),
+            || context.publish_coordination_run_marker(id, next),
+        )?;
+        assert!(!git.try_exists()?);
+        assert_eq!(fs::read_to_string(&marker)?.trim(), next.to_string());
         let JournalOperation::Claim { reservation_id, .. } = claim.operation else {
             return Err("missing original claim".into());
         };
