@@ -178,15 +178,13 @@ impl BindingScan {
         if self.unread_binding(scope, rename) {
             return Err(EditRefusal::Unproved);
         }
-        let macros = self.macros.iter().filter(|&&(bang, finish)| {
+        let mut macros = self.macros.iter().filter(|&&(bang, finish)| {
             scope
                 .ranges
                 .iter()
                 .any(|range| range.start < finish && bang < range.end)
         });
-        if matches!(capture_edit, CaptureEdit::Edited) && self.uncertain_format_macros()
-            || self.uncertain_macro_origins() && macros.clone().next().is_some()
-        {
+        if matches!(capture_edit, CaptureEdit::Edited) && self.uncertain_format_macros() {
             return Err(EditRefusal::Unproved);
         }
         if scope.ranges.iter().cloned().flatten().any(|index| {
@@ -216,9 +214,12 @@ impl BindingScan {
                 return Err(EditRefusal::Unproved);
             }
         }
-        if macros.clone().any(|&(bang, _)| {
+        let uncertain = self.uncertain_macro_origins();
+        if macros.any(|&(bang, _)| {
             let name = self.lead(bang);
-            matches!(name, "concat" | "stringify") || !STANDARD_EXPRESSION_MACROS.contains(&name)
+            uncertain.contains(&bang)
+                || matches!(name, "concat" | "stringify")
+                || !STANDARD_EXPRESSION_MACROS.contains(&name)
         }) {
             return Err(EditRefusal::Unproved);
         }
