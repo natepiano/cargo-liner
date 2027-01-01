@@ -14,6 +14,8 @@ use crate::lint::LintStatus;
 use crate::project::CratesIoRelease;
 use crate::project::DiskMeasurement;
 use crate::project::GithubRunCount;
+use crate::project::NonRustProject;
+use crate::project::ProjectName;
 use crate::project::RootItem;
 use crate::project::Visibility;
 use crate::scan::BackgroundMsg;
@@ -238,9 +240,9 @@ fn crates_io_values_keep_the_structure_divider_and_path_width() -> anyhow::Resul
 
 #[test]
 fn deleted_non_rust_details_keep_the_project_fields() -> anyhow::Result<()> {
-    let project = RootItem::NonRust(crate::project::NonRustProject::new(
+    let project = RootItem::NonRust(NonRustProject::new(
         crate::project::AbsolutePath::from(PROJECT_PATH),
-        Some(PROJECT.to_string()),
+        ProjectName::Named(PROJECT.to_string()),
     ));
     let mut config = crate::config::CargoPortConfig::default();
     config.tui.include_non_rust = NonRustInclusion::Include;

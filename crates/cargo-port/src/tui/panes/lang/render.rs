@@ -169,6 +169,7 @@ mod tests {
     use std::path::Path;
 
     use crate::project::LanguageStats;
+    use crate::project::ProjectLanguageScan;
     use crate::tui::panes::PaneId;
     use crate::tui::test_support;
 
@@ -179,7 +180,7 @@ mod tests {
         app.project_list
             .at_path_mut(Path::new(test_support::PROJECT_PATH))
             .expect_found("the fixture project")
-            .language_stats = Some(LanguageStats {
+            .language_stats = ProjectLanguageScan::Collected(LanguageStats {
             entries: Vec::new(),
         });
         let buffer = test_support::draw_pane(&mut app, PaneId::Lang, 50)?;

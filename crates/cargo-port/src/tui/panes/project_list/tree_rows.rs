@@ -13,6 +13,7 @@ use crate::project::GitStatus;
 use crate::project::LiveWorktreeSelection;
 use crate::project::Package;
 use crate::project::ProjectFields;
+use crate::project::ProjectLanguageScan;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::VendoredPackage;
@@ -631,7 +632,10 @@ fn render_root_item(
         item.lang_icon()
     } else {
         (match ctx.project_list.at_path(item.path()) {
-            Found(p) => p.language_stats.as_ref(),
+            Found(p) => match &p.language_stats {
+                ProjectLanguageScan::AwaitingResult => None,
+                ProjectLanguageScan::Collected(stats) => Some(stats),
+            },
             UnknownPath | StaleRoute => None,
         })
         .and_then(|ls| ls.entries.first())

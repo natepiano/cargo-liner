@@ -3,11 +3,12 @@ use std::ops::DerefMut;
 use std::path::Path;
 
 use super::git;
-use super::git::CheckoutInfo;
+use super::git::CheckoutDetection;
 use super::git::WorktreeHealth;
 use super::git::WorktreeStatus;
 use super::nodes::ProjectFields;
 use super::nodes::ProjectInfo;
+use super::nodes::ProjectName;
 use super::paths;
 use super::paths::AbsolutePath;
 use super::paths::DisplayPath;
@@ -19,13 +20,13 @@ use super::status::Visibility;
 #[derive(Clone)]
 pub(crate) struct NonRustProject {
     pub(super) path:            AbsolutePath,
-    pub(super) name:            Option<String>,
+    pub(super) name:            ProjectName<String>,
     pub(super) worktree_status: WorktreeStatus,
     pub(super) project_info:    ProjectInfo,
 }
 
 impl NonRustProject {
-    pub(crate) fn new(path: AbsolutePath, name: Option<String>) -> Self {
+    pub(crate) fn new(path: AbsolutePath, name: ProjectName<String>) -> Self {
         Self {
             path,
             name,
@@ -38,7 +39,12 @@ impl NonRustProject {
 impl ProjectFields for NonRustProject {
     fn path(&self) -> &AbsolutePath { &self.path }
 
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn name(&self) -> ProjectName<&str> {
+        match &self.name {
+            ProjectName::Unnamed => ProjectName::Unnamed,
+            ProjectName::Named(name) => ProjectName::Named(name),
+        }
+    }
 
     fn visibility(&self) -> Visibility { self.project_info.visibility }
 
@@ -46,7 +52,7 @@ impl ProjectFields for NonRustProject {
 
     fn disk_usage_bytes(&self) -> Option<u64> { self.project_info.disk.total() }
 
-    fn git_info(&self) -> Option<&CheckoutInfo> { self.project_info.local_git_state.info().into() }
+    fn git_info(&self) -> CheckoutDetection<'_> { self.project_info.local_git_state.info() }
 
     fn info(&self) -> &ProjectInfo { &self.project_info }
 
@@ -71,9 +77,9 @@ impl DerefMut for NonRustProject {
 
 /// Create a project entry for a non-Rust git repository (no `Cargo.toml`).
 pub(crate) fn from_git_dir(project_dir: &Path) -> NonRustProject {
-    let name = project_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string());
+    let name = project_dir.file_name().map_or(ProjectName::Unnamed, |n| {
+        ProjectName::Named(n.to_string_lossy().into_owned())
+    });
 
     let mut project = NonRustProject::new(AbsolutePath::from(project_dir), name);
     project.project_info.worktree_health = git::get_worktree_health(project_dir);

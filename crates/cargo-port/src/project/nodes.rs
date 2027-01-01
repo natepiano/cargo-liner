@@ -3,9 +3,10 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::cargo::PublishStatus;
 use super::constants::NOT_GIT;
 use super::git;
-use super::git::CheckoutInfo;
+use super::git::CheckoutDetection;
 use super::git::GIT_HEAD;
 use super::git::GIT_LS_TREE_COMMAND;
 use super::git::GIT_QUIET_SHORT_ARG;
@@ -29,6 +30,13 @@ use super::status::LanguageStats;
 use super::status::ProjectTestCountScan;
 use super::status::Visibility;
 
+#[derive(Clone, Default)]
+pub(crate) enum ProjectLanguageScan {
+    #[default]
+    AwaitingResult,
+    Collected(LanguageStats),
+}
+
 /// Shared metadata for all project types (Rust and non-Rust).
 ///
 /// Each project stores `path` and `name` outside `ProjectInfo`.
@@ -37,7 +45,7 @@ use super::status::Visibility;
 pub(crate) struct ProjectInfo {
     pub disk:            DiskMeasurement,
     pub local_git_state: LocalGitState,
-    pub language_stats:  Option<LanguageStats>,
+    pub language_stats:  ProjectLanguageScan,
     pub test_counts:     ProjectTestCountScan,
     pub visibility:      Visibility,
     pub worktree_health: WorktreeHealth,
@@ -50,17 +58,42 @@ impl ProjectInfo {
     pub(crate) fn for_tests() -> Self { Self::default() }
 }
 
+/// Member signatures sort unnamed entries before named entries at the same path.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ProjectName<S> {
+    #[default]
+    Unnamed,
+    Named(S),
+}
+
+pub(crate) enum CratesIoQuery<'a> {
+    NotApplicable,
+    NamedCrate(&'a str),
+}
+
+impl<'a> CratesIoQuery<'a> {
+    pub(crate) const fn of(status: PublishStatus, name: ProjectName<&'a str>) -> Self {
+        match (status, name) {
+            (PublishStatus::Publishable, ProjectName::Named(name)) => Self::NamedCrate(name),
+            (PublishStatus::Publishable, ProjectName::Unnamed)
+            | (PublishStatus::NotPublishable, ProjectName::Unnamed | ProjectName::Named(_)) => {
+                Self::NotApplicable
+            },
+        }
+    }
+}
+
 /// Shared field access for every concrete project-list node.
 ///
 /// Once a type implements this trait it participates in all generic
 /// disk/git/visibility/enrichment logic — there is no looser tier.
 pub(crate) trait ProjectFields {
     fn path(&self) -> &AbsolutePath;
-    fn name(&self) -> Option<&str>;
+    fn name(&self) -> ProjectName<&str>;
     fn visibility(&self) -> Visibility;
     fn worktree_health(&self) -> WorktreeHealth;
     fn disk_usage_bytes(&self) -> Option<u64>;
-    fn git_info(&self) -> Option<&CheckoutInfo>;
+    fn git_info(&self) -> CheckoutDetection<'_>;
     fn info(&self) -> &ProjectInfo;
     fn display_path(&self) -> DisplayPath;
     fn root_directory_name(&self) -> RootDirectoryName;
@@ -73,8 +106,8 @@ pub(crate) trait ProjectFields {
     fn worktree_status(&self) -> &WorktreeStatus;
 
     /// Crates.io package name to query, when the entry corresponds to a
-    /// publishable crate. Default `None` — opt in by overriding.
-    fn crates_io_name(&self) -> Option<&str> { None }
+    /// publishable crate. The default is `CratesIoQuery::NotApplicable`.
+    fn crates_io_name(&self) -> CratesIoQuery<'_> { CratesIoQuery::NotApplicable }
 }
 
 /// The commit the parent recorded for a submodule path.
@@ -84,6 +117,50 @@ pub(crate) enum PinnedCommit {
     #[default]
     Absent,
     Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubmoduleUrl {
+    Unspecified,
+    Declared(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubmoduleTrackingBranch {
+    Unspecified,
+    Declared(String),
+}
+
+#[derive(Clone)]
+pub(crate) enum SubmoduleRepoEnrichment {
+    NotAttached,
+    Attached(Box<GitRepo>),
+}
+
+impl SubmoduleRepoEnrichment {
+    pub(crate) fn as_ref(&self) -> Option<&GitRepo> {
+        match self {
+            Self::NotAttached => None,
+            Self::Attached(repo) => Some(repo),
+        }
+    }
+
+    pub(crate) fn as_mut(&mut self) -> Option<&mut GitRepo> {
+        match self {
+            Self::NotAttached => None,
+            Self::Attached(repo) => Some(repo),
+        }
+    }
+
+    pub(crate) fn ensure_attached(&mut self) -> &mut GitRepo {
+        match self {
+            Self::Attached(repo) => repo,
+            Self::NotAttached => {
+                *self = Self::Attached(Box::default());
+                self.ensure_attached()
+            },
+        }
+    }
 }
 
 /// A git submodule that participates as a concrete project-list node.
@@ -96,24 +173,23 @@ pub(crate) struct Submodule {
     /// Relative path within the parent repo (the `path =` value).
     pub relative_path: String,
     /// Remote URL from `.gitmodules`.
-    pub url:           Option<String>,
+    pub url:           SubmoduleUrl,
     /// Tracking branch from `.gitmodules` (if specified).
-    pub branch:        Option<String>,
+    pub branch:        SubmoduleTrackingBranch,
     /// Pinned commit SHA from `git ls-tree HEAD`.
     pub commit:        PinnedCommit,
     /// Shared metadata (git info, disk usage, etc.) — populated by
     /// background messages through the standard `at_path_mut` lookup.
     pub project_info:  ProjectInfo,
-    /// Per-repo data for the submodule's own git repo. `None` when the
-    /// submodule's working directory is missing or uninitialized, or
-    /// before `RepoInfo::get` has been invoked for this path.
-    pub git_repo:      Option<GitRepo>,
+    /// Missing or uninitialized working directories can leave the context
+    /// `NotAttached` before enrichment. `Attached` means only that a context exists.
+    pub git_repo:      SubmoduleRepoEnrichment,
 }
 
 impl ProjectFields for Submodule {
     fn path(&self) -> &AbsolutePath { &self.path }
 
-    fn name(&self) -> Option<&str> { Some(&self.name) }
+    fn name(&self) -> ProjectName<&str> { ProjectName::Named(&self.name) }
 
     fn visibility(&self) -> Visibility { self.project_info.visibility }
 
@@ -121,7 +197,7 @@ impl ProjectFields for Submodule {
 
     fn disk_usage_bytes(&self) -> Option<u64> { self.project_info.disk.total() }
 
-    fn git_info(&self) -> Option<&CheckoutInfo> { self.project_info.local_git_state.info().into() }
+    fn git_info(&self) -> CheckoutDetection<'_> { self.project_info.local_git_state.info() }
 
     fn info(&self) -> &ProjectInfo { &self.project_info }
 
@@ -158,8 +234,8 @@ impl SubmodulePins {
 struct SubmoduleDeclaration {
     name:          String,
     relative_path: String,
-    url:           Option<String>,
-    branch:        Option<String>,
+    url:           SubmoduleUrl,
+    branch:        SubmoduleTrackingBranch,
 }
 
 /// Parse `.gitmodules` and resolve pinned commits for all submodules.
@@ -185,7 +261,7 @@ pub(crate) fn get_submodules(project_root: &Path) -> Vec<Submodule> {
             url:           declaration.url,
             branch:        declaration.branch,
             project_info:  ProjectInfo::default(),
-            git_repo:      None,
+            git_repo:      SubmoduleRepoEnrichment::NotAttached,
         })
         .collect()
 }
@@ -207,16 +283,18 @@ fn parse_gitmodules(content: &str) -> Vec<SubmoduleDeclaration> {
             current = Some(SubmoduleDeclaration {
                 name:          header.to_string(),
                 relative_path: String::new(),
-                url:           None,
-                branch:        None,
+                url:           SubmoduleUrl::Unspecified,
+                branch:        SubmoduleTrackingBranch::Unspecified,
             });
         } else if let Some(ref mut entry) = current
             && let Some((key, value)) = parse_key_value(trimmed)
         {
             match key {
                 GIT_SUBMODULE_PATH_KEY => entry.relative_path = value.to_string(),
-                GIT_SUBMODULE_URL_KEY => entry.url = Some(value.to_string()),
-                GIT_SUBMODULE_BRANCH_KEY => entry.branch = Some(value.to_string()),
+                GIT_SUBMODULE_URL_KEY => entry.url = SubmoduleUrl::Declared(value.to_string()),
+                GIT_SUBMODULE_BRANCH_KEY => {
+                    entry.branch = SubmoduleTrackingBranch::Declared(value.to_string());
+                },
                 _ => {},
             }
         }
@@ -301,10 +379,13 @@ mod tests {
         assert_eq!(entries[0].name, "glTF-IBL-Sampler");
         assert_eq!(entries[0].relative_path, "glTF-IBL-Sampler");
         assert_eq!(
-            entries[0].url.as_deref(),
-            Some("https://github.com/pcwalton/glTF-IBL-Sampler.git")
+            entries[0].url,
+            SubmoduleUrl::Declared("https://github.com/pcwalton/glTF-IBL-Sampler.git".to_string())
         );
-        assert_eq!(entries[0].branch.as_deref(), Some("lite"));
+        assert_eq!(
+            entries[0].branch,
+            SubmoduleTrackingBranch::Declared("lite".to_string())
+        );
     }
 
     #[test]
@@ -322,7 +403,10 @@ mod tests {
         assert_eq!(entries[0].name, "lib-a");
         assert_eq!(entries[0].relative_path, "vendor/lib-a");
         assert_eq!(entries[1].name, "lib-b");
-        assert_eq!(entries[1].branch.as_deref(), Some("main"));
+        assert_eq!(
+            entries[1].branch,
+            SubmoduleTrackingBranch::Declared("main".to_string())
+        );
     }
 
     #[test]

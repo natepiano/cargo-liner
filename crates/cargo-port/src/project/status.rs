@@ -28,7 +28,8 @@ pub(crate) struct LangEntry {
 
 /// Per-project language statistics collected by tokei.
 ///
-/// `None` on `ProjectInfo` means the scan hasn't completed yet.
+/// `ProjectInfo::language_stats` stays at `ProjectLanguageScan::AwaitingResult` until a result
+/// arrives.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LanguageStats {
     /// The scan sorts entries by descending `LangEntry::code` so the dominant language appears

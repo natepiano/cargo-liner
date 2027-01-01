@@ -179,7 +179,7 @@ pub(crate) fn fetch_ci_runs_cached(
     Option<ServiceSignal>,
 ) {
     let (gh_list, list_signal) =
-        client.list_runs(owner, repo, None, count, WorkflowRunWindow::Unrestricted);
+        client.list_runs(owner, repo, count, WorkflowRunWindow::Unrestricted);
     let (result, meta, detail_signal) = complete_ci_fetch(
         gh_list.map(|list| (list.runs, list.total_count)),
         load_all_cached_runs(owner, repo),
@@ -205,7 +205,6 @@ pub(crate) fn fetch_older_runs(
     let (gh_list, list_signal) = client.list_runs(
         owner,
         repo,
-        None,
         count,
         WorkflowRunWindow::CreatedBefore(oldest_created_at),
     );

@@ -32,6 +32,30 @@ impl From<&Target> for TargetRecord {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum ManifestDescription {
+    Unreported,
+    Reported(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ManifestLicense {
+    Unreported,
+    Reported(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ManifestHomepage {
+    Unreported,
+    Reported(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ManifestRepository {
+    Unreported,
+    Reported(String),
+}
+
 /// Normalized form of a single package's metadata. Field structure mirrors
 /// `cargo_metadata::Package` but keep only the bits the UI and query paths
 /// actually need.
@@ -40,10 +64,10 @@ pub(crate) struct PackageRecord {
     pub name:          String,
     pub version:       Version,
     pub edition:       String,
-    pub description:   Option<String>,
-    pub license:       Option<String>,
-    pub homepage:      Option<String>,
-    pub repository:    Option<String>,
+    pub description:   ManifestDescription,
+    pub license:       ManifestLicense,
+    pub homepage:      ManifestHomepage,
+    pub repository:    ManifestRepository,
     pub manifest_path: AbsolutePath,
     pub targets:       Vec<TargetRecord>,
     pub publish:       PublishPolicy,
@@ -55,10 +79,22 @@ impl From<&Package> for PackageRecord {
             name:          package.name.to_string(),
             version:       package.version.clone(),
             edition:       package.edition.to_string(),
-            description:   package.description.clone(),
-            license:       package.license.clone(),
-            homepage:      package.homepage.clone(),
-            repository:    package.repository.clone(),
+            description:   package.description.clone().map_or(
+                ManifestDescription::Unreported,
+                ManifestDescription::Reported,
+            ),
+            license:       package
+                .license
+                .clone()
+                .map_or(ManifestLicense::Unreported, ManifestLicense::Reported),
+            homepage:      package
+                .homepage
+                .clone()
+                .map_or(ManifestHomepage::Unreported, ManifestHomepage::Reported),
+            repository:    package
+                .repository
+                .clone()
+                .map_or(ManifestRepository::Unreported, ManifestRepository::Reported),
             manifest_path: AbsolutePath::from(PathBuf::from(package.manifest_path.as_std_path())),
             targets:       package.targets.iter().map(TargetRecord::from).collect(),
             publish:       PublishPolicy::from(package.publish.as_deref()),

@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use super::RootItem;
 use crate::constants::WORKTREE;
 use crate::constants::WORKTREE_BADGE_SEPARATOR;
+use crate::project::ProjectName;
 use crate::project::nodes::ProjectFields;
 use crate::project::paths;
 use crate::project::paths::DisplayPath;
@@ -25,7 +26,10 @@ impl RootItem {
             Self::NonRust(p) => p.name(),
             Self::Worktrees(g) => g.primary.name(),
         };
-        name.map_or(RootProjectName::Unnamed, RootProjectName::Named)
+        match name {
+            ProjectName::Unnamed => RootProjectName::Unnamed,
+            ProjectName::Named(name) => RootProjectName::Named(name),
+        }
     }
 
     pub(crate) fn display_path(&self) -> DisplayPath {

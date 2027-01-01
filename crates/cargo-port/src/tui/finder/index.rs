@@ -9,7 +9,7 @@ use super::constants::FINDER_HEADERS;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::Cargo;
-use crate::project::CheckoutInfo;
+use crate::project::CheckoutDetection;
 use crate::project::OwnerRepo;
 use crate::project::Package;
 use crate::project::ProjectEntry;
@@ -110,7 +110,7 @@ pub(in crate::tui) fn build_finder_index(
             RootItem::NonRust(non_rust_project) => {
                 let dp = non_rust_project.display_path().into_string();
                 let abs = non_rust_project.path();
-                let branch = branch_for(non_rust_project.git_info());
+                let branch = branch_for(&non_rust_project.git_info());
                 let root_name = non_rust_project.root_directory_name().into_string();
                 let context = TypedProjectContext {
                     project_name: &root_name,
@@ -221,14 +221,17 @@ fn add_pull_request_items(
     }
 }
 
-fn branch_for(checkout_info: Option<&CheckoutInfo>) -> String {
-    checkout_info.map_or_else(String::new, |g| g.head.display_label())
+fn branch_for(checkout_info: &CheckoutDetection<'_>) -> String {
+    match checkout_info {
+        CheckoutDetection::Pending => String::new(),
+        CheckoutDetection::Detected(info) => info.head.display_label(),
+    }
 }
 
 fn add_workspace_items(items: &mut Vec<FinderItem>, ws: &Workspace) {
     let root_path = ws.display_path().into_string();
     let root_abs_path = ws.path();
-    let root_branch = branch_for(ws.git_info());
+    let root_branch = branch_for(&ws.git_info());
     let cargo = &ws.cargo;
     let root_name = ws.root_directory_name().into_string();
     let cargo_name = ws.package_label().into_string();
@@ -272,7 +275,7 @@ fn add_workspace_items(items: &mut Vec<FinderItem>, ws: &Workspace) {
 fn add_package_items(items: &mut Vec<FinderItem>, pkg: &Package) {
     let root_path = pkg.display_path().into_string();
     let root_abs_path = pkg.path();
-    let root_branch = branch_for(pkg.git_info());
+    let root_branch = branch_for(&pkg.git_info());
     let cargo = &pkg.cargo;
     let root_name = pkg.root_directory_name().into_string();
     let pkg_name = pkg.package_label().into_string();
@@ -531,6 +534,7 @@ mod tests {
     use crate::project::RootItem;
     use crate::project::RustInfo;
     use crate::project::RustProject;
+    use crate::project::VendoredEntryName;
     use crate::project::VendoredPackage;
     use crate::project::Visibility;
     use crate::project::Workspace;
@@ -557,7 +561,7 @@ mod tests {
             rust: RustInfo {
                 vendored: vec![VendoredPackage {
                     path: test_path("~/rust/hana/crates/clay-layout"),
-                    name: Some("clay-layout".to_string()),
+                    name: VendoredEntryName::Named("clay-layout".to_string()),
                     ..VendoredPackage::default()
                 }],
                 ..RustInfo::default()

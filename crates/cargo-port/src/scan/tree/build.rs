@@ -16,6 +16,8 @@ use super::Value;
 use super::extract_vendored_new;
 use super::merge_worktrees_new;
 use super::normalize_workspace_path;
+use crate::project::PackageDeclaredName;
+use crate::project::ProjectName;
 
 enum WorkspaceMembershipPolicy {
     AllNestedCandidates,
@@ -84,7 +86,12 @@ pub(crate) fn build_tree(items: &[RootItem], inline_dirs: &[String]) -> Vec<Root
                     // members.
                     Some(Package {
                         path:            nested_ws.path().clone(),
-                        name:            nested_ws.name().map(str::to_string).into(),
+                        name:            match nested_ws.name() {
+                            ProjectName::Unnamed => PackageDeclaredName::Unspecified,
+                            ProjectName::Named(name) => {
+                                PackageDeclaredName::Named(name.to_string())
+                            },
+                        },
                         worktree_status: nested_ws.worktree_status().clone(),
                         rust:            RustInfo {
                             cargo: nested_ws.cargo.clone(),

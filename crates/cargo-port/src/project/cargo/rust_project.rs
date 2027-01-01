@@ -5,9 +5,11 @@ use super::rust_info::RustInfo;
 use super::rust_info::VendoredPackage;
 use super::workspace::Workspace;
 use crate::lint::LintRuns;
+use crate::project::CratesIoQuery;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
-use crate::project::git::CheckoutInfo;
+use crate::project::ProjectName;
+use crate::project::git::CheckoutDetection;
 use crate::project::git::WorktreeHealth;
 use crate::project::git::WorktreeStatus;
 use crate::project::paths::AbsolutePath;
@@ -33,7 +35,7 @@ impl RustProject {
         }
     }
 
-    pub(crate) fn name(&self) -> Option<&str> {
+    pub(crate) fn name(&self) -> ProjectName<&str> {
         match self {
             Self::Workspace(ws) => ws.name(),
             Self::Package(pkg) => pkg.name(),
@@ -89,7 +91,7 @@ impl RustProject {
         }
     }
 
-    pub(crate) fn git_info(&self) -> Option<&CheckoutInfo> {
+    pub(crate) fn git_info(&self) -> CheckoutDetection<'_> {
         match self {
             Self::Workspace(ws) => ws.git_info(),
             Self::Package(pkg) => pkg.git_info(),
@@ -180,7 +182,7 @@ impl RustProject {
 impl ProjectFields for RustProject {
     fn path(&self) -> &AbsolutePath { Self::path(self) }
 
-    fn name(&self) -> Option<&str> { Self::name(self) }
+    fn name(&self) -> ProjectName<&str> { Self::name(self) }
 
     fn visibility(&self) -> Visibility { Self::visibility(self) }
 
@@ -188,7 +190,7 @@ impl ProjectFields for RustProject {
 
     fn disk_usage_bytes(&self) -> Option<u64> { Self::disk_usage_bytes(self) }
 
-    fn git_info(&self) -> Option<&CheckoutInfo> { Self::git_info(self) }
+    fn git_info(&self) -> CheckoutDetection<'_> { Self::git_info(self) }
 
     fn info(&self) -> &ProjectInfo {
         match self {
@@ -203,7 +205,7 @@ impl ProjectFields for RustProject {
 
     fn worktree_status(&self) -> &WorktreeStatus { Self::worktree_status(self) }
 
-    fn crates_io_name(&self) -> Option<&str> {
+    fn crates_io_name(&self) -> CratesIoQuery<'_> {
         match self {
             Self::Workspace(ws) => ws.crates_io_name(),
             Self::Package(pkg) => pkg.crates_io_name(),

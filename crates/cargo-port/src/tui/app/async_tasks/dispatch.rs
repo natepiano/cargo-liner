@@ -387,6 +387,9 @@ mod tests {
     use crate::project::PinnedCommit;
     use crate::project::ProjectInfo;
     use crate::project::RustProject;
+    use crate::project::SubmoduleRepoEnrichment;
+    use crate::project::SubmoduleTrackingBranch;
+    use crate::project::SubmoduleUrl;
     use crate::tui::project_list::ExpandKey;
 
     fn submodule(name: &str, path: &str) -> Submodule {
@@ -394,11 +397,11 @@ mod tests {
             name:          name.to_string(),
             path:          AbsolutePath::from(path),
             relative_path: name.to_string(),
-            url:           None,
-            branch:        None,
+            url:           SubmoduleUrl::Unspecified,
+            branch:        SubmoduleTrackingBranch::Unspecified,
             commit:        PinnedCommit::Absent,
             project_info:  ProjectInfo::default(),
-            git_repo:      None,
+            git_repo:      SubmoduleRepoEnrichment::NotAttached,
         }
     }
 

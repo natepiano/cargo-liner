@@ -2,14 +2,15 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::path::Path;
 
-use super::PublishStatus;
 use super::member_group::MemberGroup;
 use super::rust_info::RustInfo;
 use super::rust_info::VendoredPackage;
 use crate::lint::LintRuns;
+use crate::project::CratesIoQuery;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
-use crate::project::git::CheckoutInfo;
+use crate::project::ProjectName;
+use crate::project::git::CheckoutDetection;
 use crate::project::git::WorktreeHealth;
 use crate::project::git::WorktreeStatus;
 use crate::project::paths;
@@ -314,10 +315,10 @@ impl Workspace {
 impl ProjectFields for Workspace {
     fn path(&self) -> &AbsolutePath { &self.path }
 
-    fn name(&self) -> Option<&str> {
+    fn name(&self) -> ProjectName<&str> {
         match self.name.as_deref() {
-            WorkspaceRootPackageName::NotSpecified => None,
-            WorkspaceRootPackageName::Named(name) => Some(name),
+            WorkspaceRootPackageName::NotSpecified => ProjectName::Unnamed,
+            WorkspaceRootPackageName::Named(name) => ProjectName::Named(name),
         }
     }
 
@@ -327,9 +328,7 @@ impl ProjectFields for Workspace {
 
     fn disk_usage_bytes(&self) -> Option<u64> { self.rust.project_info.disk.total() }
 
-    fn git_info(&self) -> Option<&CheckoutInfo> {
-        self.rust.project_info.local_git_state.info().into()
-    }
+    fn git_info(&self) -> CheckoutDetection<'_> { self.rust.project_info.local_git_state.info() }
 
     fn info(&self) -> &ProjectInfo { &self.rust.project_info }
 
@@ -341,11 +340,8 @@ impl ProjectFields for Workspace {
 
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
-    fn crates_io_name(&self) -> Option<&str> {
-        match self.rust.cargo.publish_status() {
-            PublishStatus::Publishable => self.name(),
-            PublishStatus::NotPublishable => None,
-        }
+    fn crates_io_name(&self) -> CratesIoQuery<'_> {
+        CratesIoQuery::of(self.rust.cargo.publish_status(), self.name())
     }
 }
 
@@ -370,11 +366,11 @@ mod tests {
             path: AbsolutePath::from("/workspace"),
             ..Workspace::default()
         };
-        assert_eq!(workspace.name(), None);
+        assert_eq!(workspace.name(), ProjectName::Unnamed);
         assert_eq!(workspace.package_label().0, "workspace");
 
         workspace.name = Some(String::new()).into();
-        assert_eq!(workspace.name(), Some(""));
+        assert_eq!(workspace.name(), ProjectName::Named(""));
         assert_eq!(workspace.package_label().0, "");
     }
 

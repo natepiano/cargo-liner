@@ -6,6 +6,7 @@ use tui_pane::PaneFocusState;
 
 use crate::project::LangEntry;
 use crate::project::LanguageStats;
+use crate::project::ProjectLanguageScan;
 use crate::project::Visibility;
 use crate::tui::app::App;
 use crate::tui::panes::PaneId;
@@ -28,7 +29,7 @@ fn languages_keep_the_header_and_identify_parent_and_child_rows() -> anyhow::Res
     app.project_list
         .at_path_mut(Path::new(PROJECT_PATH))
         .expect_found("the fixture project")
-        .language_stats = Some(LanguageStats {
+        .language_stats = ProjectLanguageScan::Collected(LanguageStats {
         entries: vec![parent],
     });
     let buffer = test_support::draw_pane(&mut app, PaneId::Lang, 50)?;
@@ -70,7 +71,7 @@ fn language_app() -> App {
     app.project_list
         .at_path_mut(Path::new(PROJECT_PATH))
         .expect_found("the fixture project")
-        .language_stats = Some(LanguageStats {
+        .language_stats = ProjectLanguageScan::Collected(LanguageStats {
         entries: vec![parent],
     });
     app
@@ -130,18 +131,17 @@ fn language_position_counts_the_parent_for_children_and_later_parents() -> anyho
         .project_list
         .at_path_mut(Path::new(PROJECT_PATH))
         .expect_found("fixture project");
-    info.language_stats
-        .as_mut()
-        .context("language stats")?
-        .entries
-        .push(LangEntry {
-            language: "Python".to_string(),
-            files:    1,
-            code:     3,
-            comments: 0,
-            blanks:   0,
-            children: Vec::new(),
-        });
+    let ProjectLanguageScan::Collected(stats) = &mut info.language_stats else {
+        anyhow::bail!("language stats");
+    };
+    stats.entries.push(LangEntry {
+        language: "Python".to_string(),
+        files:    1,
+        code:     3,
+        comments: 0,
+        blanks:   0,
+        children: Vec::new(),
+    });
     app.panes.lang.focus.pane_focus_state = PaneFocusState::Active;
     test_support::draw_pane(&mut app, PaneId::Lang, 80)?;
     app.panes.lang.viewport.down();
@@ -207,11 +207,10 @@ fn phase4e_language_names_keep_their_meaning_at_normal_width() -> anyhow::Result
         .project_list
         .at_path_mut(Path::new(PROJECT_PATH))
         .expect_found("the project");
-    let entries = &mut info
-        .language_stats
-        .as_mut()
-        .context("language stats")?
-        .entries;
+    let ProjectLanguageScan::Collected(stats) = &mut info.language_stats else {
+        anyhow::bail!("language stats");
+    };
+    let entries = &mut stats.entries;
     entries[0].children[0].language = "integration".to_string();
     for language in ["Python", "Markdown", "Autoconf"] {
         entries.push(LangEntry {
@@ -274,7 +273,9 @@ fn language_width_uses_real_names_and_numeric_values() -> anyhow::Result<()> {
         .project_list
         .at_path_mut(Path::new(PROJECT_PATH))
         .expect_found("the project");
-    let stats = info.language_stats.as_mut().context("language stats")?;
+    let ProjectLanguageScan::Collected(stats) = &mut info.language_stats else {
+        anyhow::bail!("language stats");
+    };
     stats.entries[0].files = 582;
     stats.entries[0].code = 163_601;
     stats.entries[0].comments = 4734;
@@ -310,7 +311,7 @@ fn long_language_names_preserve_cpu_and_targets_widths() -> anyhow::Result<()> {
     app.project_list
         .at_path_mut(Path::new(PROJECT_PATH))
         .expect_found("project")
-        .language_stats = Some(LanguageStats {
+        .language_stats = ProjectLanguageScan::Collected(LanguageStats {
         entries: vec![LangEntry {
             language: "Rust".to_string(),
             files:    1149,
@@ -376,7 +377,7 @@ fn ron_icon_keeps_all_three_letters_beside_the_language() -> anyhow::Result<()> 
     app.project_list
         .at_path_mut(Path::new(PROJECT_PATH))
         .expect_found("the fixture project")
-        .language_stats = Some(LanguageStats {
+        .language_stats = ProjectLanguageScan::Collected(LanguageStats {
         entries: vec![LangEntry {
             language: "Rusty Object Notation".to_string(),
             files:    1,

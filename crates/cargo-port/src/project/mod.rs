@@ -13,6 +13,7 @@ mod status;
 mod worktree_group;
 
 // `cargo` re-exports Cargo parsing results and Rust project model types.
+pub(crate) use cargo::CachedWorkspaceMetadata;
 pub(crate) use cargo::Cargo;
 #[cfg(test)]
 pub(crate) use cargo::CargoParseResult;
@@ -31,9 +32,14 @@ pub(crate) use cargo::FINGERPRINT_CAPTURES;
 pub(crate) use cargo::FileStamp;
 // `LibraryTargetKind` is the library target kind that `Cargo` stores.
 pub(crate) use cargo::LibraryTargetKind;
+pub(crate) use cargo::ManifestDescription;
 pub(crate) use cargo::ManifestFingerprint;
+pub(crate) use cargo::ManifestHomepage;
+pub(crate) use cargo::ManifestLicense;
+pub(crate) use cargo::ManifestRepository;
 pub(crate) use cargo::ManifestTargets;
 pub(crate) use cargo::MemberGroup;
+pub(crate) use cargo::MetadataTargetDirectory;
 // `Package`, `RustProject`, `Workspace` and related cargo types represent project-list nodes.
 pub(crate) use cargo::Package;
 pub(crate) use cargo::PackageDeclaredName;
@@ -47,7 +53,9 @@ pub(crate) use cargo::RustInfo;
 pub(crate) use cargo::RustProject;
 #[cfg(test)]
 pub(crate) use cargo::TargetRecord;
+pub(crate) use cargo::TargetSizeMeasurement;
 pub(crate) use cargo::TargetSizeUpdate;
+pub(crate) use cargo::VendoredEntryName;
 pub(crate) use cargo::VendoredPackage;
 pub(crate) use cargo::Workspace;
 pub(crate) use cargo::WorkspaceMetadata;
@@ -58,6 +66,7 @@ pub(crate) use ci_history::CiPagination;
 pub(crate) use ci_history::GithubRunCount;
 pub(crate) use ci_history::ProjectCiData;
 pub(crate) use ci_history::ProjectCiInfo;
+pub(crate) use ci_history::ProjectCiInfoAccess;
 pub(crate) use entry::EntryRepository;
 pub(crate) use entry::ProjectEntry;
 pub(crate) use git::AheadBehind;
@@ -119,10 +128,17 @@ pub(crate) use git::resolve_git_dir;
 pub(crate) use git_repo::GitHubInfo;
 pub(crate) use git_repo::GitRepo;
 pub(crate) use git_repo::RepositoryProbe;
+pub(crate) use nodes::CratesIoQuery;
 pub(crate) use nodes::PinnedCommit;
 pub(crate) use nodes::ProjectFields;
 pub(crate) use nodes::ProjectInfo;
+pub(crate) use nodes::ProjectLanguageScan;
+pub(crate) use nodes::ProjectName;
 pub(crate) use nodes::Submodule;
+#[cfg(test)]
+pub(crate) use nodes::SubmoduleRepoEnrichment;
+pub(crate) use nodes::SubmoduleTrackingBranch;
+pub(crate) use nodes::SubmoduleUrl;
 pub(crate) use nodes::get_submodules;
 pub(crate) use non_rust::NonRustProject;
 pub(crate) use non_rust::from_git_dir;

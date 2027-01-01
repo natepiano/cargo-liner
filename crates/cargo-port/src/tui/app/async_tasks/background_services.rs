@@ -13,6 +13,7 @@ use crate::config::CratesIoReleaseGroupConfig;
 use crate::config::WorkspaceMemberInclusion;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::CratesIoQuery;
 use crate::project::CratesIoVersion;
 use crate::project::GitRepositoryRoot;
 use crate::project::Package;
@@ -489,7 +490,7 @@ fn collect_plan_children(
         workspace_policy: WorkspaceReleasePolicy<'_>,
         release_groups: &[CratesIoReleaseGroupConfig],
     ) {
-        if let Some(name) = entry.crates_io_name() {
+        if let CratesIoQuery::NamedCrate(name) = entry.crates_io_name() {
             plan.insert(
                 name,
                 entry.path(),
@@ -503,18 +504,17 @@ fn collect_plan_children(
         plan: &mut CratesIoFetchPlan,
         release_groups: &[CratesIoReleaseGroupConfig],
     ) {
-        let workspace_policy = workspace
-            .crates_io_name()
-            .and_then(|name| {
-                release_groups.iter().find(|release_group| {
-                    release_group.workspace_members == WorkspaceMemberInclusion::Include
-                        && release_group.representative == name
-                })
-            })
-            .map_or(
-                WorkspaceReleasePolicy::Independent,
-                WorkspaceReleasePolicy::Coordinated,
-            );
+        let workspace_policy = match workspace.crates_io_name() {
+            CratesIoQuery::NotApplicable => None,
+            CratesIoQuery::NamedCrate(name) => release_groups.iter().find(|release_group| {
+                release_group.workspace_members == WorkspaceMemberInclusion::Include
+                    && release_group.representative == name
+            }),
+        }
+        .map_or(
+            WorkspaceReleasePolicy::Independent,
+            WorkspaceReleasePolicy::Coordinated,
+        );
         push_entry(workspace, plan, workspace_policy, release_groups);
         for group in workspace.groups() {
             for member in group.members() {
@@ -588,6 +588,7 @@ mod tests {
     use crate::project::MemberGroup;
     use crate::project::PackageDeclaredName;
     use crate::project::RustInfo;
+    use crate::project::VendoredEntryName;
     use crate::project::VendoredPackage;
     use crate::tui::app::async_tasks::constants::CRATES_IO_REFRESH_MIN_AGE_SECS;
 
@@ -746,7 +747,7 @@ mod tests {
             rust: RustInfo {
                 vendored: vec![VendoredPackage {
                     path: abs("/rust/bevy/vendor/serde"),
-                    name: Some("serde".to_string()),
+                    name: VendoredEntryName::Named("serde".to_string()),
                     ..VendoredPackage::default()
                 }],
                 ..RustInfo::default()

@@ -24,6 +24,7 @@ use crate::http::HttpClient;
 use crate::http::RepoMetadataAvailability;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::CratesIoQuery;
 use crate::project::GitRepoPresence;
 use crate::project::GithubRunCount;
 use crate::project::ManifestTargets;
@@ -214,7 +215,10 @@ fn enrichment_job(
     let path: AbsolutePath = entry.path().clone();
     let language_job =
         super::language_enrichment_job(path.clone(), sender.clone(), &ctx.source_measurements);
-    let name = entry.crates_io_name().map(str::to_string);
+    let fetch = match entry.crates_io_name() {
+        CratesIoQuery::NotApplicable => CratesIoDetailFetch::Skip,
+        CratesIoQuery::NamedCrate(name) => CratesIoDetailFetch::Fetch(name.to_string()),
+    };
     let sender = sender.clone();
     let ctx = ctx.clone();
     move || {
@@ -222,7 +226,7 @@ fn enrichment_job(
         emit_disk(&path, &sender);
         language_job();
         spawn_test_count_scan(path.clone(), sender.clone());
-        if let Some(name) = name {
+        if let CratesIoDetailFetch::Fetch(name) = fetch {
             emit_crates_io(&name, &path, &sender, &ctx);
         }
     }
@@ -290,7 +294,7 @@ fn fetch_project_details(req: ProjectDetailRequest<'_>, enrichment_jobs: Vec<imp
 
     // Register all submodule fetches before the first network request can complete.
     for sub in &submodules {
-        if let Some(name) = sub.crates_io_name() {
+        if let CratesIoQuery::NamedCrate(name) = sub.crates_io_name() {
             let _ = sender.send(BackgroundMsg::CratesIoFetchQueued {
                 name: name.to_string(),
             });

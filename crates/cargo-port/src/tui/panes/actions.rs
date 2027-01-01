@@ -724,11 +724,7 @@ fn handle_ci_fetch_more(app: &mut App) {
 
 /// Clear CI cache for a project and remove its runs from the app.
 fn clear_ci_cache(app: &mut App, abs: &Path) {
-    let run_count = app
-        .project_list
-        .ci_data_for(abs)
-        .and_then(ProjectCiData::info)
-        .map_or(0, |info| info.runs.len());
+    let run_count = app.project_list.ci_info_for(abs).run_count();
     let (title, body) = if let Some(repo) = app.owner_repo_for_path(abs) {
         let dir = scan::ci_cache_dir_pub(repo.owner(), repo.repo());
         let result = std::fs::remove_dir_all(&dir);

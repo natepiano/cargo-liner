@@ -13,9 +13,9 @@ use crate::config::GitHubRateLimitMode;
 #[cfg(test)]
 use crate::config::HttpConfig;
 use crate::http::GitHubRateLimit;
+use crate::http::GithubAuthStatus;
 use crate::http::GithubAuthentication;
 use crate::http::github_auth::GithubAuth;
-use crate::http::github_auth::GithubAuthGap;
 
 enum GithubViewerIdentity {
     Unresolved,
@@ -99,9 +99,8 @@ impl HttpClient {
         self.github_auth.authentication()
     }
 
-    /// The GitHub auth gap to surface at startup, or `None` when a token
-    /// was obtained. Drives the startup toast copy and the git-pane row.
-    pub(crate) const fn github_auth_gap(&self) -> Option<GithubAuthGap> { self.github_auth.gap() }
+    /// The startup toast and Git pane use this status to select the remedy.
+    pub(crate) const fn github_auth_status(&self) -> GithubAuthStatus { self.github_auth.status() }
 
     /// Apply the `[debug] force_github_rate_limit` setting.
     pub(crate) fn set_force_github_rate_limit(&self, policy: GitHubRateLimitMode) {

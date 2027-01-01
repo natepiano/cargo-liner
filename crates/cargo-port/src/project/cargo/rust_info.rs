@@ -2,12 +2,13 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 
 use super::Cargo;
-use super::PublishStatus;
 use super::crates_io_release::CratesIoReleaseState;
 use crate::lint::LintRuns;
+use crate::project::CratesIoQuery;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
-use crate::project::git::CheckoutInfo;
+use crate::project::ProjectName;
+use crate::project::git::CheckoutDetection;
 use crate::project::git::WorktreeHealth;
 use crate::project::git::WorktreeStatus;
 use crate::project::paths;
@@ -44,6 +45,22 @@ impl DerefMut for RustInfo {
     fn deref_mut(&mut self) -> &mut ProjectInfo { &mut self.project_info }
 }
 
+#[derive(Clone, Default)]
+pub(crate) enum VendoredEntryName<T> {
+    #[default]
+    Unnamed,
+    Named(T),
+}
+
+impl VendoredEntryName<String> {
+    pub(crate) fn as_deref(&self) -> VendoredEntryName<&str> {
+        match self {
+            Self::Unnamed => VendoredEntryName::Unnamed,
+            Self::Named(name) => VendoredEntryName::Named(name),
+        }
+    }
+}
+
 /// A crate vendored under a parent Rust project.
 ///
 /// Distinct from [`Package`](super::package::Package) because vendored crates do
@@ -53,7 +70,7 @@ impl DerefMut for RustInfo {
 #[derive(Clone, Default)]
 pub(crate) struct VendoredPackage {
     pub path:            AbsolutePath,
-    pub name:            Option<String>,
+    pub name:            VendoredEntryName<String>,
     pub worktree_status: WorktreeStatus,
     pub project_info:    ProjectInfo,
     pub cargo:           Cargo,
@@ -62,17 +79,22 @@ pub(crate) struct VendoredPackage {
 
 impl VendoredPackage {
     pub(crate) fn package_label(&self) -> PackageLabel {
-        PackageLabel(self.name.as_deref().map_or_else(
-            || paths::directory_leaf(self.path.as_path()),
-            str::to_string,
-        ))
+        PackageLabel(match self.name.as_deref() {
+            VendoredEntryName::Unnamed => paths::directory_leaf(self.path.as_path()),
+            VendoredEntryName::Named(name) => name.to_string(),
+        })
     }
 }
 
 impl ProjectFields for VendoredPackage {
     fn path(&self) -> &AbsolutePath { &self.path }
 
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn name(&self) -> ProjectName<&str> {
+        match self.name.as_deref() {
+            VendoredEntryName::Unnamed => ProjectName::Unnamed,
+            VendoredEntryName::Named(name) => ProjectName::Named(name),
+        }
+    }
 
     fn visibility(&self) -> Visibility { self.project_info.visibility }
 
@@ -80,7 +102,7 @@ impl ProjectFields for VendoredPackage {
 
     fn disk_usage_bytes(&self) -> Option<u64> { self.project_info.disk.total() }
 
-    fn git_info(&self) -> Option<&CheckoutInfo> { self.project_info.local_git_state.info().into() }
+    fn git_info(&self) -> CheckoutDetection<'_> { self.project_info.local_git_state.info() }
 
     fn info(&self) -> &ProjectInfo { &self.project_info }
 
@@ -92,10 +114,7 @@ impl ProjectFields for VendoredPackage {
 
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
-    fn crates_io_name(&self) -> Option<&str> {
-        match self.cargo.publish_status() {
-            PublishStatus::Publishable => self.name.as_deref(),
-            PublishStatus::NotPublishable => None,
-        }
+    fn crates_io_name(&self) -> CratesIoQuery<'_> {
+        CratesIoQuery::of(self.cargo.publish_status(), self.name())
     }
 }

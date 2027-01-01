@@ -16,6 +16,7 @@ use super::state::CiStatusLookup;
 use super::state::Config;
 use super::state::Scan;
 use crate::project::LanguageStats;
+use crate::project::ProjectLanguageScan;
 
 /// The project path resolved for this render pass.
 #[derive(Clone, Copy)]
@@ -72,7 +73,10 @@ pub(in crate::tui) fn selected_language_stats<'a>(
         RenderProjectSelection::NoResolvedProject => Path::new(""),
     };
     match projects.at_path(path) {
-        Found(project) => project.language_stats.as_ref(),
+        Found(project) => match &project.language_stats {
+            ProjectLanguageScan::AwaitingResult => None,
+            ProjectLanguageScan::Collected(stats) => Some(stats),
+        },
         UnknownPath | StaleRoute => None,
     }
 }

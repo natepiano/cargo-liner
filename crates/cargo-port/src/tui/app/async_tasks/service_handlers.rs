@@ -3,6 +3,7 @@ use tui_pane::ToastId;
 use tui_pane::ToastStyle::Warning;
 
 use crate::http::GithubAuthGap;
+use crate::http::GithubAuthStatus;
 use crate::http::ServiceKind;
 use crate::http::ServiceSignal;
 use crate::tui::app::App;
@@ -26,7 +27,7 @@ impl App {
         if cfg!(test) {
             return;
         }
-        let Some(gap) = self.net.http_client.github_auth_gap() else {
+        let GithubAuthStatus::Gap(gap) = self.net.http_client.github_auth_status() else {
             return;
         };
         match gap {
