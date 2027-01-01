@@ -3,8 +3,8 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::CheckoutBisect;
-use super::bisect_progress;
 use super::branches::ResolvedBranch;
+use super::checkout_bisect;
 use super::commit_date::CommitDate;
 use super::constants::GIT_FORMAT_ISO8601_ARG;
 use super::constants::GIT_HEAD;
@@ -238,7 +238,7 @@ impl CheckoutRefs {
                 let upstream =
                     scope.spawn(|| support::get_upstream_branch(repo_root, head.branch_name()));
                 let commit = scope.spawn(|| last_commit_date(repo_root, &head));
-                let bisect = scope.spawn(|| bisect_progress::bisect_progress(repo_root));
+                let bisect = scope.spawn(|| checkout_bisect::bisect_progress(repo_root));
                 let primary = scope.spawn(|| {
                     linked_primary_root(repo_root).map_or(Comparison::NotCompared, |primary_root| {
                         worktree_ahead_behind_primary(repo_root, &primary_root)

@@ -1,5 +1,6 @@
 mod bisect_progress;
 mod branches;
+mod checkout_bisect;
 mod checkout_event_visibility;
 mod checkout_info;
 mod commit_date;
@@ -16,8 +17,8 @@ mod worktree_health;
 mod worktree_status;
 
 pub(crate) use bisect_progress::BisectProgress;
-pub(crate) use bisect_progress::CheckoutBisect;
 pub(crate) use branches::ResolvedBranch;
+pub(crate) use checkout_bisect::CheckoutBisect;
 pub(crate) use checkout_event_visibility::CheckoutEventVisibility;
 pub(crate) use checkout_event_visibility::CheckoutRetention;
 pub(crate) use checkout_event_visibility::GitEventRefresh;
