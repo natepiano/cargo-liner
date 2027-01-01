@@ -1110,12 +1110,11 @@ After repository discovery, an edit hook reports an identity read failure withou
 
 1. Save the journal and all available identity files before repair.
 2. If only the modification time of `commondir` changed, restore it from `identity.json` and continue at step 6.
-   Use `mark.Linked.seconds` and `mark.Linked.nanoseconds`. Pad the nanoseconds on the left with zeros to nine digits.
-   For `mark.LinkedWholeSecond`, use its `seconds` and `000000000` for the nanoseconds.
-   Replace `<registration>` with the Git registration directory. This command preserves the birth time and inode.
+   Use `mark.Linked.seconds` and `mark.Linked.nanoseconds`. For `mark.LinkedWholeSecond`, use its `seconds` and `0`.
+   Replace `<registration>` with the Git registration directory. This command preserves the birth time and inode on Linux and macOS.
 
    ```text
-   touch -m -d @<seconds>.<nine digits of nanoseconds> <registration>/commondir
+   python3 -c 'import os, sys; p, s, n = sys.argv[1:]; os.utime(p, ns=(os.stat(p).st_atime_ns, int(s) * 10**9 + int(n)))' "<registration>/commondir" <seconds> <nanoseconds>
    ```
 
 3. If a file occupies the entry directory, save it elsewhere and restore the directory.
