@@ -1,7 +1,5 @@
 use serde::Serialize;
 
-use super::remote_info::RemoteFetchUrlRef;
-
 /// A well-known push-disable sentinel that users put in `remote.<name>.pushurl`
 /// to lock out accidental pushes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -52,6 +50,12 @@ pub(crate) enum PushState {
 pub(super) enum PushUrlSetting<'a> {
     InheritFetchUrl,
     Explicit(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RemoteFetchUrlRef<'a> {
+    Unrecognized,
+    Normalized(&'a str),
 }
 
 /// Map `pushurl` (or its absence) and the remote's fetch URL into a
