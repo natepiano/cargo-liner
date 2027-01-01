@@ -82,7 +82,9 @@ The count includes first and second signals in this batch. For example, two mess
 
 Claude receives the line on standard error. The Claude waiter records names before it writes the line.
 
-Codex Stop preserves signal states and renews the record for unread mail. It starts a missing waiter.
+Codex `Stop` preserves signal states and renews the record for unread mail.
+If the hook cannot open the mailbox or empty `turn`, `Stop` skips renewal for both families.
+A turn record error at a prompt or `Stop` does not prevent the waiter start.
 
 1. The waiter takes the exclusive lock on `codex-signal.lock` in the state folder.
 2. It checks the owner and reads the current staff row through a buffered reader.

@@ -35,6 +35,11 @@ use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
+#[cfg(target_arch = "x86_64")]
+const PPOLL: &str = "271";
+#[cfg(target_arch = "aarch64")]
+const PPOLL: &str = "73";
+
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const BOX: &str = "s00000000001";
 const ONE: &str = "s00000000002";
@@ -193,15 +198,30 @@ fn blocked_on_lock(pid: u32) {
     });
 }
 
+#[derive(Clone, Copy)]
+enum WaitState {
+    Idle,
+    LockRetry,
+}
+
 impl Running {
-    fn idle(&self) {
+    fn wait_for(&self, state: WaitState) {
         let pid = self.0.id();
         condition::until(|| {
-            // Retry if the process changes state while we read the two files.
             let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            (stat.rsplit_once(')')?.1.starts_with(" S ") && children.trim().is_empty())
-                .then_some(())
+            let call = fs::read_to_string(format!("/proc/{pid}/syscall")).ok()?;
+            let mut fields = call.split_ascii_whitespace();
+            if !children.trim().is_empty() || fields.next()? != PPOLL {
+                return None;
+            }
+            // Skip the array address. Linux prints the descriptor count and timeout in hex.
+            let count = fields.nth(1)?;
+            let timeout = fields.next()?;
+            match state {
+                WaitState::Idle => count == "0x2" && timeout == "0x0",
+                WaitState::LockRetry => count == "0x1" && timeout != "0x0",
+            }
+            .then_some(())
         });
     }
 
@@ -275,7 +295,7 @@ fn only_the_first_waiter_receives_the_rename() -> io::Result<()> {
     unix::fs::symlink("waiter.lock", folder.join("signaled"))?;
     let first = mail.claude()?;
     watches(first.0.id(), 2);
-    first.idle();
+    first.wait_for(WaitState::Idle);
     let lock = fs::File::open(mail.mailbox("box").join("waiter.lock"))?;
     let query = Flock::from(FlockType::WriteLock);
     let holder = process::fcntl_getlk(&lock, &query)?;
@@ -411,7 +431,7 @@ fn urgent_mail_needs_during_pause_for_an_immediate_signal() -> io::Result<()> {
         let signaled = folder.join("signaled");
         if waits {
             watches(waiter.0.id(), 3);
-            waiter.idle();
+            waiter.wait_for(WaitState::Idle);
             if signaled.try_exists()? {
                 assert_eq!(fs::read_to_string(&signaled)?, "");
             }
@@ -454,7 +474,7 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
         }
     };
     check_log(&log, 2, "account");
-    waiter.idle();
+    waiter.wait_for(WaitState::Idle);
     drop(owner);
     assert_eq!(waiter.finish(0)?, "");
 
@@ -476,7 +496,7 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
             info.lines().any(|line| line == owner_line).then_some(())
         })
     });
-    next.idle();
+    next.wait_for(WaitState::LockRetry);
     let names = fs::read_to_string(mail.mailbox(BOX).join("signaled"))?;
     assert!(!names.lines().any(|name| name == PENDING));
     assert_eq!(mail.log(4), log);
@@ -485,7 +505,7 @@ fn codex_uses_the_live_account_until_the_owner_exits() -> io::Result<()> {
     drop(lock);
     assert_eq!(blocked.finish(0)?, "");
     mail.log(6);
-    next.idle();
+    next.wait_for(WaitState::Idle);
     drop(replacement);
     assert_eq!(next.finish(0)?, "");
     let complete = mail.log(6);
@@ -603,7 +623,7 @@ fn check_next_scan(machine: &Machine, waiter: &Running, new: &Path) -> io::Resul
     fs::write(&pending, "")?;
     fs::rename(pending, new.join(ROUTINE))?;
     watches(waiter.0.id(), 3);
-    waiter.idle();
+    waiter.wait_for(WaitState::Idle);
     Ok(())
 }
 
