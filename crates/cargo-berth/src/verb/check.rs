@@ -679,13 +679,14 @@ impl CheckInputs {
                     reservations
                         .iter()
                         .filter(|r| r.is_active_for_coordination_run(run))
-                        .filter(|r| match &contexts {
-                            Ok(all) => matches!(
-                                WorktreeMarkerSweepContext::recovery_candidate(all, r),
-                                CheckoutRecovery::Candidate(_)
-                            ),
-                            // Let reconciliation decide for every active reservation of this run.
-                            Err(_) => true,
+                        .filter(|r| {
+                            // After a failed read, reconciliation decides for every reservation.
+                            contexts.as_ref().map_or(true, |all| {
+                                matches!(
+                                    WorktreeMarkerSweepContext::recovery_candidate(all, r),
+                                    CheckoutRecovery::Candidate(_)
+                                )
+                            })
                         })
                         .map(Reservation::id),
                 );
