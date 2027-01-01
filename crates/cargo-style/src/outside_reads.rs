@@ -585,6 +585,7 @@ mod search;
 mod tests {
     use std::env;
     use std::error::Error;
+    use std::ffi::OsStr;
     use std::fs;
     use std::fs::File;
     use std::fs::Metadata;
@@ -592,6 +593,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::io::Read as _;
     use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::fs::symlink;
@@ -1709,6 +1711,36 @@ mod tests {
         edit_rule(&docs.join("style/names.md"))?;
         fs::write(docs.join("style/extra.md"), EXTRA)?;
         Ok(())
+    }
+
+    #[test]
+    fn next_ignores_changes_in_the_checkout_git_folder() -> TestResult {
+        changes(Fixture::State, same_replies, |directory, scan| {
+            let repo = directory.join("repo");
+            add_member(&repo.join("docs/alpha/style"))?;
+            let git = repo.join(".git");
+            let scratch = git.join("scratch");
+            fs::create_dir(&scratch)?;
+            scan.select();
+            fs::write(scratch.join("new"), "")?;
+            scan.unchanged_twice();
+
+            let unit = env::var("CARGO_STYLE_TEST_OBSERVATION_ROOT")?;
+            let rows = open_inputs(&repo, &unit).unused;
+            let (_, workspace) = rows
+                .iter()
+                .find(|(key, _)| key.kind == "checkout_workspace")
+                .ok_or("missing checkout workspace")?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&workspace.value)?,
+                serde_json::json!([{"directory": "crates/alpha", "package": "alpha"}])
+            );
+            for key in rows.keys().filter(|key| key.kind == "folder") {
+                let path = Path::new(OsStr::from_bytes(&key.path));
+                assert!(!path.starts_with(&git), "{}", path.display());
+            }
+            Ok(())
+        })
     }
 
     #[test]

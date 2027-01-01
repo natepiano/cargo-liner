@@ -895,6 +895,10 @@ fn checkout_members(
         for entry in entries(inputs, &directory)? {
             let path = entry.path;
             if entry.kind == PathKind::Folder {
+                // Git changes its own folders without changing workspace members.
+                if directory == root && entry.name == ".git" {
+                    continue;
+                }
                 directories.push(path);
             } else if path.file_name().is_some_and(|name| name == "Cargo.toml")
                 && outside_reads::is_file(&path)
