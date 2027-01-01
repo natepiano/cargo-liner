@@ -4591,8 +4591,18 @@ fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
     remove(root, &checkout);
     let board = run_berth(root, &["board", "--json"]);
     assert_success(&board);
-    assert!(!original_files.identity.exists());
-    assert_eq!(archived(root, &original).exists(), reserve);
+    assert!(
+        !original_files
+            .identity
+            .try_exists()
+            .expect("check the old entry")
+    );
+    assert_eq!(
+        archived(root, &original)
+            .try_exists()
+            .expect("check the archive"),
+        reserve
+    );
     if let Some(id) = &reservation {
         let response = json_output(&board);
         let snapshot = board_reservation_snapshot(&response["payload"]["data"], id);
@@ -4627,7 +4637,11 @@ fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
         assert_archived(root, &original);
         release_kept_work(root, &id);
         complete_pass(root);
-        assert!(!archived(root, &original).exists());
+        assert!(
+            !archived(root, &original)
+                .try_exists()
+                .expect("check the archive")
+        );
         assert_eq!(
             files.entry_id().expect("read the replacement identity"),
             replacement
@@ -4698,6 +4712,85 @@ fn claimed_lane(
 }
 
 #[test]
+fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let (empty, _, ended) = claimed_lane(root, parent.path(), "empty", 123, FIRST_RUN);
+    let (lane, owner, id) = claimed_lane(root, parent.path(), "work", 456, SECOND_RUN);
+    commit_file(&lane, "work", "new", "keep the work");
+    complete_pass(root);
+
+    let copy = parent.path().join("copy");
+    fs::create_dir(&copy).expect("create the destination");
+    let sources = [root, empty.as_path(), lane.as_path()];
+    assert_success(
+        &Command::new("cp")
+            .arg("-Rp")
+            .args(sources)
+            .arg(&copy)
+            .output()
+            .expect("copy the repository and both checkouts"),
+    );
+    let [main, idle, work] =
+        sources.map(|source| copy.join(source.file_name().expect("read the checkout name")));
+    fs::rename(root.join(".git"), root.join("saved")).expect("keep the original Git directory");
+    fs::remove_dir_all(empty).expect("remove the old empty checkout");
+    let old_root = lane.canonicalize().expect("read the old path");
+    fs::remove_dir_all(&lane).expect("remove the old holder");
+    git(
+        &main,
+        &[
+            "worktree",
+            "repair",
+            idle.to_str().expect("read the path"),
+            work.to_str().expect("read the path"),
+        ],
+    );
+    let input = copy.join("edit.json");
+    fs::write(
+        &input,
+        serde_json::json!({
+            "tool_name": "Edit", "cwd": work, "tool_input": {"file_path": work.join("work")}
+        })
+        .to_string(),
+    )
+    .expect("write the hook input");
+    let refused = berth_command(BERTH_EXECUTABLE)
+        .args(["hook", "pre-tool-use"])
+        .current_dir(&work)
+        .stdin(File::open(input).expect("open the hook input"))
+        .output()
+        .expect("run the first edit");
+    assert_eq!(refused.status.code(), Some(2));
+    let text = String::from_utf8(refused.stderr).expect("read the refusal");
+    let current = entry_id(&linked_worktree_administrative_directory(&work));
+    assert_ne!(current, owner);
+    let work = work.canonicalize().expect("read the new path");
+    assert!(text.starts_with(&format!(
+        "cargo-berth refused this edit.\n\nThe holder of open reservation {id} has no checkout. The old checkout was {owner} at {}. A copy or restore can leave the new checkout without its own identity. Verify the work. Run `cargo-berth resolve {id} --recovered` in checkout {current} at {}.\n\n",
+        old_root.display(), work.display()
+    )), "{text}");
+    assert!(text.contains(&format!(
+        "Automatically released reservation {ended}: berth retired this orphan"
+    )));
+    assert!(!text.contains("--override"));
+    let board = run_berth(&main, &["board", "--json"]);
+    assert_success(&board);
+    let answer = json_output(&board);
+    let data = &answer["payload"]["data"];
+    assert_eq!(
+        board_reservation_snapshot(data, &ended)["lifecycle"]["disposition"]["kind"],
+        "retired_orphan"
+    );
+    assert_eq!(
+        board_reservation_snapshot(data, &id)["lifecycle"]["stage"],
+        "active"
+    );
+    assert_archived(&main, &owner);
+}
+
+#[test]
 fn a_copy_with_distinct_times_keeps_open_work_beside_an_unfinished_entry() {
     let repository = initialized_repository();
     let root = repository.path();
@@ -4728,8 +4821,33 @@ fn a_copy_with_distinct_times_keeps_open_work_beside_an_unfinished_entry() {
     for path in identities() {
         assert!(!original.contains(&path));
     }
+    let unreadable = abandoned.with_file_name("unreadable");
+    fs::create_dir(&unreadable).expect("create an unrelated entry");
+    let record = unreadable.join("identity.json");
+    fs::write(&record, "{}").expect("save the identity");
+    let saved = record.metadata().expect("read access").permissions();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0)).expect("deny access");
+    let failed = run_berth(root, &["board", "--json"]);
+    fs::set_permissions(&record, saved).expect("restore access");
+    assert!(!failed.status.success());
+    let answer = json_output(&failed);
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("read the error")
+            .contains("unreadable")
+    );
+    for (_, old, id) in &lanes {
+        assert_archived(root, old);
+        assert!(
+            answer["payload"]["alerts"]
+                .to_string()
+                .contains(&format!("cargo-berth resolve {id} --recovered"))
+        );
+    }
+    assert!(!abandoned.try_exists().expect("check the unfinished entry"));
     complete_pass(root);
-    assert!(!abandoned.exists());
+    assert!(!unreadable.try_exists().expect("check the repaired entry"));
     assert_eq!(entry_id(&git), main);
     assert!(
         !fixtures::checkout_files(&git)
@@ -4746,11 +4864,20 @@ fn a_copy_with_distinct_times_keeps_open_work_beside_an_unfinished_entry() {
             run_berth(lane, &["claim", &scope, "--json"])
         };
         assert!(!check.status.success());
-        assert!(
-            json_output(&check)["presentation"]
-                .to_string()
-                .contains(&format!("cargo-berth resolve {id} --recovered"))
+        let answer = json_output(&check);
+        let request = if name == "main" { "check" } else { "claim" };
+        let blocks = answer["presentation"]["blocks"]
+            .as_array()
+            .expect("read the refusal");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0]["summary"],
+            format!("cargo-berth refused this {request}.")
         );
+        assert_eq!(blocks[0]["detail"], answer["message"]);
+        let detail = blocks[0]["detail"].as_str().expect("read the instruction");
+        assert!(detail.contains(&format!("cargo-berth resolve {id} --recovered")));
+        assert!(!detail.contains("--override"));
         let admin = linked_worktree_administrative_directory(lane);
         let fresh = entry_id(&admin);
         assert_ne!(fresh, main);
@@ -4878,7 +5005,8 @@ fn check_shared_copy(rename: bool) {
         rename_registration(&lanes[0].0, &first.with_file_name("renamed"));
         rename_registration(&lanes[1].0, &first);
     }
-    restore_copy(root, parent.path());
+    let git = root.join(".git");
+    restore_copy(if rename { &git } else { root }, parent.path());
     if !rename {
         // Give B's saved directory the inode of the new A. Keep B's original birth time.
         let directory = previous.parent().expect("find the old entry");

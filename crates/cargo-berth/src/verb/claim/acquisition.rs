@@ -219,6 +219,7 @@ pub(crate) fn execute(
         caller_alerts:     None,
     };
     let outcome = acquire(claim_request, recovery_command_line, &mut observations);
+    let reservations = observations.report.journal_snapshot.shared_reservations();
     let recovery = observations.report.blocked_recovery(|id| match &outcome {
         Ok(Enrollment::Enrolled(ClaimExecution::Blocked { conflicts, .. })) => {
             conflicts.iter().any(|c| c.reservation_id == id)
@@ -226,7 +227,14 @@ pub(crate) fn execute(
         Ok(Enrollment::Enrolled(ClaimExecution::IncompleteAnswer { rejection, .. })) => {
             rejection.conflicts.iter().any(|c| c.reservation_id == id)
         },
-        Err(ClaimError::CoordinationIdentity(reason)) => reason.reservation_ids().contains(&id),
+        Err(ClaimError::CoordinationIdentity(reason)) => reason.displaced_run().map_or_else(
+            || reason.reservation_ids().contains(&id),
+            |run| {
+                reservations
+                    .reservation(id)
+                    .is_ok_and(|r| r.is_active_for_coordination_run(run))
+            },
+        ),
         Err(ClaimError::HolderUnread(refusal)) => refusal.reservations.contains(&id),
         _ => false,
     });

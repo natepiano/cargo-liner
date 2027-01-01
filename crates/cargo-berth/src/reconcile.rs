@@ -293,7 +293,14 @@ impl ReconciliationReport {
         &mut self,
         blocks: impl Fn(ReservationId) -> bool,
     ) -> Vec<Alert> {
-        self.alerts
+        Self::take_recovery(&mut self.alerts, blocks)
+    }
+
+    pub(crate) fn take_recovery(
+        alerts: &mut Vec<Alert>,
+        blocks: impl Fn(ReservationId) -> bool,
+    ) -> Vec<Alert> {
+        alerts
             .extract_if(.., |alert| {
                 if let Alert::HolderWithoutCheckout {
                     caller,
@@ -1931,6 +1938,7 @@ struct ReconciliationAction {
     unread_holders:                UnreadHolders,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
     unregistered:                  HashSet<WorktreeId>,
+    repair_error:                  Option<std::io::Error>,
     repository_root:               PathBuf,
     object_reader:                 OperationObjectReader,
     retention_repairs:             Vec<ReservationRetentionRefRepair>,
@@ -5249,6 +5257,7 @@ fn build_plan_from_observations(
             unread_holders: UnreadHolders::new(),
             marker_contexts: worktree_registry.marker_sweep_contexts(common_git_directory),
             unregistered: HashSet::new(),
+            repair_error: None,
             repository_root: worktree_context.repository_root().to_path_buf(),
             object_reader: reconciliation_evidence_context.repository.object_reader(),
             retention_transaction: git::PreparedRetentionRefTransaction::empty(),
@@ -9503,7 +9512,7 @@ impl ReconciliationAction {
             &active_reservation_holders(reservations),
             &self.cover_marker_publications,
         );
-        self.unregistered = repair.map_err(LedgerError::io_at(
+        (self.unregistered, self.repair_error) = repair.map_err(LedgerError::io_at(
             "repair checkout entries",
             &self.common_git_directory,
         ))?;
@@ -9558,6 +9567,9 @@ impl ReconciliationAction {
                         .evidence,
                 ),
             )?);
+        }
+        if let Some(error) = self.repair_error {
+            return Err(ReconcileError::CheckoutRepair(error, alerts));
         }
         let orphan_recovery_evidence_queries = alerts
             .iter()
@@ -9650,6 +9662,7 @@ impl From<WorktreeRegistryError> for ReconciliationBuildError {
 /// A reconciliation failure classified for command-boundary exit behavior.
 #[derive(Debug)]
 pub(crate) enum ReconcileError {
+    CheckoutRepair(std::io::Error, Vec<Alert>),
     Config(ConfigError),
     Git(GitError),
     Ledger(LedgerError),
@@ -9667,6 +9680,9 @@ impl ReconcileError {
     /// Convert a failed prerequisite into the requesting verb's public response.
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
         match self {
+            Self::CheckoutRepair(error, alerts) => {
+                OutputEnvelope::ledger_unreadable(command_verb, &error).with_alerts(alerts)
+            },
             Self::Transaction(error) => OutputEnvelope::transaction_error(command_verb, &error),
             Self::Config(error) => {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
@@ -9699,6 +9715,7 @@ impl ReconcileError {
 impl Display for ReconcileError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CheckoutRepair(error, _) => error.fmt(formatter),
             Self::Config(error) => error.fmt(formatter),
             Self::Git(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),

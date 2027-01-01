@@ -604,6 +604,11 @@ The envelope-level `payload.alerts[]` form carries the same fields under
 `{ "kind": "lost_integration_evidence", "data": { ... } }`. Board alerts are
 flattened under `payload.data.alerts.entries[]` as shown above.
 
+The alert `holder_without_checkout` identifies an open reservation without a registered checkout.
+In `payload.alerts[]`, `data.reservation_id` identifies the reservation.
+The string `data.recovery` names the old checkout and gives the command `cargo-berth resolve <id> --recovered`.
+Board alerts put `reservation_id` and `recovery` beside `kind`.
+
 When a harness hook drives the verb, the alerts it states are routed by the invoking
 worktree (`AlertRouting` in `src/alert.rs`). A `PostToolUse` drift's `payload.alerts[]`
 carries only alerts whose reservation the invoking worktree holds; `TargetUncovered` counts as

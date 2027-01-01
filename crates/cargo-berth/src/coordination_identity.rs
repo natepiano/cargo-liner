@@ -833,6 +833,17 @@ impl CoordinationIdentityRejection {
         }
     }
 
+    pub(crate) const fn displaced_run(&self) -> Option<CoordinationRunId> {
+        match self {
+            Self::StaleMarkerRun {
+                coordination_run_id,
+                ..
+            } => Some(*coordination_run_id),
+            Self::SessionWorktreeMismatch(reason) => Some(reason.coordination_run_id),
+            _ => None,
+        }
+    }
+
     /// Return reservation ids directly named by this rejection.
     pub(crate) fn reservation_ids(&self) -> Vec<ReservationId> {
         match self {

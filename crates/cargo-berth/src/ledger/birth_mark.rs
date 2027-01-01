@@ -42,10 +42,19 @@ pub(crate) enum Registration {
 
 impl Registration {
     pub(crate) fn linked(path: &Path) -> io::Result<Self> {
-        Self::from_metadata(path, &fs::metadata(path)?)
+        Self::from_metadata(path, &fs::symlink_metadata(path)?)
     }
 
     pub(crate) fn from_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        if metadata.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symbolic link. Replace the link with a separate commondir file that contains the same Git path.",
+                    path.display()
+                ),
+            ));
+        }
         if !metadata.is_file() {
             return Err(io::Error::other("commondir must be a file"));
         }
@@ -60,7 +69,7 @@ impl Registration {
                 if other == path || item.file_type()?.is_file() {
                     continue;
                 }
-                match fs::metadata(&other) {
+                match fs::symlink_metadata(&other) {
                     Ok(found) if found.dev() == metadata.dev() && found.ino() == metadata.ino() => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,

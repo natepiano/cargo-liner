@@ -973,7 +973,8 @@ Only creation needs the ledger lock for identity lookup.
 Creation lists no shared directories and reads no other entry.
 The first claim also runs a complete pass. That pass reads the registered identities independently of creation.
 A held edit uses 12 path operations for identity and cleanup.
-The ordinary creation path uses 20 before publication costs and the scan of its own directory.
+The ordinary creation path uses 20 before publication costs.
+The complete pass lists each resolved entry to check the owners of its files.
 These counts exclude Git discovery, the journal and the lock.
 
 | Path operation | Held edit | New linked identity |

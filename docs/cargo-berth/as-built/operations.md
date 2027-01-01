@@ -805,7 +805,10 @@ The pass moves files to the entry of the Git owner. A readable regular file at t
 Without a Git owner, the pass saves files for open reservations under `checkouts/<identity>/`.
 It removes files of other known owners. It removes unidentified files only when no file must stay.
 It repairs relative links at `worktrees/<name>` for install 27 and removes stale links even for checkouts without identities.
-It syncs each entry and each shared directory before it verifies the link, entry and Git identity.
+The pass moves the old files before it publishes or syncs the identity of each entry that it migrates.
+It syncs the shared directories before it verifies the link, entry and Git identity.
+If the pass cannot read an old entry, it keeps the entry and continues with the others.
+It reports the first error with the alerts.
 A shared sync failure keeps all Git identities. The next pass retries incomplete moves.
 The sweep keeps registered entries and open holders.
 A failed registration or entry listing stops the linked marker sweep.
@@ -827,7 +830,7 @@ A rename or a move on the same disk is not a copy.
 A copy keeps the main identity and any Git identities.
 A linked checkout without a matching entry or Git identity receives a new identity.
 Preserved modification times and links cannot transfer an identity.
-The old reservation keeps its holder until recovery. The same rule applies when a tool replaces `commondir`.
+An open reservation keeps its holder until recovery. The same rule applies when a tool replaces `commondir`.
 
 1. Run `cargo-berth board --json`.
 2. Match the old checkout and the reservation to the surviving work.
@@ -840,6 +843,8 @@ Use the checkout that contains the verified work.
 ```sh
 cargo-berth resolve <id> --recovered
 ```
+
+After a copy, cargo-berth automatically releases a missing holder’s reservation if the last observation showed no work.
 
 Check the new holder and the active run before you resume work.
 

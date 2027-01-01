@@ -3901,7 +3901,7 @@ impl OutputEnvelope {
         let message =
             with_waiting_proofs(blocked_message(&conflicts, approver.as_ref()), &conflicts);
         let refusal_detail = blocked_claim_refusal_detail(&conflicts, approver.as_ref());
-        let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
+        let presentation = presentation::blocked_refusal_block("claim", &refusal_detail).into();
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             checkpoint_detail: CheckpointDetail::None,
@@ -3935,7 +3935,7 @@ impl OutputEnvelope {
         );
         let mut envelope = Self::blocked_claim(conflicts, approver);
         envelope.message = message;
-        envelope.presentation = presentation::blocked_edit_refusal_block(&detail).into();
+        envelope.presentation = presentation::blocked_refusal_block("claim", &detail).into();
         envelope
     }
 
@@ -4119,7 +4119,7 @@ impl OutputEnvelope {
             .collect();
         let message = blocked_message(&conflicts, approver.as_ref());
         let refusal_detail = blocked_edit_refusal_detail(&scopes, &conflicts, approver.as_ref());
-        let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
+        let presentation = presentation::blocked_refusal_block("check", &refusal_detail).into();
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             checkpoint_detail: CheckpointDetail::None,
@@ -5598,6 +5598,13 @@ impl OutputEnvelope {
         else {
             return self;
         };
+        let others;
+        let conflicts = if self.has_recovery() {
+            others = Self::other_conflicts(conflicts, &self.payload.alerts);
+            &others
+        } else {
+            conflicts
+        };
         let notices = report.unconfirmed_merges(conflicts);
         let orphans = report.journal_snapshot.reservations()
             .iter()
@@ -5674,9 +5681,97 @@ impl OutputEnvelope {
         rendered_blocks_presentation(blocks)
     }
 
+    pub(crate) fn with_repair_error(self, error: &std::io::Error) -> Self {
+        self.with_notices(
+            "cargo-berth could not repair a checkout entry.",
+            vec![error.to_string()],
+        )
+    }
+
+    fn has_recovery(&self) -> bool {
+        self.payload
+            .alerts
+            .iter()
+            .any(|a| matches!(a, Alert::HolderWithoutCheckout { caller: true, .. }))
+    }
+
+    pub(crate) fn for_edit_hook(mut self) -> Self {
+        let recovery = self.has_recovery();
+        if recovery
+            || matches!(
+                self.payload.facts,
+                OutputFacts::Check(CheckPayload::Blocked { .. })
+            )
+        {
+            self.presentation.edit_heading(recovery);
+        }
+        self
+    }
+
+    fn other_conflicts(
+        conflicts: &[ReservationConflict],
+        recovery: &[Alert],
+    ) -> Vec<ReservationConflict> {
+        conflicts.iter().filter(|c| !recovery.iter().any(|a| matches!(a,
+            Alert::HolderWithoutCheckout { caller: true, reservation_id, .. } if *reservation_id == c.reservation_id
+        ))).cloned().collect()
+    }
+
+    fn recovery_refusal(&mut self, recovery: &[Alert]) {
+        let mut detail = recovery
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        match &self.payload.facts {
+            OutputFacts::Claim(ClaimPayload::Blocked {
+                conflicts,
+                approver,
+            }) => {
+                let others = Self::other_conflicts(conflicts, recovery);
+                if !others.is_empty() {
+                    let _ = write!(
+                        detail,
+                        "\n\n{}",
+                        blocked_claim_refusal_detail(&others, approver.as_ref())
+                    );
+                }
+            },
+            OutputFacts::Check(CheckPayload::Blocked {
+                scopes,
+                conflicts,
+                approver,
+            }) => {
+                let others = Self::other_conflicts(conflicts, recovery);
+                if !others.is_empty() {
+                    let _ = write!(
+                        detail,
+                        "\n\n{}",
+                        blocked_edit_refusal_detail(scopes, &others, approver.as_ref())
+                    );
+                }
+            },
+            _ if self.status == OutputStatus::HolderUnread => {
+                let _ = write!(detail, "\n\n{}", self.message);
+            },
+            _ => {},
+        }
+        let heading = format!("cargo-berth refused this {}.", self.verb.as_str());
+        self.presentation = engine_result_presentation(&heading, &detail);
+        self.message = detail;
+    }
+
     /// Add the alerts for this request to the presentation and the payload.
     pub(crate) fn with_caller_alerts(mut self, alerts: Vec<Alert>) -> Self {
         if alerts.is_empty() {
+            return self;
+        }
+        if alerts
+            .iter()
+            .all(|a| matches!(a, Alert::HolderWithoutCheckout { caller: true, .. }))
+        {
+            self.recovery_refusal(&alerts);
+            self.payload.alerts.extend(alerts);
             return self;
         }
         let first = self.payload.alerts.len();
@@ -5839,7 +5934,10 @@ impl OutputEnvelope {
         }
         for alert in &self.payload.alerts {
             let text = alert.to_string();
-            if self.saved_checkpoint() && self.message.contains(&text) {
+            if (self.saved_checkpoint()
+                || matches!(alert, Alert::HolderWithoutCheckout { caller: true, .. }))
+                && self.message.contains(&text)
+            {
                 continue;
             }
             rendered.push('\n');

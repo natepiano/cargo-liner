@@ -105,7 +105,6 @@ impl ResolvedCheckout<'_> {
                 .is_ok_and(|text| text.trim().parse::<WorktreeId>().ok() == Some(self.id))
             && unlinkat(&folder, WORKTREE_ID_FILE_NAME, AtFlags::empty()).is_ok()
         {
-            entry.remove_obsolete(self.id);
             drop(entry.baseline_path(directory, self.id));
         }
     }
@@ -119,7 +118,10 @@ impl ResolvedCheckout<'_> {
 }
 
 pub(super) fn file_at(folder: &File, name: &str) -> io::Result<File> {
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    if name == "commondir" {
+        flags |= OFlags::NOFOLLOW;
+    }
     Ok(openat(folder, name, flags, Mode::empty())?.into())
 }
 
@@ -280,7 +282,6 @@ impl CheckoutEntry {
         if registration != Registration::Main {
             drop(registration.install_link(&context.ledger_directory(), directory));
         }
-        entry.remove_obsolete(expected.id);
         Ok(expected.id)
     }
 
@@ -305,28 +306,10 @@ impl CheckoutEntry {
         common: &Path,
         checkouts: impl Iterator<Item = ResolvedCheckout<'a>>,
         held: impl Fn(WorktreeId) -> bool,
-    ) -> io::Result<HashSet<WorktreeId>> {
+    ) -> io::Result<(HashSet<WorktreeId>, Option<io::Error>)> {
         let ledger = common.join(LEDGER_DIRECTORY_NAME);
         let registrations = registrations(common)?;
-        let current: HashSet<_> = registrations.values().map(|r| r.entry(&ledger)).collect();
-        let mut old = Vec::new();
-        for folder in [CHECKOUTS, LINKED] {
-            for item in children(&ledger.join(folder))? {
-                let item = item?;
-                let kind = item.file_type()?;
-                if kind.is_dir() && !current.contains(&item.path()) {
-                    old.push(Self(item.path()));
-                } else if folder == LINKED && kind.is_symlink() {
-                    let target = fs::read_link(item.path())?;
-                    if registrations
-                        .get(&common.join(LINKED).join(item.file_name()))
-                        .is_none_or(|r| r.entry(Path::new("..")) != target)
-                    {
-                        fs::remove_file(item.path())?;
-                    }
-                }
-            }
-        }
+        let (old, wrong_links) = Self::old_entries(common, &ledger, &registrations)?;
         let mut owners = HashMap::new();
         if !old.is_empty() {
             for (directory, registration) in &registrations {
@@ -338,14 +321,41 @@ impl CheckoutEntry {
                 }
             }
         }
+        let mut first_error = None;
+        for link in wrong_links {
+            if let Err(error) = fs::remove_file(link) {
+                first_error.get_or_insert(error);
+            }
+        }
         let mut unregistered = HashSet::new();
+        let mut identities = HashMap::new();
+        for source in old {
+            if let Err(error) =
+                source.sort_files(&ledger, &owners, &held, &mut unregistered, &mut identities)
+            {
+                first_error.get_or_insert_with(|| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Cannot repair {}. {error}", source.0.display()),
+                    )
+                });
+            }
+        }
         let mut pending = Vec::new();
         for checkout in checkouts {
+            owners.remove(&checkout.id);
             let directory = checkout.context.administrative_directory();
             let entry = checkout.registration.checkout(checkout.context);
             if registrations.get(directory) != Some(&checkout.registration)
                 || entry.check_directory().is_err()
             {
+                continue;
+            }
+            if let Err(error) = entry.sort_current(&ledger, checkout.id, &held, &mut unregistered) {
+                // Git can still supply the identity when a file occupies the entry path.
+                if error.kind() != ErrorKind::NotADirectory || !checkout.needs_migration() {
+                    first_error.get_or_insert(error);
+                }
                 continue;
             }
             if checkout.needs_migration() {
@@ -362,8 +372,23 @@ impl CheckoutEntry {
                 drop(entry.baseline_path(directory, checkout.id));
             }
         }
-        for source in old {
-            source.sort_files(&ledger, &owners, &held, &mut unregistered)?;
+        // Keep the old record until the destination contains a durable identity.
+        for (id, sources) in identities {
+            if let Some(owner) = owners.get(&id) {
+                // A prunable registration can have a Git identity without a checkout.
+                let entry = Self(owner.entry(&ledger));
+                if let Err(error) = entry.sync_owner(id, *owner) {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            } else if !pending.iter().any(|checkout| checkout.id == id) {
+                continue;
+            }
+            for source in sources {
+                if let Err(error) = fs::remove_dir_all(source) {
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         for (directory, registration) in registrations {
             let entry = Self(registration.entry(&ledger));
@@ -371,8 +396,9 @@ impl CheckoutEntry {
                 && entry.check_directory().is_ok()
                 && entry.identity_path().is_file()
                 && missing(&link_path(&ledger, &directory)?)
+                && let Err(error) = registration.install_link(&ledger, &directory)
             {
-                registration.install_link(&ledger, &directory)?;
+                first_error.get_or_insert(error);
             }
         }
         let linked = pending.iter().any(|c| c.registration != Registration::Main);
@@ -381,7 +407,50 @@ impl CheckoutEntry {
                 checkout.remove_git_identity();
             }
         }
-        Ok(unregistered)
+        Ok((unregistered, first_error))
+    }
+
+    fn old_entries(
+        common: &Path,
+        ledger: &Path,
+        registrations: &HashMap<PathBuf, Registration>,
+    ) -> io::Result<(Vec<Self>, Vec<PathBuf>)> {
+        let current: HashSet<_> = registrations.values().map(|r| r.entry(ledger)).collect();
+        let mut old = Vec::new();
+        let mut wrong_links = Vec::new();
+        for folder in [CHECKOUTS, LINKED] {
+            for item in children(&ledger.join(folder))? {
+                let item = item?;
+                let kind = item.file_type()?;
+                if kind.is_dir() && !current.contains(&item.path()) {
+                    old.push(Self(item.path()));
+                } else if folder == LINKED && kind.is_symlink() {
+                    let target = fs::read_link(item.path())?;
+                    if registrations
+                        .get(&common.join(LINKED).join(item.file_name()))
+                        .is_none_or(|r| r.entry(Path::new("..")) != target)
+                    {
+                        wrong_links.push(item.path());
+                    }
+                }
+            }
+        }
+        Ok((old, wrong_links))
+    }
+
+    fn sync_owner(&self, id: WorktreeId, owner: Registration) -> io::Result<()> {
+        self.check_directory()?;
+        let expected = CheckoutIdentity {
+            id,
+            mark: owner.mark(),
+        };
+        if missing(&self.identity_path()) {
+            return self.publish(&expected).map_err(io::Error::other);
+        }
+        if self.read()? != expected {
+            return Err(io::Error::other("The Git identity has not migrated."));
+        }
+        publication::sync_existing(&self.0, &self.identity_path()).map_err(io::Error::other)
     }
 
     fn sort_files(
@@ -390,39 +459,39 @@ impl CheckoutEntry {
         owners: &HashMap<WorktreeId, Registration>,
         held: &impl Fn(WorktreeId) -> bool,
         unregistered: &mut HashSet<WorktreeId>,
+        identities: &mut HashMap<WorktreeId, Vec<PathBuf>>,
     ) -> io::Result<()> {
-        let mut keep = false;
-        for file in fs::read_dir(&self.0)? {
-            let file = file?;
-            let name = file.file_name();
-            let text = name.to_string_lossy();
-            let id = if text == IDENTITY && file.file_type()?.is_file() {
-                #[derive(Deserialize)]
-                struct Owner {
-                    id: WorktreeId,
-                }
+        #[derive(Deserialize)]
+        struct Owner {
+            id: WorktreeId,
+        }
+        let files = fs::read_dir(&self.0)?.collect::<io::Result<Vec<_>>>()?;
+        // Read the record before moving any file from this directory.
+        let saved = match files.iter().find(|file| file.file_name() == IDENTITY) {
+            Some(file) if file.file_type()?.is_file() => {
                 serde_json::from_slice::<Owner>(&fs::read(file.path())?)
                     .ok()
                     .map(|owner| owner.id)
+            },
+            _ => None,
+        };
+        let mut keep = false;
+        let mut record = None;
+        for file in files {
+            let name = file.file_name();
+            let text = name.to_string_lossy();
+            let id = if text == IDENTITY {
+                saved
             } else {
                 Self::file_owner(&text)
             };
             let Some(id) = id else { continue };
             let target = if let Some(owner) = owners.get(&id) {
-                let entry = Self(owner.entry(ledger));
                 if text == IDENTITY {
-                    entry.check_directory()?;
-                    let expected = CheckoutIdentity {
-                        id,
-                        mark: owner.mark(),
-                    };
-                    if missing(&entry.identity_path()) {
-                        entry.publish(&expected).map_err(io::Error::other)?;
-                    } else if entry.read()? != expected {
-                        return Err(io::Error::other("the Git identity has not migrated"));
-                    }
+                    record = Some(id);
+                    continue;
                 }
-                entry
+                Self(owner.entry(ledger))
             } else if held(id) {
                 unregistered.insert(id);
                 Self(ledger.join(CHECKOUTS).join(id.to_string()))
@@ -437,7 +506,11 @@ impl CheckoutEntry {
             target.receive(&file.path())?;
         }
         if !keep {
-            fs::remove_dir_all(&self.0)?;
+            if let Some(id) = record {
+                identities.entry(id).or_default().push(self.0.clone());
+            } else {
+                fs::remove_dir_all(&self.0)?;
+            }
         }
         Ok(())
     }
@@ -491,13 +564,10 @@ impl CheckoutEntry {
             if held(id) {
                 let ledger = checkout.context.ledger_directory();
                 let archive = Self(ledger.join(CHECKOUTS).join(id.to_string()));
-                for old in [self.baseline(id), self.run_marker(id), self.identity_path()] {
-                    if !missing(&old) {
-                        archive
-                            .receive(&old)
-                            .map_err(LedgerError::io_at("keep the previous checkout", &old))?;
-                    }
-                }
+                let old = self.identity_path();
+                archive
+                    .receive(&old)
+                    .map_err(LedgerError::io_at("keep the previous checkout", &old))?;
                 unregistered.insert(id);
             }
         }
@@ -533,16 +603,32 @@ impl CheckoutEntry {
         Ok(())
     }
 
-    fn remove_obsolete(&self, id: WorktreeId) {
-        if self.check_directory().is_err() {
-            return;
+    fn sort_current(
+        &self,
+        ledger: &Path,
+        current: WorktreeId,
+        held: &impl Fn(WorktreeId) -> bool,
+        unregistered: &mut HashSet<WorktreeId>,
+    ) -> io::Result<()> {
+        for item in children(&self.0)? {
+            let file = item?;
+            let name = file.file_name();
+            let text = name.to_string_lossy();
+            if let Some(id) = Self::file_owner(&text) {
+                if id == current {
+                    continue;
+                }
+                if held(id) {
+                    unregistered.insert(id);
+                    Self(ledger.join(CHECKOUTS).join(id.to_string())).receive(&file.path())?;
+                    continue;
+                }
+            } else if !Self::is_baseline(&text) {
+                continue;
+            }
+            fs::remove_file(file.path())?;
         }
-        let obsolete = |name: &str| {
-            Self::file_owner(name).map_or_else(|| Self::is_baseline(name), |owner| owner != id)
-        };
-        for path in self.files_matching(obsolete) {
-            drop(fs::remove_file(path));
-        }
+        Ok(())
     }
 
     fn file_owner(name: &str) -> Option<WorktreeId> {
@@ -665,7 +751,7 @@ mod tests {
                         }),
                     |_| false,
                 )
-                .is_ok_and(|unregistered| unregistered.is_empty())
+                .is_ok_and(|(unregistered, error)| unregistered.is_empty() && error.is_none())
             );
         };
         let parent = common.parent().ok_or("missing parent")?;
@@ -728,7 +814,7 @@ mod tests {
                     }),
                     |_| false,
                 )
-                .is_ok_and(|unregistered| unregistered.is_empty())
+                .is_ok_and(|(unregistered, error)| unregistered.is_empty() && error.is_none())
             );
         };
         let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::File), repair);
