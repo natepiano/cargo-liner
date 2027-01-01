@@ -274,7 +274,6 @@ impl App {
                 stars,
                 description,
             } => {
-                let description = description.into();
                 self.project_list
                     .handle_repo_meta(path.as_path(), stars, description);
             },

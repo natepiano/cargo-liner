@@ -6508,6 +6508,7 @@ mod tests {
         use crate::config::CargoPortConfig;
         use crate::constants::GIT_STATUS_UNREADABLE;
         use crate::constants::GIT_UNREADABLE_LABEL;
+        use crate::http::RepositoryDescription;
         use crate::lint::ArchiveSizeLookup;
         use crate::lint::LintCommand;
         use crate::lint::LintCommandDuration;
@@ -9609,7 +9610,7 @@ mod tests {
             app.project_list.handle_repo_meta(
                 &project_dir,
                 7,
-                Some("A useful demo repo".to_string()),
+                RepositoryDescription::Text("A useful demo repo".to_string()),
             );
             app.panes.git.viewport.set_pos(1);
             render_ui(&mut app);
@@ -13311,6 +13312,7 @@ mod tests {
         use crate::config::LintIndicator;
         use crate::constants::IN_SYNC;
         use crate::constants::NO_REMOTE_SYNC;
+        use crate::http::RepositoryDescription;
         use crate::lint::CachedLintStatus;
         use crate::lint::LintRun;
         use crate::lint::LintRunDuration;
@@ -13327,6 +13329,7 @@ mod tests {
         use crate::project::FINGERPRINT_CAPTURES;
         use crate::project::FileStamp;
         use crate::project::FirstCommit;
+        use crate::project::GitHubDescription;
         use crate::project::GithubRunCount;
         use crate::project::HeadState;
         use crate::project::ManifestDescription;
@@ -13828,7 +13831,7 @@ mod tests {
             app.project_list.handle_repo_meta(
                 primary_path.as_path(),
                 42,
-                Some("a great repo".to_string()),
+                RepositoryDescription::Text("a great repo".to_string()),
             );
 
             let read_description = |p: &Path| {
@@ -13836,16 +13839,19 @@ mod tests {
                     .entry_containing(p)
                     .and_then(|entry| entry.git_repo.as_ref())
                     .and_then(|repo| repo.github_info.as_ref())
-                    .and_then(|gh| gh.description.clone())
+                    .and_then(|gh| match &gh.description {
+                        GitHubDescription::NotProvided => None,
+                        GitHubDescription::Text(text) => Some(text.as_str()),
+                    })
             };
 
             assert_eq!(
                 read_description(primary_path.as_path()),
-                Some("a great repo".to_string()),
+                Some("a great repo"),
             );
             assert_eq!(
                 read_description(linked_path.as_path()),
-                Some("a great repo".to_string()),
+                Some("a great repo"),
                 "linked worktree should see the primary's fetched description",
             );
         }
