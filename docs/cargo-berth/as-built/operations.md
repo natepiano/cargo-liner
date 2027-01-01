@@ -808,7 +808,8 @@ It repairs relative links at `worktrees/<name>` for install 27 and removes stale
 The pass moves the old files before it publishes or syncs the identity of each entry that it migrates.
 It syncs the shared directories before it verifies the link, entry and Git identity.
 If the pass cannot read an old entry, it keeps the entry and continues with the others.
-It reports the first error with the alerts.
+The board reports each failure with its path. These failures do not change the decision or exit code of a command.
+If a transfer from a real install 27 folder fails, the pass keeps every linked Git identity for the next pass.
 A shared sync failure keeps all Git identities. The next pass retries incomplete moves.
 The sweep keeps registered entries and open holders.
 A failed registration or entry listing stops the linked marker sweep.
@@ -825,6 +826,8 @@ A complete pass also moves an idle `cargo-berth-bash.json` to `<entry>/bash-<ide
 If the rename fails, the hook uses the old file while it exists.
 
 ### Repository copies
+
+Restore the ledger folder as a whole. A partial restore can separate a reservation from its checkout identity.
 
 A rename or a move on the same disk is not a copy.
 A copy keeps the main identity and any Git identities.

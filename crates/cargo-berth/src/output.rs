@@ -5681,13 +5681,6 @@ impl OutputEnvelope {
         rendered_blocks_presentation(blocks)
     }
 
-    pub(crate) fn with_repair_error(self, error: &std::io::Error) -> Self {
-        self.with_notices(
-            "cargo-berth could not repair a checkout entry.",
-            vec![error.to_string()],
-        )
-    }
-
     fn has_recovery(&self) -> bool {
         self.payload
             .alerts
@@ -5723,38 +5716,28 @@ impl OutputEnvelope {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n\n");
-        match &self.payload.facts {
-            OutputFacts::Claim(ClaimPayload::Blocked {
-                conflicts,
-                approver,
-            }) => {
-                let others = Self::other_conflicts(conflicts, recovery);
-                if !others.is_empty() {
-                    let _ = write!(
-                        detail,
-                        "\n\n{}",
-                        blocked_claim_refusal_detail(&others, approver.as_ref())
-                    );
-                }
-            },
-            OutputFacts::Check(CheckPayload::Blocked {
-                scopes,
-                conflicts,
-                approver,
-            }) => {
-                let others = Self::other_conflicts(conflicts, recovery);
-                if !others.is_empty() {
-                    let _ = write!(
-                        detail,
-                        "\n\n{}",
+        if let OutputFacts::Claim(ClaimPayload::Blocked {
+            conflicts,
+            approver,
+        })
+        | OutputFacts::Check(CheckPayload::Blocked {
+            conflicts,
+            approver,
+            ..
+        }) = &self.payload.facts
+        {
+            let others = Self::other_conflicts(conflicts, recovery);
+            if !others.is_empty() {
+                let guide = match &self.payload.facts {
+                    OutputFacts::Check(CheckPayload::Blocked { scopes, .. }) => {
                         blocked_edit_refusal_detail(scopes, &others, approver.as_ref())
-                    );
-                }
-            },
-            _ if self.status == OutputStatus::HolderUnread => {
-                let _ = write!(detail, "\n\n{}", self.message);
-            },
-            _ => {},
+                    },
+                    _ => blocked_claim_refusal_detail(&others, approver.as_ref()),
+                };
+                let _ = write!(detail, "\n\n{guide}");
+            }
+        } else if self.status == OutputStatus::HolderUnread {
+            let _ = write!(detail, "\n\n{}", self.message);
         }
         let heading = format!("cargo-berth refused this {}.", self.verb.as_str());
         self.presentation = engine_result_presentation(&heading, &detail);
@@ -5862,7 +5845,11 @@ impl OutputEnvelope {
     /// `Alert::for_caller` keeps `Alert::HolderUnread` and `Alert::UncoveredWork` for this request.
     pub(crate) fn with_alerts(mut self, alerts: Vec<Alert>) -> Self {
         self.payload.alerts.retain(Alert::for_caller);
-        self.payload.alerts.extend(alerts);
+        self.payload.alerts.extend(
+            alerts
+                .into_iter()
+                .filter(|a| !matches!(a, Alert::CheckoutRepairFailed { .. })),
+        );
         if let OutputFacts::Check(CheckPayload::Clear { acquisition, .. })
         | OutputFacts::Claim(ClaimPayload::Acquired { acquisition, .. }) = &self.payload.facts
         {

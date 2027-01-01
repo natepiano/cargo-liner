@@ -163,7 +163,7 @@ pub(crate) struct WorktreeMarkerSweepContext {
 
 impl WorktreeMarkerSweepContext {
     #[cfg(test)]
-    pub(crate) fn for_main_test(context: WorktreeContext, id: WorktreeId) -> Self {
+    pub(crate) const fn for_main_test(context: WorktreeContext, id: WorktreeId) -> Self {
         Self {
             context,
             attachment: WorktreeBranchAttachment::Unreported,
@@ -177,16 +177,16 @@ impl WorktreeMarkerSweepContext {
             (&item.attachment, reservation.head_snapshot()),
             (WorktreeBranchAttachment::Attached(branch), ClaimHeadSnapshot::Branch { full_ref, .. }) if branch == full_ref
         )).or_else(|| all.iter().find(|item| item.context.repository_root() == root));
-        let location = match candidate {
-            Some(item) => {
+        let location = candidate.map_or_else(
+            || "the right checkout".to_owned(),
+            |item| {
                 let path = item.context.repository_root().display();
-                match item.resolved_checkout() {
-                    Some(checkout) => format!("checkout {} at {path}", checkout.id),
-                    None => format!("the checkout at {path}"),
-                }
+                item.resolved_checkout().map_or_else(
+                    || format!("the checkout at {path}"),
+                    |checkout| format!("checkout {} at {path}", checkout.id),
+                )
             },
-            None => "the right checkout".to_owned(),
-        };
+        );
         let id = reservation.id();
         let old = reservation.actor().worktree;
         let root = root.display();

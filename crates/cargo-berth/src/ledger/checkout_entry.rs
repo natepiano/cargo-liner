@@ -45,6 +45,14 @@ pub(crate) struct ResolvedCheckout<'a> {
     pub(crate) registration: Registration,
 }
 
+type RepairFailure = (PathBuf, String);
+
+#[derive(Default)]
+pub(crate) struct CheckoutRepairs {
+    pub(crate) unregistered: HashSet<WorktreeId>,
+    pub(crate) failures:     Vec<RepairFailure>,
+}
+
 /// The ledger directory for a checkout.
 pub(crate) struct CheckoutEntry(PathBuf);
 
@@ -136,7 +144,7 @@ impl Registration {
 
     fn install_link(self, ledger: &Path, directory: &Path) -> io::Result<()> {
         let link = link_path(ledger, directory)?;
-        let current = Registration::linked(&directory.join("commondir"))?;
+        let current = Self::linked(&directory.join("commondir"))?;
         if current != self {
             return Err(io::Error::other("the registration changed"));
         }
@@ -306,39 +314,35 @@ impl CheckoutEntry {
         common: &Path,
         checkouts: impl Iterator<Item = ResolvedCheckout<'a>>,
         held: impl Fn(WorktreeId) -> bool,
-    ) -> io::Result<(HashSet<WorktreeId>, Option<io::Error>)> {
+    ) -> Result<CheckoutRepairs, RepairFailure> {
         let ledger = common.join(LEDGER_DIRECTORY_NAME);
-        let registrations = registrations(common)?;
+        let registrations =
+            registrations(common).map_err(|error| (common.join(LINKED), error.to_string()))?;
         let (old, wrong_links) = Self::old_entries(common, &ledger, &registrations)?;
-        let mut owners = HashMap::new();
-        if !old.is_empty() {
-            for (directory, registration) in &registrations {
-                if let RecordedIdentity::Present(id) =
-                    RecordedIdentity::git(directory).map_err(io::Error::other)?
-                {
-                    registration.verify(directory).map_err(io::Error::other)?;
-                    owners.insert(id, *registration);
-                }
-            }
-        }
-        let mut first_error = None;
+        let mut owners = if old.is_empty() {
+            HashMap::new()
+        } else {
+            Self::git_owners(&registrations)?
+        };
+        let mut repairs = CheckoutRepairs::default();
+        let unregistered = &mut repairs.unregistered;
+        let legacy = ledger.join(LINKED);
+        let mut legacy_failed = false;
+        let mut fail = |path: &Path, error: io::Error| {
+            repairs.failures.push((path.to_owned(), error.to_string()));
+        };
         for link in wrong_links {
-            if let Err(error) = fs::remove_file(link) {
-                first_error.get_or_insert(error);
+            if let Err(error) = fs::remove_file(&link) {
+                fail(&link, error);
             }
         }
-        let mut unregistered = HashSet::new();
         let mut identities = HashMap::new();
         for source in old {
             if let Err(error) =
-                source.sort_files(&ledger, &owners, &held, &mut unregistered, &mut identities)
+                source.sort_files(&ledger, &owners, &held, unregistered, &mut identities)
             {
-                first_error.get_or_insert_with(|| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("Cannot repair {}. {error}", source.0.display()),
-                    )
-                });
+                legacy_failed |= source.0.starts_with(&legacy);
+                fail(&source.0, error);
             }
         }
         let mut pending = Vec::new();
@@ -351,15 +355,12 @@ impl CheckoutEntry {
             {
                 continue;
             }
-            if let Err(error) = entry.sort_current(&ledger, checkout.id, &held, &mut unregistered) {
-                // Git can still supply the identity when a file occupies the entry path.
-                if error.kind() != ErrorKind::NotADirectory || !checkout.needs_migration() {
-                    first_error.get_or_insert(error);
-                }
+            if let Err(error) = entry.sort_current(&ledger, checkout.id, &held, unregistered) {
+                fail(&entry.0, error);
                 continue;
             }
             if checkout.needs_migration() {
-                if entry.migrate(checkout, &held, &mut unregistered).is_ok() {
+                if entry.migrate(checkout, &held, unregistered).is_ok() {
                     pending.push(checkout);
                 }
             } else if directory.join(LEGACY_BASELINE).is_file()
@@ -374,19 +375,23 @@ impl CheckoutEntry {
         }
         // Keep the old record until the destination contains a durable identity.
         for (id, sources) in identities {
+            let has_legacy = sources.iter().any(|source| source.starts_with(&legacy));
             if let Some(owner) = owners.get(&id) {
                 // A prunable registration can have a Git identity without a checkout.
                 let entry = Self(owner.entry(&ledger));
                 if let Err(error) = entry.sync_owner(id, *owner) {
-                    first_error.get_or_insert(error);
+                    legacy_failed |= has_legacy;
+                    fail(&entry.0, error);
                     continue;
                 }
             } else if !pending.iter().any(|checkout| checkout.id == id) {
+                legacy_failed |= has_legacy;
                 continue;
             }
             for source in sources {
-                if let Err(error) = fs::remove_dir_all(source) {
-                    first_error.get_or_insert(error);
+                if let Err(error) = fs::remove_dir_all(&source) {
+                    legacy_failed |= source.starts_with(&legacy);
+                    fail(&source, error);
                 }
             }
         }
@@ -395,37 +400,59 @@ impl CheckoutEntry {
             if registration != Registration::Main
                 && entry.check_directory().is_ok()
                 && entry.identity_path().is_file()
-                && missing(&link_path(&ledger, &directory)?)
+                && link_path(&ledger, &directory).is_ok_and(|link| missing(&link))
                 && let Err(error) = registration.install_link(&ledger, &directory)
             {
-                first_error.get_or_insert(error);
+                fail(&directory, error);
             }
         }
         let linked = pending.iter().any(|c| c.registration != Registration::Main);
         if !pending.is_empty() && Self::sync_shared(common, linked).is_ok() {
             for checkout in pending {
-                checkout.remove_git_identity();
+                if !legacy_failed || checkout.registration == Registration::Main {
+                    checkout.remove_git_identity();
+                }
             }
         }
-        Ok((unregistered, first_error))
+        Ok(repairs)
+    }
+
+    fn git_owners(
+        registrations: &HashMap<PathBuf, Registration>,
+    ) -> Result<HashMap<WorktreeId, Registration>, RepairFailure> {
+        let mut owners = HashMap::new();
+        for (directory, registration) in registrations {
+            if let RecordedIdentity::Present(id) = RecordedIdentity::git(directory)
+                .map_err(|e| (directory.join(WORKTREE_ID_FILE_NAME), e.to_string()))?
+            {
+                registration
+                    .verify(directory)
+                    .map_err(|e| (directory.join("commondir"), e.to_string()))?;
+                owners.insert(id, *registration);
+            }
+        }
+        Ok(owners)
     }
 
     fn old_entries(
         common: &Path,
         ledger: &Path,
         registrations: &HashMap<PathBuf, Registration>,
-    ) -> io::Result<(Vec<Self>, Vec<PathBuf>)> {
+    ) -> Result<(Vec<Self>, Vec<PathBuf>), RepairFailure> {
         let current: HashSet<_> = registrations.values().map(|r| r.entry(ledger)).collect();
         let mut old = Vec::new();
         let mut wrong_links = Vec::new();
         for folder in [CHECKOUTS, LINKED] {
-            for item in children(&ledger.join(folder))? {
-                let item = item?;
-                let kind = item.file_type()?;
+            let directory = ledger.join(folder);
+            let failed = |error: io::Error| (directory.clone(), error.to_string());
+            for item in children(&directory).map_err(failed)? {
+                let item = item.map_err(failed)?;
+                let kind = item.file_type().map_err(failed)?;
                 if kind.is_dir() && !current.contains(&item.path()) {
                     old.push(Self(item.path()));
                 } else if folder == LINKED && kind.is_symlink() {
-                    let target = fs::read_link(item.path())?;
+                    let target =
+                        fs::read_link(item.path()).map_err(|e| (item.path(), e.to_string()))?;
                     if registrations
                         .get(&common.join(LINKED).join(item.file_name()))
                         .is_none_or(|r| r.entry(Path::new("..")) != target)
@@ -658,7 +685,9 @@ impl CheckoutEntry {
         self.files_matching(Self::is_baseline)
     }
 
-    fn is_baseline(name: &str) -> bool { name.starts_with("bash-") && name.ends_with(".json") }
+    fn is_baseline(name: &str) -> bool {
+        name.starts_with("bash-") && name.strip_suffix(".json").is_some()
+    }
 
     fn files_matching(&self, matches: impl Fn(&str) -> bool) -> impl Iterator<Item = PathBuf> {
         fs::read_dir(&self.0)
@@ -751,7 +780,7 @@ mod tests {
                         }),
                     |_| false,
                 )
-                .is_ok_and(|(unregistered, error)| unregistered.is_empty() && error.is_none())
+                .is_ok_and(|repairs| repairs.unregistered.is_empty() && repairs.failures.is_empty())
             );
         };
         let parent = common.parent().ok_or("missing parent")?;
@@ -814,7 +843,7 @@ mod tests {
                     }),
                     |_| false,
                 )
-                .is_ok_and(|(unregistered, error)| unregistered.is_empty() && error.is_none())
+                .is_ok_and(|repairs| repairs.unregistered.is_empty() && repairs.failures.is_empty())
             );
         };
         let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::File), repair);

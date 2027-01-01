@@ -604,6 +604,10 @@ The envelope-level `payload.alerts[]` form carries the same fields under
 `{ "kind": "lost_integration_evidence", "data": { ... } }`. Board alerts are
 flattened under `payload.data.alerts.entries[]` as shown above.
 
+The board lists each checkout repair failure in `payload.data.alerts.entries[]` with `kind` set to `checkout_repair_failed`.
+The string `path` identifies the file or folder. The string `failure` describes the error.
+A refusal omits this alert. The repair does not change the command decision or exit code.
+
 The alert `holder_without_checkout` identifies an open reservation without a registered checkout.
 In `payload.alerts[]`, `data.reservation_id` identifies the reservation.
 The string `data.recovery` names the old checkout and gives the command `cargo-berth resolve <id> --recovered`.

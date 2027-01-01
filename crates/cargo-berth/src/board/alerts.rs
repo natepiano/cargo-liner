@@ -162,6 +162,10 @@ pub(super) enum BoardAlert {
         reservation_id: ReservationId,
         recovery:       String,
     },
+    CheckoutRepairFailed {
+        path:    String,
+        failure: String,
+    },
     /// A failed branch observation retains the preceding protection evidence.
     MergeExtentUnavailable {
         /// The holder whose merge surface cannot currently be derived.
@@ -298,7 +302,7 @@ impl BoardAlert {
                 waiting_reservations,
                 ..
             } => waiting_reservations.as_slice(),
-            Self::UnrecordedBypasses { .. } => &[],
+            Self::CheckoutRepairFailed { .. } | Self::UnrecordedBypasses { .. } => &[],
         }
     }
 }
@@ -349,6 +353,9 @@ pub(super) fn board_alert_detail(alert: &BoardAlert) -> String {
             waiting_reservations,
             cause,
         } => alert::target_uncovered_detail(target, waiting_reservations, cause),
+        BoardAlert::CheckoutRepairFailed { path, failure } => {
+            format!("cargo-berth could not repair {path}. {failure}")
+        },
         BoardAlert::HolderWithoutCheckout { recovery, .. } => recovery.clone(),
         BoardAlert::MergeExtentUnavailable {
             reservation_id,
@@ -695,6 +702,10 @@ fn board_alert(
             cause:                cause.clone(),
             target:               target.clone(),
             waiting_reservations: waiting_reservations.clone(),
+        },
+        Alert::CheckoutRepairFailed { path, failure } => BoardAlert::CheckoutRepairFailed {
+            path:    path.clone(),
+            failure: failure.clone(),
         },
         Alert::HolderWithoutCheckout {
             reservation_id,

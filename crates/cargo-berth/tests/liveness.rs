@@ -4711,6 +4711,54 @@ fn claimed_lane(
     (lane, entry_id(&admin), reservation_id(&claim))
 }
 
+fn edit_file(parent: &Path, work: &Path, file: &str) -> Output {
+    let input = parent.join("edit.json");
+    fs::write(
+        &input,
+        serde_json::json!({
+            "tool_name": "Edit", "cwd": work, "tool_input": {"file_path": work.join(file)}
+        })
+        .to_string(),
+    )
+    .expect("write the hook input");
+    berth_command(BERTH_EXECUTABLE)
+        .args(["hook", "pre-tool-use"])
+        .current_dir(work)
+        .stdin(File::open(input).expect("open the hook input"))
+        .output()
+        .expect("run the edit hook")
+}
+
+fn repair_board(root: &Path, path: &Path) -> Value {
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    let response = json_output(&board);
+    let alerts = &response["payload"]["data"]["alerts"]["entries"];
+    let expected = path.canonicalize().expect("find the failed path");
+    assert!(
+        alerts
+            .as_array()
+            .expect("read board alerts")
+            .iter()
+            .any(|alert| {
+                alert["kind"] == "checkout_repair_failed"
+                    && alert["path"] == expected.display().to_string()
+                    && alert["failure"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+            }),
+        "{alerts}"
+    );
+    response
+}
+
+fn without_access(path: &Path, action: impl FnOnce()) {
+    let saved = path.metadata().expect("read access").permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("deny access");
+    action();
+    fs::set_permissions(path, saved).expect("restore access");
+}
+
 #[test]
 fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
     let repository = initialized_repository();
@@ -4747,21 +4795,7 @@ fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
             work.to_str().expect("read the path"),
         ],
     );
-    let input = copy.join("edit.json");
-    fs::write(
-        &input,
-        serde_json::json!({
-            "tool_name": "Edit", "cwd": work, "tool_input": {"file_path": work.join("work")}
-        })
-        .to_string(),
-    )
-    .expect("write the hook input");
-    let refused = berth_command(BERTH_EXECUTABLE)
-        .args(["hook", "pre-tool-use"])
-        .current_dir(&work)
-        .stdin(File::open(input).expect("open the hook input"))
-        .output()
-        .expect("run the first edit");
+    let refused = edit_file(&copy, &work, "work");
     assert_eq!(refused.status.code(), Some(2));
     let text = String::from_utf8(refused.stderr).expect("read the refusal");
     let current = entry_id(&linked_worktree_administrative_directory(&work));
@@ -4825,26 +4859,17 @@ fn a_copy_with_distinct_times_keeps_open_work_beside_an_unfinished_entry() {
     fs::create_dir(&unreadable).expect("create an unrelated entry");
     let record = unreadable.join("identity.json");
     fs::write(&record, "{}").expect("save the identity");
-    let saved = record.metadata().expect("read access").permissions();
-    fs::set_permissions(&record, fs::Permissions::from_mode(0)).expect("deny access");
-    let failed = run_berth(root, &["board", "--json"]);
-    fs::set_permissions(&record, saved).expect("restore access");
-    assert!(!failed.status.success());
-    let answer = json_output(&failed);
-    assert!(
-        answer["message"]
-            .as_str()
-            .expect("read the error")
-            .contains("unreadable")
-    );
-    for (_, old, id) in &lanes {
-        assert_archived(root, old);
-        assert!(
-            answer["payload"]["alerts"]
-                .to_string()
-                .contains(&format!("cargo-berth resolve {id} --recovered"))
-        );
-    }
+    without_access(&record, || {
+        let answer = repair_board(root, &unreadable);
+        for (_, old, id) in &lanes {
+            assert_archived(root, old);
+            assert!(
+                answer["payload"]["data"]["alerts"]["entries"]
+                    .to_string()
+                    .contains(&format!("cargo-berth resolve {id} --recovered"))
+            );
+        }
+    });
     assert!(!abandoned.try_exists().expect("check the unfinished entry"));
     complete_pass(root);
     assert!(!unreadable.try_exists().expect("check the repaired entry"));
@@ -4952,9 +4977,37 @@ fn only_a_second_registration_with_the_same_file_blocks_lookup() {
     for path in [&a, &b] {
         assert!(reason.contains(&path.display().to_string()));
     }
+    fs::remove_file(&b).expect("remove the hard link");
+    symlink(&a, &b).expect("link the registration");
+    let linked = run_berth(&y, &["board", "--json"]);
+    assert!(!linked.status.success());
+    let answer = json_output(&linked);
+    let error = answer["message"].as_str().expect("read the refusal");
+    assert!(error.contains(&b.display().to_string()) && error.contains("Replace the link"));
+    assert_eq!(entry_id(a.parent().expect("find X")), old);
     rewrite_registration(&admin);
     complete_pass(&y);
     assert_ne!(entry_id(&admin), old);
+    let bad = root.join(".git/cargo-berth/checkouts/unrelated");
+    fs::create_dir(&bad).expect("create an unrelated entry");
+    let record = bad.join("identity.json");
+    fs::write(&record, "{}").expect("save the identity");
+    without_access(&record, || {
+        let claim = run_berth(&y, &["claim", "file:y", "--run", SECOND_RUN, "--json"]);
+        assert_success(&claim);
+        let check = run_berth(&y, &["check", "file:x", "--json"]);
+        assert_eq!(check.status.code(), Some(1));
+        let response = json_output(&check);
+        assert_eq!(response["status"], "blocked_by_overlap");
+        assert!(
+            !response["payload"]["alerts"]
+                .to_string()
+                .contains("checkout_repair_failed")
+        );
+        let edit = edit_file(parent.path(), &y, "x");
+        assert_eq!(edit.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&edit.stderr).contains("unrelated"));
+    });
 }
 
 #[test]
@@ -5113,15 +5166,8 @@ fn an_unreadable_checkout_list_preserves_both_git_markers() {
         .permissions();
     fs::set_permissions(&entries, fs::Permissions::from_mode(0o300))
         .expect("allow traversal without listing");
-    let failed = run_berth(root, &["board", "--json"]);
+    repair_board(root, &entries);
     fs::set_permissions(&entries, saved).expect("restore directory access");
-    assert!(!failed.status.success());
-    assert!(
-        json_output(&failed)["message"]
-            .as_str()
-            .expect("read the error")
-            .contains("repair checkout entries")
-    );
     for ((lane, _, _), run) in lanes.iter().zip([FIRST_RUN, SECOND_RUN]) {
         let marker = linked_worktree_administrative_directory(lane).join("cargo-berth-run-id");
         assert_eq!(
@@ -5204,7 +5250,7 @@ fn lost_identity_requires_a_readable_matching_mark() {
     fs::rename(admin.join("saved"), &mark).expect("restore commondir");
     let commondir = File::open(&mark).expect("open commondir");
     commondir
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(4_102_444_800))
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_hours(1_139_568))
         .expect("change the mark");
     assert!(!run_berth(&checkout, &["board", "--json"]).status.success());
     rewrite_registration(&admin);
@@ -5377,7 +5423,24 @@ fn exchanged_legacy_directories_follow_the_git_identities() {
     let temporary = first.with_file_name("swap");
     fs::rename(&first, &temporary).expect("save the first directory");
     fs::rename(&second, first).expect("move the second directory");
-    fs::rename(temporary, second).expect("move the first directory");
+    fs::rename(temporary, &second).expect("move the first directory");
+    let admin = linked_worktree_administrative_directory(&lanes[0].0);
+    rename_registration(&lanes[0].0, &admin.with_file_name("renamed"));
+    without_access(&second.join("identity.json"), || {
+        repair_board(root, &second);
+        for (lane, owner, _) in &lanes {
+            let files = fixtures::checkout_files(&linked_worktree_administrative_directory(lane))
+                .expect("find the entry");
+            assert_eq!(
+                fs::read_to_string(files.legacy_identity)
+                    .expect("keep Git ownership")
+                    .trim(),
+                owner
+            );
+        }
+        assert!(second.join(format!("run-{}", lanes[0].1)).is_file());
+        assert!(second.join(format!("bash-{}.json", lanes[0].1)).is_file());
+    });
     complete_pass(root);
     for ((lane, owner, _), run) in lanes.into_iter().zip([FIRST_RUN, SECOND_RUN]) {
         let files = fixtures::checkout_files(&linked_worktree_administrative_directory(&lane))
@@ -5457,11 +5520,9 @@ fn an_unreadable_git_identity_defers_the_legacy_move() {
     let files = fixtures::checkout_files(&admin).expect("find the entry");
     let source = install_27_directory(root, &lane, &owner);
     let git = &files.legacy_identity;
-    let saved = git.metadata().expect("read access").permissions();
-    fs::set_permissions(git, fs::Permissions::from_mode(0)).expect("deny access");
-    let failed = run_berth(root, &["board", "--json"]);
-    fs::set_permissions(git, saved).expect("restore access");
-    assert!(!failed.status.success());
+    without_access(git, || {
+        repair_board(root, git);
+    });
     assert!(!source.is_symlink());
     assert!(source.join(format!("bash-{owner}.json")).is_file());
     assert!(source.join(format!("run-{owner}")).is_file());
@@ -5491,15 +5552,14 @@ fn a_directory_cannot_replace_the_only_legacy_marker() {
     let marker = files.marker().expect("find the marker");
     let source = install_27_directory(root, &lane, &owner);
     fs::create_dir_all(&marker).expect("block the marker");
-    let failed = run_berth(root, &["board", "--json"]);
-    assert!(!failed.status.success());
+    repair_board(root, &source);
     assert_eq!(
         fs::read_to_string(source.join(format!("run-{owner}")))
             .expect("keep the source")
             .trim(),
         FIRST_RUN
     );
-    fs::remove_dir(&marker).expect("remove the obstruction");
+    assert!(!marker.try_exists().expect("check the obstruction"));
     complete_pass(root);
     assert_eq!(
         fs::read_to_string(marker)
@@ -5599,7 +5659,7 @@ enum RegistrationName {
     ReusedWithoutIdentity,
 }
 
-fn renamed_registration(name: RegistrationName, first: impl FnOnce(&Path, &Path, &str)) {
+fn renamed_registration(name: &RegistrationName, first: impl FnOnce(&Path, &Path, &str)) {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir().expect("create a parent");
@@ -5667,7 +5727,7 @@ fn renamed_registration(name: RegistrationName, first: impl FnOnce(&Path, &Path,
 
 #[test]
 fn first_held_check_recovers_the_renamed_registration() {
-    renamed_registration(RegistrationName::Free, |_, lane, _| {
+    renamed_registration(&RegistrationName::Free, |_, lane, _| {
         let check = run_berth_with_session(
             lane,
             &["check", "--accept-held", "file:lane", "--json"],
@@ -5679,7 +5739,7 @@ fn first_held_check_recovers_the_renamed_registration() {
 
 #[test]
 fn complete_pass_recovers_the_renamed_registration_before_sweep() {
-    renamed_registration(RegistrationName::Free, |root, lane, reservation| {
+    renamed_registration(&RegistrationName::Free, |root, lane, reservation| {
         let old = root.join(".git/cargo-berth/worktrees/lane");
         let new = old.with_file_name("new-name");
         let target = fs::read_link(&old).expect("read the previous link");
@@ -5703,7 +5763,7 @@ fn complete_pass_recovers_the_renamed_registration_before_sweep() {
 
 #[test]
 fn a_replacement_without_identity_loses_the_old_link() {
-    renamed_registration(RegistrationName::ReusedWithoutIdentity, |root, lane, _| {
+    renamed_registration(&RegistrationName::ReusedWithoutIdentity, |root, lane, _| {
         let old = root.join(".git/cargo-berth/worktrees/lane");
         let target = fs::read_link(&old).expect("read the old link");
         let new = old.with_file_name("new-name");
@@ -5722,7 +5782,7 @@ fn a_replacement_without_identity_loses_the_old_link() {
 
 #[test]
 fn plain_claim_recovers_the_run_after_the_old_name_is_reused() {
-    renamed_registration(RegistrationName::ReusedByOtherCheckout, |root, lane, _| {
+    renamed_registration(&RegistrationName::ReusedByOtherCheckout, |root, lane, _| {
         let claim = run_berth(lane, &["claim", "file:plain", "--json"]);
         assert_success(&claim);
         assert_eq!(
@@ -5735,7 +5795,7 @@ fn plain_claim_recovers_the_run_after_the_old_name_is_reused() {
 #[test]
 fn first_call_in_the_replacement_preserves_the_renamed_entry() {
     renamed_registration(
-        RegistrationName::ReusedByFirstCaller,
+        &RegistrationName::ReusedByFirstCaller,
         |_, replacement, _| {
             let claim = run_berth(replacement, &["claim", "file:replacement", "--json"]);
             assert_success(&claim);

@@ -102,10 +102,8 @@ enum CheckDecisionError {
     /// The retained reservation set could not be replayed.
     ReservationReplay(ReservationReplayError),
     /// The process identity is stale or belongs to another worktree.
-    CoordinationIdentity(CoordinationIdentityRejection),
-    /// A copied marker or session can still name the old holder.
-    DisplacedRun(
-        CoordinationIdentityRejection,
+    CoordinationIdentity(
+        Box<CoordinationIdentityRejection>,
         Vec<crate::ids::ReservationId>,
     ),
     /// More than one reservation declares the edit and the caller has not selected an owner.
@@ -116,7 +114,7 @@ impl From<CoordinationIdentityValidationError> for CheckDecisionError {
     fn from(error: CoordinationIdentityValidationError) -> Self {
         match error {
             CoordinationIdentityValidationError::Rejected(rejection) => {
-                Self::CoordinationIdentity(rejection)
+                Self::CoordinationIdentity(Box::new(rejection), Vec::new())
             },
             CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
                 Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
@@ -127,7 +125,7 @@ impl From<CoordinationIdentityValidationError> for CheckDecisionError {
 
 impl CheckDecisionError {
     fn displaced_holder(&self, id: crate::ids::ReservationId) -> bool {
-        matches!(self, Self::DisplacedRun(_, ids) if ids.contains(&id))
+        matches!(self, Self::CoordinationIdentity(_, ids) if ids.contains(&id))
     }
 
     fn into_output(self, context: &WorktreeContext) -> OutputEnvelope {
@@ -138,8 +136,8 @@ impl CheckDecisionError {
             Self::ReservationReplay(error) => {
                 OutputEnvelope::replay_failure(CommandVerb::Check, &context.journal_path(), &error)
             },
-            Self::CoordinationIdentity(rejection) | Self::DisplacedRun(rejection, _) => {
-                OutputEnvelope::coordination_identity_rejected(CommandVerb::Check, rejection)
+            Self::CoordinationIdentity(rejection, _) => {
+                OutputEnvelope::coordination_identity_rejected(CommandVerb::Check, *rejection)
             },
             Self::AmbiguousEditHookOwners(candidates) => {
                 OutputEnvelope::ambiguous_active_run_reservations(
@@ -239,14 +237,16 @@ fn execute_after_read(
             recovery_command_line,
             &mut capacity_recovery,
         ),
-        Err(CheckDecisionError::DisplacedRun(..)) => reconcile_and_retry(
-            ledger,
-            repository,
-            check_request.declared_scopes,
-            selection,
-            recovery_command_line,
-            &mut capacity_recovery,
-        ),
+        Err(CheckDecisionError::CoordinationIdentity(_, ids)) if !ids.is_empty() => {
+            reconcile_and_retry(
+                ledger,
+                repository,
+                check_request.declared_scopes,
+                selection,
+                recovery_command_line,
+                &mut capacity_recovery,
+            )
+        },
         Err(error) => error.into_output(repository.context()),
     };
     let answer = capacity_recovery.into_output(output);
@@ -344,31 +344,6 @@ fn execute_with_capacity_recovery(
     )
 }
 
-/// Keep a known refusal when another entry needs repair.
-fn check_after_repair_error(
-    context: &WorktreeContext,
-    decision: Result<CheckDecision, CheckDecisionError>,
-    error: &std::io::Error,
-    mut alerts: Vec<crate::alert::Alert>,
-) -> OutputEnvelope {
-    let recovery =
-        reconcile::ReconciliationReport::take_recovery(&mut alerts, |id| match &decision {
-            Ok(check) => check.conflicts.iter().any(|c| c.reservation_id == id),
-            Err(reason) => reason.displaced_holder(id),
-        });
-    if recovery.is_empty() {
-        return OutputEnvelope::ledger_unreadable(CommandVerb::Check, error).with_alerts(alerts);
-    }
-    let refusal = match decision {
-        Ok(check) => OutputEnvelope::blocked_check(check.scopes, check.conflicts, check.approver),
-        Err(reason) => reason.into_output(context),
-    };
-    refusal
-        .with_caller_alerts(recovery)
-        .with_alerts(alerts)
-        .with_repair_error(error)
-}
-
 /// Repeat the decision after reconciliation.
 fn reconcile_and_retry(
     ledger: &Ledger,
@@ -378,11 +353,6 @@ fn reconcile_and_retry(
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> OutputEnvelope {
-    let retry = || {
-        CheckInputs::read(ledger, repository.context(), declared_scopes.clone()).and_then(
-            |inputs| inputs.decide(repository, reservation_selection, recovery_command_line),
-        )
-    };
     let mut reconciliation_report = match reconcile::reconcile_for_check(repository, ledger) {
         Ok(Enrollment::Enrolled(reconciliation_report)) => reconciliation_report,
         Ok(Enrollment::Unconfigured {
@@ -390,23 +360,24 @@ fn reconcile_and_retry(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
         },
-        Err(reconcile::ReconcileError::CheckoutRepair(error, alerts)) => {
-            return check_after_repair_error(repository.context(), retry(), &error, alerts);
-        },
         Err(error) => return error.into_output(CommandVerb::Check),
     };
-    let retried_decision = match retry() {
-        Ok(decision) => decision,
-        Err(error) => {
-            let recovery = reconciliation_report.blocked_recovery(|id| error.displaced_holder(id));
-            return error
-                .into_output(repository.context())
-                .with_caller_alerts(recovery)
-                .with_alerts(reconciliation_report.alerts)
-                .with_retention_maintenance(&reconciliation_report.retention_maintenance)
-                .with_automatic_releases(&reconciliation_report.settlements);
-        },
-    };
+    let retried_decision =
+        match CheckInputs::read(ledger, repository.context(), declared_scopes.clone()).and_then(
+            |inputs| inputs.decide(repository, reservation_selection, recovery_command_line),
+        ) {
+            Ok(decision) => decision,
+            Err(error) => {
+                let recovery =
+                    reconciliation_report.blocked_recovery(|id| error.displaced_holder(id));
+                return error
+                    .into_output(repository.context())
+                    .with_caller_alerts(recovery)
+                    .with_alerts(reconciliation_report.alerts)
+                    .with_retention_maintenance(&reconciliation_report.retention_maintenance)
+                    .with_automatic_releases(&reconciliation_report.settlements);
+            },
+        };
     // A configured default answer records itself under the lock before the edit is protected.
     let output =
         if retried_decision.conflicts.is_empty() || retried_decision.default_answer.is_some() {
@@ -689,24 +660,22 @@ impl CheckInputs {
             path_case,
         );
         let reservations = reservations.with_acting_head_containment(acting_head_containment);
-        if let Err(error) = validate_caller(
+        if let Err(mut error) = validate_caller(
             &reservations,
             caller_identity,
             worktree_context,
             recovery_command_line,
         ) {
             // A copy can retain a marker or session from another path.
-            if let CheckDecisionError::CoordinationIdentity(rejection) = &error
+            if let CheckDecisionError::CoordinationIdentity(rejection, ids) = &mut error
                 && let Some(run) = rejection.displaced_run()
             {
-                let ids: Vec<_> = reservations
-                    .iter()
-                    .filter(|r| r.is_active_for_coordination_run(run))
-                    .map(crate::reservation::Reservation::id)
-                    .collect();
-                if !ids.is_empty() {
-                    return Err(CheckDecisionError::DisplacedRun(rejection.clone(), ids));
-                }
+                ids.extend(
+                    reservations
+                        .iter()
+                        .filter(|r| r.is_active_for_coordination_run(run))
+                        .map(crate::reservation::Reservation::id),
+                );
             }
             return Err(error);
         }

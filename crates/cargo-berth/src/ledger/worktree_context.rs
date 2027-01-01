@@ -741,10 +741,9 @@ impl WorktreeContext {
                 other => other?,
             }
             let result = file_at(&folder, private.as_str()).and_then(io::read_to_string);
-            let restore = match &result {
-                Ok(text) => text.trim().parse().is_ok_and(active),
-                Err(_) => true,
-            };
+            let restore = result
+                .as_ref()
+                .map_or(true, |text| text.trim().parse().is_ok_and(active));
             if restore {
                 match linkat(&folder, private.as_str(), &folder, name, AtFlags::empty()) {
                     Err(rustix::io::Errno::EXIST) => {},

@@ -93,13 +93,13 @@ impl Registration {
         let seconds = metadata.mtime();
         let inode = metadata.ino();
         let nanos = u32::try_from(metadata.mtime_nsec()).map_err(io::Error::other)?;
-        let mark = match NonZeroU32::new(nanos) {
-            Some(nanoseconds) => BirthMark::Linked {
+        let mark = NonZeroU32::new(nanos).map_or(
+            BirthMark::LinkedWholeSecond { seconds, inode },
+            |nanoseconds| BirthMark::Linked {
                 seconds,
                 nanoseconds,
             },
-            None => BirthMark::LinkedWholeSecond { seconds, inode },
-        };
+        );
         Ok(Self::Linked { birth, inode, mark })
     }
 

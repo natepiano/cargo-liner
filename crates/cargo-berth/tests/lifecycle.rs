@@ -540,9 +540,17 @@ mod integration_cover {
         let entries = repo.root().join(".git/cargo-berth/checkouts");
         let saved = entries.metadata()?.permissions();
         fs::set_permissions(&entries, fs::Permissions::from_mode(0o300))?;
-        let failed = repo.run(repo.root(), &["board", "--json"]);
+        let board = repo.run(repo.root(), &["board", "--json"]);
         fs::set_permissions(&entries, saved)?;
-        assert!(!failed.status.success());
+        fixtures::assert_success(&board);
+        let answer: serde_json::Value = serde_json::from_slice(&board.stdout)?;
+        assert!(
+            answer["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .ok_or("missing alerts")?
+                .iter()
+                .any(|alert| alert["kind"] == "checkout_repair_failed")
+        );
         let claims = repo.cover_claims();
         let [cover] = claims.as_slice() else {
             return Err("expected one cover".into());

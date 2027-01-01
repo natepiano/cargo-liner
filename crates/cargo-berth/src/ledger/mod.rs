@@ -35,6 +35,7 @@ pub(crate) use authorization::ResolvedEditAuthorization;
 pub(crate) use authorization::ResolvedJournalMutationActor;
 pub(crate) use birth_mark::Registration;
 pub(crate) use checkout_entry::CheckoutEntry;
+pub(crate) use checkout_entry::CheckoutRepairs;
 pub(crate) use checkout_entry::ResolvedCheckout;
 pub(crate) use compaction::JournalCompaction;
 pub(crate) use compaction::JournalCompactionError;

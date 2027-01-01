@@ -429,9 +429,9 @@ mod tests {
                 registration: Registration::linked(&directory.join("commondir"))?,
             },
         ];
-        let (unregistered, error) =
-            super::CheckoutEntry::repair_all(&common, checkouts.into_iter(), |_| false)?;
-        assert!(unregistered.is_empty() && error.is_none());
+        let repairs = super::CheckoutEntry::repair_all(&common, checkouts.into_iter(), |_| false)
+            .map_err(|(_, error)| error)?;
+        assert!(repairs.unregistered.is_empty() && repairs.failures.is_empty());
         assert_eq!(super::read_worktree_identity(&owner)?, first);
         assert_eq!(super::read_worktree_identity(&other)?, second);
         Ok(())
