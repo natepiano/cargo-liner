@@ -16,7 +16,7 @@ thread_local! {
 }
 
 /// A cover can need a checkout identity during the serialized validation retry.
-pub(crate) fn holds_validation_lock(ledger: &Path) -> bool {
+pub(super) fn holds_validation_lock(ledger: &Path) -> bool {
     VALIDATION_LOCK.with_borrow(|held| held.parent() == Some(ledger))
 }
 

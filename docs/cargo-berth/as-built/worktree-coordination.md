@@ -23,48 +23,32 @@ The edit check reads loose or packed target refs without a lock.
 
 All checkouts share the ledger in `<common Git directory>/cargo-berth/`.
 The main checkout uses `main-worktree/` there.
-A linked checkout uses `worktrees/<name>/`, where Git assigns the name of its administrative directory.
-The table calls either directory `<entry>`.
+A linked checkout uses `checkouts/<mark>/`. The table calls either directory `<entry>`.
+The modification time of `commondir` gives `<seconds>-<nine digits>`.
+A whole second uses `<seconds>-i<inode>`.
+A replacement can inherit an open identity if it reuses the whole second and inode of a removed registration.
+A registration rename preserves the mark. The journal keeps the original name.
 
-The ledger entry holds the checkout identity.
-The Git directory still holds the primary run marker.
-During rollback, the reader also checks the checkout entry if Git has no marker.
-If both files are absent, it checks Git again to catch a concurrent publication.
-A clone gets a new ledger.
+The reader checks Git, the entry and Git again for the identity and the run.
+A readable Git file takes priority. An unreadable identity prevents creation and preserves the marker.
+Only first creation takes the ledger lock for identity lookup.
+The caller checks the mark again after the wait.
 
-Git creates `commondir` when it registers a linked checkout.
-Its modification time gives the birth mark in seconds and nanoseconds.
-A whole-second time also needs the inode of `commondir`.
-Install 27 cannot read this mark and creates a new identity on rollback.
-A file system with only whole seconds can reuse the name, second and inode together.
-The new checkout then inherits the previous identity.
-The main checkout needs no mark.
+Under the lock, a complete pass moves real install 27 directories to free entry paths.
+It maintains relative links from `worktrees/<name>` to `../checkouts/<mark>` for install 27.
+The current reader checks the link target to verify ownership. It opens the entry directly.
+Without a matching link, the registration must have a unique mark.
+If two registrations share a mark, only the one with the matching link can use the entry.
+The sweep preserves the run marker when ownership is uncertain.
+Keep registration names unchanged during rollback.
+Install 27 cannot recover whole-second identities without the Git file.
+The pass syncs the identity and directories, then verifies the entry, link and Git identity before Git removal.
+A remaining Git file requests another migration.
+The pass also moves idle Bash baselines. The hook uses the old baseline if the move fails.
 
-A readable Git identity takes priority. Reading an identity does not migrate it.
-If Git has no identity, the reader checks the entry and its mark.
-A missing entry or a link to a missing entry target gives `NotFound`.
-Other read errors prevent creation. A broken Git identity link also prevents creation.
-A linked checkout needs a readable `commondir`.
-
-Before creation, the program searches for a displaced entry with the same mark.
-The old registration can be absent or have another mark after name reuse.
-One matching entry and one registration permit a move to a free name.
-Before a replacement checkout writes its entry, it preserves the previous entry for its registered owner.
-The ledger lock protects creation and moves. The journal retains the original Git name.
-The registry shares one search and tries the lock without a wait.
-An unavailable identity preserves the Git run marker. A confirmed missing identity permits marker removal.
-
-Only a complete pass migrates a Git identity.
-It writes the entry if needed, syncs the file and directories, then verifies the ID and mark.
-It checks the Git ID again before removal.
-A remaining Git file triggers a retry, including after power loss.
-The pass also tries to remove obsolete keyed files.
-A failed baseline move leaves the Git baseline available to the hook.
-The hook and the pass use the same rename without a lock.
-The sweep keeps a displaced entry until its registration has a matching entry or no registration needs it.
-
-The journal keeps the original identity of each open reservation.
-Quick edits skip the sweep.
+The sweep removes links for absent registrations.
+It keeps each registered mark, including prunable registrations, and each identity with an open reservation.
+An unreadable registration stops entry removal. Quick edits skip the sweep.
 
 | File | Role |
 | --- | --- |

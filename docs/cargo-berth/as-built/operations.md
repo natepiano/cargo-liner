@@ -373,7 +373,7 @@ Edit authorization resolves in this exact order:
 5. An unidentified result.
 
 The shared Git directory holds the entry under `cargo-berth/main-worktree/`
-or `cargo-berth/worktrees/<registration>/`. Both files contain one run ID.
+or `cargo-berth/checkouts/<mark>/`. Both files contain one run ID.
 The worktree ID prevents a new checkout with the same name from using an old run.
 
 This version reads the entry so an open run survives rollback from a version
@@ -441,14 +441,9 @@ Without a session mapping or an explicit run, the caller stays unidentified.
 cargo-berth never guesses the run from the ledger.
 A plain claim can start a second run while the original reservation stays active.
 
-Before rollback, verify that each checkout entry is readable.
+Before rollback, run `cargo-berth board` and verify the links under `cargo-berth/worktrees/`.
 Keep the Git registration names unchanged during rollback.
-Install 27 can restore the Git identity file. The next complete pass migrates it again.
-
-Without a Git identity file, the program can recover the entry and marker together. See “Checkout identities” below.
-With a Git identity file, the program uses that ID directly.
-A rename can then leave the only run marker under the previous name.
-An unreadable entry can also hide the marker.
+An unreadable entry can hide the run marker.
 If the checkout identity is unreadable, repair it first as described under “Damaged checkout entry”.
 If the checkout still has its original ID, restore the missing run marker with these steps.
 
@@ -789,27 +784,25 @@ The program reads the Git file `cargo-berth-worktree-id` first.
 If the file is absent, the program checks the shared ledger under `<common Git directory>/cargo-berth/`.
 
 - The main checkout uses `main-worktree/identity.json`.
-- A linked checkout uses `worktrees/<registration name>/identity.json`.
-- The linked entry must match the modification time of `commondir`, including its fractional second.
-- For a whole-second time, the mark also includes the inode of `commondir`.
+- A linked checkout uses `checkouts/<mark>/identity.json`.
+- The modification time of `commondir` gives `<seconds>-<nine digits>`.
+- A whole-second time uses `<seconds>-i<inode>`.
 
-The program creates the identity in the entry under the ledger lock.
-If creation fails, the program tries to remove the new record. Restore write access before you retry.
-Only a complete pass migrates a Git identity. It writes the entry only if it differs or is absent.
-It syncs the file and directories and reads the entry again.
-It removes the Git file only after the ID and birth mark match.
-If the program cannot write the entry, it keeps the Git file and retries on the next complete pass.
-A read-only ledger can return an existing identity. First creation requires write access.
-On a file system with only whole seconds, Git can reuse the same name, second and inode.
-In this case the replacement checkout receives the previous identity.
+Only first creation needs the ledger lock for identity lookup.
+If the registration changes during the wait, run the command again.
+The link at `worktrees/<name>` identifies the owner of an entry.
+Without a matching link, a shared mark stops the command.
+Run the reported `touch` command on the new registration. Then run the original command again.
+Reusing a removed registration’s whole second and inode can transfer its open identity to the new checkout.
 
-After a Git directory rename, a quick check searches for the previous entry if Git has no identity file.
-The previous registration can be absent or have a different mark after name reuse.
-A unique entry and registration with the same mark permit a move to a free name.
-The replacement checkout protects the previous entry before it creates its own.
-The program moves the entire directory, including the Bash baseline and any entry marker.
-An occupied destination or an ambiguous match prevents the move.
-Keep all copies if the program cannot identify the entry.
+A complete pass moves each readable install 27 directory to its free entry path.
+It replaces the old path with a relative link that install 27 can follow.
+The pass syncs the entry and verifies the link, ID and mark before it removes the Git identity.
+A failed move or an occupied path preserves the old directory and Git identity.
+The next pass retries incomplete work.
+The sweep keeps entries with a registered mark or an open reservation.
+
+A new registration name keeps the same entry.
 The journal retains the old Git directory name.
 An open holder at the same root shows `unknown` because the owner check still requires that name.
 
@@ -838,8 +831,8 @@ Old reservations can remain open under the previous identity.
 6. Compare the reservation IDs, checkout IDs, run IDs and lifecycle states before you resume work.
 
 Keep the Git directory names unchanged during rollback.
-Install 27 reads main entries and fractional marks and restores the Git file.
-It cannot read a whole-second mark with an inode. It creates a new identity for that checkout.
+Install 27 reads main entries and follows the links for fractional marks. It restores the Git file.
+Without a Git identity, install 27 creates a new ID for a whole-second mark.
 The previous reservation keeps its original holder.
 The new program accepts that file again on return.
 Programs before the entry reader can assign another identity.
@@ -861,7 +854,7 @@ After repository discovery, an edit hook reports an identity read failure withou
 
 1. Save the journal and all available identity files before repair.
 2. If a file occupies the entry directory, save it elsewhere and restore the directory.
-3. If the Git file contains the correct ID, run `cargo-berth board` to repair the entry.
+3. If Git has the correct ID, save the damaged record elsewhere and run `cargo-berth board`.
 4. If the Git file is absent, restore the matching entry from a verified copy.
 5. Verify that the entry contains the correct ID and the Git identity file is gone.
 6. Check the holder ID and run with `cargo-berth board --json`.

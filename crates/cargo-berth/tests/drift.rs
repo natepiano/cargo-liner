@@ -230,11 +230,11 @@ fn drift_state_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     for entry in fs::read_dir(root).expect("drift state directory should read") {
         let entry = entry.expect("drift state entry should read");
-        if entry
-            .file_type()
-            .expect("drift state kind should read")
-            .is_dir()
-        {
+        let kind = entry.file_type().expect("drift state kind should read");
+        if kind.is_symlink() {
+            let target = fs::read_link(entry.path()).expect("read the entry link");
+            files.insert(entry.path(), target.as_os_str().as_encoded_bytes().to_vec());
+        } else if kind.is_dir() {
             files.extend(drift_state_files(&entry.path()));
         } else {
             files.insert(
@@ -2047,6 +2047,35 @@ fn unconfigured_drift_does_not_create_a_worktree_identity() {
     assert_eq!(envelope["status"], "unconfigured");
     assert!(!files.legacy_identity.exists());
     assert!(!files.identity.exists());
+}
+
+#[test]
+fn first_post_commit_drift_after_a_registration_rename_checks_the_commit() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create a parent");
+    let lane = add_worktree(root, parent.path(), "lane");
+    dirty_source(root, "held.txt");
+    let holder = claim(root, "file:held.txt", FIRST_RUN);
+    claim(&lane, "file:own.txt", SECOND_RUN);
+    commit_path_without_hooks(&lane, "held.txt", "entered");
+    let commit = git_stdout(&lane, &["rev-parse", "HEAD"]);
+    let admin = root.join(".git/worktrees/lane");
+    let renamed = admin.with_file_name("renamed");
+    fs::rename(admin, &renamed).expect("rename the registration");
+    fs::write(
+        lane.join(".git"),
+        format!("gitdir: {}\n", renamed.display()),
+    )
+    .expect("update the locator");
+
+    let answer = json_output(&post_commit_drift(&lane, &[]));
+    assert_eq!(answer["status"], "incursion", "{answer}");
+    assert_eq!(answer["blocked_by"], serde_json::json!([holder]));
+    assert_entering_commit(
+        &incursion_for(&incursion_effects(&answer), "held.txt"),
+        commit.trim(),
+    );
 }
 
 #[test]

@@ -16,20 +16,21 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::SystemTime;
 
 use super::checkout_names;
+use super::checkout_names::CHECKOUTS;
 use super::checkout_names::LEDGER_DIRECTORY_NAME;
-use super::checkout_names::LINKED;
 use super::checkout_names::MAIN;
 use super::fixture_cache;
 use super::fixture_command::FixtureCommand as Command;
 use crate::git::CommandDeadlineExt as _;
 
-/// The files and directories under one root, with each file's permissions.
+/// The files, links and directories under one root, with each file's permissions.
 #[derive(Debug, Eq, PartialEq)]
 pub struct DirectorySnapshot {
     entries: Vec<SnapshotEntry>,
@@ -45,6 +46,10 @@ enum RegistrationTime {
 #[derive(Debug, Eq, PartialEq)]
 enum SnapshotEntry {
     Directory(PathBuf),
+    Link {
+        path:   PathBuf,
+        target: PathBuf,
+    },
     File {
         path:         PathBuf,
         contents:     Vec<u8>,
@@ -59,7 +64,7 @@ impl DirectorySnapshot {
     /// # Panics
     ///
     /// Panics when an entry cannot be read, or when `root` holds anything other
-    /// than files and directories.
+    /// than files, links and directories.
     #[must_use]
     pub fn capture(root: &Path) -> Self {
         let mut entries = Vec::new();
@@ -75,10 +80,13 @@ impl DirectorySnapshot {
             if file_type.is_dir() {
                 entries.push(SnapshotEntry::Directory(path.clone()));
                 Self::capture_directory(root, &path, entries);
+            } else if file_type.is_symlink() {
+                let target = fs::read_link(root.join(&path)).expect("read the link");
+                entries.push(SnapshotEntry::Link { path, target });
             } else {
                 assert!(
                     file_type.is_file(),
-                    "a snapshot holds only files and directories: {}",
+                    "a snapshot holds only files, links and directories: {}",
                     path.display()
                 );
                 let absolute = root.join(&path);
@@ -111,7 +119,7 @@ impl DirectorySnapshot {
     pub fn replace_text(&mut self, from: &str, to: &str) -> Vec<PathBuf> {
         let ledger = Path::new(".git").join(LEDGER_DIRECTORY_NAME);
         let main = ledger.join(MAIN);
-        let linked = ledger.join(LINKED);
+        let linked = ledger.join(CHECKOUTS);
         let names = [
             (checkout_names::baseline(from), checkout_names::baseline(to)),
             (checkout_names::marker(from), checkout_names::marker(to)),
@@ -165,6 +173,9 @@ impl DirectorySnapshot {
         }
         for entry in &self.entries {
             match entry {
+                SnapshotEntry::Link { path, target } => {
+                    symlink(target, root.join(path)).expect("restore the link");
+                },
                 SnapshotEntry::Directory(path) => {
                     fs::create_dir(root.join(path)).expect("snapshot directory should restore");
                 },

@@ -32,6 +32,15 @@ pub(crate) struct FileOperationError {
 }
 
 impl FileOperationError {
+    fn with_repair(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt(f)?;
+        match self.path.as_deref() {
+            Some(path) if path.ends_with(IDENTITY) => f.write_str(". Restore access to this entry. If it is damaged, restore the matching identity.json from a verified backup."),
+            Some(path) if path.ends_with("commondir") => f.write_str(". Restore access to commondir. Preserve its registration time and inode."),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn new(operation: impl Into<String>, path: &Path, source: std::io::Error) -> Self {
         Self {
             operation: operation.into(),
@@ -280,6 +289,14 @@ fn missing_locator(f: &mut Formatter<'_>, path: &Path, kind: &str) -> fmt::Resul
     write!(f, "Worktree file {} has no {kind} locator.", path.display())
 }
 
+fn unverified_holder(f: &mut Formatter<'_>, path: &Path, holder: WorktreeId) -> fmt::Result {
+    write!(
+        f,
+        "cannot verify worktree at {} as recorded holder ID {holder}",
+        path.display()
+    )
+}
+
 fn holder_mismatch(
     f: &mut Formatter<'_>,
     path: &Path,
@@ -351,30 +368,8 @@ impl Display for LedgerError {
             Self::SessionPublication(diagnostic) => f.write_str(diagnostic),
             Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(f),
             Self::Config(error) => write!(f, "ledger configuration failed: {error}"),
-            Self::Io(error)
-                if error
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| path.ends_with(IDENTITY)) =>
-            {
-                write!(
-                    f,
-                    "{error}. Restore access to this entry. If it is damaged, restore the matching identity.json from a verified backup."
-                )
-            },
-            Self::Io(error)
-                if error
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| path.ends_with("commondir")) =>
-            {
-                write!(
-                    f,
-                    "{error}. Restore access to commondir. Preserve its registration time and inode."
-                )
-            },
-            Self::Io(error)
-            | Self::Journal(JournalError::Io(error))
+            Self::Io(error) => error.with_repair(f),
+            Self::Journal(JournalError::Io(error))
             | Self::Projection(ProjectionError::Io(error)) => error.fmt(f),
             Self::JournalReplaced(path) => write!(
                 f,
@@ -411,11 +406,7 @@ impl Display for LedgerError {
                 observed_id,
                 holder,
             } => holder_mismatch(f, path, observed_id, holder),
-            Self::WorktreeHolderUnverified { path, holder } => write!(
-                f,
-                "cannot verify worktree at {} as recorded holder ID {holder}",
-                path.display()
-            ),
+            Self::WorktreeHolderUnverified { path, holder } => unverified_holder(f, path, *holder),
             Self::RepositoryIdentityMismatch {
                 path,
                 recorded,

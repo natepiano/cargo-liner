@@ -348,8 +348,8 @@ pub(super) fn evaluate_updates<StandAside>(
                     }
                 },
                 |action: GateReconciliationAction<(IntegrationTarget, GateDecision)>,
-                 _,
-                 failures| { action.commit_repairs(failures) },
+                 state,
+                 failures| { action.commit_repairs(state, failures) },
                 |action, state, _| action.finish(state, journal_mutation_actor.worktree_id),
             )
             .map_err(|error| match error {

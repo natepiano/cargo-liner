@@ -5,13 +5,17 @@ use std::io;
 use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::checkout_names::CHECKOUTS;
+use super::checkout_names::MAIN;
+
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) enum BirthMark {
+pub(crate) enum BirthMark {
     Main,
     Linked {
         seconds:     i64,
@@ -25,6 +29,21 @@ pub(super) enum BirthMark {
 }
 
 impl BirthMark {
+    pub(super) fn entry(self, ledger: &Path) -> PathBuf {
+        match self {
+            Self::Main => ledger.join(MAIN),
+            Self::Linked {
+                seconds,
+                nanoseconds,
+            } => ledger
+                .join(CHECKOUTS)
+                .join(format!("{seconds}-{nanoseconds:09}")),
+            Self::LinkedWholeSecond { seconds, inode } => {
+                ledger.join(CHECKOUTS).join(format!("{seconds}-i{inode}"))
+            },
+        }
+    }
+
     pub(super) fn linked(path: &Path) -> io::Result<Self> {
         let metadata = fs::metadata(path)?;
         if !metadata.is_file() {

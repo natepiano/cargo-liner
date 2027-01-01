@@ -6,12 +6,11 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
 
 use super::authorization::ResolvedEditAuthorization;
 use super::birth_mark::BirthMark;
 use super::checkout_entry::CheckoutEntry;
-use super::constants::LEDGER_DIRECTORY_NAME;
+use super::checkout_entry::RegistrationMarks;
 use super::constants::LOCK_FILE_NAME;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::constants::WORKTREE_ID_FILE_NAME;
@@ -19,8 +18,6 @@ use super::error::LedgerError;
 use super::journal::JournalReplay;
 use super::lock::MutationLock;
 use super::preparation;
-use super::renamed_entry::DisplacedEntries;
-use super::renamed_entry::Recovery;
 use super::worktree_context::MarkerObservation;
 use super::worktree_context::WorktreeContext;
 use crate::ids::RepoInstanceId;
@@ -52,15 +49,9 @@ impl CheckIdentity {
     }
 }
 
-/// Read the old file first during upgrades and after a rollback.
-pub(super) enum CheckoutIdentityObservation {
-    Git(WorktreeId),
-    Entry(WorktreeId),
+pub(crate) enum IdentityLookup {
+    Found(WorktreeId, BirthMark),
     Missing(BirthMark),
-    DifferentRegistration {
-        mark:     BirthMark,
-        previous: BirthMark,
-    },
 }
 
 /// A failed read is an error. Only a missing recording lets post-commit drift stand aside.
@@ -75,19 +66,17 @@ impl RecordedIdentity {
             Self::Present(id) => Ok(id),
             Self::Absent => Err(LedgerError::io(
                 "read the worktree identity",
-                &CheckoutEntry::for_context(context).identity_path(),
+                &CheckoutEntry::for_context(context)?.identity_path(),
                 ErrorKind::NotFound.into(),
             )),
         }
     }
 
     pub(crate) fn observe(context: &WorktreeContext) -> Result<Self, LedgerError> {
-        let observed = probe(
-            context.common_git_directory(),
-            context.administrative_directory(),
-            context.worktree_kind(),
-        )?;
-        Ok(Self::from_observation(observed))
+        Ok(match IdentityLookup::observe(context)? {
+            IdentityLookup::Found(id, _) => Self::Present(id),
+            IdentityLookup::Missing(_) => Self::Absent,
+        })
     }
 
     pub(super) fn git(directory: &Path) -> Result<Self, LedgerError> {
@@ -100,7 +89,7 @@ impl RecordedIdentity {
         }
     }
 
-    /// An older program can restore the Git file between the first read and the entry lookup.
+    /// Check for an older program that restored the Git file during the entry read.
     fn after_not_found(directory: &Path) -> Result<Self, LedgerError> {
         let path = directory.join(WORKTREE_ID_FILE_NAME);
         match path.symlink_metadata() {
@@ -113,24 +102,37 @@ impl RecordedIdentity {
             )),
         }
     }
+}
+
+impl IdentityLookup {
+    pub(crate) fn observe(context: &WorktreeContext) -> Result<Self, LedgerError> {
+        Self::registered(
+            context.common_git_directory(),
+            context.administrative_directory(),
+            context.worktree_kind(),
+            &RegistrationMarks::default(),
+        )
+    }
 
     pub(crate) fn registered(
-        displaced: &mut DisplacedEntries,
         common: &Path,
         directory: &Path,
         kind: WorktreeKind,
+        marks: &RegistrationMarks,
     ) -> Result<Self, LedgerError> {
-        recover_identity(common, directory, kind, displaced, Duration::ZERO)
-    }
-
-    const fn from_observation(observed: CheckoutIdentityObservation) -> Self {
-        match observed {
-            CheckoutIdentityObservation::Git(id) | CheckoutIdentityObservation::Entry(id) => {
-                Self::Present(id)
+        let git = match read_git_identity(directory) {
+            Ok(id) => RecordedIdentity::Present(id),
+            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
+                RecordedIdentity::Absent
             },
-            CheckoutIdentityObservation::Missing(_)
-            | CheckoutIdentityObservation::DifferentRegistration { .. } => Self::Absent,
+            Err(error) => return Err(error),
+        };
+        let mark = BirthMark::read(directory, kind)?;
+        let entry = CheckoutEntry::owned(common, directory, mark, marks)?;
+        if let RecordedIdentity::Present(id) = git {
+            return Ok(Self::Found(id, mark));
         }
+        lookup_entry(&entry, directory, kind, mark)
     }
 }
 
@@ -208,67 +210,20 @@ pub(crate) fn read_worktree_identity(context: &WorktreeContext) -> Result<Worktr
     RecordedIdentity::observe(context)?.require(context)
 }
 
-/// Recover a renamed holder without creating an identity for an unknown holder.
-pub(crate) fn recover_worktree_identity(
-    context: &WorktreeContext,
-) -> Result<WorktreeId, LedgerError> {
-    recover_identity(
-        context.common_git_directory(),
-        context.administrative_directory(),
-        context.worktree_kind(),
-        &mut DisplacedEntries::default(),
-        MUTATING_VERB_CONTENTION_TOLERANCE,
-    )?
-    .require(context)
-}
-
-fn recover_identity(
-    common: &Path,
+fn lookup_entry(
+    entry: &CheckoutEntry,
     directory: &Path,
     kind: WorktreeKind,
-    displaced: &mut DisplacedEntries,
-    tolerance: Duration,
-) -> Result<RecordedIdentity, LedgerError> {
-    let observed = probe(common, directory, kind)?;
-    if kind == WorktreeKind::Linked
-        && let CheckoutIdentityObservation::Missing(mark)
-        | CheckoutIdentityObservation::DifferentRegistration { mark, .. } = observed
-    {
-        if let Recovery::Candidate(source) = displaced.find(common, mark)? {
-            serialized(common, tolerance, || {
-                DisplacedEntries::recover(common, directory, mark, &source)
-            })?;
-        }
-        // Another caller can move the entry after the first probe and before the search.
-        return probe(common, directory, kind).map(RecordedIdentity::from_observation);
+    mark: BirthMark,
+) -> Result<IdentityLookup, LedgerError> {
+    let observed = entry.observe(kind, mark);
+    if let RecordedIdentity::Present(id) = RecordedIdentity::after_not_found(directory)? {
+        return Ok(IdentityLookup::Found(id, mark));
     }
-    Ok(RecordedIdentity::from_observation(observed))
-}
-
-fn probe(
-    common: &Path,
-    directory: &Path,
-    kind: WorktreeKind,
-) -> Result<CheckoutIdentityObservation, LedgerError> {
-    match RecordedIdentity::git(directory)? {
-        RecordedIdentity::Present(id) => Ok(CheckoutIdentityObservation::Git(id)),
-        RecordedIdentity::Absent => CheckoutEntry::observe(common, directory, kind),
-    }
-}
-
-fn serialized<T>(
-    common: &Path,
-    tolerance: Duration,
-    action: impl FnOnce() -> Result<T, LedgerError>,
-) -> Result<T, LedgerError> {
-    let ledger = common.join(LEDGER_DIRECTORY_NAME);
-    let path = ledger.join(LOCK_FILE_NAME);
-    if preparation::holds_validation_lock(&ledger) {
-        return action();
-    }
-    fs::create_dir_all(&ledger).map_err(LedgerError::io_at("create the ledger", &ledger))?;
-    let _lock = MutationLock::acquire(&path, tolerance)?;
-    action()
+    Ok(match observed? {
+        RecordedIdentity::Present(id) => IdentityLookup::Found(id, mark),
+        RecordedIdentity::Absent => IdentityLookup::Missing(mark),
+    })
 }
 
 /// Resolve the checkout identity before selecting a run.
@@ -300,40 +255,56 @@ pub(crate) fn authorization_for_identity(
 }
 
 fn create_or_read_worktree_id(context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
-    if let RecordedIdentity::Present(id) = RecordedIdentity::observe(context)? {
+    let mark = match IdentityLookup::observe(context)? {
+        IdentityLookup::Found(id, _) => return Ok(id),
+        IdentityLookup::Missing(mark) => mark,
+    };
+    let ledger = context.ledger_directory();
+    if preparation::holds_validation_lock(&ledger) {
+        return create_after_wait(context, mark);
+    }
+    fs::create_dir_all(&ledger).map_err(LedgerError::io_at("create the ledger", &ledger))?;
+    let _lock = MutationLock::acquire(
+        &ledger.join(LOCK_FILE_NAME),
+        MUTATING_VERB_CONTENTION_TOLERANCE,
+    )?;
+    create_after_wait(context, mark)
+}
+
+fn create_after_wait(
+    context: &WorktreeContext,
+    mark: BirthMark,
+) -> Result<WorktreeId, LedgerError> {
+    let directory = context.administrative_directory();
+    let kind = context.worktree_kind();
+    if BirthMark::read(directory, kind).ok() != Some(mark) {
+        return Err(LedgerError::io(
+            "verify the checkout registration",
+            directory,
+            std::io::Error::other("the registration changed. Run the command again."),
+        ));
+    }
+    let entry = CheckoutEntry::owned(
+        context.common_git_directory(),
+        directory,
+        mark,
+        &RegistrationMarks::default(),
+    )?;
+    if let RecordedIdentity::Present(id) = RecordedIdentity::git(directory)? {
         return Ok(id);
     }
-    serialized(
-        context.common_git_directory(),
-        MUTATING_VERB_CONTENTION_TOLERANCE,
-        || ensure_locked(context),
-    )
+    match lookup_entry(&entry, directory, kind, mark)? {
+        IdentityLookup::Found(id, _) => Ok(id),
+        IdentityLookup::Missing(_) => CheckoutEntry::create(context, mark),
+    }
 }
 
 /// The caller holds this checkout's ledger lock.
 pub(super) fn ensure_locked(context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
-    let common = context.common_git_directory();
-    let directory = context.administrative_directory();
-    let kind = context.worktree_kind();
-    let observed = probe(common, directory, kind)?;
-    let mark = match observed {
-        CheckoutIdentityObservation::Git(id) | CheckoutIdentityObservation::Entry(id) => {
-            return Ok(id);
-        },
-        CheckoutIdentityObservation::Missing(mark)
-        | CheckoutIdentityObservation::DifferentRegistration { mark, .. } => mark,
-    };
-    if kind == WorktreeKind::Linked {
-        let mut displaced = DisplacedEntries::default();
-        if let Recovery::Candidate(source) = displaced.find(common, mark)? {
-            DisplacedEntries::recover(common, directory, mark, &source)?;
-            return read_worktree_identity(context);
-        }
-        if let CheckoutIdentityObservation::DifferentRegistration { previous, .. } = observed {
-            displaced.protect(common, previous)?;
-        }
+    match IdentityLookup::observe(context)? {
+        IdentityLookup::Found(id, _) => Ok(id),
+        IdentityLookup::Missing(mark) => CheckoutEntry::create(context, mark),
     }
-    CheckoutEntry::create(context, mark)
 }
 
 /// Read an existing worktree identity without creating a replacement.
@@ -359,10 +330,12 @@ mod tests {
 
     use tempfile::tempdir;
 
+    use super::BirthMark;
     use super::Path;
     use super::RecordedIdentity;
     use super::WORKTREE_ID_FILE_NAME;
     use super::WorktreeContext;
+    use super::create_after_wait;
     use super::validate_repositories;
     use super::worktree_identity;
     use crate::ids::RepoInstanceId;
@@ -443,6 +416,8 @@ mod tests {
         )
         .expect("write the Git locator");
         let context = WorktreeContext::discover(temporary_directory.path()).expect("find checkout");
+        let mark = BirthMark::linked(&administrative_directory.join("commondir"))
+            .expect("read the original mark");
         let first_identity = worktree_identity(&context).expect("first identity should be created");
 
         fs::remove_dir_all(&administrative_directory)
@@ -454,6 +429,12 @@ mod tests {
             .expect("open the new registration")
             .set_modified(std::time::UNIX_EPOCH)
             .expect("give the registration a distinct time");
+        // Resume the locked creation with the mark that the caller saw before the wait.
+        assert!(create_after_wait(&context, mark).is_err());
+        assert!(matches!(
+            RecordedIdentity::observe(&context),
+            Ok(RecordedIdentity::Absent)
+        ));
         let second_identity =
             worktree_identity(&context).expect("second identity should be created");
 

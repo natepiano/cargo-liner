@@ -101,16 +101,10 @@ struct RollbackMarkers {
 }
 
 impl RollbackMarkers {
-    fn main(root: &Path) -> TestResult<Self> {
-        Self::migrate(
-            &root.join(".git"),
-            &root.join(".git/cargo-berth/main-worktree"),
-        )
-    }
+    fn main(root: &Path) -> TestResult<Self> { Self::migrate(&root.join(".git")) }
 
-    fn migrate(admin: &Path, entry: &Path) -> TestResult<Self> {
+    fn migrate(admin: &Path) -> TestResult<Self> {
         let files = fixtures::checkout_files(admin)?;
-        fs::create_dir_all(entry)?;
         if files.legacy_identity.is_file() {
             files.write_id(fs::read_to_string(&files.legacy_identity)?.trim())?;
         }
@@ -325,7 +319,6 @@ fn publication_removes_the_entry_marker() -> TestResult {
 struct LinkedClaim {
     linked:   PathBuf,
     admin:    PathBuf,
-    entry:    PathBuf,
     original: Value,
 }
 
@@ -351,10 +344,10 @@ fn linked_claim(
     let original = fixtures::journal_events(root, "claim")
         .pop()
         .ok_or("missing linked claim")?;
+    let admin = root.join(".git/worktrees").join(name);
     Ok(LinkedClaim {
         linked,
-        admin: root.join(".git/worktrees").join(name),
-        entry: root.join(".git/cargo-berth/worktrees").join(name),
+        admin,
         original,
     })
 }
@@ -367,14 +360,13 @@ fn rollback_keeps_the_linked_run_for_a_plain_claim() -> TestResult {
     let LinkedClaim {
         linked,
         admin,
-        entry,
         original,
     } = linked_claim(root, parent.path(), "linked", "work", "held.txt")?;
     assert_eq!(original["scopes"][0]["path"], "held.txt");
     let run = original["actor"]["run"]
         .as_str()
         .ok_or("missing linked run")?;
-    let markers = RollbackMarkers::migrate(&admin, &entry)?;
+    let markers = RollbackMarkers::migrate(&admin)?;
 
     let reader = Path::new(BUILT_EXECUTABLE);
     let check = run_reader(reader, &linked, &["check", "file:held.txt", "--json"])?;
@@ -387,7 +379,7 @@ fn rollback_keeps_the_linked_run_for_a_plain_claim() -> TestResult {
     assert!(!markers.entry.try_exists()?);
     assert_eq!(fs::read_to_string(&markers.git)?.trim(), run);
 
-    RollbackMarkers::migrate(&admin, &entry)?;
+    RollbackMarkers::migrate(&admin)?;
     let next = run_reader(
         reader,
         &linked,
@@ -411,15 +403,34 @@ fn rollback_recovers_the_binding_after_registration_rename() -> TestResult {
             format!("gitdir: {}\n", renamed.display()),
         )?;
         assert!(markers.entry.try_exists()?);
-        Ok(renamed.join(markers.git.file_name().ok_or("missing marker name")?))
+        let git = renamed.join(markers.git.file_name().ok_or("missing marker name")?);
+        let check = run_reader(
+            Path::new(BUILT_EXECUTABLE),
+            &claim.linked,
+            &["check", "file:held.txt", "--json"],
+        )?;
+        require_readable(&check, "use the original run after the rename")?;
+        assert_eq!(
+            fs::read_to_string(&git)?.trim(),
+            claim.original["actor"]["run"]
+                .as_str()
+                .ok_or("missing run")?
+        );
+        // Lose the published marker to exercise the explicit recovery command.
+        fs::remove_file(&git)?;
+        Ok(git)
     })
 }
 
 #[test]
 fn rollback_recovers_the_binding_after_entry_read_failure() -> TestResult {
     with_migrated_claim(|claim, markers| {
-        fs::rename(&claim.entry, claim.entry.with_file_name("saved"))?;
-        fs::write(&claim.entry, "damaged")?;
+        // This reader needs the Git identity when the entire entry becomes unreadable.
+        let files = fixtures::checkout_files(&claim.admin)?;
+        fs::write(&files.legacy_identity, files.entry_id()?)?;
+        let entry = files.identity.parent().ok_or("missing entry")?;
+        fs::rename(entry, entry.with_file_name("saved"))?;
+        fs::write(entry, "damaged")?;
         Ok(markers.git)
     })
 }
@@ -436,10 +447,18 @@ fn with_migrated_claim(
         "work",
         "held.txt",
     )?;
-    let markers = RollbackMarkers::migrate(&claim.admin, &claim.entry)?;
-    // Install 27 restores the Git identity. It stays there until the next complete pass.
-    let files = fixtures::checkout_files(&claim.admin)?;
-    fs::write(&files.legacy_identity, files.entry_id()?)?;
+    let board = run_reader(
+        Path::new(BUILT_EXECUTABLE),
+        repository.path(),
+        &["board", "--json"],
+    )?;
+    require_readable(&board, "complete the migration")?;
+    assert!(
+        !fixtures::checkout_files(&claim.admin)?
+            .legacy_identity
+            .try_exists()?
+    );
+    let markers = RollbackMarkers::migrate(&claim.admin)?;
     let marker = damage(&claim, markers)?;
     claim.recover_binding(repository.path(), &marker)
 }
@@ -497,11 +516,10 @@ fn reused_checkout_name_does_not_inherit_the_run() -> TestResult {
     let LinkedClaim {
         linked,
         admin,
-        entry,
         original,
     } = linked_claim(root, parent.path(), "reused", "original", "original.txt")?;
     assert_eq!(original["scopes"][0]["path"], "original.txt");
-    let markers = RollbackMarkers::migrate(&admin, &entry)?;
+    let markers = RollbackMarkers::migrate(&admin)?;
     assert_eq!(
         original["actor"]["run"],
         fs::read_to_string(&markers.entry)?.trim()

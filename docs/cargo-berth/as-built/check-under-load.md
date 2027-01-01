@@ -3,7 +3,8 @@
 ## What it is
 
 Both agent harnesses call `cargo-berth check` before an edit.
-The fast path applies when the selected run already protects the requested paths and the snapshot shows no conflict.
+The fast path requires a recorded checkout identity. First creation takes the ledger mutation lock.
+The selected run must protect the requested paths. The snapshot must show no conflict.
 It returns `clear` and `already_held` even if it skips the marker write or publication fails.
 It takes no ledger mutation lock and runs no reconciliation.
 The edit hook must answer while another command holds the lock.

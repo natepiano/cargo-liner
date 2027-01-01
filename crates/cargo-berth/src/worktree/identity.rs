@@ -6,10 +6,11 @@ use std::path::Path;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
+use crate::ledger::BirthMark;
 use crate::ledger::CanonicalWorktreeRoot;
-use crate::ledger::DisplacedEntries;
+use crate::ledger::IdentityLookup;
 use crate::ledger::LedgerError;
-use crate::ledger::RecordedIdentity;
+use crate::ledger::RegistrationMarks;
 use crate::ledger::WorktreeAdministrativeLocator;
 use crate::ledger::WorktreeContext;
 
@@ -17,7 +18,7 @@ use crate::ledger::WorktreeContext;
 #[derive(Clone, Copy)]
 pub(super) enum RegisteredWorktreeIdentity {
     /// The Git file or the matching entry gives the identity.
-    Resolved(WorktreeId),
+    Resolved(WorktreeId, BirthMark),
     /// Neither source gives an identity.
     Missing,
     /// The registry cannot verify the identity.
@@ -26,34 +27,34 @@ pub(super) enum RegisteredWorktreeIdentity {
 
 impl RegisteredWorktreeIdentity {
     /// Share the observed identity with every reader of this registry snapshot.
-    pub(super) fn observe(candidate: &WorktreeContext, displaced: &mut DisplacedEntries) -> Self {
+    pub(super) fn observe(candidate: &WorktreeContext, marks: &RegistrationMarks) -> Self {
         Self::read(
-            displaced,
             candidate.common_git_directory(),
             candidate.administrative_directory(),
             candidate.worktree_kind(),
+            marks,
         )
     }
 
     pub(super) fn prunable(common: &Path, directory: &Path) -> Self {
         Self::read(
-            &mut DisplacedEntries::default(),
             common,
             directory,
             WorktreeKind::Linked,
+            &RegistrationMarks::default(),
         )
     }
 
     fn read(
-        displaced: &mut DisplacedEntries,
         common: &Path,
         directory: &Path,
         kind: WorktreeKind,
+        marks: &RegistrationMarks,
     ) -> Self {
-        match RecordedIdentity::registered(displaced, common, directory, kind) {
-            Ok(RecordedIdentity::Present(id)) => Self::Resolved(id),
-            Ok(RecordedIdentity::Absent) if directory.is_dir() => Self::Missing,
-            Ok(RecordedIdentity::Absent) | Err(_) => Self::Unavailable,
+        match IdentityLookup::registered(common, directory, kind, marks) {
+            Ok(IdentityLookup::Found(id, mark)) => Self::Resolved(id, mark),
+            Ok(IdentityLookup::Missing(_)) if directory.is_dir() => Self::Missing,
+            Ok(IdentityLookup::Missing(_)) | Err(_) => Self::Unavailable,
         }
     }
 }
@@ -114,7 +115,7 @@ pub(super) fn validate_same_owner(
         || observed.context.administrative_locator() != recorded.locator
         || !matches!(
             observed.identity,
-            RegisteredWorktreeIdentity::Resolved(candidate_worktree_id)
+            RegisteredWorktreeIdentity::Resolved(candidate_worktree_id, _)
                 if candidate_worktree_id == recorded.worktree
         )
         || !matches!(observed.backlink, RegisteredWorktreeBacklink::Matches)

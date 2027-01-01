@@ -19,8 +19,8 @@ use crate::drift::WorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationScopePath;
-use crate::ledger;
 use crate::ledger::CheckoutEntry;
+use crate::ledger::IdentityLookup;
 use crate::ledger::LEGACY_BASELINE;
 use crate::ledger::WorktreeContext;
 use crate::scope::DeclaredReservationScopeSet;
@@ -197,8 +197,10 @@ impl Content {
 /// After a failed move, the old file stays in use, except when another hook moved it.
 fn baseline_path(context: &WorktreeContext) -> Option<PathBuf> {
     let directory = context.administrative_directory();
-    let id = ledger::read_worktree_identity(context).ok()?;
-    let entry = CheckoutEntry::for_context(context);
+    let IdentityLookup::Found(id, mark) = IdentityLookup::observe(context).ok()? else {
+        return None;
+    };
+    let entry = mark.checkout(context);
     Some(entry.baseline_path(directory, id))
 }
 
@@ -242,7 +244,10 @@ pub(super) fn has_baseline(context: &WorktreeContext) -> bool {
 /// A failed update must not leave another baseline for the next call.
 fn discard_baselines(context: &WorktreeContext) {
     discard_saved_baseline(&context.administrative_directory().join(LEGACY_BASELINE));
-    for path in CheckoutEntry::for_context(context).baselines() {
+    let Ok(entry) = CheckoutEntry::for_context(context) else {
+        return;
+    };
+    for path in entry.baselines() {
         discard_saved_baseline(&path);
     }
 }
@@ -487,7 +492,9 @@ mod tests {
             })
             .expect("save the baseline");
         drop(storage);
-        let other = CheckoutEntry::for_context(&context).baseline(WorktreeId::new());
+        let other = CheckoutEntry::for_context(&context)
+            .expect("find the entry")
+            .baseline(WorktreeId::new());
         let old = admin.join(LEGACY_BASELINE);
         fs::copy(&current, &other).expect("save another identity's baseline");
         fs::copy(&current, &old).expect("save the old Git baseline");

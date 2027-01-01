@@ -47,10 +47,10 @@ use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::CheckoutEntry;
 use crate::ledger::ClaimHeadSnapshot;
-use crate::ledger::DisplacedEntries;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
+use crate::ledger::RegistrationMarks;
 use crate::ledger::WorktreeContext;
 use crate::reservation::Reservation;
 
@@ -162,9 +162,15 @@ pub(crate) struct WorktreeMarkerSweepContext {
 }
 
 impl WorktreeMarkerSweepContext {
-    pub(crate) fn repair_entry(&self) {
-        if let RegisteredWorktreeIdentity::Resolved(id) = self.identity {
-            CheckoutEntry::repair(&self.context, id);
+    pub(crate) fn repair_entry(
+        &self,
+        registered: &mut HashSet<PathBuf>,
+        marks: &RegistrationMarks,
+    ) {
+        if let RegisteredWorktreeIdentity::Resolved(id, mark) = self.identity {
+            CheckoutEntry::repair(&self.context, id, marks);
+            mark.checkout(&self.context)
+                .retain(&self.context, registered, marks);
         }
     }
 
@@ -173,15 +179,26 @@ impl WorktreeMarkerSweepContext {
         &self,
         is_active: impl Fn(WorktreeId, CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        let worktree_id = match self.identity {
-            RegisteredWorktreeIdentity::Resolved(id) => id,
+        let (worktree_id, mark) = match self.identity {
+            RegisteredWorktreeIdentity::Resolved(id, mark) => (id, mark),
             RegisteredWorktreeIdentity::Missing => {
-                return self.context.sweep_unidentified_git_marker();
+                // Git can replace a registration between the registry read and the lock.
+                if matches!(
+                    RegisteredWorktreeIdentity::observe(
+                        &self.context,
+                        &RegistrationMarks::default()
+                    ),
+                    RegisteredWorktreeIdentity::Missing
+                ) {
+                    return self.context.sweep_unidentified_git_marker();
+                }
+                return Ok(());
             },
             RegisteredWorktreeIdentity::Unavailable => return Ok(()),
         };
+        let entry = mark.checkout(&self.context);
         self.context
-            .sweep_coordination_run_marker(worktree_id, |run| is_active(worktree_id, run))
+            .sweep_checkout_markers(&entry, worktree_id, |run| is_active(worktree_id, run))
     }
 }
 
@@ -202,7 +219,7 @@ impl WorktreeRegistration {
     const fn resolved_identity(&self) -> Option<WorktreeId> {
         match self.location {
             RegisteredWorktreeLocation::Discovered {
-                identity: RegisteredWorktreeIdentity::Resolved(identity),
+                identity: RegisteredWorktreeIdentity::Resolved(identity, _),
                 ..
             } => Some(identity),
             RegisteredWorktreeLocation::Discovered { .. }
@@ -281,7 +298,7 @@ impl WorktreeRegistration {
             },
         };
         let reason = match identity {
-            RegisteredWorktreeIdentity::Resolved(id) => {
+            RegisteredWorktreeIdentity::Resolved(id, _) => {
                 if id != reservation.actor().worktree {
                     return ReservationHolderPresence::Absent;
                 }
@@ -336,13 +353,13 @@ impl WorktreeRegistry {
             worktree_context.common_git_directory(),
             porcelain,
         )?;
-        let mut displaced = DisplacedEntries::default();
+        let marks = RegistrationMarks::default();
         for registration in &mut registry.registrations {
             if matches!(registration.state, WorktreeRegistrationState::Prunable) {
                 continue;
             }
             registration.location = registered_worktree_location(
-                &mut displaced,
+                &marks,
                 &registration.root,
                 worktree_context.common_git_directory(),
             )?;
@@ -429,11 +446,11 @@ impl WorktreeRegistry {
         for registration in registrations {
             match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    identity: RegisteredWorktreeIdentity::Resolved(identity, _),
                     ..
                 } if *identity == holder => return HolderIdentityPresence::Live,
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Resolved(_),
+                    identity: RegisteredWorktreeIdentity::Resolved(..),
                     ..
                 } => {},
                 RegisteredWorktreeLocation::Discovered {
@@ -582,7 +599,7 @@ impl WorktreeRegistry {
             .find_map(|registration| match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
                     context,
-                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    identity: RegisteredWorktreeIdentity::Resolved(identity, _),
                     backlink: RegisteredWorktreeBacklink::Matches,
                 } if registration.root == reservation.worktree_root().as_ref()
                     && context.common_git_directory() == common_git_directory
@@ -828,7 +845,7 @@ fn registered_head(head: WorktreeHead, attachment: &mut WorktreeBranchAttachment
 }
 
 fn registered_worktree_location(
-    displaced: &mut DisplacedEntries,
+    marks: &RegistrationMarks,
     root: &Path,
     common_git_directory: &Path,
 ) -> Result<RegisteredWorktreeLocation, WorktreeRegistryError> {
@@ -839,7 +856,7 @@ fn registered_worktree_location(
         }
     })? {
         RegisteredWorktreeAvailability::Readable(context) => {
-            let identity = RegisteredWorktreeIdentity::observe(&context, displaced);
+            let identity = RegisteredWorktreeIdentity::observe(&context, marks);
             let backlink = RegisteredWorktreeBacklink::observe(&context);
             Ok(RegisteredWorktreeLocation::Discovered {
                 context,
@@ -949,6 +966,7 @@ mod tests {
 
     use super::CheckoutHead;
     use super::RegisteredWorktreeLocation;
+    use super::RegistrationMarks;
     use super::WorktreeBranchAttachment;
     use super::WorktreeHead;
     use super::WorktreeLiveness;
@@ -965,7 +983,6 @@ mod tests {
     use crate::git::RepositorySnapshot;
     use crate::ids::GitObjectId;
     use crate::ids::WorktreeKind;
-    use crate::ledger::DisplacedEntries;
     use crate::ledger::JournalEvent;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
@@ -1418,7 +1435,7 @@ mod tests {
             WorktreeContext::discover(&repository_root).expect("main worktree should be readable");
 
         let location = registered_worktree_location(
-            &mut DisplacedEntries::default(),
+            &RegistrationMarks::default(),
             &repository_root,
             worktree_context.common_git_directory(),
         )
@@ -1508,6 +1525,11 @@ mod tests {
         ] {
             fs::write(path, text).expect("write the registration");
         }
+        // Give these synthetic registrations distinct marks even on one clock tick.
+        fs::File::open(administrative.join("commondir"))
+            .expect("open the registration")
+            .set_modified(std::time::UNIX_EPOCH)
+            .expect("use the inode in the mark");
         folder
     }
 
@@ -1534,7 +1556,7 @@ mod tests {
             .expect("parse the registrations");
         for registration in &mut registry.registrations {
             registration.location = registered_worktree_location(
-                &mut DisplacedEntries::default(),
+                &RegistrationMarks::default(),
                 &registration.root,
                 &common,
             )

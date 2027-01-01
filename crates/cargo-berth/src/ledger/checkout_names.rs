@@ -4,6 +4,7 @@ use std::fmt::Display;
 
 // Checkout directories and files
 
+pub(crate) const CHECKOUTS: &str = "checkouts";
 pub(crate) const COORDINATION_RUN_MARKER_ENTRY_PREFIX: &str = "run-";
 pub(crate) const COORDINATION_RUN_MARKER_FILE_NAME: &str = "cargo-berth-run-id";
 pub(crate) const IDENTITY: &str = "identity.json";

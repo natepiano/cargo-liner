@@ -17141,7 +17141,7 @@ impl UnsavedState {
         let git_directory = self.repository.path().join(".git");
         let mut files = BTreeMap::new();
         let ledger = git_directory.join("cargo-berth");
-        let linked = ledger.join("worktrees");
+        let linked = ledger.join("checkouts");
         let mut directories = vec![git_directory, ledger.join("main-worktree"), ledger];
         if linked.try_exists()? {
             for entry in fs::read_dir(linked)? {

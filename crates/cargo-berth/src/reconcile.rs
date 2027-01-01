@@ -127,6 +127,7 @@ use crate::ledger::ObservedReservationSet;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::RecoverableReconciliationAppendFailures;
+use crate::ledger::RegistrationMarks;
 use crate::ledger::ReplayPosition;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::ReservationScope;
@@ -1902,7 +1903,6 @@ impl UnrecordedCommits {
 struct ReconciliationAction {
     path_case:                     ReconciledPathCase,
     journal:                       PathBuf,
-    active_holders:                Vec<ActiveHolder>,
     common_git_directory:          PathBuf,
     cover_marker_publications:     Vec<(WorktreeContext, WorktreeId, CoordinationRunId)>,
     covers:                        TargetCovers,
@@ -2891,14 +2891,8 @@ fn reconcile_with_open_ledger_once(
                             ),
                         }
                     },
-                    |mut action: ReconciliationAction, state, recoverable_failures| {
-                        // Rebuild action.active_holders from committed lifecycles before
-                        // finish_cover_markers sweeps the markers.
-                        action.active_holders =
-                            active_reservation_holders(state.reservations().map_err(|error| {
-                                ReconcileError::Replay(worktree_context.journal_path(), error)
-                            })?);
-                        action.commit_repairs(recoverable_failures)
+                    |action: ReconciliationAction, state, recoverable_failures| {
+                        action.commit_repairs(state, recoverable_failures)
                     },
                     |action, state, _| {
                         action.finish(
@@ -5226,7 +5220,6 @@ fn build_plan_from_observations(
         action:       ReconciliationAction {
             path_case: ReconciledPathCase::Unavailable,
             journal: worktree_context.journal_path(),
-            active_holders: active_reservation_holders(reservations),
             common_git_directory: common_git_directory.to_owned(),
             cover_marker_publications: Vec::new(),
             covers: TargetCovers::default(),
@@ -6039,10 +6032,6 @@ fn append_cover_for_branch(
             run,
         },
     );
-    plan.action.active_holders.push(ActiveHolder {
-        worktree_id:         identity.id,
-        coordination_run_id: run,
-    });
     plan.operations.push(operation);
     // The next pass observes the new claim before it can end a reservation.
     Ok(CoverState::Pending)
@@ -6152,10 +6141,9 @@ fn observe_repository_facts(
     let evidence_read = &reconciliation_evidence_context.evidence_read;
     let _step = GateStep::MergeEvidence.enter();
     thread::scope(|scope| {
-        // A registration rename can need the lock that the validation thread already holds.
-        let registry_worker =
-            (!ledger::holds_validation_lock(&worktree_context.ledger_directory()))
-                .then(|| scope.spawn(|| WorktreeRegistry::read(repository)));
+        let worker_failed =
+            |_| WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf());
+        let registry_worker = scope.spawn(|| WorktreeRegistry::read(repository));
         let repository_trunk =
             configured_repository_trunk(reconciliation_evidence_context.berth_config)?;
         let TargetReservationGroups {
@@ -6188,9 +6176,7 @@ fn observe_repository_facts(
         let mut reachabilities = BTreeMap::new();
         let mut resolved_candidates = ResolvedBatchCommitCandidates::default();
         for (target, job) in target_jobs {
-            let (observation, reachability) = job.join().map_err(|_| {
-                WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
-            })??;
+            let (observation, reachability) = job.join().map_err(worker_failed)??;
             resolved_candidates.extend(reachability.resolved_candidates.clone());
             observations.insert(target.clone(), observation);
             reachabilities.insert(target, reachability);
@@ -6233,12 +6219,7 @@ fn observe_repository_facts(
         let landed_kept_work =
             landed_kept_work(reservations, &reservation_targets, &reachabilities);
         let trunk_reachability = reachabilities.remove(&repository_trunk).unwrap_or_default();
-        let worktree_registry = match registry_worker {
-            Some(worker) => worker.join().map_err(|_| {
-                WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
-            })?,
-            None => WorktreeRegistry::read(repository),
-        }?;
+        let worktree_registry = registry_worker.join().map_err(worker_failed)??;
         Ok::<_, ReconciliationBuildError>(ObservedRepositoryFacts {
             worktree_registry,
             repository_trunk,
@@ -7080,9 +7061,10 @@ impl<Decision> GateReconciliationAction<Decision> {
     /// Apply ordered repairs without constructing the response under the lock.
     pub(crate) fn commit_repairs(
         mut self,
+        state: &ReplayedLedgerState<'_>,
         failures: &RecoverableReconciliationAppendFailures,
     ) -> Result<Self, ReconcileError> {
-        self.reconciliation = self.reconciliation.commit_repairs(failures)?;
+        self.reconciliation = self.reconciliation.commit_repairs(state, failures)?;
         Ok(self)
     }
 
@@ -9438,6 +9420,7 @@ impl ReconciliationAction {
 
     fn commit_repairs(
         mut self,
+        state: &ReplayedLedgerState<'_>,
         recoverable_failures: &RecoverableReconciliationAppendFailures,
     ) -> Result<Self, ReconcileError> {
         for pending_import in std::mem::take(&mut self.pending_bypass_imports) {
@@ -9457,16 +9440,31 @@ impl ReconciliationAction {
         git::remove_landed_kept_work(&self.repository_root, &self.landed_kept_work);
         permit::update_branch_rewrite_markers(&self.updated_rewrite_markers)?;
         permit::delete_branch_rewrite_markers(&self.completed_rewrite_markers)?;
+        let reservations = state
+            .reservations()
+            .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?;
         {
             let _step = GateStep::IdentityFiles.enter();
+            let marks = RegistrationMarks::default();
+            CheckoutEntry::move_legacy(&self.common_git_directory);
+            let mut registered = HashSet::new();
             for item in &self.marker_contexts {
-                item.repair_entry();
+                item.repair_entry(&mut registered, &marks);
             }
-            CheckoutEntry::sweep(&self.common_git_directory);
+
+            CheckoutEntry::sweep(&self.common_git_directory, &registered, &marks, |id| {
+                reservations.iter().any(|reservation| {
+                    reservation.actor().worktree == id
+                        && !matches!(
+                            reservation.lifecycle(),
+                            ReservationLifecycle::Released { .. }
+                        )
+                })
+            });
         }
         Self::finish_cover_markers(
             &self.marker_contexts,
-            &self.active_holders,
+            &active_reservation_holders(reservations),
             &self.cover_marker_publications,
         )?;
         if matches!(
