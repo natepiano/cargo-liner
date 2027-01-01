@@ -8,6 +8,7 @@ use serde::Serialize;
 use super::push_state;
 use super::push_state::PushState;
 use super::push_state::PushUrlSetting;
+use super::push_state::RemoteFetchUrlRef;
 use crate::config::CargoPortConfig;
 use crate::constants::GIT_REMOTE_SUFFIX;
 use crate::project::git::branches;
@@ -37,12 +38,6 @@ pub(crate) enum RemoteKind {
 pub(crate) enum RemoteFetchUrl {
     Unrecognized,
     Normalized(String),
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum RemoteFetchUrlRef<'a> {
-    Unrecognized,
-    Normalized(&'a str),
 }
 
 impl RemoteFetchUrl {
