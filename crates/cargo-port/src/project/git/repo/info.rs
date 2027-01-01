@@ -240,6 +240,8 @@ mod tests {
 
     const TEST_CALLER_POOL_THREADS: usize = 1;
     const TEST_CALLER_POOL_CREATION_FAILURE: &str = "create probe caller pool";
+    const TEST_LEFT_PROBE_ISOLATION_FAILURE: &str = "left probe must not queue behind rayon work";
+    const TEST_RIGHT_PROBE_ISOLATION_FAILURE: &str = "right probe must not queue behind rayon work";
 
     #[test]
     fn corrupt_head_makes_repository_metadata_unreadable() {
@@ -265,14 +267,8 @@ mod tests {
             assert!(rayon::current_thread_index().is_some());
             let (left, right) =
                 tui_pane::run_scoped_pair(rayon::current_thread_index, rayon::current_thread_index);
-            assert!(
-                left.is_none(),
-                "left probe must not queue behind rayon work"
-            );
-            assert!(
-                right.is_none(),
-                "right probe must not queue behind rayon work"
-            );
+            assert!(left.is_none(), "{TEST_LEFT_PROBE_ISOLATION_FAILURE}");
+            assert!(right.is_none(), "{TEST_RIGHT_PROBE_ISOLATION_FAILURE}");
         });
     }
 }
