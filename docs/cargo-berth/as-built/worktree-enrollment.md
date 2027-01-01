@@ -64,6 +64,7 @@ The report lists individual worktree failures in `report.failures`.
    - `LedgerTransactionError::CorrectableInput` (the 16 KiB record limit) → `record_too_large`; other transaction errors → `git_failure`.
    - After the append, enrollment calls
      `WorktreeContext::publish_coordination_run_marker(candidate.worktree_id, run)`.
+     The ledger lock covers migration of an older Git marker and publication of `run-<identity>` in the checkout entry.
      A session in that checkout joins the run through the marker.
      The edit hook reuses the reservation and appends nothing for covered paths.
      With a fresh session ID, a bare `check` opens a separate reservation in the same run
@@ -127,7 +128,8 @@ The report lists individual worktree failures in `report.failures`.
 - **Stale holder observations.** Containment for existing holders uses their saved merge-extent key. A holder with an old saved observation can hide a new dirty overlap during enrollment. The edit check and `claim` read such a holder one more time when the pass could not read it ([hook-cost.md](hook-cost.md#the-second-read-of-a-holder)). Enrollment does not.
 - **Config exclusion scope.** The common Git exclude hides untracked configuration files from Git observations after `init`. `observe_merge_working_tree` also drops the config file from every working-tree partition, including tracked modifications and older repositories that have not re-run `init`. Ordinary and full drift retain their existing treatment of configurations Git reports.
 - **Unborn HEAD or missing trunk.** `git rev-parse` failures come back as `GitError::CommandFailed`, not as cat-file resolution variants, and are mapped to `no_merge_base`. A `cargoBerthTarget` that does not resolve falls back to the trunk, so only an unresolvable HEAD or trunk reaches this mapping.
-- **Run marker publish failure.** If publishing fails after the claim commits, running `init` again does not retry it: the worktree now has history.
+- **Run marker failure.** The claim stays in the journal. A second `init` skips the checkout because it has history.
+  Restore write access to the checkout entry. Verify the reservation and follow the marker recovery steps in `operations.md`.
 - **Ended endpoints.** Unresolved overlaps are replayed from `Enrollment` authorizations minus `ResolveDefer` events, not read from the ordering graph. A pair stays reported while at least one of its reservations is not released, until `sequence` resolves it; once both have ended, the pair holds nothing and the board drops it.
 - **Stacked worktrees.** The pairwise checks cover both candidates and observed worktrees that already have history. A worktree stacked on an in-flight branch forms no pair for the parent commits its HEAD already contains. Claim scopes themselves stay target-relative; only the recorded overlap is narrowed.
 - **Locked and prunable worktrees.** Locked worktrees are enrolled. Prunable or undiscoverable registrations are reported as `unavailable`. An entry whose name `linked_head_name` refuses is also reported as `unavailable`, even when its path is again a checkout. `refused_entry_failures` checks only the name, not the age or the process, so it also reports a removal in progress.

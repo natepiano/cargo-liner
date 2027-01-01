@@ -827,6 +827,7 @@ mod cost_tests {
     use crate::ids::WorktreeId;
     use crate::ledger;
     use crate::ledger::AnswerSubject;
+    use crate::ledger::CheckoutEntry;
     use crate::ledger::ClaimSource;
     use crate::ledger::CoordinationRunMarkerRemoval;
     use crate::ledger::EditAuthorization;
@@ -953,7 +954,7 @@ mod cost_tests {
                 (None, CheckReservationSelection::Explicit(reservation_id))
             },
             MarkerChange::SameRun => {
-                context.move_marker_to_entry(worktree)?;
+                context.move_marker_to_git(worktree)?;
                 (Some(session), mapped)
             },
             MarkerChange::DuringSync(_) => {
@@ -1060,9 +1061,12 @@ mod cost_tests {
             | MarkerChange::DuringSync(_) => {},
         }
         let (acquisition, _) = if let MarkerChange::DuringSync(next) = change {
-            let result =
-                sync_tests::replace_marker_during_sync(context, next, || held.publish(context));
-            for item in fs::read_dir(context.administrative_directory())? {
+            let entry = CheckoutEntry::for_context(context)?;
+            let marker = entry.run_marker(worktree);
+            let result = sync_tests::replace_marker_during_sync(marker.clone(), next, || {
+                held.publish(context)
+            });
+            for item in fs::read_dir(marker.parent().ok_or("missing entry")?)? {
                 assert!(!item?.file_name().to_string_lossy().ends_with(".tmp"));
             }
             result
@@ -1114,29 +1118,18 @@ mod cost_tests {
 
     #[test]
     fn held_check_reports_marker_publication_after_both_syncs() -> Result<(), Box<dyn Error>> {
-        assert_held_check_publication("marker_publication", |repository| {
-            repository
-                .context()
-                .administrative_directory()
-                .to_path_buf()
-        })
+        assert_held_check_publication("marker_publication")
     }
 
     #[test]
     fn held_check_reports_mapping_publication_after_both_syncs() -> Result<(), Box<dyn Error>> {
-        assert_held_check_publication("session_mapping_publication", |repository| {
-            repository.context().ledger_directory()
-        })
+        assert_held_check_publication("session_mapping_publication")
     }
 
-    fn assert_held_check_publication(
-        field: &str,
-        publication_directory: impl FnOnce(&RepositorySnapshot) -> PathBuf,
-    ) -> Result<(), Box<dyn Error>> {
+    fn assert_held_check_publication(field: &str) -> Result<(), Box<dyn Error>> {
         let directory = initialized_check_repository()?;
         let root = directory.path();
         let repository = RepositorySnapshot::discover(root)?;
-        let publication_directory = publication_directory(&repository);
         session::with_test_harness_session(Some("publication-test".parse()?), || {
             let check = || {
                 check_with_selection(
@@ -1153,6 +1146,15 @@ mod cost_tests {
                 context.existing_coordination_run(worktree)?
             else {
                 return Err("missing first run".into());
+            };
+            let publication_directory = if field == "marker_publication" {
+                CheckoutEntry::for_context(context)?
+                    .run_marker(worktree)
+                    .parent()
+                    .ok_or("missing entry")?
+                    .to_owned()
+            } else {
+                context.ledger_directory()
             };
             let counter = WorkCounter::start();
             if field == "marker_publication" {

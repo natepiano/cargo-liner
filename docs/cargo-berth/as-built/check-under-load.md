@@ -123,7 +123,8 @@ The answer is built by the helpers the locked path uses:
   A matching second read reports `published` even if the marker changed location.
   A change to another run reports `unavailable`.
 - If both reads find no marker, the check uses a hard link to create it without replacing a concurrent publication.
-  If both reads find the same other run at the same location, the check can replace it.
+  If both reads find the same other run in the entry, the check can replace it.
+  Only a command with the ledger lock can move a different Git marker.
   See `operations.md` for the remaining races and recovery steps.
 - Each write syncs a temporary file before publication and syncs the directory afterwards.
 - A failed sync reports `unavailable` with its diagnostic. An explicit selection without a harness session applies only to the current invocation.

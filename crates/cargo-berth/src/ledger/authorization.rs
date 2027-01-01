@@ -213,7 +213,6 @@ mod tests {
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
-    use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::test_support;
     use crate::ledger::worktree_context::WorktreeContext;
@@ -293,8 +292,8 @@ mod tests {
             .expect("marker run should parse");
         fs::write(
             context
-                .administrative_directory()
-                .join(COORDINATION_RUN_MARKER_FILE_NAME),
+                .entry_marker(administrative_worktree)
+                .expect("find the run marker"),
             format!("{marker_run}\n"),
         )
         .expect("coordination marker should write");
@@ -347,8 +346,8 @@ mod tests {
         );
         fs::remove_file(
             context
-                .administrative_directory()
-                .join(COORDINATION_RUN_MARKER_FILE_NAME),
+                .entry_marker(administrative_worktree)
+                .expect("find the run marker"),
         )
         .expect("coordination marker should remove");
         assert_eq!(
@@ -386,8 +385,8 @@ mod tests {
             .expect("marker run should parse");
         fs::write(
             context
-                .administrative_directory()
-                .join(COORDINATION_RUN_MARKER_FILE_NAME),
+                .entry_marker(administrative_worktree)
+                .expect("find the run marker"),
             format!("{marker_run}\n"),
         )
         .expect("coordination marker should write");
@@ -415,8 +414,8 @@ mod tests {
 
         fs::remove_file(
             context
-                .administrative_directory()
-                .join(COORDINATION_RUN_MARKER_FILE_NAME),
+                .entry_marker(administrative_worktree)
+                .expect("find the run marker"),
         )
         .expect("coordination marker should remove");
         for environment_run_selection in unusable_environment_run_selections {

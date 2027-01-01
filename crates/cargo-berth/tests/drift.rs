@@ -144,8 +144,6 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
 
-const MARKER_PATH: &str = ".git/cargo-berth-run-id";
-
 const MARKER_RELEASE_OUTPUT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MARKER_RELEASE_OUTPUT";
 
 const MARKER_RELEASE_RESERVATION_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION";
@@ -2143,7 +2141,7 @@ fn full_classification_covers_silent_and_widen_rows() {
     assert_eq!(widen_event["edit_blocking_status"], "blocking");
     fs::remove_file(widened_repository.path().join(PROJECTION_PATH))
         .expect("projection should delete");
-    fs::remove_file(widened_repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(widened_repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
     let replayed_block = run_berth_with_run(
         &second_root,
@@ -2157,7 +2155,11 @@ fn full_classification_covers_silent_and_widen_rows() {
 fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() {
     let session_repository = initialized_repository();
     assert_drift_revalidates_marker_after_observation(&session_repository);
-    assert!(!session_repository.path().join(MARKER_PATH).exists());
+    assert!(
+        !fixtures::main_marker(session_repository.path())
+            .expect("find the run marker")
+            .exists()
+    );
     let stale_session = "stale-drift-session";
     let session_reservation_id = claim_with_session(
         session_repository.path(),
@@ -2193,7 +2195,11 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     );
 
     let mismatch_repository = &session_repository;
-    assert!(!mismatch_repository.path().join(MARKER_PATH).exists());
+    assert!(
+        !fixtures::main_marker(mismatch_repository.path())
+            .expect("find the run marker")
+            .exists()
+    );
     let (_second_directory, second_root) = foreign_worktree(mismatch_repository, "drift-second");
     let mismatch_session = "foreign-drift-session";
     claim_with_session(
@@ -2419,7 +2425,7 @@ fn post_write_drift_does_not_claim_a_path_the_edit_restored() {
         "abandon failed: {}",
         String::from_utf8_lossy(&abandoned.stdout)
     );
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("released first-touch marker should remove");
     fs::write(repository.path().join("design.md"), "original\n")
         .expect("design path should restore");
@@ -7506,7 +7512,7 @@ fn markerless_post_commit_reports_every_incursion_without_ambiguous_widens() {
     let second_id = claim(repository.path(), "file:second.txt", FIRST_RUN);
     dirty_source(&foreign_root, "shared/entered.txt");
     let foreign_id = claim(&foreign_root, "tree:shared", SECOND_RUN);
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
     fs::create_dir_all(repository.path().join("shared")).expect("shared directory should exist");
     fs::write(
@@ -7780,7 +7786,7 @@ fn session_mapping_attributes_post_commit_widening_with_two_active_reservations(
     let session_id = "drift-attribution-session";
     let first_id = claim_with_session(repository.path(), "file:first.txt", FIRST_RUN, session_id);
     let second_id = claim(repository.path(), "file:second.txt", FIRST_RUN);
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
     fs::write(repository.path().join("outside.txt"), "outside\n")
         .expect("outside path should write");

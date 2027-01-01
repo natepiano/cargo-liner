@@ -65,6 +65,10 @@ impl CheckoutFiles {
     }
 }
 
+pub(crate) fn main_marker(root: &Path) -> io::Result<PathBuf> {
+    for_admin(&root.join(".git"))?.marker()
+}
+
 pub(crate) fn main_identity_path() -> PathBuf {
     Path::new(".git")
         .join(LEDGER_DIRECTORY_NAME)

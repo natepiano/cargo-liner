@@ -220,10 +220,12 @@ fn claimed_marker_failure_renders_its_diagnostic_and_restore_action() -> TestRes
     require_success(&settled, "marker fixture seed settlement")?;
 
     let git_directory = linked_worktree_git_directory(&worktree_root)?;
-    let original_permissions = fs::metadata(&git_directory)?.permissions();
+    let files = fixtures::checkout_files(&git_directory)?;
+    let entry = files.identity.parent().ok_or("missing checkout entry")?;
+    let original_permissions = fs::metadata(entry)?.permissions();
     let mut read_only_permissions = original_permissions.clone();
     read_only_permissions.set_mode(0o555);
-    fs::set_permissions(&git_directory, read_only_permissions)?;
+    fs::set_permissions(entry, read_only_permissions)?;
     let claimed = run_berth_with_session(
         &worktree_root,
         &[
@@ -235,7 +237,7 @@ fn claimed_marker_failure_renders_its_diagnostic_and_restore_action() -> TestRes
         ],
         "marker-failure-session",
     );
-    fs::set_permissions(&git_directory, original_permissions)?;
+    fs::set_permissions(entry, original_permissions)?;
     let claimed = claimed?;
     require_success(&claimed, "claim with unavailable marker")?;
     let envelope = json_output(&claimed)?;

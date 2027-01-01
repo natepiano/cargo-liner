@@ -9493,6 +9493,11 @@ impl ReconciliationAction {
                         .iter()
                         .any(|r| r.actor().worktree == id && r.is_unreleased())
                 },
+                |id, run| {
+                    reservations
+                        .iter()
+                        .any(|r| r.is_active_for_coordination_run_and_worktree(run, id))
+                },
             )
         };
         match repair {
@@ -9975,7 +9980,7 @@ mod tests {
         let active = CoordinationRunId::new();
         sibling.actor.run = active;
         let (context, marker, entry) = WorktreeContext::for_cover_test(root.path(), worktree)?;
-        fs::write(&marker, claim.actor.run.to_string())?;
+        fs::write(&entry, claim.actor.run.to_string())?;
         let mut events = vec![claim, release, sibling];
         let reservations = RetainedReservationSet::replay(&events)?;
         let CoverRun::New(cover) = CoverRun::select(&context, worktree, &reservations)? else {
@@ -9991,9 +9996,9 @@ mod tests {
         let holders = super::active_reservation_holders(&RetainedReservationSet::replay(&events)?);
         let sweep = super::WorktreeMarkerSweepContext::for_main_test(context.clone(), worktree);
         let publications = [(context, worktree, cover)];
-        for path in [&marker, &entry] {
-            if path == &entry {
-                fs::rename(&marker, &entry)?;
+        for path in [&entry, &marker] {
+            if path == &marker {
+                fs::rename(&entry, &marker)?;
             }
             super::ReconciliationAction::finish_cover_markers(
                 std::slice::from_ref(&sweep),
@@ -10002,7 +10007,7 @@ mod tests {
             )?;
             assert_eq!(fs::read_to_string(path)?.trim(), active.to_string());
         }
-        assert!(!marker.try_exists()?);
+        assert!(!entry.try_exists()?);
         Ok(())
     }
 
@@ -10016,10 +10021,10 @@ mod tests {
             fs::create_dir(&path)?;
             WorktreeContext::for_cover_test(&path, worktree)
         };
-        let (first_context, first, _) = checkout("first")?;
+        let (first_context, _, first) = checkout("first")?;
         let (second_context, second, _) = checkout("second")?;
-        let (ended_context, ended, _) = checkout("ended")?;
-        let (publication, cover, _) = checkout("cover")?;
+        let (ended_context, _, ended) = checkout("ended")?;
+        let (publication, _, cover) = checkout("cover")?;
         fs::write(&first, [0xff])?;
         fs::write(second, [0xff])?;
         fs::write(&ended, CoordinationRunId::new().to_string())?;

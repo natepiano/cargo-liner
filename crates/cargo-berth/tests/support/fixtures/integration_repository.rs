@@ -1158,7 +1158,7 @@ pub fn reservation_row<'board>(board: &'board Value, id: &str) -> &'board Value 
         .expect("reservation appears on board")
 }
 
-/// Read the entry identity and the Git run marker for `checkout`.
+/// Read the entry identity and the run marker for `checkout`.
 ///
 /// # Panics
 ///
@@ -1180,7 +1180,7 @@ pub fn worktree_identity_and_marker_run(checkout: &Path) -> (String, String) {
     let files =
         checkout_files::for_admin(&administrative_directory).expect("find the checkout files");
     let worktree = files.entry_id().expect("read the checkout identity");
-    let run = fs::read_to_string(files.legacy_marker)
+    let run = fs::read_to_string(files.marker().expect("find the run marker"))
         .expect("worktree coordination marker reads")
         .trim()
         .to_owned();

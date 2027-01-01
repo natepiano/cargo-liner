@@ -129,9 +129,15 @@ fn sync_directory(directory: &Path, path: &Path) -> Result<(), FileOperationErro
         }
     };
     let parent = File::open(directory).map_err(directory_error("open"))?;
+    sync_open_directory(&parent, path).map_err(directory_error("sync"))
+}
+
+pub(super) fn sync_open_directory(folder: &File, path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
-    sync_tests::observe(path, sync_tests::SyncStep::Directory).map_err(directory_error("sync"))?;
-    parent.sync_all().map_err(directory_error("sync"))
+    sync_tests::observe(path, sync_tests::SyncStep::Directory)?;
+    #[cfg(not(test))]
+    let _ = path;
+    folder.sync_all()
 }
 
 /// Replace one disposable record through a temporary file, so a reader never sees half of one.
@@ -172,7 +178,9 @@ pub(crate) mod sync_tests {
     use std::path::PathBuf;
 
     use crate::ids::CoordinationRunId;
+    use crate::ledger::CheckoutEntry;
     use crate::ledger::WorktreeContext;
+    use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
     use crate::ledger::constants::LOCK_FILE_NAME;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,17 +251,11 @@ pub(crate) mod sync_tests {
     }
 
     pub(crate) fn replace_marker_during_sync<T>(
-        context: &WorktreeContext,
+        path: PathBuf,
         run: CoordinationRunId,
         action: impl FnOnce() -> T,
     ) -> T {
-        let (output, steps) = observe_syncs(
-            SyncTarget::ConcurrentMarker {
-                path: context.git_marker(),
-                run,
-            },
-            action,
-        );
+        let (output, steps) = observe_syncs(SyncTarget::ConcurrentMarker { path, run }, action);
         assert_eq!(steps, [SyncStep::File]);
         output
     }
@@ -268,7 +270,10 @@ pub(crate) mod sync_tests {
             .read(true)
             .write(true)
             .open(context.ledger_directory().join(LOCK_FILE_NAME))?;
-        let path = context.git_marker();
+        let path = CheckoutEntry::for_context(context)
+            .map_err(io::Error::other)?
+            .directory()
+            .to_owned();
         let (output, steps) = observe_syncs(
             SyncTarget::Marker {
                 path,
@@ -303,7 +308,14 @@ pub(crate) mod sync_tests {
                     path: marker,
                     lock,
                     outcome,
-                } if path == marker => {
+                } if path.parent() == Some(marker.as_path())
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with(COORDINATION_RUN_MARKER_ENTRY_PREFIX)
+                        }) =>
+                {
                     probe.steps.push(step);
                     assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
                     if *outcome == MarkerSync::Fail {

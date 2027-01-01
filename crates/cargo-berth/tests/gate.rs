@@ -86,7 +86,6 @@ use gate_fixtures::IntegrateMovesThePresentTargetAndMissingTargetFallsBackToMain
 use gate_fixtures::JOURNAL_PATH;
 use gate_fixtures::ListedTargetHistory;
 use gate_fixtures::ListedTargetInRepositoryPathWithBackslashIsGatedState;
-use gate_fixtures::MARKER_PATH;
 use gate_fixtures::OBSERVED_TRUNK_UPDATE_OF_ONE_HELD_RESERVATION;
 use gate_fixtures::ORDERED_HOLDER_BRANCH;
 use gate_fixtures::ORDERED_HOLDER_PATH;
@@ -4065,7 +4064,7 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
         "published"
     );
     let reservation_id = reservation_id(&claimed);
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
 
     let mapped = run_berth_with_session(
@@ -4101,7 +4100,7 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
         "phase-after-checkpoint",
     );
     assert!(next_claim.status.success());
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
     let retired = run_berth_with_session(
         repository.path(),
@@ -4360,7 +4359,9 @@ fn integrate_rejects_every_invalid_coordination_identity() {
 
     let administrative_root = git_stdout(&integration_root, &["rev-parse", "--absolute-git-dir"]);
     fs::write(
-        Path::new(&administrative_root).join("cargo-berth-run-id"),
+        fixtures::checkout_files(Path::new(&administrative_root))
+            .and_then(|files| files.marker())
+            .expect("find the run marker"),
         format!("{FIRST_RUN}\n"),
     )
     .expect("stale marker should write");
@@ -4377,9 +4378,14 @@ fn integrate_rejects_every_invalid_coordination_identity() {
 fn reference_transaction_gate_rejects_every_invalid_coordination_identity() {
     let repository = initialized_repository();
     assert_reference_transaction_rejects_stale_marker(&repository);
-    fs::remove_file(repository.path().join(MARKER_PATH)).expect("stale marker should remove");
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
+        .expect("stale marker should remove");
     assert_reference_transaction_rejects_stale_session_mapping(&repository);
-    assert!(!repository.path().join(MARKER_PATH).exists());
+    assert!(
+        !fixtures::main_marker(repository.path())
+            .expect("find the run marker")
+            .exists()
+    );
     assert_reference_transaction_rejects_session_worktree_mismatch(&repository);
 }
 
@@ -4572,7 +4578,7 @@ fn unavailable_session_mapping_falls_through_to_marker_and_environment() {
     assert!(absent_marker_fallback.status.success());
 
     fs::write(&mapping_path, "not json\n").expect("corrupt mapping should write");
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
     let environment_fallback = run_berth_with_session_and_run(
         repository.path(),
@@ -4596,15 +4602,14 @@ fn unavailable_session_mapping_falls_through_to_marker_and_environment() {
 #[test]
 fn session_mapping_survives_unavailable_marker_publication() {
     let repository = initialized_repository();
-    let marker_path = repository.path().join(MARKER_PATH);
-    let git_directory = repository.path().join(".git");
-    let original_permissions = fs::metadata(&git_directory)
-        .expect("git directory metadata should read")
+    let marker_path = fixtures::main_marker(repository.path()).expect("find the run marker");
+    let entry = marker_path.parent().expect("find the checkout entry");
+    let original_permissions = fs::metadata(entry)
+        .expect("entry metadata should read")
         .permissions();
     let mut read_only_permissions = original_permissions.clone();
     read_only_permissions.set_mode(0o555);
-    fs::set_permissions(&git_directory, read_only_permissions)
-        .expect("git directory should become read-only");
+    fs::set_permissions(entry, read_only_permissions).expect("entry should become read-only");
     let claimed = run_berth_with_session(
         repository.path(),
         &[
@@ -4618,8 +4623,7 @@ fn session_mapping_survives_unavailable_marker_publication() {
         ],
         "session-without-marker",
     );
-    fs::set_permissions(&git_directory, original_permissions)
-        .expect("git directory permissions should restore");
+    fs::set_permissions(entry, original_permissions).expect("entry permissions should restore");
     assert!(claimed.status.success());
     assert_eq!(
         json_output(&claimed)["payload"]["data"]["marker_publication"]["status"],
