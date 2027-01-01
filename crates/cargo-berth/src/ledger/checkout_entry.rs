@@ -1649,16 +1649,19 @@ mod tests {
                         return Ok(());
                     }
                     let group = usize::from(!path.ends_with(super::IDENTITY));
-                    let mut counts = arrivals.lock().unwrap_or_else(PoisonError::into_inner);
-                    counts[group] += 1;
-                    other.notify_all();
-                    let (counts, timeout) = other
-                        .wait_timeout_while(counts, Duration::from_secs(10), |counts| {
-                            counts[group] < 2
-                        })
-                        .unwrap_or_else(PoisonError::into_inner);
-                    drop(counts);
-                    if timeout.timed_out() {
+                    let timed_out = {
+                        let mut counts = arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+                        counts[group] += 1;
+                        other.notify_all();
+                        other
+                            .wait_timeout_while(counts, Duration::from_secs(10), |counts| {
+                                counts[group] < 2
+                            })
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .1
+                            .timed_out()
+                    };
+                    if timed_out {
                         return Err(io::Error::other(
                             "the other checkout did not start its sync",
                         ));

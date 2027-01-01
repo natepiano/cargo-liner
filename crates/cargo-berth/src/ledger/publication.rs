@@ -360,11 +360,13 @@ pub(crate) mod sync_tests {
             else {
                 return None;
             };
-            if *expected == step {
+            let taken = if *expected == step {
                 action.take()
             } else {
                 None
-            }
+            };
+            drop(probe);
+            taken
         });
         if let Some(action) = action {
             action();
