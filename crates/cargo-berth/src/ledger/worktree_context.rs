@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::birth_mark::Registration;
 use super::checkout_entry;
 use super::checkout_entry::CheckoutEntry;
+use super::checkout_entry::CheckoutRepairs;
 use super::checkout_entry::ResolvedCheckout;
 use super::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::checkout_names::LEDGER_DIRECTORY_NAME;
@@ -36,6 +37,10 @@ use super::identity::IdentityLookup;
 use super::journal::WorktreeAdministrativeLocator;
 use super::publication;
 use super::publication::FileCreation;
+#[cfg(test)]
+use super::publication::sync_tests;
+#[cfg(test)]
+use super::publication::sync_tests::MarkerStep;
 use crate::config::ConfigurationLookup;
 use crate::ids::CoordinationRunId;
 use crate::ids::WorktreeId;
@@ -166,7 +171,7 @@ pub(crate) enum MarkerRestore {
     DamagedGit,
 }
 
-enum MarkerUpdate {
+pub(super) enum MarkerUpdate {
     Stop(MarkerRestore),
     Create,
     Repair,
@@ -542,7 +547,7 @@ impl WorktreeContext {
             match probe(source, &path) {
                 Ok(ControlFlow::Break(value)) => return Ok(value),
                 Ok(ControlFlow::Continue(())) => {},
-                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                Err(error) if error.kind() == ErrorKind::NotFound && !path.is_symlink() => {},
                 Err(error) => return Err(LedgerError::io(operation, &path, error)),
             }
         }
@@ -555,7 +560,7 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
     ) -> Result<(), LedgerError> {
-        self.publish_marker_if(worktree_id, coordination_run_id, || Ok(true))
+        self.publish_marker_if(worktree_id, coordination_run_id, |_| MarkerUpdate::Replace)
             .map(drop)
     }
 
@@ -593,11 +598,29 @@ impl WorktreeContext {
         })
     }
 
-    pub(crate) fn publish_marker_if(
+    pub(crate) fn publish_cover_marker(
+        &self,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        repairs: &mut CheckoutRepairs,
+        active: impl Fn(CoordinationRunId) -> bool,
+    ) -> Result<(), LedgerError> {
+        self.publish_marker_if(worktree, run, |checkout| {
+            checkout
+                .cover_update(|current| current != run && active(current))
+                .unwrap_or_else(|error| {
+                    repairs.marker_failure(self.administrative_directory(), &error);
+                    MarkerUpdate::Stop(MarkerRestore::Unreadable)
+                })
+        })
+        .map(drop)
+    }
+
+    fn publish_marker_if(
         &self,
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
-        should_publish: impl Fn() -> Result<bool, LedgerError>,
+        mut decide: impl FnMut(ResolvedCheckout<'_>) -> MarkerUpdate,
     ) -> Result<MarkerRestore, LedgerError> {
         let directory = self.administrative_directory();
         let registration = Registration::read(directory, self.worktree_kind())?;
@@ -611,24 +634,17 @@ impl WorktreeContext {
         let has_git_marker = !git
             .symlink_metadata()
             .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+        if let MarkerUpdate::Stop(reason) = decide(checkout) {
+            return Ok(reason);
+        }
         if has_git_marker || !entry.identity_path().is_file() {
-            if !should_publish()? {
-                return Ok(MarkerRestore::Changed);
-            }
             checkout.prepare_publication(&entry)?;
         }
         let result = self.update_marker(&entry, worktree_id, coordination_run_id, || {
-            Ok(if should_publish()? {
-                MarkerUpdate::Replace
-            } else {
-                MarkerUpdate::Stop(MarkerRestore::Changed)
-            })
+            Ok(decide(checkout))
         })?;
-        if has_git_marker && result == MarkerRestore::Published {
-            let folder = registration
-                .open_checked(directory)
-                .map_err(LedgerError::io_at("verify the Git directory", directory))?;
-            checkout.remove_git_marker(&folder)?;
+        if result == MarkerRestore::Published {
+            checkout.finish_publication(&entry, coordination_run_id, decide)?;
         }
         Ok(result)
     }
@@ -668,7 +684,10 @@ impl WorktreeContext {
             format!("{coordination_run_id}\n").as_bytes(),
         )
         .map_err(LedgerError::Io)?;
-        match decide()? {
+        let update = decide()?;
+        #[cfg(test)]
+        sync_tests::marker_step(MarkerStep::Decision);
+        match update {
             MarkerUpdate::Stop(result) => return Ok(result),
             action @ (MarkerUpdate::Create | MarkerUpdate::Repair) => {
                 return match staged.create(entry.directory()).map_err(LedgerError::Io)? {
@@ -706,7 +725,7 @@ impl WorktreeContext {
             .unwrap_or_else(|(source, _)| MarkerObservation::Unreadable(source))
     }
 
-    fn read_marker(
+    pub(super) fn read_marker(
         &self,
         worktree_id: WorktreeId,
     ) -> Result<MarkerObservation, (MarkerSource, LedgerError)> {
@@ -786,8 +805,11 @@ impl WorktreeContext {
     pub(crate) fn sweep_unidentified_git_marker(
         &self,
         registration: Registration,
-    ) -> Result<(), LedgerError> {
-        self.sweep_git_marker(registration, |_| false)
+        repairs: &mut CheckoutRepairs,
+    ) {
+        if let Err(error) = self.sweep_git_marker(registration, |_| false) {
+            repairs.marker_failure(self.administrative_directory(), &error);
+        }
     }
 
     pub(crate) fn sweep_coordination_run_marker(
@@ -801,7 +823,9 @@ impl WorktreeContext {
         if current != worktree_id {
             return Ok(());
         }
-        self.sweep_checkout_markers(registration, worktree_id, active_run_matches)
+        let [entry, git] =
+            self.sweep_checkout_markers(registration, worktree_id, active_run_matches);
+        entry.and(git)
     }
 
     pub(crate) fn sweep_checkout_markers(
@@ -809,20 +833,12 @@ impl WorktreeContext {
         registration: Registration,
         worktree_id: WorktreeId,
         active_run_matches: impl Fn(CoordinationRunId) -> bool,
-    ) -> Result<(), LedgerError> {
+    ) -> [Result<(), LedgerError>; 2] {
         let entry = registration.checkout(self).run_marker(worktree_id);
-        // An inaccessible entry is a maintenance failure. A broken marker needs a diagnostic.
-        let sweep = if entry.symlink_metadata().is_ok() {
-            Self::sweep_marker(entry, &active_run_matches)
-        } else {
-            Ok(())
-        };
-        let git = self.sweep_git_marker(registration, active_run_matches);
-        if sweep.is_err() && self.git_marker().is_file() {
-            // The board reports a failed move. The Git marker still supplies the run.
-            return git;
-        }
-        sweep.and(git)
+        [
+            Self::sweep_marker(entry, &active_run_matches),
+            self.sweep_git_marker(registration, active_run_matches),
+        ]
     }
 
     // Keep the checked folder open from detachment through restoration or removal.
@@ -844,12 +860,6 @@ impl WorktreeContext {
             Uuid::now_v7()
         );
         let sweep = || -> io::Result<()> {
-            if rustix::fs::statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir())
-            {
-                unix_fs::unlinkat(&folder, name, AtFlags::REMOVEDIR)?;
-                return folder.sync_all();
-            }
             match unix_fs::renameat(&folder, name, &folder, private.as_str()) {
                 Err(rustix::io::Errno::NOENT) => return Ok(()),
                 other => other?,
@@ -886,7 +896,6 @@ impl WorktreeContext {
         }
         match read {
             Ok(text) => Ok(!text.trim().parse().is_ok_and(active)),
-            Err(error) if error.kind() == ErrorKind::IsADirectory => Ok(true),
             Err(error) => Err(LedgerError::io("read the checkout run marker", path, error)),
         }
     }
@@ -897,12 +906,6 @@ impl WorktreeContext {
     ) -> Result<(), LedgerError> {
         if !Self::obsolete(&path, &active_run_matches)? {
             return Ok(());
-        }
-        if path.is_dir() {
-            fs::remove_dir(&path)
-                .map_err(LedgerError::io_at("remove the marker directory", &path))?;
-            return publication::sync_parent(&path.with_file_name("."))
-                .map_err(LedgerError::io_at("sync the marker directory", &path));
         }
         match Self::detach_coordination_run_marker(path)? {
             CoordinationRunMarkerAtRetirement::AlreadyAbsent => Ok(()),
@@ -1040,6 +1043,7 @@ mod tests {
     use crate::ids::CoordinationRunId;
     use crate::ids::WorktreeId;
     use crate::ids::WorktreeKind;
+    use crate::ledger::CheckoutRepairs;
     use crate::ledger::LedgerError;
     use crate::ledger::test_support;
 
@@ -1424,15 +1428,16 @@ mod tests {
         fs::write(&marker, [0xff])?;
         let directory = File::open(root.path())?;
         directory.set_modified(UNIX_EPOCH)?;
-        assert!(
-            context
-                .sweep_unidentified_git_marker(super::Registration::Main)
-                .is_err()
-        );
+        let mut repairs = CheckoutRepairs::default();
+        context.sweep_unidentified_git_marker(super::Registration::Main, &mut repairs);
+        assert_eq!(repairs.failures.len(), 1);
+        assert_eq!(repairs.failures[0].0, marker);
         assert_eq!(directory.metadata()?.modified()?, UNIX_EPOCH);
         assert_eq!(fs::read(&marker)?, [0xff]);
         fs::write(&marker, "damaged")?;
-        context.sweep_unidentified_git_marker(super::Registration::Main)?;
+        let mut repaired = CheckoutRepairs::default();
+        context.sweep_unidentified_git_marker(super::Registration::Main, &mut repaired);
+        assert_eq!(repaired.failures, [] as [(PathBuf, String); 0]);
         assert!(!marker.try_exists()?);
         Ok(())
     }

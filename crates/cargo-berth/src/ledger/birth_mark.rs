@@ -1,5 +1,7 @@
 //! Production and the integration fixtures use the same registration mark.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::num::NonZeroU32;
@@ -7,6 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use serde::Deserialize;
@@ -38,6 +41,11 @@ pub(crate) enum Registration {
         inode: u64,
         mark:  BirthMark,
     },
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NO_BIRTH_TIME: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Registration {
@@ -74,7 +82,9 @@ impl Registration {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!(
-                                "{} and {} share one file. Write one of these files again as its own file.",
+                                "{} and {} share one file. A plain write keeps the link. \
+                                 Save the text of commondir in the new checkout. Remove that file. \
+                                 Create it again with the same text. The new checkout gets a new identity.",
                                 path.display(),
                                 other.display()
                             ),
@@ -85,11 +95,14 @@ impl Registration {
                 }
             }
         }
-        let birth = metadata
-            .created()
-            .map_err(|_| Self::missing_birth(path))?
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?;
+        let created = metadata.created();
+        #[cfg(test)]
+        let created = if NO_BIRTH_TIME.get() {
+            Err(io::ErrorKind::Unsupported.into())
+        } else {
+            created
+        };
+        let birth = Self::birth_time(path, &created)?;
         let seconds = metadata.mtime();
         let inode = metadata.ino();
         let nanos = u32::try_from(metadata.mtime_nsec()).map_err(io::Error::other)?;
@@ -103,7 +116,20 @@ impl Registration {
         Ok(Self::Linked { birth, inode, mark })
     }
 
-    pub(super) fn missing_birth(path: &Path) -> io::Error {
+    pub(super) fn birth_time(
+        path: &Path,
+        created: &io::Result<SystemTime>,
+    ) -> io::Result<Duration> {
+        if let Ok(time) = created
+            && let Ok(birth) = time.duration_since(UNIX_EPOCH)
+            && !birth.is_zero()
+        {
+            return Ok(birth);
+        }
+        Err(Self::missing_birth(path))
+    }
+
+    fn missing_birth(path: &Path) -> io::Error {
         io::Error::new(
             io::ErrorKind::Unsupported,
             format!(

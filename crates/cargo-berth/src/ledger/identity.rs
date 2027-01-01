@@ -42,9 +42,39 @@ pub(crate) struct CheckIdentity {
 impl CheckIdentity {
     pub(crate) fn read(context: &WorktreeContext) -> Result<Self, LedgerError> {
         let id = worktree_identity(context)?.id;
-        let marker = context.observe_marker(id);
-        let caller = ResolvedEditAuthorization::resolve_for_worktree(context, id, || marker);
+        let mut marker = None;
+        let caller = Self::select(context, id, |observed| marker = Some(observed))?;
+        // A held check also needs the marker when a session or the environment supplied the run.
+        let marker = marker.unwrap_or_else(|| context.observe_marker(id));
         Ok(Self { caller, marker })
+    }
+
+    pub(crate) fn claim_caller(
+        context: &WorktreeContext,
+    ) -> Result<ResolvedEditAuthorization, LedgerError> {
+        Self::select(context, worktree_identity(context)?.id, |_| {})
+    }
+
+    // Only a caller that needs the marker to select a run must stop on a read error.
+    fn select(
+        context: &WorktreeContext,
+        id: WorktreeId,
+        observe: impl FnOnce(MarkerObservation),
+    ) -> Result<ResolvedEditAuthorization, LedgerError> {
+        let mut selection = Ok(());
+        let caller = ResolvedEditAuthorization::resolve_for_worktree(context, id, || match context
+            .read_marker(id)
+        {
+            Ok(marker) => {
+                observe(marker);
+                marker
+            },
+            Err((source, error)) => {
+                selection = Err(error);
+                MarkerObservation::Unreadable(source)
+            },
+        });
+        selection.map(|()| caller)
     }
 }
 

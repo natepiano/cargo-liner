@@ -1863,10 +1863,10 @@ fn claims_without_run_continue_the_worktree_coordination_run() {
 }
 
 #[test]
-fn reconciliation_removes_a_malformed_marker_directory_before_claim() {
+fn reconciliation_preserves_a_marker_directory_during_an_explicit_claim() {
     let repository = initialized_repository();
-    fs::create_dir(fixtures::main_marker(repository.path()).expect("find the run marker"))
-        .expect("marker destination directory should exist");
+    let marker = fixtures::main_marker(repository.path()).expect("find the run marker");
+    fs::create_dir(&marker).expect("create the marker directory");
 
     let claim = run_berth(
         repository.path(),
@@ -1882,8 +1882,9 @@ fn reconciliation_removes_a_malformed_marker_directory_before_claim() {
     );
     assert_eq!(
         envelope["payload"]["data"]["marker_publication"]["status"],
-        "published"
+        "unavailable"
     );
+    assert!(marker.is_dir());
     assert_eq!(
         fs::read_to_string(repository.path().join(JOURNAL_PATH))
             .expect("journal should contain the committed claim")

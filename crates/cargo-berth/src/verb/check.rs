@@ -825,6 +825,7 @@ mod cost_tests {
     use super::execute_after_read;
     use super::execute_at;
     use crate::cli::BINARY_NAME;
+    use crate::cli::Cli;
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
@@ -875,6 +876,28 @@ mod cost_tests {
     const TEST_COMPACTION_THRESHOLD_BYTES: u64 = 1;
     const HELD_PATH: &str = "held.rs";
     const UNRESERVED_PATH: &str = "new.rs";
+
+    #[test]
+    fn claim_and_check_require_a_birth_time() -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::claim_and_check_require_a_birth_time",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                let context = WorktreeContext::discover(&fixture.foreign)?;
+                let path = context.administrative_directory().join("commondir");
+                let previous = std::env::current_dir()?;
+                std::env::set_current_dir(&fixture.foreign)?;
+                ledger::NO_BIRTH_TIME.set(true);
+                for verb in ["claim", "check"] {
+                    let response = serde_json::to_value(Cli::test_command(verb)?)?;
+                    assert_eq!(response["status"], "ledger_unreadable", "{response}");
+                    assert!(response.to_string().contains(&path.display().to_string()));
+                }
+                std::env::set_current_dir(previous)?;
+                Ok(())
+            },
+        )
+    }
 
     #[test]
     fn held_publication_preserves_a_newer_run() -> Result<(), Box<dyn Error>> {
