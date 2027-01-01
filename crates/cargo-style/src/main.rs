@@ -51,6 +51,9 @@ mod request;
 mod retained_reads;
 mod rule_snapshot;
 mod same_declaration;
+#[cfg(test)]
+#[path = "../tests/support/search.rs"]
+mod search;
 mod site_ledger;
 mod sites;
 mod source_lines;
