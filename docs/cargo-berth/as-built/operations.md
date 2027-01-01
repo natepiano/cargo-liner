@@ -443,6 +443,20 @@ Use the revision of the installed program. The example uses install 27.
 
 8. Run the first complete pass in each repository.
 
+   During sorting, the pass can remove old folders whose identity does not need to move.
+   The first pass publishes or syncs checkout identities in parallel.
+   The pass waits for the parallel identity operations before it removes old folders whose identity waits for the move.
+   It then restores links.
+   It syncs the shared folders once.
+   It then moves run markers and removes Git identities in parallel.
+   It reuses a matching marker copy and skips deferred checkouts.
+   Up to 32 checkouts can share disk sync time while the pass holds the ledger lock.
+
+   The serial pass took 25.7 s for 165 checkouts and 60 run markers on a disk with 50 ms per sync.
+   The limit for the first pass is 5 s. A new measurement will follow.
+   The Git gate stops after 10 s. If it stops during the `prepared` phase, the agent's Git command fails.
+   The agent loses no work. Retry the Git command after the pass finishes.
+
    ```bash
    if board=$("$live" board --json); then
      printf '%s\n' "$board" | jq '.payload.data.alerts.entries[] | select(.kind == "checkout_repair_failed")'
