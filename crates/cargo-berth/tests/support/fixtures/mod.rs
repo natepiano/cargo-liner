@@ -3,6 +3,7 @@
 mod berth_command;
 #[path = "../../../src/ledger/birth_mark.rs"]
 mod birth_mark;
+use birth_mark::Registration;
 mod checkout_files;
 #[path = "../../../src/ledger/checkout_names.rs"]
 mod checkout_names;

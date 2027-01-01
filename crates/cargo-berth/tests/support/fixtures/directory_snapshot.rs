@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use super::Registration;
 use super::checkout_names;
 use super::checkout_names::CHECKOUTS;
 use super::checkout_names::LEDGER_DIRECTORY_NAME;
@@ -38,7 +39,7 @@ pub struct DirectorySnapshot {
 
 #[derive(Debug, Eq, PartialEq)]
 enum RegistrationTime {
-    Preserve(SystemTime),
+    Preserve(SystemTime, Registration),
     OrdinaryFile,
 }
 
@@ -91,13 +92,15 @@ impl DirectorySnapshot {
                 );
                 let absolute = root.join(&path);
                 let metadata = fs::metadata(&absolute).expect("read the snapshot metadata");
-                let registration = if path.starts_with(".git/worktrees")
-                    && path.ends_with("commondir")
-                {
-                    RegistrationTime::Preserve(metadata.modified().expect("read the birth mark"))
-                } else {
-                    RegistrationTime::OrdinaryFile
-                };
+                let registration =
+                    if path.starts_with(".git/worktrees") && path.ends_with("commondir") {
+                        RegistrationTime::Preserve(
+                            metadata.modified().expect("read the birth mark"),
+                            Registration::from_metadata(&metadata).expect("read the registration"),
+                        )
+                    } else {
+                        RegistrationTime::OrdinaryFile
+                    };
                 entries.push(SnapshotEntry::File {
                     registration,
                     contents: fs::read(&absolute).expect("snapshot file should read"),
@@ -171,6 +174,7 @@ impl DirectorySnapshot {
             }
             .expect("previous snapshot contents should remove");
         }
+        let mut registrations = Vec::new();
         for entry in &self.entries {
             match entry {
                 SnapshotEntry::Link { path, target } => {
@@ -193,7 +197,8 @@ impl DirectorySnapshot {
                             .link(&absolute);
                     } else {
                         fs::write(&absolute, contents).expect("snapshot file should restore");
-                        if let RegistrationTime::Preserve(time) = registration {
+                        if let RegistrationTime::Preserve(time, previous) = registration {
+                            registrations.push((absolute.clone(), *previous));
                             File::open(&absolute)
                                 .and_then(|file| file.set_modified(*time))
                                 .expect("restore the birth mark");
@@ -204,7 +209,56 @@ impl DirectorySnapshot {
                 },
             }
         }
+        restore_checkout_entries(root, registrations).expect("restore the checkout entries");
     }
+}
+
+/// Stage the old directories first. A restored file can reuse another registration's inode.
+fn restore_checkout_entries(
+    root: &Path,
+    registrations: Vec<(PathBuf, Registration)>,
+) -> std::io::Result<()> {
+    let ledger = root.join(".git").join(LEDGER_DIRECTORY_NAME);
+    let mut staged = Vec::new();
+    for (path, previous) in registrations {
+        let old = previous.entry(&ledger);
+        if !old.is_dir() || old.is_symlink() {
+            continue;
+        }
+        let current = Registration::linked(&path)?;
+        if previous == current {
+            continue;
+        }
+        let name = path
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or_else(|| std::io::Error::other("missing registration name"))?;
+        let temporary = ledger
+            .join(CHECKOUTS)
+            .join(format!(".restore-{}", staged.len()));
+        fs::rename(&old, &temporary)?;
+        staged.push((
+            temporary,
+            ledger.join(checkout_names::LINKED).join(name),
+            previous,
+            current,
+        ));
+    }
+    for (temporary, link, previous, current) in staged {
+        let entry = current.entry(&ledger);
+        fs::rename(temporary, &entry)?;
+        let path = entry.join(checkout_names::IDENTITY);
+        if previous.mark() != current.mark() && path.is_file() {
+            let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            saved["mark"] = serde_json::to_value(current.mark())?;
+            fs::write(path, serde_json::to_vec(&saved)?)?;
+        }
+        if fs::read_link(&link).is_ok_and(|target| target == previous.entry(Path::new(".."))) {
+            fs::remove_file(&link)?;
+            symlink(current.entry(Path::new("..")), link)?;
+        }
+    }
+    Ok(())
 }
 
 /// An executable inode owned by the fixture cache and never rewritten by a copy.

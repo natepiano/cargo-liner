@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use super::birth_mark::BirthMark;
+use super::birth_mark::Registration;
 use super::checkout_names;
 use super::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::checkout_names::IDENTITY;
@@ -46,10 +47,6 @@ impl CheckoutFiles {
         )
     }
 
-    pub(crate) const fn uses_inode(&self) -> bool {
-        matches!(self.mark, BirthMark::LinkedWholeSecond { .. })
-    }
-
     pub(crate) fn entry_id(&self) -> io::Result<String> {
         let saved: EntryIdentity = serde_json::from_slice(&fs::read(&self.identity)?)?;
         Ok(saved.id)
@@ -79,20 +76,20 @@ pub(crate) fn main_identity_path() -> PathBuf {
 pub(crate) fn for_admin(admin: &Path) -> io::Result<CheckoutFiles> {
     let (mark, common) = match fs::read_to_string(admin.join("commondir")) {
         Ok(relative) => (
-            BirthMark::linked(&admin.join("commondir"))?,
+            Registration::linked(&admin.join("commondir"))?,
             admin.join(relative.trim()).canonicalize()?,
         ),
         Err(error) if error.kind() == ErrorKind::NotFound && !admin.join("gitdir").is_file() => {
-            (BirthMark::Main, admin.to_owned())
+            (Registration::Main, admin.to_owned())
         },
         Err(error) => return Err(error),
     };
     let entry = mark.entry(&common.join(LEDGER_DIRECTORY_NAME));
     Ok(CheckoutFiles {
-        mark,
-        identity: entry.join(IDENTITY),
+        mark:            mark.mark(),
+        identity:        entry.join(IDENTITY),
         legacy_identity: admin.join(WORKTREE_ID_FILE_NAME),
-        legacy_marker: admin.join(COORDINATION_RUN_MARKER_FILE_NAME),
+        legacy_marker:   admin.join(COORDINATION_RUN_MARKER_FILE_NAME),
         legacy_baseline: admin.join(LEGACY_BASELINE),
     })
 }

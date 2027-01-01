@@ -373,7 +373,7 @@ Edit authorization resolves in this exact order:
 5. An unidentified result.
 
 The shared Git directory holds the entry under `cargo-berth/main-worktree/`
-or `cargo-berth/checkouts/<mark>/`. Both files contain one run ID.
+or `cargo-berth/checkouts/<seconds>-<nanoseconds>-<inode>/`. Both files contain one run ID.
 The worktree ID prevents a new checkout with the same name from using an old run.
 
 This version reads the entry so an open run survives rollback from a version
@@ -384,7 +384,8 @@ cargo-berth writes the Git marker first. It then tries to remove the entry marke
 If removal fails, the Git marker still takes priority.
 Retirement reads the entry first, then Git. It attempts a rename only if the marker names the released run.
 A write between the read and rename can put another run's marker in the retirement file.
-Retirement restores it unless the process stops first. Use the restore command below if the marker stays hidden.
+Retirement tries to restore the marker. It keeps a replacement file that already occupies the path.
+A stop or an error can hide the detached marker. Use the restore command below.
 
 A new cover can reuse a run with an active reservation in this checkout.
 If Git names a known run without active work here, the cover checks the entry for an active run.
@@ -394,20 +395,21 @@ After 24 hours, compaction can remove the last record of an ended run and make i
 An unreadable marker stops cover selection.
 If no run qualifies, reconciliation creates a cover run.
 Before publication, it checks the marker again under the lock. It keeps another active local run's marker and the new cover record.
-A cover can still overwrite a marker that another command writes between this read and the rename.
 
 A sweep keeps an active marker when it can verify the checkout.
 If the identity is missing, the sweep removes only the Git marker.
 If the program cannot verify the identity, the sweep keeps both markers.
 
-Plain claims and enrollment publish the marker before they release the ledger lock.
+Plain claims, named claims, enrollment and checks that make a locked decision publish under the ledger lock without a final marker comparison.
+A held check can restore another marker during their decision. The locked writer can replace it.
 A held check with an existing identity publishes without the ledger lock. A lock wait can cause an edit hook timeout.
 
-The check saves the marker when it identifies the caller.
+The held check saves the marker when it identifies the caller.
 It skips publication if the session index reports a different selection.
 Otherwise, it writes and syncs a temporary file. It reads the marker again just before the rename.
 It publishes if both reads agree on location, run and result, or if the second read names the selected run.
 A skipped write retains the held answer and reports `unavailable`.
+For held checks and new covers, the interval starts at the last Git marker read, even if the reader then checks the entry.
 
 Start command 1 first.
 Session `s` selects run A. Its only active reservation `R` declares `held.txt`.
@@ -418,11 +420,9 @@ Run B also has active work here.
 |---|---|---|---|
 | `cargo-berth check file:held.txt --json` | `cargo-berth release R --abandon --why finished --json` | Release finishes after session publication and before the second read. Both reads find no marker. | The check restores released A. |
 | Same check | Same release | Release finishes after session publication and before the second read. Both reads find active B. | Release preserves B. The check replaces B with released A. |
-| Same check | Same release | Release finishes after the last read of A and before the rename. | Release removes A. The rename restores A. |
-| Same check | A held check, plain claim or cover for B | The second command publishes B between the last read and rename. | A replaces B. |
+| Same check | Same release | Release finishes between the last Git marker read and the rename. | Release removes A. The rename restores A. |
+| Same check | A held check or plain claim for B, or a new cover C | Command 2 publishes after the last Git marker read and before the rename. | A replaces B or C. |
 | Restore A without a session | Same release | Release finishes after the reservation read and before the second marker read. Both reads find no marker or both find B. | The check restores released A, even over B. |
-
-A plain claim can also select a new run before the lock and overwrite a marker that a held check restores during the wait.
 
 The held check can report `clear`, `already_held` and `published`.
 A later check that uses released A reports `invalid_input` and `stale_marker_run` with exit code 5.
@@ -779,28 +779,22 @@ Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-be
 
 ### Checkout identities
 
-The program reads the Git file `cargo-berth-worktree-id` first.
-If the file is absent, the program checks the shared ledger under `<common Git directory>/cargo-berth/`.
+The ledger resides in `<common Git directory>/cargo-berth/`.
+The main checkout uses `main-worktree/identity.json`.
+A linked checkout uses `checkouts/<seconds>-<nanoseconds>-<inode>/identity.json`.
+The time and inode come from `commondir`. Nanoseconds have nine digits, including `000000000`.
 
-- The main checkout uses `main-worktree/identity.json`.
-- A linked checkout uses `checkouts/<mark>/identity.json`.
-- The modification time of `commondir` gives `<seconds>-<nine digits>`.
-- A whole-second time uses `<seconds>-i<inode>`.
-
-Only first creation needs the ledger lock for identity lookup.
+The reader checks the registration, then Git, then the entry, then Git again.
+It checks the registration again before it accepts a Git identity.
+Only creation and copy recovery need the ledger lock for identity lookup.
 If the registration changes during the wait, run the command again.
-The link at `worktrees/<name>` identifies the owner of an entry.
-Without a matching link, a shared mark stops the command.
-Run the reported `touch` command on the new registration. Then run the original command again.
-Reusing a removed registration’s whole second and inode can transfer its open identity to the new checkout.
 
-A complete pass moves each readable install 27 directory to its free entry path.
-It replaces the old path with a relative link that install 27 can follow.
-The pass syncs each entry and then each shared directory once.
-A shared sync failure keeps all Git identities. Otherwise, the pass verifies each link, ID and mark before removal.
-A failed move or an occupied path preserves the old directory and Git identity.
-The next pass retries incomplete work.
-The sweep keeps entries with a registered mark or an open reservation.
+A complete pass merges matching install 27 directories into the current entries.
+It keeps newer destination files and moves the identity last.
+It repairs relative links at `worktrees/<name>` for install 27 and removes stale links even for checkouts without identities.
+It syncs each entry and each shared directory before it verifies the link, entry and Git identity.
+A shared sync failure keeps all Git identities. The next pass retries incomplete moves.
+The sweep keeps registered entries and open holders. A changed registration preserves both run markers.
 
 A new registration name keeps the same entry.
 The journal retains the old Git directory name.
@@ -809,13 +803,19 @@ An open holder at the same root shows `unknown` because the owner check still re
 A complete pass also moves an idle `cargo-berth-bash.json` to `<entry>/bash-<identity>.json`.
 If the rename fails, the hook uses the old file while it exists.
 
-### Repository copies that change file times
+### Repository copies
 
-A copy that includes the Git identity files keeps the identities.
-Without these files, a changed `commondir` time gives a linked checkout a new identity.
-A copy can also change the inode. A whole-second mark then changes even if the time stays the same.
-A copy of the main checkout can use its saved entry without a time check.
-Old reservations can remain open under the previous identity.
+A copy keeps the main identity and any Git identities.
+For other checkouts, preserve the `commondir` times and the relative links.
+The first locked creation or complete pass can restore an identity even for a whole second.
+Recovery requires one registration at that time, one unowned entry at that time and a link between them.
+It updates the whole-second inode before the move. A later command can resume the move.
+
+Without a candidate, the checkout gets a new identity. An open reservation keeps its old entry.
+Ambiguity stops the checkout command. A complete pass preserves the candidates and continues elsewhere.
+Verify the listed IDs before you use the suggested link command.
+Use the reported `touch` command only for a new identity. A link alone cannot resolve a shared time.
+A replacement that repeats the time and link of a removed checkout can look like a copy.
 
 1. Check the old reservations with `cargo-berth board`.
 2. Confirm that the work landed or that you no longer need it.
@@ -840,15 +840,14 @@ Use them only on repositories that still have the original Git files.
 
 ### First Bash call after a way back
 
-If the new program moved the old baseline, the older program has no baseline for its first Bash call in that checkout.
-That call can miss a rewrite of a file you released with `--keep-work`.
-When you return to the new program, the first Bash call can compare files with an old baseline.
-It can miss a rewrite or report a rewrite that did not occur.
-Later calls give correct results when the program can save the baseline.
+Install 27 reads and updates the same Bash baseline through a working link when the identity stays the same.
+An earlier Git-only reader, a changed identity or a missing link can leave a missing or stale baseline.
+The first comparison can miss a rewrite after `--keep-work` or report a rewrite that did not occur.
 
 ### Damaged checkout entry
 
-The error names `<entry>/identity.json` or the registration file `commondir`.
+The error names the entry, `identity.json` or `commondir`.
+If the entry is a symbolic link, remove only the link. Restore the real directory from a verified backup.
 Restore access before you retry. Preserve the time and inode of `commondir`.
 After repository discovery, an edit hook reports an identity read failure without a permission decision.
 

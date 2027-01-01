@@ -8,9 +8,8 @@ use std::io::Write;
 use std::path::Path;
 
 use super::authorization::ResolvedEditAuthorization;
-use super::birth_mark::BirthMark;
+use super::birth_mark::Registration;
 use super::checkout_entry::CheckoutEntry;
-use super::checkout_entry::RegistrationMarks;
 use super::constants::LOCK_FILE_NAME;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::constants::WORKTREE_ID_FILE_NAME;
@@ -50,8 +49,8 @@ impl CheckIdentity {
 }
 
 pub(crate) enum IdentityLookup {
-    Found(WorktreeId, BirthMark),
-    Missing(BirthMark),
+    Found(WorktreeId, Registration),
+    Missing(Registration),
 }
 
 /// A failed read is an error. Only a missing recording lets post-commit drift stand aside.
@@ -110,7 +109,6 @@ impl IdentityLookup {
             context.common_git_directory(),
             context.administrative_directory(),
             context.worktree_kind(),
-            &RegistrationMarks::default(),
         )
     }
 
@@ -118,21 +116,42 @@ impl IdentityLookup {
         common: &Path,
         directory: &Path,
         kind: WorktreeKind,
-        marks: &RegistrationMarks,
     ) -> Result<Self, LedgerError> {
-        let git = match read_git_identity(directory) {
-            Ok(id) => RecordedIdentity::Present(id),
-            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
-                RecordedIdentity::Absent
-            },
+        let registration = Registration::read(directory, kind)?;
+        Self::lookup(common, directory, kind, registration)
+    }
+
+    fn lookup(
+        common: &Path,
+        directory: &Path,
+        kind: WorktreeKind,
+        registration: Registration,
+    ) -> Result<Self, LedgerError> {
+        let git = read_git_identity(directory);
+        let entry = CheckoutEntry::registered(common, registration)?;
+        match git {
+            Ok(id) => return Self::from_git(directory, kind, registration, id),
+            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {},
             Err(error) => return Err(error),
-        };
-        let mark = BirthMark::read(directory, kind)?;
-        let entry = CheckoutEntry::owned(common, directory, mark, marks)?;
-        if let RecordedIdentity::Present(id) = git {
-            return Ok(Self::Found(id, mark));
         }
-        lookup_entry(&entry, directory, kind, mark)
+        let observed = entry.observe(kind, registration.mark());
+        if let RecordedIdentity::Present(id) = RecordedIdentity::after_not_found(directory)? {
+            return Self::from_git(directory, kind, registration, id);
+        }
+        Ok(match observed? {
+            RecordedIdentity::Present(id) => Self::Found(id, registration),
+            RecordedIdentity::Absent => Self::Missing(registration),
+        })
+    }
+
+    fn from_git(
+        directory: &Path,
+        kind: WorktreeKind,
+        registration: Registration,
+        id: WorktreeId,
+    ) -> Result<Self, LedgerError> {
+        registration.verify(directory, kind)?;
+        Ok(Self::Found(id, registration))
     }
 }
 
@@ -210,22 +229,6 @@ pub(crate) fn read_worktree_identity(context: &WorktreeContext) -> Result<Worktr
     RecordedIdentity::observe(context)?.require(context)
 }
 
-fn lookup_entry(
-    entry: &CheckoutEntry,
-    directory: &Path,
-    kind: WorktreeKind,
-    mark: BirthMark,
-) -> Result<IdentityLookup, LedgerError> {
-    let observed = entry.observe(kind, mark);
-    if let RecordedIdentity::Present(id) = RecordedIdentity::after_not_found(directory)? {
-        return Ok(IdentityLookup::Found(id, mark));
-    }
-    Ok(match observed? {
-        RecordedIdentity::Present(id) => IdentityLookup::Found(id, mark),
-        RecordedIdentity::Absent => IdentityLookup::Missing(mark),
-    })
-}
-
 /// Resolve the checkout identity before selecting a run.
 pub(crate) fn worktree_identity(
     context: &WorktreeContext,
@@ -273,27 +276,12 @@ fn create_or_read_worktree_id(context: &WorktreeContext) -> Result<WorktreeId, L
 
 fn create_after_wait(
     context: &WorktreeContext,
-    mark: BirthMark,
+    mark: Registration,
 ) -> Result<WorktreeId, LedgerError> {
     let directory = context.administrative_directory();
     let kind = context.worktree_kind();
-    if BirthMark::read(directory, kind).ok() != Some(mark) {
-        return Err(LedgerError::io(
-            "verify the checkout registration",
-            directory,
-            std::io::Error::other("the registration changed. Run the command again."),
-        ));
-    }
-    let entry = CheckoutEntry::owned(
-        context.common_git_directory(),
-        directory,
-        mark,
-        &RegistrationMarks::default(),
-    )?;
-    if let RecordedIdentity::Present(id) = RecordedIdentity::git(directory)? {
-        return Ok(id);
-    }
-    match lookup_entry(&entry, directory, kind, mark)? {
+    mark.verify(directory, kind)?;
+    match IdentityLookup::lookup(context.common_git_directory(), directory, kind, mark)? {
         IdentityLookup::Found(id, _) => Ok(id),
         IdentityLookup::Missing(_) => CheckoutEntry::create(context, mark),
     }
@@ -330,9 +318,9 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::BirthMark;
     use super::Path;
     use super::RecordedIdentity;
+    use super::Registration;
     use super::WORKTREE_ID_FILE_NAME;
     use super::WorktreeContext;
     use super::create_after_wait;
@@ -404,6 +392,92 @@ mod tests {
     }
 
     #[test]
+    fn a_same_time_replacement_has_its_own_identity_before_the_first_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let common = root.path().canonicalize()?;
+        let directory = common.join("worktrees/lane");
+        let renamed = directory.with_file_name("renamed");
+        let register = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
+            let lane = common.join(name);
+            fs::create_dir(&lane)?;
+            fs::create_dir_all(&directory)?;
+            fs::write(
+                lane.join(".git"),
+                format!("gitdir: {}", directory.display()),
+            )?;
+            let path = directory.join("commondir");
+            fs::write(&path, "../..")?;
+            fs::File::open(&path)?
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(123))?;
+            let context = WorktreeContext::discover(&lane)?;
+            let id = worktree_identity(&context)?.id;
+            Ok((lane, id))
+        };
+        let (original, first) = register("original")?;
+        fs::rename(&directory, &renamed)?;
+        fs::write(
+            original.join(".git"),
+            format!("gitdir: {}", renamed.display()),
+        )?;
+        let (replacement, second) = register("replacement")?;
+        assert_ne!(first, second);
+        let owner = WorktreeContext::discover(&original)?;
+        let other = WorktreeContext::discover(&replacement)?;
+        assert_eq!(super::read_worktree_identity(&owner)?, first);
+        let checkouts = [
+            crate::ledger::ResolvedCheckout {
+                context:      &owner,
+                id:           first,
+                registration: Registration::linked(&renamed.join("commondir"))?,
+            },
+            crate::ledger::ResolvedCheckout {
+                context:      &other,
+                id:           second,
+                registration: Registration::linked(&directory.join("commondir"))?,
+            },
+        ];
+        assert!(
+            super::CheckoutEntry::repair_all(&common, checkouts.into_iter(), |_| false).is_empty()
+        );
+        assert_eq!(super::read_worktree_identity(&owner)?, first);
+        assert_eq!(super::read_worktree_identity(&other)?, second);
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_rejects_a_git_identity_from_a_replacement_registration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let common = tempdir()?;
+        let directory = common.path().join("worktrees/lane");
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("commondir");
+        fs::write(&path, "../..")?;
+        let registration = Registration::linked(&path)?;
+        fs::rename(&directory, directory.with_file_name("moved"))?;
+        fs::create_dir(&directory)?;
+        fs::write(path, "../..")?;
+        fs::write(
+            directory.join(WORKTREE_ID_FILE_NAME),
+            WorktreeId::new().to_string(),
+        )?;
+        let error = super::IdentityLookup::lookup(
+            common.path(),
+            &directory,
+            WorktreeKind::Linked,
+            registration,
+        )
+        .err()
+        .ok_or("the lookup accepted a replacement")?;
+        assert!(
+            error
+                .to_string()
+                .contains("the registration changed. Run the command again.")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn recycled_administrative_directory_creates_a_new_worktree_identity() {
         let temporary_directory = tempdir().expect("temporary directory should exist");
         let administrative_directory = temporary_directory.path().join("worktrees").join("phase");
@@ -416,7 +490,7 @@ mod tests {
         )
         .expect("write the Git locator");
         let context = WorktreeContext::discover(temporary_directory.path()).expect("find checkout");
-        let mark = BirthMark::linked(&administrative_directory.join("commondir"))
+        let mark = Registration::linked(&administrative_directory.join("commondir"))
             .expect("read the original mark");
         let first_identity = worktree_identity(&context).expect("first identity should be created");
 

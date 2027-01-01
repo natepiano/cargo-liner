@@ -167,6 +167,27 @@ struct EnrollmentFootprint {
 }
 
 impl EnrollmentFootprint {
+    fn marker_failure(
+        &self,
+        error: &LedgerError,
+        run: CoordinationRunId,
+        reservation_id: ReservationId,
+    ) -> WorktreeEnrollmentFailure {
+        let (scope, _) = self.scopes.first_and_rest();
+        let argument =
+            crate::coordination_identity::shell_quote(&format!("file:{}", scope.path.as_str()));
+        let diagnostic = format!(
+            "Cannot publish the run marker. {error}. The claim remains active. \
+             In this checkout, run `CARGO_BERTH_RUN={run} cargo-berth check \
+             --reservation {reservation_id} {argument} --json`. Then run `cargo-berth board --json`."
+        );
+        failure(
+            self.context.repository_root(),
+            WorktreeEnrollmentFailureReason::GitFailure,
+            diagnostic,
+        )
+    }
+
     fn containment(
         &self,
         reservations: &ReservationFacts,
@@ -946,16 +967,7 @@ fn enroll_candidate(
             event: ClaimAppend::Claim { publication, .. },
             ..
         } => {
-            publication.map_err(|error| {
-                let (scope, _) = candidate.scopes.first_and_rest();
-                let file = format!("file:{}", scope.path.as_str());
-                let argument = crate::coordination_identity::shell_quote(&file);
-                git_failure(format!(
-                    "Cannot publish the run marker. {error}. The claim remains active. \
-                     In this checkout, run `CARGO_BERTH_RUN={run} cargo-berth check \
-                     --reservation {reservation_id} {argument} --json`. Then run `cargo-berth board --json`."
-                ))
-            })?;
+            publication.map_err(|error| candidate.marker_failure(&error, run, reservation_id))?;
             Ok(EnrollmentOutcome::Enrolled(EnrolledWorktree {
                 reservation_id,
                 worktree_root: root.to_path_buf(),

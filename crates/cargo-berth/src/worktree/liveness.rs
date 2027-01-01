@@ -44,13 +44,12 @@ use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
-use crate::ledger::BirthMark;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
-use crate::ledger::RegistrationMarks;
+use crate::ledger::ResolvedCheckout;
 use crate::ledger::WorktreeContext;
 use crate::reservation::Reservation;
 
@@ -166,14 +165,24 @@ impl WorktreeMarkerSweepContext {
     pub(crate) fn for_main_test(context: WorktreeContext, id: WorktreeId) -> Self {
         Self {
             context,
-            identity: RegisteredWorktreeIdentity::Resolved(id, BirthMark::Main),
+            identity: RegisteredWorktreeIdentity::Resolved(id, crate::ledger::Registration::Main),
         }
     }
 
-    pub(crate) fn resolved_checkout(&self) -> Option<(&WorktreeContext, WorktreeId, BirthMark)> {
+    pub(crate) fn administrative_directory(&self) -> &Path {
+        self.context.administrative_directory()
+    }
+
+    pub(crate) const fn resolved_checkout(&self) -> Option<ResolvedCheckout<'_>> {
         match self.identity {
-            RegisteredWorktreeIdentity::Resolved(id, mark) => Some((&self.context, id, mark)),
-            RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable => None,
+            RegisteredWorktreeIdentity::Resolved(id, registration) => Some(ResolvedCheckout {
+                context: &self.context,
+                id,
+                registration,
+            }),
+            RegisteredWorktreeIdentity::Missing(_) | RegisteredWorktreeIdentity::Unavailable => {
+                None
+            },
         }
     }
 
@@ -184,22 +193,28 @@ impl WorktreeMarkerSweepContext {
     ) -> Result<(), LedgerError> {
         let (worktree_id, mark) = match self.identity {
             RegisteredWorktreeIdentity::Resolved(id, mark) => (id, mark),
-            RegisteredWorktreeIdentity::Missing => {
-                // Git can replace a registration between the registry read and the lock.
-                if matches!(
-                    RegisteredWorktreeIdentity::observe(
-                        &self.context,
-                        &RegistrationMarks::default()
-                    ),
-                    RegisteredWorktreeIdentity::Missing
-                ) {
+            RegisteredWorktreeIdentity::Missing(saved) => {
+                if matches!(RegisteredWorktreeIdentity::observe(&self.context), RegisteredWorktreeIdentity::Missing(now) if now == saved)
+                {
                     return self.context.sweep_unidentified_git_marker();
                 }
                 return Ok(());
             },
             RegisteredWorktreeIdentity::Unavailable => return Ok(()),
         };
+        if mark
+            .verify(
+                self.context.administrative_directory(),
+                self.context.worktree_kind(),
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
         let entry = mark.checkout(&self.context);
+        if entry.check_directory().is_err() {
+            return Ok(());
+        }
         self.context
             .sweep_checkout_markers(&entry, worktree_id, |run| is_active(worktree_id, run))
     }
@@ -313,7 +328,7 @@ impl WorktreeRegistration {
             RegisteredWorktreeIdentity::Unavailable => {
                 "cannot read the cargo-berth identity".to_owned()
             },
-            RegisteredWorktreeIdentity::Missing => {
+            RegisteredWorktreeIdentity::Missing(_) => {
                 let holder: &Path = reservation.worktree_root().as_ref();
                 if matches!(self.attachment, WorktreeBranchAttachment::UnreadableHead) {
                     "no cargo-berth identity, and its HEAD cannot be read".to_owned()
@@ -331,7 +346,7 @@ impl WorktreeRegistration {
                 }
             },
         };
-        let advice = if matches!(identity, RegisteredWorktreeIdentity::Missing)
+        let advice = if matches!(identity, RegisteredWorktreeIdentity::Missing(_))
             && matches!(self.location, RegisteredWorktreeLocation::Discovered { .. })
             && self.root.is_dir()
         {
@@ -356,13 +371,11 @@ impl WorktreeRegistry {
             worktree_context.common_git_directory(),
             porcelain,
         )?;
-        let marks = RegistrationMarks::default();
         for registration in &mut registry.registrations {
             if matches!(registration.state, WorktreeRegistrationState::Prunable) {
                 continue;
             }
             registration.location = registered_worktree_location(
-                &marks,
                 &registration.root,
                 worktree_context.common_git_directory(),
             )?;
@@ -409,7 +422,7 @@ impl WorktreeRegistry {
     }
 
     /// Integration without a checkpoint counts every registration, including one with
-    /// `RegisteredWorktreeIdentity::Missing`.
+    /// `RegisteredWorktreeIdentity::Missing(_)`.
     pub(crate) fn holder_identity_presence(&self, holder: WorktreeId) -> HolderIdentityPresence {
         Self::identity_presence(self.registrations.iter(), holder)
     }
@@ -458,7 +471,7 @@ impl WorktreeRegistry {
                 } => {},
                 RegisteredWorktreeLocation::Discovered {
                     identity:
-                        RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable,
+                        RegisteredWorktreeIdentity::Missing(_) | RegisteredWorktreeIdentity::Unavailable,
                     ..
                 }
                 | RegisteredWorktreeLocation::Unavailable => {
@@ -848,7 +861,6 @@ fn registered_head(head: WorktreeHead, attachment: &mut WorktreeBranchAttachment
 }
 
 fn registered_worktree_location(
-    marks: &RegistrationMarks,
     root: &Path,
     common_git_directory: &Path,
 ) -> Result<RegisteredWorktreeLocation, WorktreeRegistryError> {
@@ -859,7 +871,7 @@ fn registered_worktree_location(
         }
     })? {
         RegisteredWorktreeAvailability::Readable(context) => {
-            let identity = RegisteredWorktreeIdentity::observe(&context, marks);
+            let identity = RegisteredWorktreeIdentity::observe(&context);
             let backlink = RegisteredWorktreeBacklink::observe(&context);
             Ok(RegisteredWorktreeLocation::Discovered {
                 context,
@@ -969,7 +981,6 @@ mod tests {
 
     use super::CheckoutHead;
     use super::RegisteredWorktreeLocation;
-    use super::RegistrationMarks;
     use super::WorktreeBranchAttachment;
     use super::WorktreeHead;
     use super::WorktreeLiveness;
@@ -990,6 +1001,62 @@ mod tests {
     use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
     use crate::reservation::RetainedReservationSet;
+
+    #[test]
+    fn exchanged_registrations_keep_both_git_markers() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let common = root.path().canonicalize()?;
+        let register = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
+            let directory = common.join("worktrees").join(name);
+            let lane = common.join(name);
+            fs::create_dir_all(&directory)?;
+            fs::create_dir(&lane)?;
+            fs::write(directory.join("commondir"), "../..")?;
+            fs::write(
+                lane.join(".git"),
+                format!("gitdir: {}", directory.display()),
+            )?;
+            let context = WorktreeContext::discover(&lane)?;
+            let id = crate::ids::WorktreeId::new();
+            let run = crate::ids::CoordinationRunId::new();
+            fs::write(directory.join(WORKTREE_ID_FILE_NAME), id.to_string())?;
+            context.publish_coordination_run_marker(id, run)?;
+            let identity = super::RegisteredWorktreeIdentity::observe(&context);
+            assert!(
+                matches!(identity, super::RegisteredWorktreeIdentity::Resolved(found, _) if found == id)
+            );
+            Ok((
+                super::WorktreeMarkerSweepContext { context, identity },
+                directory,
+                id,
+                run,
+            ))
+        };
+        let (first, a, x, first_run) = register("first")?;
+        let (second, b, y, second_run) = register("second")?;
+        let temporary = common.join("temporary");
+        fs::rename(&a, &temporary)?;
+        fs::rename(&b, &a)?;
+        fs::rename(temporary, &b)?;
+        for (name, directory) in [("first", &b), ("second", &a)] {
+            fs::write(
+                common.join(name).join(".git"),
+                format!("gitdir: {}", directory.display()),
+            )?;
+        }
+        for checkout in [first, second] {
+            checkout.sweep_coordination_run_marker(|id, run| {
+                (id, run) == (x, first_run) || (id, run) == (y, second_run)
+            })?;
+        }
+        for (directory, run) in [(a, second_run), (b, first_run)] {
+            assert_eq!(
+                fs::read_to_string(directory.join("cargo-berth-run-id"))?.trim(),
+                run.to_string()
+            );
+        }
+        Ok(())
+    }
 
     const HOLDER_HEAD: &str = "2222222222222222222222222222222222222222";
     const HOLDER_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
@@ -1437,12 +1504,9 @@ mod tests {
         let worktree_context =
             WorktreeContext::discover(&repository_root).expect("main worktree should be readable");
 
-        let location = registered_worktree_location(
-            &RegistrationMarks::default(),
-            &repository_root,
-            worktree_context.common_git_directory(),
-        )
-        .expect("registered main worktree should be readable");
+        let location =
+            registered_worktree_location(&repository_root, worktree_context.common_git_directory())
+                .expect("registered main worktree should be readable");
 
         assert!(matches!(
             location,
@@ -1558,12 +1622,8 @@ mod tests {
         let mut registry = WorktreeRegistry::from_porcelain(root, &common, &porcelain)
             .expect("parse the registrations");
         for registration in &mut registry.registrations {
-            registration.location = registered_worktree_location(
-                &RegistrationMarks::default(),
-                &registration.root,
-                &common,
-            )
-            .expect("read the registration");
+            registration.location = registered_worktree_location(&registration.root, &common)
+                .expect("read the registration");
         }
         let claim: JournalEvent = serde_json::from_value(json!({
             "schema_version": 2,

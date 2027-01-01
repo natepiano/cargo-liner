@@ -315,6 +315,7 @@ impl LedgerTemplate {
             "the template ledger records its root in {relocated:?}; build this fixture in place"
         );
         IdentityRenewal::read(template_root).apply(&mut snapshot);
+        // Snapshot restoration also updates entry names, marks and links for the new inodes.
         snapshot.restore(&repository_root);
         if self.ledger == LedgerFixture::Recorded {
             for name in ["reservations.json", "replay-checkpoint.json"] {

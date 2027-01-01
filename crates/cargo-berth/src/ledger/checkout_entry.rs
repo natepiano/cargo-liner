@@ -1,6 +1,5 @@
 //! The ledger files of one checkout.
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
@@ -17,6 +16,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::birth_mark::BirthMark;
+use super::birth_mark::Registration;
 use super::checkout_names;
 use super::checkout_names::CHECKOUTS;
 use super::checkout_names::IDENTITY;
@@ -33,8 +33,16 @@ use crate::coordination_identity;
 use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
 
+/// The registry resolved this identity at this registration.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedCheckout<'a> {
+    pub(crate) context:      &'a WorktreeContext,
+    pub(crate) id:           WorktreeId,
+    pub(crate) registration: Registration,
+}
+
 /// The ledger directory for a checkout.
-pub(crate) struct CheckoutEntry(pub(super) PathBuf);
+pub(crate) struct CheckoutEntry(PathBuf);
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -43,86 +51,125 @@ struct CheckoutIdentity {
     mark: BirthMark,
 }
 
-enum MarkOwner {
-    Only(PathBuf),
-    Shared,
+/// The old reader uses this relative link. A real directory belongs to install 27.
+enum CompatibilityLink {
+    Current,
+    Other(PathBuf),
+    Absent,
+    Occupied,
 }
 
-/// One registry observation or one locked pass shares the scan for missing links.
-#[derive(Default)]
-pub(crate) struct RegistrationMarks(OnceCell<io::Result<HashMap<PathBuf, MarkOwner>>>);
+impl CompatibilityLink {
+    fn observe(path: &Path, target: &Path) -> io::Result<Self> {
+        match fs::read_link(path) {
+            Ok(current) if current == target => Ok(Self::Current),
+            Ok(other) => Ok(Self::Other(other)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Absent),
+            Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(Self::Occupied),
+            Err(error) => Err(error),
+        }
+    }
+}
 
-impl RegistrationMarks {
-    /// Git can change the registrations before the lock. Include prunable checkouts here.
-    fn read(ledger: &Path) -> io::Result<HashMap<PathBuf, MarkOwner>> {
-        let mut registered = HashMap::new();
-        let common = ledger
-            .parent()
-            .ok_or_else(|| io::Error::other("missing Git directory"))?;
-        let parent = common.join(LINKED);
-        let items = match fs::read_dir(&parent) {
-            Ok(items) => items,
-            Err(error) if error.kind() == ErrorKind::NotFound && missing(&parent) => {
-                return Ok(registered);
-            },
-            Err(error) => return Err(error),
-        };
-        for item in items {
+enum IndexScope {
+    CompletePass,
+    Creation(Registration),
+}
+
+/// One locked observation includes prunable registrations and unowned entries.
+#[derive(Default)]
+struct EntryIndex {
+    registrations: HashMap<PathBuf, Registration>,
+    counts:        HashMap<(i64, u32), usize>,
+    candidates:    HashMap<(i64, u32), Vec<CheckoutEntry>>,
+}
+
+fn children(directory: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    let items = match fs::read_dir(directory) {
+        Ok(items) => Some(items),
+        Err(error) if error.kind() == ErrorKind::NotFound && missing(directory) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(items.into_iter().flatten())
+}
+
+impl EntryIndex {
+    fn read(common: &Path, scope: IndexScope) -> io::Result<Self> {
+        let ledger = common.join(LEDGER_DIRECTORY_NAME);
+        let mut entries = Vec::new();
+        for item in children(&ledger.join(CHECKOUTS))? {
+            let path = item?.path();
+            if let Some(old) = Registration::from_entry(&ledger, &path) {
+                if let IndexScope::Creation(registration) = &scope
+                    && registration.time() != old.time()
+                {
+                    continue;
+                }
+                entries.push((old, CheckoutEntry(path)));
+            }
+        }
+        if entries.is_empty() && matches!(scope, IndexScope::Creation(_)) {
+            return Ok(Self::default());
+        }
+        let mut registrations = HashMap::new();
+        let mut current = HashSet::new();
+        let mut counts = HashMap::new();
+        for item in children(&common.join(LINKED))? {
             let item = item?;
             if item.file_type()?.is_file() {
                 continue;
             }
-            let registration = item.path();
-            let path = registration.join("commondir");
-            let mark = match BirthMark::linked(&path) {
-                Ok(mark) => mark,
+            let directory = item.path();
+            let path = directory.join("commondir");
+            let registration = match Registration::linked(&path) {
+                Ok(registration) => registration,
                 Err(error)
                     if error.kind() == ErrorKind::NotFound
                         && missing(&path)
-                        && registration.is_dir() =>
+                        && directory.is_dir() =>
                 {
                     continue;
                 },
                 Err(error) => return Err(error),
             };
-            registered
-                .entry(mark.entry(ledger))
-                .and_modify(|owner| *owner = MarkOwner::Shared)
-                .or_insert(MarkOwner::Only(registration));
+            registrations.insert(directory, registration);
+            current.insert(registration);
+            *counts.entry(registration.time()).or_default() += 1;
         }
-        Ok(registered)
-    }
-
-    fn owners(&self, ledger: &Path) -> io::Result<&HashMap<PathBuf, MarkOwner>> {
-        self.0
-            .get_or_init(|| Self::read(ledger))
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
-    }
-
-    fn require_owner(&self, ledger: &Path, entry: &Path, registration: &Path) -> io::Result<()> {
-        match self.owners(ledger)?.get(entry) {
-            Some(MarkOwner::Only(owner)) if owner == registration => Ok(()),
-            Some(MarkOwner::Shared) => {
-                let path = registration.join("commondir");
-                let quoted = coordination_identity::shell_quote(&path.to_string_lossy());
-                Err(io::Error::other(format!(
-                    "Two registrations have the same birth mark. Run `touch {quoted}` to give this checkout a new mark. Then run the command again."
-                )))
-            },
-            Some(MarkOwner::Only(_)) | None => Err(io::Error::other(
-                "The registration changed. Run the command again.",
-            )),
+        let mut candidates = HashMap::<_, Vec<_>>::new();
+        for (old, entry) in entries {
+            if !current.contains(&old) {
+                candidates.entry(old.time()).or_default().push(entry);
+            }
         }
+        for entries in candidates.values_mut() {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Ok(Self {
+            registrations,
+            counts,
+            candidates,
+        })
     }
 }
 
-impl BirthMark {
+impl Registration {
+    pub(crate) fn verify(self, directory: &Path, kind: WorktreeKind) -> Result<(), LedgerError> {
+        if Self::read(directory, kind).ok() == Some(self) {
+            return Ok(());
+        }
+        Err(LedgerError::io(
+            "verify the checkout registration",
+            directory,
+            io::Error::other("the registration changed. Run the command again."),
+        ))
+    }
+
     pub(crate) fn checkout(self, context: &WorktreeContext) -> CheckoutEntry {
         CheckoutEntry(self.entry(&context.ledger_directory()))
     }
 
-    pub(super) fn read(directory: &Path, kind: WorktreeKind) -> Result<Self, LedgerError> {
+    pub(crate) fn read(directory: &Path, kind: WorktreeKind) -> Result<Self, LedgerError> {
         if kind == WorktreeKind::Main {
             return Ok(Self::Main);
         }
@@ -133,49 +180,32 @@ impl BirthMark {
 
 impl CheckoutEntry {
     pub(crate) fn for_context(context: &WorktreeContext) -> Result<Self, LedgerError> {
-        let mark = BirthMark::read(context.administrative_directory(), context.worktree_kind())?;
-        Self::owned(
-            context.common_git_directory(),
-            context.administrative_directory(),
-            mark,
-            &RegistrationMarks::default(),
-        )
+        let registration =
+            Registration::read(context.administrative_directory(), context.worktree_kind())?;
+        Self::registered(context.common_git_directory(), registration)
     }
 
-    pub(super) fn owned(
+    pub(super) fn registered(
         common: &Path,
-        registration: &Path,
-        mark: BirthMark,
-        marks: &RegistrationMarks,
+        registration: Registration,
     ) -> Result<Self, LedgerError> {
-        let ledger = common.join(LEDGER_DIRECTORY_NAME);
-        let entry = Self(mark.entry(&ledger));
-        if mark != BirthMark::Main {
-            entry
-                .check_owner(&ledger, registration, marks)
-                .map_err(LedgerError::io_at(
-                    "verify the checkout owner",
-                    registration,
-                ))?;
-        }
+        let entry = Self(registration.entry(&common.join(LEDGER_DIRECTORY_NAME)));
+        entry
+            .check_directory()
+            .map_err(LedgerError::io_at("verify the checkout entry", &entry.0))?;
         Ok(entry)
     }
 
-    fn check_owner(
-        &self,
-        ledger: &Path,
-        registration: &Path,
-        marks: &RegistrationMarks,
-    ) -> io::Result<()> {
-        let (link, target) = self.link_paths(ledger, registration)?;
-        match fs::read_link(&link) {
-            Ok(current) if current == target => return Ok(()),
-            Ok(_) => {},
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => {
-            },
-            Err(error) => return Err(error),
+    pub(crate) fn check_directory(&self) -> io::Result<()> {
+        match self.0.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => Err(io::Error::other(format!(
+                "{} is a symbolic link. Remove the link and restore the real checkout directory from a verified backup.",
+                self.0.display()
+            ))),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
-        marks.require_owner(ledger, &self.0, registration)
     }
 
     pub(super) fn identity_path(&self) -> PathBuf { self.0.join(IDENTITY) }
@@ -188,7 +218,10 @@ impl CheckoutEntry {
         self.0.join(checkout_names::marker(id))
     }
 
-    pub(super) fn prepare(&self) -> io::Result<()> { fs::create_dir_all(&self.0) }
+    pub(super) fn prepare(&self) -> io::Result<()> {
+        self.check_directory()?;
+        fs::create_dir_all(&self.0)
+    }
 
     fn read(&self, kind: WorktreeKind) -> io::Result<CheckoutIdentity> {
         let file = File::open(self.identity_path())?;
@@ -224,28 +257,54 @@ impl CheckoutEntry {
 
     pub(super) fn create(
         context: &WorktreeContext,
-        mark: BirthMark,
+        registration: Registration,
     ) -> Result<WorktreeId, LedgerError> {
-        let entry = Self(mark.entry(&context.ledger_directory()));
+        let common = context.common_git_directory();
+        let directory = context.administrative_directory();
+        let entry = Self::registered(common, registration)?;
+        if registration != Registration::Main
+            && !missing(&context.ledger_directory().join(CHECKOUTS))
+        {
+            let restore = || -> io::Result<_> {
+                let index = EntryIndex::read(common, IndexScope::Creation(registration))?;
+                if index.candidates.is_empty() {
+                    return Ok(RecordedIdentity::Absent);
+                }
+                let (link, target) = entry.link_paths(&context.ledger_directory(), directory)?;
+                let state = CompatibilityLink::observe(&link, &target)?;
+                index.restore(directory, registration, &entry, &state)
+            };
+            if let RecordedIdentity::Present(id) =
+                restore().map_err(LedgerError::io_at("restore the checkout entry", directory))?
+            {
+                registration.verify(directory, context.worktree_kind())?;
+                drop(entry.link(context));
+                return Ok(id);
+            }
+        }
+        registration.verify(directory, context.worktree_kind())?;
         let expected = CheckoutIdentity {
-            id: WorktreeId::new(),
-            mark,
+            id:   WorktreeId::new(),
+            mark: registration.mark(),
         };
         let publication = entry
             .publish(&expected)
             .and_then(|()| entry.sync_parents(context));
         let published = publication.is_ok();
-        if let Err(error) = publication.and_then(|()| entry.verify(context, &expected)) {
-            if published
-                || entry
-                    .read(context.worktree_kind())
-                    .is_ok_and(|saved| saved == expected)
+        if let Err(error) =
+            publication.and_then(|()| entry.verify(context, registration, &expected))
+        {
+            if entry.check_directory().is_ok()
+                && (published
+                    || entry
+                        .read(context.worktree_kind())
+                        .is_ok_and(|saved| saved == expected))
             {
                 drop(fs::remove_file(entry.identity_path()));
             }
             return Err(error);
         }
-        drop(entry.link(context, &RegistrationMarks::default()));
+        drop(entry.link(context));
         entry.remove_obsolete(expected.id);
         Ok(expected.id)
     }
@@ -253,14 +312,15 @@ impl CheckoutEntry {
     fn verify(
         &self,
         context: &WorktreeContext,
+        registration: Registration,
         expected: &CheckoutIdentity,
     ) -> Result<(), LedgerError> {
         let kind = context.worktree_kind();
         let path = self.identity_path();
         let failure = |error| LedgerError::io("verify the checkout identity", &path, error);
-        if self.read(kind).map_err(failure)? != *expected
-            || BirthMark::read(context.administrative_directory(), kind)? != expected.mark
-        {
+        registration.verify(context.administrative_directory(), kind)?;
+        self.check_directory().map_err(failure)?;
+        if self.read(kind).map_err(failure)? != *expected {
             return Err(failure(io::Error::other("checkout identity changed")));
         }
         Ok(())
@@ -269,25 +329,40 @@ impl CheckoutEntry {
     /// The caller holds the ledger lock. Finish all links before the first entry sync.
     pub(crate) fn repair_all<'a>(
         common: &Path,
-        checkouts: impl Iterator<Item = (&'a WorktreeContext, WorktreeId, BirthMark)>,
+        checkouts: impl Iterator<Item = ResolvedCheckout<'a>>,
         held: impl Fn(WorktreeId) -> bool,
-    ) {
-        let marks = RegistrationMarks::default();
-        let mut registered = HashSet::new();
+    ) -> HashSet<PathBuf> {
+        let index = EntryIndex::read(common, IndexScope::CompletePass);
+        let blocked = index.as_ref().map_or_else(
+            |_| HashSet::new(),
+            |index| index.repair_links(common, &held),
+        );
         let mut pending = Vec::new();
-        Self::move_legacy(common);
-        for (context, id, mark) in checkouts {
-            let entry = mark.checkout(context);
+        for checkout in checkouts {
+            let ResolvedCheckout {
+                context,
+                id,
+                registration,
+            } = checkout;
             let directory = context.administrative_directory();
-            if mark != BirthMark::Main {
-                registered.insert(entry.0.clone());
-            }
-            if entry.link(context, &marks).is_err() {
+            if registration != Registration::Main
+                && (blocked.contains(directory)
+                    || !index.as_ref().is_ok_and(|index| {
+                        index.registrations.get(directory) == Some(&registration)
+                    }))
+            {
                 continue;
             }
-            let expected = CheckoutIdentity { id, mark };
+            let entry = registration.checkout(context);
+            if entry.check_directory().is_err() {
+                continue;
+            }
+            let expected = CheckoutIdentity {
+                id,
+                mark: registration.mark(),
+            };
             if directory.join(WORKTREE_ID_FILE_NAME).is_file() {
-                pending.push((entry, context, expected));
+                pending.push((entry, checkout, expected));
             } else if directory.join(LEGACY_BASELINE).is_file()
                 && matches!(
                     RecordedIdentity::git(directory),
@@ -300,18 +375,26 @@ impl CheckoutEntry {
                 drop(entry.baseline_path(directory, id));
             }
         }
-        Self::sweep(common, &registered, &marks, held);
-        pending.retain(|(entry, context, expected)| {
-            Self::source_matches(context, expected) && entry.migrate(context, expected).is_ok()
+        pending.retain(|(entry, checkout, expected)| {
+            let context = checkout.context;
+            checkout
+                .registration
+                .verify(context.administrative_directory(), context.worktree_kind())
+                .is_ok()
+                && Self::source_matches(context, expected)
+                && entry.migrate(context, expected).is_ok()
         });
         let linked = pending
             .iter()
-            .any(|(_, _, expected)| expected.mark != BirthMark::Main);
+            .any(|(_, checkout, _)| checkout.registration != Registration::Main);
         if !pending.is_empty() && Self::sync_shared(common, linked).is_ok() {
-            for (entry, context, expected) in pending {
+            for (entry, checkout, expected) in pending {
+                let context = checkout.context;
                 let directory = context.administrative_directory();
                 if entry.verify_link(context).is_ok()
-                    && entry.verify(context, &expected).is_ok()
+                    && entry
+                        .verify(context, checkout.registration, &expected)
+                        .is_ok()
                     && Self::source_matches(context, &expected)
                     && fs::remove_file(directory.join(WORKTREE_ID_FILE_NAME)).is_ok()
                 {
@@ -320,12 +403,11 @@ impl CheckoutEntry {
                 }
             }
         }
+        blocked
     }
 
     fn source_matches(context: &WorktreeContext, expected: &CheckoutIdentity) -> bool {
-        let directory = context.administrative_directory();
-        BirthMark::read(directory, context.worktree_kind()).ok() == Some(expected.mark)
-            && matches!(RecordedIdentity::git(directory), Ok(RecordedIdentity::Present(id)) if id == expected.id)
+        matches!(RecordedIdentity::git(context.administrative_directory()), Ok(RecordedIdentity::Present(id)) if id == expected.id)
     }
 
     fn sync_shared(common: &Path, linked: bool) -> io::Result<()> {
@@ -345,8 +427,14 @@ impl CheckoutEntry {
     ) -> Result<(), LedgerError> {
         if let RecordedIdentity::Present(id) =
             self.observe(context.worktree_kind(), expected.mark)?
-            && id == expected.id
         {
+            if id != expected.id {
+                return Err(LedgerError::io(
+                    "verify the checkout entry",
+                    &self.identity_path(),
+                    io::Error::other("the Git and entry identities differ"),
+                ));
+            }
             publication::sync_existing(&self.0, &self.identity_path()).map_err(LedgerError::Io)?;
             return Ok(());
         }
@@ -386,6 +474,9 @@ impl CheckoutEntry {
     }
 
     fn remove_obsolete(&self, id: WorktreeId) {
+        if self.check_directory().is_err() {
+            return;
+        }
         let baseline = self.baseline(id);
         let marker = self.run_marker(id);
         for path in self
@@ -436,27 +527,44 @@ impl CheckoutEntry {
             .map(|file| file.path())
     }
 
-    fn link(&self, context: &WorktreeContext, marks: &RegistrationMarks) -> io::Result<()> {
-        if context.worktree_kind() == WorktreeKind::Linked {
-            self.ensure_link(
-                &context.ledger_directory(),
-                context.administrative_directory(),
-                marks,
-            )?;
+    fn link(&self, context: &WorktreeContext) -> io::Result<()> {
+        if context.worktree_kind() == WorktreeKind::Main {
+            return Ok(());
         }
-        Ok(())
+        let ledger = context.ledger_directory();
+        let directory = context.administrative_directory();
+        let (link, target) = self.link_paths(&ledger, directory)?;
+        match CompatibilityLink::observe(&link, &target)? {
+            CompatibilityLink::Current | CompatibilityLink::Occupied => Ok(()),
+            CompatibilityLink::Absent | CompatibilityLink::Other(_) => {
+                self.install_link(&ledger, directory, &link, &target)
+            },
+        }
     }
 
     fn verify_link(&self, context: &WorktreeContext) -> io::Result<()> {
         if context.worktree_kind() == WorktreeKind::Main {
             return Ok(());
         }
-        let ledger = context.ledger_directory();
-        let (link, target) = self.link_paths(&ledger, context.administrative_directory())?;
-        if fs::read_link(link)? != target {
-            return Err(io::Error::other("the checkout link changed"));
+        let (link, target) = self.link_paths(
+            &context.ledger_directory(),
+            context.administrative_directory(),
+        )?;
+        if matches!(
+            CompatibilityLink::observe(&link, &target)?,
+            CompatibilityLink::Current
+        ) {
+            return Ok(());
         }
-        Ok(())
+        Err(io::Error::other("the checkout link changed"))
+    }
+
+    fn relative_target(&self) -> io::Result<PathBuf> {
+        let name = self
+            .0
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing checkout name"))?;
+        Ok(Path::new("..").join(CHECKOUTS).join(name))
     }
 
     fn link_paths(&self, ledger: &Path, registration: &Path) -> io::Result<(PathBuf, PathBuf)> {
@@ -465,95 +573,254 @@ impl CheckoutEntry {
                 .file_name()
                 .ok_or_else(|| io::Error::other("missing registration name"))?,
         );
-        let target = Path::new("..").join(self.0.strip_prefix(ledger).map_err(io::Error::other)?);
+        let target = self.relative_target()?;
         Ok((link, target))
     }
 
-    fn ensure_link(
+    fn install_link(
         &self,
         ledger: &Path,
-        registration: &Path,
-        marks: &RegistrationMarks,
+        directory: &Path,
+        link: &Path,
+        target: &Path,
     ) -> io::Result<()> {
-        let (link, target) = self.link_paths(ledger, registration)?;
-        match fs::read_link(&link) {
-            Ok(current) if current == target => return Ok(()),
-            Ok(_) => {},
-            Err(error) if error.kind() == ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
-        }
-        marks.require_owner(ledger, &self.0, registration)?;
-        let current = BirthMark::linked(&registration.join("commondir"))?;
+        let current = Registration::linked(&directory.join("commondir"))?;
         if current.entry(ledger) != self.0 {
             return Err(io::Error::other("the registration changed"));
         }
         let parent = ledger.join(LINKED);
         fs::create_dir_all(&parent)?;
         let temporary = parent.join(format!(".{}.tmp", Uuid::now_v7()));
-        symlink(&target, &temporary)?;
-        if let Err(error) = fs::rename(&temporary, &link) {
+        symlink(target, &temporary)?;
+        if let Err(error) = fs::rename(&temporary, link) {
             drop(fs::remove_file(temporary));
             return Err(error);
         }
         Ok(())
     }
 
-    /// Move only real directories. A directory at the old name also prevents link publication.
-    fn move_legacy(common: &Path) {
+    /// Keep newer destination files. The source identity makes an interrupted merge retryable.
+    fn take_files(
+        &self,
+        source: &Self,
+        saved: &CheckoutIdentity,
+        held: impl Fn(WorktreeId) -> bool,
+    ) -> io::Result<()> {
+        self.check_directory()?;
+        source.check_directory()?;
+        if missing(&self.0) {
+            fs::create_dir_all(
+                self.0
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing checkout parent"))?,
+            )?;
+            return fs::rename(&source.0, &self.0);
+        }
+        let identity = self.identity_path();
+        if !missing(&identity) && self.read(WorktreeKind::Linked)?.id != saved.id {
+            if held(saved.id) {
+                return Err(io::Error::other(
+                    "an open reservation holds the previous identity",
+                ));
+            }
+            return fs::remove_dir_all(&source.0);
+        }
+        for item in fs::read_dir(&source.0)? {
+            let item = item?;
+            if item.file_name() == IDENTITY {
+                continue;
+            }
+            let target = self.0.join(item.file_name());
+            if !item.file_type()?.is_file() {
+                return Err(io::Error::other("unexpected checkout file"));
+            }
+            if missing(&target) {
+                fs::rename(item.path(), target)?;
+            } else {
+                fs::remove_file(item.path())?;
+            }
+        }
+        if missing(&identity) {
+            fs::rename(source.identity_path(), identity)?;
+        } else {
+            fs::remove_file(source.identity_path())?;
+        }
+        fs::remove_dir(&source.0)
+    }
+}
+
+impl EntryIndex {
+    fn repair_links(&self, common: &Path, held: &impl Fn(WorktreeId) -> bool) -> HashSet<PathBuf> {
         let ledger = common.join(LEDGER_DIRECTORY_NAME);
-        let Ok(items) = fs::read_dir(ledger.join(LINKED)) else {
-            return;
-        };
-        for item in items.flatten() {
-            let Ok(kind) = item.file_type() else { continue };
-            if kind.is_symlink() {
-                if missing(&common.join(LINKED).join(item.file_name()).join("commondir")) {
+        let mut blocked = HashSet::new();
+        let mut protected = HashSet::new();
+        for (directory, registration) in &self.registrations {
+            if self
+                .repair_link(&ledger, directory, *registration, held)
+                .is_err()
+            {
+                blocked.insert(directory.clone());
+                protected.insert(registration.time());
+            }
+        }
+        if let Ok(items) = children(&ledger.join(LINKED)) {
+            for item in items.flatten() {
+                let directory = common.join(LINKED).join(item.file_name());
+                if !self.registrations.contains_key(&directory)
+                    && item.file_type().is_ok_and(|kind| kind.is_symlink())
+                    && missing(&directory.join("commondir"))
+                {
                     drop(fs::remove_file(item.path()));
                 }
+            }
+        }
+        for (time, entries) in &self.candidates {
+            if protected.contains(time) {
                 continue;
             }
-            if kind.is_dir()
-                && let Ok(saved) = Self(item.path()).read(WorktreeKind::Linked)
-            {
-                let target = saved.mark.entry(&ledger);
-                if missing(&target) && fs::create_dir_all(ledger.join(CHECKOUTS)).is_ok() {
-                    drop(fs::rename(item.path(), target));
+            for entry in entries {
+                if entry.check_directory().is_ok()
+                    && let Ok(saved) = entry.read(WorktreeKind::Linked)
+                    && Registration::from_entry(&ledger, &entry.0)
+                        .is_some_and(|old| old.mark() == saved.mark)
+                    && !held(saved.id)
+                {
+                    drop(fs::remove_dir_all(&entry.0));
                 }
             }
         }
+        blocked
     }
 
-    fn sweep(
-        common: &Path,
-        observed: &HashSet<PathBuf>,
-        marks: &RegistrationMarks,
-        held: impl Fn(WorktreeId) -> bool,
-    ) {
-        let ledger = common.join(LEDGER_DIRECTORY_NAME);
-        let Ok(items) = fs::read_dir(ledger.join(CHECKOUTS)) else {
-            return;
-        };
-        for item in items.flatten() {
-            let entry = Self(item.path());
-            if observed.contains(&entry.0) || !item.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let Ok(owners) = marks.owners(&ledger) else {
-                return;
-            };
-            if let Some(owner) = owners.get(&entry.0) {
-                if let MarkOwner::Only(registration) = owner {
-                    drop(entry.ensure_link(&ledger, registration, marks));
+    fn repair_link(
+        &self,
+        ledger: &Path,
+        directory: &Path,
+        registration: Registration,
+        held: &impl Fn(WorktreeId) -> bool,
+    ) -> io::Result<()> {
+        let entry = CheckoutEntry(registration.entry(ledger));
+        let (link, target) = entry.link_paths(ledger, directory)?;
+        let state = CompatibilityLink::observe(&link, &target)?;
+        entry.check_directory()?;
+        if matches!(state, CompatibilityLink::Occupied) {
+            let source = CheckoutEntry(link.clone());
+            if fs::read_dir(&link)?.next().is_none() {
+                fs::remove_dir(&link)?;
+            } else {
+                let saved = source.read(WorktreeKind::Linked)?;
+                if saved.mark != registration.mark() {
+                    return Err(io::Error::other(
+                        "the old checkout has a different birth mark",
+                    ));
                 }
-                continue;
-            }
-            if let Ok(saved) = entry.read(WorktreeKind::Linked)
-                && saved.mark.entry(&ledger) == entry.0
-                && !held(saved.id)
-            {
-                drop(fs::remove_dir_all(entry.0));
+                entry.take_files(&source, &saved, held)?;
             }
         }
+        if missing(&entry.identity_path())
+            && missing(&directory.join(WORKTREE_ID_FILE_NAME))
+            && matches!(
+                self.restore(directory, registration, &entry, &state)?,
+                RecordedIdentity::Absent
+            )
+        {
+            if matches!(state, CompatibilityLink::Other(_)) {
+                fs::remove_file(link)?;
+            }
+            return Ok(());
+        }
+        if !matches!(state, CompatibilityLink::Current) {
+            entry.install_link(ledger, directory, &link, &target)?;
+        }
+        Ok(())
+    }
+
+    fn restore(
+        &self,
+        directory: &Path,
+        registration: Registration,
+        entry: &CheckoutEntry,
+        state: &CompatibilityLink,
+    ) -> io::Result<RecordedIdentity> {
+        if !missing(&entry.identity_path()) || !missing(&directory.join(WORKTREE_ID_FILE_NAME)) {
+            return Err(io::Error::other(
+                "the checkout identity changed. Run the command again.",
+            ));
+        }
+        let Some(candidates) = self.candidates.get(&registration.time()) else {
+            return Ok(RecordedIdentity::Absent);
+        };
+        let path = directory.join("commondir");
+        if self.registrations.get(directory) != Some(&registration)
+            || Registration::linked(&path)? != registration
+        {
+            return Err(io::Error::other(
+                "the registration changed. Run the command again.",
+            ));
+        }
+        let unique = self.counts.get(&registration.time()) == Some(&1);
+        if let [source] = candidates.as_slice()
+            && unique
+            && let CompatibilityLink::Other(target) = state
+            && *target == source.relative_target()?
+        {
+            source.check_directory()?;
+            let mut saved = source.read(WorktreeKind::Linked)?;
+            if let (
+                BirthMark::LinkedWholeSecond { seconds: old, .. },
+                BirthMark::LinkedWholeSecond { seconds, .. },
+            ) = (saved.mark, registration.mark())
+                && old == seconds
+                && saved.mark != registration.mark()
+            {
+                saved.mark = registration.mark();
+                source.publish(&saved).map_err(io::Error::other)?;
+            }
+            if saved.mark != registration.mark() {
+                return Err(io::Error::other(
+                    "the copied identity has a different birth mark",
+                ));
+            }
+            entry.take_files(source, &saved, |_| true)?;
+            return Ok(RecordedIdentity::Present(saved.id));
+        }
+        Err(Self::ambiguous_copy(directory, candidates, unique, state))
+    }
+
+    fn ambiguous_copy(
+        directory: &Path,
+        candidates: &[CheckoutEntry],
+        unique: bool,
+        state: &CompatibilityLink,
+    ) -> io::Error {
+        let path = directory.join("commondir");
+        let quote = |path: &Path| coordination_identity::shell_quote(&path.to_string_lossy());
+        let mut message = format!("Cannot identify the copy at {}.", path.display());
+        for candidate in candidates {
+            let id = candidate
+                .check_directory()
+                .and_then(|()| candidate.read(WorktreeKind::Linked))
+                .map_or_else(|error| error.to_string(), |saved| saved.id.to_string());
+            message.push_str(&format!(
+                " Candidate {} has identity {id}.",
+                candidate.0.display()
+            ));
+        }
+        if unique
+            && let [candidate] = candidates
+            && !matches!(state, CompatibilityLink::Occupied)
+            && let Ok(target) = candidate.relative_target()
+            && let Some(ledger) = candidate.0.parent().and_then(Path::parent)
+            && let Some(name) = directory.file_name()
+        {
+            let link = ledger.join(LINKED).join(name);
+            message.push_str(&format!(" To restore that identity, run `mkdir -p {} && ln -sfn {} {}`. Then run the command again.", quote(&ledger.join(LINKED)), quote(&target), quote(&link)));
+        }
+        message.push_str(&format!(
+            " For a new identity, run `touch {}`. Then run the command again.",
+            quote(&path)
+        ));
+        io::Error::other(message)
     }
 }
 
@@ -568,8 +835,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
 
-    use super::BirthMark;
     use super::CheckoutEntry;
+    use super::Registration;
     use super::WorktreeContext;
     use crate::ids::WorktreeId;
     use crate::ledger::LEGACY_BASELINE;
@@ -599,23 +866,31 @@ mod tests {
             let context = WorktreeContext::discover(&lane)?;
             let id = WorktreeId::new();
             fs::write(directory.join(WORKTREE_ID_FILE_NAME), id.to_string())?;
-            let mark = BirthMark::linked(&path)?;
+            let mark = Registration::linked(&path)?;
             let legacy = CheckoutEntry(context.ledger_directory().join(super::LINKED).join(name));
             legacy.prepare()?;
             fs::write(
                 legacy.identity_path(),
-                serde_json::to_vec(&super::CheckoutIdentity { id, mark })?,
+                serde_json::to_vec(&super::CheckoutIdentity {
+                    id,
+                    mark: mark.mark(),
+                })?,
             )?;
             registrations.push((context, id, mark));
         }
         let repair = || {
-            CheckoutEntry::repair_all(
+            let blocked = CheckoutEntry::repair_all(
                 &common,
                 registrations
                     .iter()
-                    .map(|(context, id, mark)| (context, *id, *mark)),
+                    .map(|(context, id, mark)| super::ResolvedCheckout {
+                        context,
+                        id: *id,
+                        registration: *mark,
+                    }),
                 |_| false,
-            )
+            );
+            assert!(blocked.is_empty());
         };
         let parent = common.parent().ok_or("missing parent")?;
         let ((), steps) = sync_tests::record(parent, Some(SyncStep::Directory), repair);
@@ -665,11 +940,16 @@ mod tests {
         fs::write(&git, id.to_string())?;
         let original = fs::File::open(entry.identity_path())?;
         let repair = || {
-            CheckoutEntry::repair_all(
+            let blocked = CheckoutEntry::repair_all(
                 context.common_git_directory(),
-                std::iter::once((&context, id, BirthMark::Main)),
+                std::iter::once(super::ResolvedCheckout {
+                    context: &context,
+                    id,
+                    registration: Registration::Main,
+                }),
                 |_| false,
-            )
+            );
+            assert!(blocked.is_empty());
         };
         let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::File), repair);
         assert_eq!(steps, [SyncStep::File]);

@@ -9449,7 +9449,7 @@ impl ReconciliationAction {
             .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?;
         {
             let _step = GateStep::IdentityFiles.enter();
-            CheckoutEntry::repair_all(
+            let blocked = CheckoutEntry::repair_all(
                 &self.common_git_directory,
                 self.marker_contexts
                     .iter()
@@ -9464,6 +9464,8 @@ impl ReconciliationAction {
                     })
                 },
             );
+            self.marker_contexts
+                .retain(|item| !blocked.contains(item.administrative_directory()));
         }
         Self::finish_cover_markers(
             &self.marker_contexts,
@@ -9906,7 +9908,10 @@ mod tests {
         let [claim, mut release, mut sibling] = cover_events()?;
         release.operation = JournalOperation::Release {
             reservation_id: RESERVATION_ID.parse()?,
-            release:        super::JournalRelease::new(ReleaseDisposition::Integrated, None),
+            release:        super::JournalRelease::new(
+                ReleaseDisposition::Abandoned("finished".parse()?),
+                None,
+            ),
         };
         let JournalOperation::Claim { target, .. } = &mut sibling.operation else {
             return Err("missing sibling claim".into());

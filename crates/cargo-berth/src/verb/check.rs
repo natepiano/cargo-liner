@@ -859,10 +859,11 @@ mod cost_tests {
         reservation_id: ReservationId,
         expected: CoordinationRunMarkerRemoval,
     ) -> Result<(), Box<dyn Error>> {
+        let release = JournalRelease::new(ReleaseDisposition::Abandoned("finished".parse()?), None);
         let outcome = ledger.transact(worktree, run, |_| {
             TransactionValidation::<()>::Append(Box::new(JournalOperation::Release {
                 reservation_id,
-                release: JournalRelease::new(ReleaseDisposition::Integrated, None),
+                release: release.clone(),
             }))
         })?;
         assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));

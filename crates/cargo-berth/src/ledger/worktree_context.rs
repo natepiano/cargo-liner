@@ -27,6 +27,7 @@ use super::coordination_run_marker::CoordinationRunMarkerRemoval;
 use super::coordination_run_marker::DetachedCoordinationRunMarker;
 use super::coordination_run_marker::MarkerDisposition;
 use super::error::LedgerError;
+use super::identity::IdentityLookup;
 use super::journal::WorktreeAdministrativeLocator;
 use super::publication;
 use crate::config::ConfigurationLookup;
@@ -676,10 +677,17 @@ impl WorktreeContext {
         worktree_id: WorktreeId,
         active_run_matches: impl Fn(CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        let Ok(entry) = CheckoutEntry::for_context(self) else {
+        let Ok(IdentityLookup::Found(current, registration)) = IdentityLookup::observe(self) else {
             return Ok(());
         };
-        self.sweep_checkout_markers(&entry, worktree_id, active_run_matches)
+        if current != worktree_id {
+            return Ok(());
+        }
+        self.sweep_checkout_markers(
+            &registration.checkout(self),
+            worktree_id,
+            active_run_matches,
+        )
     }
 
     pub(crate) fn sweep_checkout_markers(
@@ -712,7 +720,21 @@ impl WorktreeContext {
                 return Ok(());
             },
             Ok(_) => {},
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return match path.symlink_metadata() {
+                    Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(failure) => Err(LedgerError::io(
+                        "inspect the checkout run marker",
+                        &path,
+                        failure,
+                    )),
+                    Ok(_) => Err(LedgerError::io(
+                        "read the checkout run marker",
+                        &path,
+                        error,
+                    )),
+                };
+            },
             // A malformed directory cannot hold a marker. Never rename a replacement file.
             Err(error) if error.kind() == ErrorKind::IsADirectory => {
                 fs::remove_dir(&path)

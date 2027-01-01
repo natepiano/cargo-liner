@@ -6,11 +6,10 @@ use std::path::Path;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
-use crate::ledger::BirthMark;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::IdentityLookup;
 use crate::ledger::LedgerError;
-use crate::ledger::RegistrationMarks;
+use crate::ledger::Registration;
 use crate::ledger::WorktreeAdministrativeLocator;
 use crate::ledger::WorktreeContext;
 
@@ -18,42 +17,33 @@ use crate::ledger::WorktreeContext;
 #[derive(Clone, Copy)]
 pub(super) enum RegisteredWorktreeIdentity {
     /// The Git file or the matching entry gives the identity.
-    Resolved(WorktreeId, BirthMark),
+    Resolved(WorktreeId, Registration),
     /// Neither source gives an identity.
-    Missing,
+    Missing(Registration),
     /// The registry cannot verify the identity.
     Unavailable,
 }
 
 impl RegisteredWorktreeIdentity {
     /// Share the observed identity with every reader of this registry snapshot.
-    pub(super) fn observe(candidate: &WorktreeContext, marks: &RegistrationMarks) -> Self {
+    pub(super) fn observe(candidate: &WorktreeContext) -> Self {
         Self::read(
             candidate.common_git_directory(),
             candidate.administrative_directory(),
             candidate.worktree_kind(),
-            marks,
         )
     }
 
     pub(super) fn prunable(common: &Path, directory: &Path) -> Self {
-        Self::read(
-            common,
-            directory,
-            WorktreeKind::Linked,
-            &RegistrationMarks::default(),
-        )
+        Self::read(common, directory, WorktreeKind::Linked)
     }
 
-    fn read(
-        common: &Path,
-        directory: &Path,
-        kind: WorktreeKind,
-        marks: &RegistrationMarks,
-    ) -> Self {
-        match IdentityLookup::registered(common, directory, kind, marks) {
+    fn read(common: &Path, directory: &Path, kind: WorktreeKind) -> Self {
+        match IdentityLookup::registered(common, directory, kind) {
             Ok(IdentityLookup::Found(id, mark)) => Self::Resolved(id, mark),
-            Ok(IdentityLookup::Missing(_)) if directory.is_dir() => Self::Missing,
+            Ok(IdentityLookup::Missing(registration)) if directory.is_dir() => {
+                Self::Missing(registration)
+            },
             Ok(IdentityLookup::Missing(_)) | Err(_) => Self::Unavailable,
         }
     }

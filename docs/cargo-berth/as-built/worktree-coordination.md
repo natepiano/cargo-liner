@@ -23,31 +23,29 @@ The edit check reads loose or packed target refs without a lock.
 
 All checkouts share the ledger in `<common Git directory>/cargo-berth/`.
 The main checkout uses `main-worktree/` there.
-A linked checkout uses `checkouts/<mark>/`. The table calls either directory `<entry>`.
-The modification time of `commondir` gives `<seconds>-<nine digits>`.
-A whole second uses `<seconds>-i<inode>`.
-A replacement can inherit an open identity if it reuses the whole second and inode of a removed registration.
-A registration rename preserves the mark. The journal keeps the original name.
+A linked checkout uses `checkouts/<seconds>-<nanoseconds>-<inode>/`. The table calls either directory `<entry>`.
+One metadata read gives the modification time and inode of `commondir`.
+Nanoseconds have nine digits. A rename preserves the entry. The journal keeps the original name.
 
-The reader checks Git, the entry and Git again for the identity and the run.
-A readable Git file takes priority. An unreadable identity prevents creation and preserves the marker.
-Only first creation takes the ledger lock for identity lookup.
-The caller checks the mark again after the wait.
+The reader checks the registration before lookup and again before accepting a Git identity.
+Ordinary lookup reads no link and lists no directories.
+The marker sweep preserves both markers if the registration changes.
+A symbolic link at the entry path prevents migration and cleanup.
 
-Under the lock, a complete pass moves real install 27 directories to free entry paths.
-It maintains relative links from `worktrees/<name>` to `../checkouts/<mark>` for install 27.
-The current reader checks the link target to verify ownership. It opens the entry directly.
-Without a matching link, the registration must have a unique mark.
-If two registrations share a mark, only the one with the matching link can use the entry.
-The sweep preserves the run marker when ownership is uncertain.
+The locked pass merges matching install 27 files into the current entry. Current files take priority.
+It replaces or removes stale links at `worktrees/<name>` and keeps the relative link for install 27.
+It verifies the entry and link after the shared syncs, before it removes the Git identity.
 Keep registration names unchanged during rollback.
 Install 27 cannot recover whole-second identities without the Git file.
-The pass syncs the identity and directories, then verifies the entry, link and Git identity before Git removal.
-A remaining Git file requests another migration.
+
+Locked creation and the complete pass restore copies with preserved times, including whole seconds.
+One current registration and one unowned entry must share the time. The compatibility link must connect them.
+The program updates a whole-second inode before it moves the entry.
+Ambiguous candidates stay in place. Without a candidate, creation issues a new ID.
 The pass also moves idle Bash baselines. The hook uses the old baseline if the move fails.
 
 The sweep removes links for absent registrations.
-It keeps each registered mark, including prunable registrations, and each identity with an open reservation.
+It keeps each registered entry, including prunable registrations, and each identity with an open reservation.
 An unreadable registration stops entry removal. Quick edits skip the sweep.
 
 | File | Role |
@@ -558,11 +556,9 @@ Without a readable identity, the hook skips the comparison.
 The old Git file `cargo-berth-bash.json` is newer when it exists: an older program wrote it, or a rename failed.
 The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.
 After a failed rename, the hook uses the old file if it is still there.
-After a successful rename, the first Bash call with an older program has no Git baseline.
-That call can miss a rewrite after `--keep-work`.
-The older program does not update `<entry>/bash-<identity>.json`.
-When you return to the new program, the first Bash call can compare against stale contents if the Git baseline is absent.
-It can report a rewrite that did not occur or miss a rewrite.
+Install 27 reads and updates the same baseline through the link when the identity stays the same.
+A Git-only reader, changed identity or missing link can leave a stale or absent comparison.
+The first Bash call can miss a rewrite after `--keep-work` or report a rewrite that did not occur.
 The hook locks the baseline file directly.
 This file can exist before the first complete pass writes `identity.json`.
 Without a baseline, drift can miss a rewrite of a path that its fingerprint already lists.

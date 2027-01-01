@@ -966,10 +966,11 @@ The pass that removed 184 entries took 13.2 ms. The next pass took 11.5 ms.
 A held edit reads the identity for authorization and for the Bash baseline.
 `--accept-held` can finish after one lookup. A Git identity takes one read.
 Each migrated lookup tries Git, reads the entry and checks Git metadata again.
-A linked lookup checks the time of `commondir` and reads the link once.
-A missing or mismatched link adds one registration list and one mark check per registration.
-Only first creation needs the ledger lock for identity lookup.
-A clean pass lists links and entries. The registry and the locked pass each share one scan for unmatched links.
+Each linked lookup reads the time and inode together and checks the entry directory for a symbolic link.
+A Git identity requires a second registration check. Ordinary lookup reads no link and lists no directories.
+Marker cleanup checks the registration and entry directory again.
+Only creation and copy recovery need the ledger lock for identity lookup.
+The complete pass indexes current registrations and unowned entries once. A missing identity causes no additional scan during marker cleanup.
 The measurements above predate these changes.
 
 ### Post-Bash hook in daily use
