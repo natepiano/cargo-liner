@@ -99,7 +99,6 @@ const PAUSED_GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const RERULED_ORDER_REASON: &str = "the holder must land first after all";
 
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
-const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SHELL_BINARY: &str = "sh";
 const SHELL_COMMAND_ARG: &str = "-c";
 
@@ -1178,7 +1177,8 @@ fn edit_hook_recovery_binds_the_selected_owner_without_a_run_marker() {
         root,
         ["claim", path, "phase-b.rs", "--run", FIRST_RUN, "--json"],
     ));
-    fs::remove_file(root.join(".git/cargo-berth-run-id")).expect("remove the run marker");
+    fs::remove_file(fixtures::main_marker(root).expect("find the run marker"))
+        .expect("remove the run marker");
 
     let session = "worker-without-run";
     let edit = run_edit_hook(root, path, session);
@@ -1200,7 +1200,8 @@ fn edit_hook_uses_the_path_owner_without_a_run_marker() {
     let path = "owned.rs";
     let owner = reservation_id(&claim_explicit(root, path, FIRST_RUN, "hold the edit"));
     claim_explicit(root, "elsewhere.rs", FIRST_RUN, "hold other work");
-    fs::remove_file(root.join(".git/cargo-berth-run-id")).expect("remove the run marker");
+    fs::remove_file(fixtures::main_marker(root).expect("find the run marker"))
+        .expect("remove the run marker");
 
     assert_edit_hook_maps_to_owner(root, path, &owner);
 }
@@ -1233,7 +1234,8 @@ fn edit_hook_uses_the_path_owner_with_another_runs_stale_reservation() {
     if replay_checkpoint.exists() {
         fs::remove_file(replay_checkpoint).expect("remove the previous replay checkpoint");
     }
-    fs::write(root.join(".git/cargo-berth-run-id"), SECOND_RUN).expect("set the stale run marker");
+    let marker = fixtures::main_marker(root).expect("find the run marker");
+    fs::write(marker, SECOND_RUN).expect("set the stale run marker");
 
     assert_edit_hook_maps_to_owner(root, path, &owner);
 }
@@ -1907,7 +1909,8 @@ fn direct_drift_selects_the_presented_run_for_an_unmapped_session() {
         "owner",
     ));
     let session = "unmapped";
-    fs::remove_file(root.join(".git/cargo-berth-run-id")).expect("remove the run marker");
+    fs::remove_file(fixtures::main_marker(root).expect("find the run marker"))
+        .expect("remove the run marker");
     fs::write(root.join("added.rs"), "new work").expect("write a free path");
     let drift = berth_command(BERTH_EXECUTABLE)
         .args(["drift", "--full", "--json"])
@@ -3600,7 +3603,8 @@ fn a_session_finds_its_claim_when_the_command_ended_before_the_index_was_written
     assert!(claim.status.success(), "{claim:?}");
     let reservation = json_output(&claim)["reservations"][0].clone();
     fs::write(&index, &behind).expect("restore the index that misses the claim");
-    fs::remove_file(root.join(RUN_MARKER_PATH)).expect("remove the run marker");
+    fs::remove_file(fixtures::main_marker(root).expect("find the run marker"))
+        .expect("remove the run marker");
 
     let drift = run_berth_with_session(root, &["drift", "--json"], interrupted);
     assert!(drift.status.success(), "{drift:?}");

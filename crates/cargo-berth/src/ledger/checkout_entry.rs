@@ -9,15 +9,15 @@ use std::io;
 use std::io::BufReader;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::os::unix::fs::symlink;
+use std::io::Result as IoResult;
+use std::os::unix;
 use std::path::Path;
 use std::path::PathBuf;
 
+use rustix::fs as unix_fs;
 use rustix::fs::AtFlags;
 use rustix::fs::Mode;
 use rustix::fs::OFlags;
-use rustix::fs::openat;
-use rustix::fs::unlinkat;
 use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
@@ -27,6 +27,7 @@ use super::birth_mark::Registration;
 use super::checkout_names;
 use super::checkout_names::CHECKOUTS;
 use super::checkout_names::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
+use super::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::checkout_names::IDENTITY;
 use super::checkout_names::LEDGER_DIRECTORY_NAME;
 use super::checkout_names::LEGACY_BASELINE;
@@ -36,6 +37,7 @@ use super::error::LedgerError;
 use super::identity::RecordedIdentity;
 use super::publication;
 use super::worktree_context::WorktreeContext;
+use crate::ids::CoordinationRunId;
 use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
 
@@ -65,7 +67,7 @@ struct CheckoutIdentity {
     mark: BirthMark,
 }
 
-fn children(directory: &Path) -> io::Result<impl Iterator<Item = io::Result<DirEntry>>> {
+fn children(directory: &Path) -> IoResult<impl Iterator<Item = IoResult<DirEntry>>> {
     let items = match fs::read_dir(directory) {
         Ok(items) => Some(items),
         Err(error) if error.kind() == ErrorKind::NotFound && missing(directory) => None,
@@ -74,7 +76,7 @@ fn children(directory: &Path) -> io::Result<impl Iterator<Item = io::Result<DirE
     Ok(items.into_iter().flatten())
 }
 
-fn registrations(common: &Path) -> io::Result<HashMap<PathBuf, Registration>> {
+fn registrations(common: &Path) -> IoResult<HashMap<PathBuf, Registration>> {
     let mut registrations = HashMap::from([(common.to_owned(), Registration::Main)]);
     for item in children(&common.join(LINKED))? {
         let item = item?;
@@ -101,12 +103,125 @@ fn registrations(common: &Path) -> io::Result<HashMap<PathBuf, Registration>> {
     Ok(registrations)
 }
 
+enum MarkerFile {
+    Absent,
+    Damaged,
+    Present(CoordinationRunId, String),
+}
+
+fn read_marker_file(path: &Path) -> IoResult<MarkerFile> {
+    match path.symlink_metadata() {
+        Ok(file) if file.is_file() => {
+            let text = fs::read_to_string(path)?;
+            Ok(text
+                .trim()
+                .parse()
+                .map_or(MarkerFile::Damaged, |run| MarkerFile::Present(run, text)))
+        },
+        Ok(_) => Err(Error::other("the run marker must be a regular file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(MarkerFile::Absent),
+        Err(error) => Err(error),
+    }
+}
+
 impl ResolvedCheckout<'_> {
     fn needs_migration(self) -> bool {
         let directory = self.context.administrative_directory();
         directory.join(WORKTREE_ID_FILE_NAME).is_file()
             && matches!(RecordedIdentity::git(directory), Ok(RecordedIdentity::Present(id)) if id == self.id)
             && self.registration.verify(directory).is_ok()
+    }
+
+    /// The ledger lock protects the copy until Git no longer supplies the run.
+    fn migrate_marker(
+        self,
+        entry: &CheckoutEntry,
+        active: &impl Fn(WorktreeId, CoordinationRunId) -> bool,
+    ) -> Result<(), LedgerError> {
+        let git = self.context.git_marker();
+        let failure = |error| LedgerError::io("move the Git run marker", &git, error);
+        let MarkerFile::Present(run, text) = read_marker_file(&git).map_err(failure)? else {
+            return Ok(());
+        };
+        if !active(self.id, run) {
+            return Ok(());
+        }
+        let directory = self.context.administrative_directory();
+        if let RecordedIdentity::Present(id) = RecordedIdentity::git(directory)?
+            && id != self.id
+        {
+            return Err(failure(Error::other("the Git identity changed")));
+        }
+        let path = entry.run_marker(self.id);
+        let saved = read_marker_file(&path)
+            .map_err(LedgerError::io_at("read the entry run marker", &path))?;
+        if matches!(saved, MarkerFile::Present(other, _) if other != run && active(self.id, other))
+        {
+            return Ok(());
+        }
+        entry.verify(self.context, self.registration, &self.expected())?;
+        if matches!(&saved, MarkerFile::Present(_, value) if value.trim() == text.trim()) {
+            publication::sync_existing(&entry.0, &path).map_err(LedgerError::Io)?;
+        } else {
+            self.context.copy_marker(entry, self.id, run)?;
+        }
+        let copy = fs::read_to_string(&path)
+            .map_err(LedgerError::io_at("verify the entry run marker", &path))?;
+        if copy.trim() != text.trim() {
+            return Err(failure(Error::other("the entry run changed")));
+        }
+        let folder = self.registration.open_checked(directory).map_err(failure)?;
+        let name = COORDINATION_RUN_MARKER_FILE_NAME;
+        let current = file_at(&folder, name)
+            .and_then(io::read_to_string)
+            .map_err(failure)?;
+        if current != text {
+            return Err(failure(Error::other("the Git run changed")));
+        }
+        self.remove_git_marker(&folder)?;
+        // Install 27 can remove the entry after its Git write. Never replace a newer entry.
+        if missing(&path) {
+            self.context.create_missing_marker(entry, self.id, run)?;
+        }
+        Ok(())
+    }
+
+    /// A quick claim can precede the first complete pass over install 27 files.
+    pub(super) fn prepare_publication(self, entry: &CheckoutEntry) -> Result<(), LedgerError> {
+        let directory = self.context.administrative_directory();
+        if let RecordedIdentity::Present(id) = RecordedIdentity::git(directory)? {
+            if id != self.id {
+                return Err(LedgerError::io(
+                    "verify the Git identity",
+                    directory,
+                    Error::other("the Git identity changed"),
+                ));
+            }
+            self.registration.verify(directory)?;
+            let expected = self.expected();
+            match entry.observe(expected.mark)? {
+                RecordedIdentity::Absent => entry.publish(&expected)?,
+                RecordedIdentity::Present(_) => {
+                    publication::sync_existing(&entry.0, &entry.identity_path())
+                        .map_err(LedgerError::Io)?;
+                },
+            }
+            entry.verify(self.context, self.registration, &expected)?;
+            entry.sync_parents(self.context)?;
+        } else if !missing(&self.context.git_marker()) {
+            entry.verify(self.context, self.registration, &self.expected())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_git_marker(self, folder: &File) -> Result<(), LedgerError> {
+        let git = self.context.git_marker();
+        unix_fs::unlinkat(folder, COORDINATION_RUN_MARKER_FILE_NAME, AtFlags::empty())
+            .map_err(|error| LedgerError::io("remove the Git run marker", &git, error.into()))?;
+        publication::sync_open_directory(folder, &git).map_err(LedgerError::io_at(
+            "sync the Git directory",
+            self.context.administrative_directory(),
+        ))
     }
 
     fn remove_git_identity(self) {
@@ -119,7 +234,7 @@ impl ResolvedCheckout<'_> {
             && file_at(&folder, WORKTREE_ID_FILE_NAME)
                 .and_then(io::read_to_string)
                 .is_ok_and(|text| text.trim().parse::<WorktreeId>().ok() == Some(self.id))
-            && unlinkat(&folder, WORKTREE_ID_FILE_NAME, AtFlags::empty()).is_ok()
+            && unix_fs::unlinkat(&folder, WORKTREE_ID_FILE_NAME, AtFlags::empty()).is_ok()
         {
             drop(entry.baseline_path(directory, self.id));
         }
@@ -133,12 +248,12 @@ impl ResolvedCheckout<'_> {
     }
 }
 
-pub(super) fn file_at(folder: &File, name: &str) -> io::Result<File> {
+pub(super) fn file_at(folder: &File, name: &str) -> IoResult<File> {
     let mut flags = OFlags::RDONLY | OFlags::CLOEXEC;
-    if name == "commondir" {
+    if name == "commondir" || name == COORDINATION_RUN_MARKER_FILE_NAME {
         flags |= OFlags::NOFOLLOW;
     }
-    Ok(openat(folder, name, flags, Mode::empty())?.into())
+    Ok(unix_fs::openat(folder, name, flags, Mode::empty())?.into())
 }
 
 impl Registration {
@@ -150,7 +265,7 @@ impl Registration {
                 .is_ok_and(|path| path == self.entry(Path::new("..")))
     }
 
-    fn install_link(self, ledger: &Path, directory: &Path) -> io::Result<()> {
+    fn install_link(self, ledger: &Path, directory: &Path) -> IoResult<()> {
         let link = link_path(ledger, directory)?;
         let current = Self::linked(&directory.join("commondir"))?;
         if current != self {
@@ -159,7 +274,7 @@ impl Registration {
         let parent = ledger.join(LINKED);
         fs::create_dir_all(&parent)?;
         let temporary = parent.join(format!(".{}.tmp", Uuid::now_v7()));
-        symlink(self.entry(Path::new("..")), &temporary)?;
+        unix::fs::symlink(self.entry(Path::new("..")), &temporary)?;
         if let Err(error) = fs::rename(&temporary, link) {
             drop(fs::remove_file(temporary));
             return Err(error);
@@ -167,7 +282,7 @@ impl Registration {
         Ok(())
     }
 
-    pub(super) fn open_checked(self, directory: &Path) -> io::Result<File> {
+    pub(super) fn open_checked(self, directory: &Path) -> IoResult<File> {
         let folder = File::open(directory)?;
         if self != Self::Main {
             let file = file_at(&folder, "commondir")?;
@@ -222,7 +337,7 @@ impl CheckoutEntry {
         Ok(entry)
     }
 
-    pub(crate) fn check_directory(&self) -> io::Result<()> {
+    pub(crate) fn check_directory(&self) -> IoResult<()> {
         match self.0.symlink_metadata() {
             Ok(metadata) if metadata.is_symlink() => Err(io::Error::other(format!(
                 "{} is a symbolic link. Remove the link and restore the real checkout directory from a verified backup.",
@@ -244,12 +359,14 @@ impl CheckoutEntry {
         self.0.join(checkout_names::marker(id))
     }
 
-    pub(super) fn prepare(&self) -> io::Result<()> {
+    pub(super) fn directory(&self) -> &Path { &self.0 }
+
+    pub(super) fn prepare(&self) -> IoResult<()> {
         self.check_directory()?;
         fs::create_dir_all(&self.0)
     }
 
-    fn read(&self) -> io::Result<CheckoutIdentity> {
+    fn read(&self) -> IoResult<CheckoutIdentity> {
         let file = File::open(self.identity_path())?;
         Ok(serde_json::from_reader(BufReader::new(file))?)
     }
@@ -322,6 +439,7 @@ impl CheckoutEntry {
         common: &Path,
         checkouts: impl Iterator<Item = ResolvedCheckout<'a>>,
         held: impl Fn(WorktreeId) -> bool,
+        active: impl Fn(WorktreeId, CoordinationRunId) -> bool,
     ) -> Result<CheckoutRepairs, RepairFailure> {
         let ledger = common.join(LEDGER_DIRECTORY_NAME);
         let registrations =
@@ -370,14 +488,19 @@ impl CheckoutEntry {
                     Ok(()) => pending.push(checkout),
                     Err(error) => repairs.failures.push(entry.migration_failure(&error)),
                 }
-            } else if directory.join(LEGACY_BASELINE).is_file()
-                && matches!(
-                    RecordedIdentity::git(directory),
-                    Ok(RecordedIdentity::Absent)
-                )
-                && entry.read().is_ok_and(|saved| saved == checkout.expected())
-            {
-                drop(entry.baseline_path(directory, checkout.id));
+            } else {
+                if checkout.context.git_marker().is_file() {
+                    pending.push(checkout);
+                }
+                if directory.join(LEGACY_BASELINE).is_file()
+                    && matches!(
+                        RecordedIdentity::git(directory),
+                        Ok(RecordedIdentity::Absent)
+                    )
+                    && entry.read().is_ok_and(|saved| saved == checkout.expected())
+                {
+                    drop(entry.baseline_path(directory, checkout.id));
+                }
             }
         }
         // Keep the old record until the destination contains a durable identity.
@@ -402,21 +525,35 @@ impl CheckoutEntry {
                 }
             }
         }
-        for (directory, registration) in registrations {
-            let entry = Self(registration.entry(&ledger));
-            if registration != Registration::Main
-                && entry.check_directory().is_ok()
-                && entry.identity_path().is_file()
-                && link_path(&ledger, &directory).is_ok_and(|link| missing(&link))
-                && let Err(error) = registration.install_link(&ledger, &directory)
-            {
-                repairs.failures.push(failure(&directory, error));
-            }
-        }
-        if let Err(error) = Self::finish_migrations(common, pending, legacy_failed) {
+        Self::restore_links(&ledger, registrations, &mut repairs.failures);
+        if let Err(error) = Self::finish_migrations(
+            common,
+            pending,
+            legacy_failed,
+            &active,
+            &mut repairs.failures,
+        ) {
             repairs.failures.push(error);
         }
         Ok(repairs)
+    }
+
+    fn restore_links(
+        ledger: &Path,
+        registrations: HashMap<PathBuf, Registration>,
+        failures: &mut Vec<RepairFailure>,
+    ) {
+        for (directory, registration) in registrations {
+            let entry = Self(registration.entry(ledger));
+            if registration != Registration::Main
+                && entry.check_directory().is_ok()
+                && entry.identity_path().is_file()
+                && link_path(ledger, &directory).is_ok_and(|link| missing(&link))
+                && let Err(error) = registration.install_link(ledger, &directory)
+            {
+                failures.push((directory, error.to_string()));
+            }
+        }
     }
 
     fn git_owners(
@@ -467,7 +604,7 @@ impl CheckoutEntry {
         Ok((old, wrong_links))
     }
 
-    fn sync_owner(&self, id: WorktreeId, owner: Registration) -> io::Result<()> {
+    fn sync_owner(&self, id: WorktreeId, owner: Registration) -> IoResult<()> {
         self.check_directory()?;
         let expected = CheckoutIdentity {
             id,
@@ -489,12 +626,12 @@ impl CheckoutEntry {
         held: &impl Fn(WorktreeId) -> bool,
         unregistered: &mut HashSet<WorktreeId>,
         identities: &mut HashMap<WorktreeId, Vec<PathBuf>>,
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         #[derive(Deserialize)]
         struct Owner {
             id: WorktreeId,
         }
-        let files = fs::read_dir(&self.0)?.collect::<io::Result<Vec<_>>>()?;
+        let files = fs::read_dir(&self.0)?.collect::<IoResult<Vec<_>>>()?;
         // Read the record before moving any file from this directory.
         let saved = match files.iter().find(|file| file.file_name() == IDENTITY) {
             Some(file) if file.file_type()?.is_file() => {
@@ -544,7 +681,7 @@ impl CheckoutEntry {
         Ok(())
     }
 
-    fn receive(&self, source: &Path) -> io::Result<()> {
+    fn receive(&self, source: &Path) -> IoResult<()> {
         self.prepare()?;
         let target = self
             .0
@@ -556,7 +693,9 @@ impl CheckoutEntry {
                     source.display()
                 )));
             }
-            return fs::rename(source, target);
+            // A held check can create the destination after the absence check.
+            fs::hard_link(source, &target)?;
+            return fs::remove_file(source);
         }
         if !target.symlink_metadata()?.is_file() {
             return Err(io::Error::other(format!(
@@ -572,6 +711,8 @@ impl CheckoutEntry {
         common: &Path,
         pending: Vec<ResolvedCheckout<'_>>,
         legacy_failed: bool,
+        active: &impl Fn(WorktreeId, CoordinationRunId) -> bool,
+        failures: &mut Vec<RepairFailure>,
     ) -> Result<(), RepairFailure> {
         if pending.is_empty() {
             return Ok(());
@@ -588,7 +729,18 @@ impl CheckoutEntry {
         sync(common)?;
         for checkout in pending {
             if !legacy_failed || checkout.registration == Registration::Main {
-                checkout.remove_git_identity();
+                let entry = checkout.registration.checkout(checkout.context);
+                if !checkout.registration.link_matches(checkout.context) {
+                    continue;
+                }
+                if let Err(error) = checkout.migrate_marker(&entry, active) {
+                    failures.push(entry.migration_failure(&error));
+                    continue;
+                }
+                // Keep the old identity while Git still selects a different active run.
+                if missing(&checkout.context.git_marker()) {
+                    checkout.remove_git_identity();
+                }
             }
         }
         Ok(())
@@ -662,7 +814,7 @@ impl CheckoutEntry {
         current: WorktreeId,
         held: &impl Fn(WorktreeId) -> bool,
         unregistered: &mut HashSet<WorktreeId>,
-    ) -> io::Result<()> {
+    ) -> IoResult<()> {
         for item in children(&self.0)? {
             let file = item?;
             let name = file.file_name();
@@ -725,7 +877,7 @@ impl CheckoutEntry {
     }
 }
 
-fn link_path(ledger: &Path, directory: &Path) -> io::Result<PathBuf> {
+fn link_path(ledger: &Path, directory: &Path) -> IoResult<PathBuf> {
     let name = directory.file_name().ok_or(ErrorKind::InvalidInput)?;
     Ok(ledger.join(LINKED).join(name))
 }
@@ -739,19 +891,31 @@ fn missing(path: &Path) -> bool {
 mod tests {
     use std::error::Error;
     use std::fs;
+    use std::fs::File;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
     use super::CheckoutEntry;
     use super::Registration;
+    use super::ResolvedCheckout;
     use super::WorktreeContext;
+    use crate::ids::CoordinationRunId;
+    use crate::ids::ProjectionGeneration;
+    use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
+    use crate::ledger::JournalEvent;
+    use crate::ledger::JournalOperation;
+    use crate::ledger::JournalRelease;
     use crate::ledger::LEGACY_BASELINE;
+    use crate::ledger::MarkerObservation;
+    use crate::ledger::MarkerRestore;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
+    use crate::ledger::constants::REPO_INSTANCE_ID_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::publication::sync_tests;
     use crate::ledger::publication::sync_tests::SyncStep;
     use crate::ledger::test_support;
+    use crate::reservation::ReleaseDisposition;
 
     #[test]
     fn a_missing_birth_time_names_the_disk_and_registration() {
@@ -772,16 +936,146 @@ mod tests {
     }
 
     #[test]
+    fn migration_retries_each_failed_sync() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let journal = include_str!("../../tests/fixtures/reader_compat/journal.ndjson");
+        let claim: JournalEvent = serde_json::from_str(journal.lines().next().ok_or("no claim")?)?;
+        let id = claim.actor.worktree;
+        let old = claim.actor.run;
+        let (context, git, marker) = WorktreeContext::for_cover_test(root.path(), id)?;
+        fs::write(
+            context.ledger_directory().join(REPO_INSTANCE_ID_FILE_NAME),
+            claim.actor.repository.to_string(),
+        )?;
+        let entry = CheckoutEntry::for_context(&context)?;
+        let checkout = ResolvedCheckout {
+            context: &context,
+            id,
+            registration: Registration::Main,
+        };
+        entry.publish(&checkout.expected())?;
+        let other = CoordinationRunId::new();
+        let next = CoordinationRunId::new();
+        let mut records = serde_json::to_string(&claim)?;
+        for (generation, run, path) in [(2, other, "other.txt"), (3, next, "next.txt")] {
+            let mut actor = claim.actor.clone();
+            actor.run = run;
+            let mut operation = serde_json::to_value(&claim.operation)?;
+            operation["reservation_id"] = serde_json::to_value(ReservationId::new())?;
+            operation["scopes"][0]["path"] = path.into();
+            let event = JournalEvent::for_operation(
+                actor,
+                ProjectionGeneration::from(generation),
+                serde_json::from_value(operation)?,
+            );
+            records.push('\n');
+            records.push_str(&serde_json::to_string(&event)?);
+        }
+        records.push('\n');
+        fs::write(context.journal_path(), &records)?;
+        fs::write(&git, old.to_string())?;
+        assert_eq!(
+            context.restore_marker_if_current(id, other, context.observe_marker(id))?,
+            MarkerRestore::OtherGitRun
+        );
+        check_selection_syncs(checkout, &entry, old, other, next)?;
+        let JournalOperation::Claim { reservation_id, .. } = claim.operation else {
+            return Err("missing original claim".into());
+        };
+        let release = JournalEvent::for_operation(
+            claim.actor,
+            ProjectionGeneration::from(4),
+            JournalOperation::Release {
+                reservation_id,
+                release: JournalRelease::new(
+                    ReleaseDisposition::Abandoned("finished".parse()?),
+                    None,
+                ),
+            },
+        );
+        records.push_str(&serde_json::to_string(&release)?);
+        records.push('\n');
+        fs::write(context.journal_path(), records)?;
+        fs::write(&marker, other.to_string())?;
+        fs::write(&git, old.to_string())?;
+        let (result, steps) = sync_tests::record(
+            context.administrative_directory(),
+            Some(SyncStep::Directory),
+            || context.publish_coordination_run_marker(id, other),
+        );
+        assert!(result.is_err());
+        assert_eq!(steps, [SyncStep::Directory]);
+        assert_eq!(fs::read_to_string(marker)?.trim(), other.to_string());
+        Ok(())
+    }
+
+    fn check_selection_syncs(
+        checkout: ResolvedCheckout<'_>,
+        entry: &CheckoutEntry,
+        old: CoordinationRunId,
+        other: CoordinationRunId,
+        next: CoordinationRunId,
+    ) -> Result<(), Box<dyn Error>> {
+        let context = checkout.context;
+        let id = checkout.id;
+        let git = context.git_marker();
+        let marker = entry.run_marker(id);
+        let old_text = old.to_string();
+        for (selected, contents) in [
+            (other, old_text.as_str()),
+            (next, old_text.as_str()),
+            (old, old_text.as_str()),
+            (next, "damaged"),
+        ] {
+            let publish = || context.publish_coordination_run_marker(id, selected);
+            for (directory, failure) in [
+                (entry.directory(), SyncStep::File),
+                (entry.directory(), SyncStep::Directory),
+                (context.administrative_directory(), SyncStep::Directory),
+            ] {
+                fs::write(&git, contents)?;
+                fs::write(&marker, other.to_string())?;
+                let (result, steps) = sync_tests::record(directory, Some(failure), publish);
+                assert!(result.is_err());
+                assert_eq!(steps.last(), Some(&failure));
+                if directory == entry.directory() {
+                    assert_eq!(fs::read_to_string(&git)?, contents);
+                    let observed = context.observe_marker(id);
+                    if contents == "damaged" {
+                        assert!(matches!(observed, MarkerObservation::Malformed(_)));
+                    } else {
+                        assert!(observed.names(old));
+                    }
+                } else {
+                    assert!(!git.try_exists()?);
+                    assert!(context.observe_marker(id).names(selected));
+                }
+                let expected = if failure == SyncStep::File {
+                    other
+                } else {
+                    selected
+                };
+                assert_eq!(fs::read_to_string(&marker)?.trim(), expected.to_string());
+                publish()?;
+                assert!(!git.try_exists()?);
+                assert_eq!(fs::read_to_string(&marker)?.trim(), selected.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_sync_failure_keeps_every_git_identity_until_retry() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let common = root.path().canonicalize()?;
         let mut registrations = Vec::new();
+        let run = CoordinationRunId::new();
         for name in ["first", "second"] {
             let directory = common.join("worktrees").join(name);
             fs::create_dir_all(&directory)?;
             let path = directory.join("commondir");
             fs::write(&path, "../..")?;
-            fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
+            File::open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
             let lane = common.join(name);
             fs::create_dir(&lane)?;
             fs::write(
@@ -801,6 +1095,7 @@ mod tests {
                     mark: mark.mark(),
                 })?,
             )?;
+            fs::write(context.git_marker(), run.to_string())?;
             registrations.push((context, id, mark));
         }
         let repair = || {
@@ -808,12 +1103,13 @@ mod tests {
                 &common,
                 registrations
                     .iter()
-                    .map(|(context, id, mark)| super::ResolvedCheckout {
+                    .map(|(context, id, mark)| ResolvedCheckout {
                         context,
                         id: *id,
                         registration: *mark,
                     }),
                 |_| false,
+                |_, candidate| candidate == run,
             )
             .map_err(|(_, error)| error)
         };
@@ -831,6 +1127,7 @@ mod tests {
                 id.to_string()
             );
             let entry = mark.checkout(context);
+            assert_eq!(fs::read_to_string(context.git_marker())?, run.to_string());
             assert!(mark.link_matches(context));
             let saved = entry.read()?;
             assert_eq!(saved.id, *id);
@@ -848,6 +1145,11 @@ mod tests {
                     .try_exists()?
             );
             assert_eq!(identity::read_worktree_identity(context)?, *id);
+            assert!(!context.git_marker().try_exists()?);
+            assert_eq!(
+                fs::read_to_string(context.test_entry_marker(*id)?)?.trim(),
+                run.to_string()
+            );
         }
         Ok(())
     }
@@ -867,16 +1169,17 @@ mod tests {
         let git = admin.join(WORKTREE_ID_FILE_NAME);
         assert!(!git.try_exists()?);
         fs::write(&git, id.to_string())?;
-        let original = fs::File::open(entry.identity_path())?;
+        let original = File::open(entry.identity_path())?;
         let repair = || {
             CheckoutEntry::repair_all(
                 context.common_git_directory(),
-                std::iter::once(super::ResolvedCheckout {
+                std::iter::once(ResolvedCheckout {
                     context: &context,
                     id,
                     registration: Registration::Main,
                 }),
                 |_| false,
+                |_, _| false,
             )
             .map_err(|(_, error)| error)
         };

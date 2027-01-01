@@ -9492,6 +9492,11 @@ impl ReconciliationAction {
                         .iter()
                         .any(|r| r.actor().worktree == id && r.is_unreleased())
                 },
+                |id, run| {
+                    reservations
+                        .iter()
+                        .any(|r| r.is_active_for_coordination_run_and_worktree(run, id))
+                },
             )
         };
         match repair {
@@ -9852,6 +9857,7 @@ mod tests {
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
     use crate::ledger::LedgerTransactionOutcome;
+    use crate::ledger::MarkerRestore;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationJudgingBranch;
     use crate::ledger::ScopeKind;
@@ -9915,7 +9921,6 @@ mod tests {
         let worktree = claim.actor.worktree;
         let run = claim.actor.run;
         let (context, marker, entry) = WorktreeContext::for_cover_test(root.path(), worktree)?;
-        fs::write(&marker, run.to_string())?;
         let select = |events: &[JournalEvent]| -> Result<_, Box<dyn Error>> {
             let reservations = RetainedReservationSet::replay(events)?;
             Ok(CoverRun::select(&context, worktree, &reservations)?)
@@ -9929,14 +9934,19 @@ mod tests {
                 "current_worktree_administrative_locator": "worktrees/other",
             }),
         )?;
-        assert!(
-            matches!(select(&[claim.clone(), transfer])?, CoverRun::New(_)),
-            "a transferred reservation cannot supply the local cover run"
-        );
-        let mut events = vec![claim, checkpoint];
-        assert!(matches!(select(&events)?, CoverRun::New(_)));
-        events.push(sibling);
-        assert!(matches!(select(&events)?, CoverRun::Existing(id) if id == run));
+        let transferred = [claim.clone(), transfer];
+        let mut events = vec![claim, checkpoint, sibling];
+        for path in [&entry, &marker] {
+            fs::write(path, run.to_string())?;
+            assert!(
+                matches!(select(&transferred)?, CoverRun::New(_)),
+                "a transferred reservation cannot supply the local cover run"
+            );
+            assert!(matches!(select(&events[..2])?, CoverRun::New(_)));
+            assert!(matches!(select(&events)?, CoverRun::Existing(id) if id == run));
+            fs::remove_file(path)?;
+        }
+        fs::write(&marker, run.to_string())?;
 
         let local = CoordinationRunId::new();
         events.last_mut().ok_or("missing sibling")?.actor.run = local;
@@ -9969,8 +9979,8 @@ mod tests {
         let worktree = claim.actor.worktree;
         let active = CoordinationRunId::new();
         sibling.actor.run = active;
-        let (context, marker, _) = WorktreeContext::for_cover_test(root.path(), worktree)?;
-        fs::write(&marker, claim.actor.run.to_string())?;
+        let (context, marker, entry) = WorktreeContext::for_cover_test(root.path(), worktree)?;
+        fs::write(&entry, claim.actor.run.to_string())?;
         let mut events = vec![claim, release, sibling];
         let reservations = RetainedReservationSet::replay(&events)?;
         let CoverRun::New(cover) = CoverRun::select(&context, worktree, &reservations)? else {
@@ -9978,19 +9988,29 @@ mod tests {
         };
         // The held check restores the sibling run before the pass takes the lock.
         let observed = context.observe_marker(worktree);
-        assert!(context.restore_marker_if_current(worktree, active, observed)?);
+        assert_eq!(
+            context.restore_marker_if_current(worktree, active, observed)?,
+            MarkerRestore::Published
+        );
         let mut committed = foreign_claim(4, "cover", ScopeKind::File)?;
         committed.actor.worktree = worktree;
         committed.actor.run = cover;
         events.push(committed);
         let holders = super::active_reservation_holders(&RetainedReservationSet::replay(&events)?);
         let sweep = super::WorktreeMarkerSweepContext::for_main_test(context.clone(), worktree);
-        super::ReconciliationAction::finish_cover_markers(
-            &[sweep],
-            &holders,
-            &[(context, worktree, cover)],
-        )?;
-        assert_eq!(fs::read_to_string(marker)?.trim(), active.to_string());
+        let publications = [(context, worktree, cover)];
+        for path in [&entry, &marker] {
+            if path == &marker {
+                fs::rename(&entry, &marker)?;
+            }
+            super::ReconciliationAction::finish_cover_markers(
+                std::slice::from_ref(&sweep),
+                &holders,
+                &publications,
+            )?;
+            assert_eq!(fs::read_to_string(path)?.trim(), active.to_string());
+        }
+        assert!(!entry.try_exists()?);
         Ok(())
     }
 
@@ -10004,10 +10024,10 @@ mod tests {
             fs::create_dir(&path)?;
             WorktreeContext::for_cover_test(&path, worktree)
         };
-        let (first_context, first, _) = checkout("first")?;
+        let (first_context, _, first) = checkout("first")?;
         let (second_context, second, _) = checkout("second")?;
-        let (ended_context, ended, _) = checkout("ended")?;
-        let (publication, cover, _) = checkout("cover")?;
+        let (ended_context, _, ended) = checkout("ended")?;
+        let (publication, _, cover) = checkout("cover")?;
         fs::write(&first, [0xff])?;
         fs::write(second, [0xff])?;
         fs::write(&ended, CoordinationRunId::new().to_string())?;

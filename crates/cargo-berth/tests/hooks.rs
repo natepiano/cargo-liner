@@ -297,7 +297,6 @@ const RESERVATION_LIMIT_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
 const RETIRED_MISSING_PRESENTATION_DIAGNOSTIC: &str =
     "the engine returned a blocking check answer without a presentation";
-const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SAVED_MERGES_PATH: &str = ".git/cargo-berth/merge-answers-v2.json";
 const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
@@ -369,6 +368,18 @@ fn ledger_listing(root: &Path) -> TestResult<Vec<PathBuf>> {
     Ok(paths)
 }
 
+fn assert_no_checkout_files(directory: &Path) -> TestResult {
+    for item in fs::read_dir(directory)? {
+        let name = item?.file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("cargo-berth-"),
+            "{}",
+            name.display()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn git_folder_enrolled() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -380,6 +391,7 @@ fn git_folder_enrolled() -> TestResult {
     require_success(&seed, "seed the journal")?;
     let journal = fs::read(root.join(JOURNAL_PATH))?;
     let listing = ledger_listing(root)?;
+    assert_no_checkout_files(&root.join(".git"))?;
     let output = git_edit(root, ".git/info/exclude")?;
     assert_eq!(fs::read(root.join(JOURNAL_PATH))?, journal);
     assert_eq!(ledger_listing(root)?, listing);
@@ -825,7 +837,7 @@ fn linked_claim_and_first_edit_use_the_main_reservation_limit() -> TestResult {
     assert_only_new_claim(root, 2, "third.rs");
     claim_path(&linked, "fourth.rs", "fourth")?;
     assert_only_new_claim(root, 3, "fourth.rs");
-    Ok(())
+    assert_no_checkout_files(&root.join(".git/worktrees/linked"))
 }
 
 #[test]
@@ -2632,7 +2644,7 @@ impl PreflightFailure {
                 (output?, "ledger_unreadable")
             },
             Self::MarkerSweep => {
-                let marker = root.join(RUN_MARKER_PATH);
+                let marker = fixtures::main_marker(root)?;
                 fs::write(&marker, SECOND_RUN)?;
                 let lock = hold_mutation_lock(root)?;
                 let output = command
@@ -3129,7 +3141,7 @@ fn assert_earlier_commit_notice(check: EarlierCommitCheck) -> TestResult {
             claimed_reservation_id(&sibling)?
         );
         // The hook uses the session that selected the first reservation.
-        fs::remove_file(root.join(RUN_MARKER_PATH))?;
+        fs::remove_file(fixtures::main_marker(root)?)?;
     }
     claim_path(&other, "taken.rs", HOLDER_SESSION)?;
     if matches!(
@@ -8068,7 +8080,7 @@ fn pre_tool_use_adds_a_plan_shrink_to_the_active_markerless_worktree_reservation
         "/payload/data/acquisition/reservation_id",
         "the running phase's check",
     )?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     let before = read_journal(root);
 
     let output = run_pre_tool_use(root, &edit_payload(root, plan, Some("director")))?;
@@ -8183,7 +8195,7 @@ fn post_tool_use_without_an_identified_run_does_not_widen_an_incumbent() -> Test
     let claimed = run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], "phase-15")?;
     require_success(&claimed, "the incumbent reservation")?;
     let incumbent_id = claimed_reservation_id(&claimed)?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     let before = read_journal(root);
     begin_bash(root, "unidentified-director")?;
     fs::write(root.join("unheld.rs"), "// unidentified Bash write\n")?;
@@ -11438,7 +11450,7 @@ fn post_tool_use_checks_foreign_files_without_a_mapping_or_marker() -> TestResul
         HOLDER_SESSION,
     )?;
     require_success(&clear, "clear the selection")?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     dirty_source(root, "own.rs")?;
     let own = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
     let other = run_post_tool_use(root, &bash_payload(root, "other-key"))?;
@@ -14805,7 +14817,7 @@ fn an_edit_after_an_ended_hook_uses_its_claim() -> TestResult {
     // With a second open reservation, only the session index shows which one is its own.
     claim_path(root, "other.rs", "other-session")?;
     fs::write(&index, behind)?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     let before = read_journal(root);
 
     for payload in [

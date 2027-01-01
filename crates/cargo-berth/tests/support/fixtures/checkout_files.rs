@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
+use std::io::Result as IoResult;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -63,6 +64,10 @@ impl CheckoutFiles {
             .identity
             .with_file_name(checkout_names::baseline(self.entry_id()?)))
     }
+}
+
+pub(crate) fn main_marker(root: &Path) -> IoResult<PathBuf> {
+    for_admin(&root.join(".git"))?.marker()
 }
 
 pub(crate) fn main_identity_path() -> PathBuf {

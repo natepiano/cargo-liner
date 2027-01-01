@@ -1079,6 +1079,7 @@ mod tests {
     use crate::ledger::JournalEvent;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
+    use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
     use crate::reservation::RetainedReservationSet;
 
     #[test]
@@ -1100,6 +1101,7 @@ mod tests {
             let run = crate::ids::CoordinationRunId::new();
             fs::write(directory.join(WORKTREE_ID_FILE_NAME), id.to_string())?;
             context.publish_coordination_run_marker(id, run)?;
+            context.move_marker_to_git(id)?;
             let identity = super::RegisteredWorktreeIdentity::observe(&context);
             assert!(
                 matches!(identity, super::RegisteredWorktreeIdentity::Resolved(found, _) if found == id)
@@ -1135,7 +1137,7 @@ mod tests {
         }
         for (directory, run) in [(a, second_run), (b, first_run)] {
             assert_eq!(
-                fs::read_to_string(directory.join("cargo-berth-run-id"))?.trim(),
+                fs::read_to_string(directory.join(COORDINATION_RUN_MARKER_FILE_NAME))?.trim(),
                 run.to_string()
             );
         }

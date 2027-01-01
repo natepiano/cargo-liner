@@ -172,5 +172,6 @@ pub(crate) use test_support::scratch_repository;
 pub(crate) use worktree_context::ExistingCoordinationRun;
 pub(crate) use worktree_context::GitFileLocation;
 pub(crate) use worktree_context::MarkerObservation;
+pub(crate) use worktree_context::MarkerRestore;
 pub(crate) use worktree_context::RegisteredWorktreeAvailability;
 pub(crate) use worktree_context::WorktreeContext;

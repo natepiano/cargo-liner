@@ -968,25 +968,43 @@ A held edit reads the identity for authorization and for the Bash baseline.
 Each migrated lookup tries Git, reads the entry and checks Git metadata again.
 Each linked lookup reads both times and the inode together and checks the entry directory for a symbolic link.
 A Git identity requires a second registration check. Ordinary lookup reads no link and lists no directories.
-Marker cleanup checks the registration and entry directory again.
+An ordinary held check reads the marker at selection and again before publication.
+Each read tries Git, then the entry, then Git again if both paths were absent.
+A matching marker needs no temporary file, sync, rename or entry cleanup.
+If another writer wins the hard link for a missing marker, the check repeats the marker read once.
+The entry writer checks the registration and entry directory before it stages a replacement.
+The ordinary held check takes no extra lock, lists no directories and starts no extra Git process.
 Only creation needs the ledger lock for identity lookup.
 Creation lists no shared directories and reads no other entry.
 The first claim also runs a complete pass. That pass reads the registered identities independently of creation.
-A held edit uses 12 path operations for identity and cleanup.
+A linked held edit uses 10 path operations for identity.
+With an entry marker, the two marker reads each add a failed Git open, registration metadata, an entry directory check and the entry open.
+With a matching Git marker, each read adds only the Git open.
+The old writer opened the Git marker twice and checked the registration and entry directory once for cleanup.
+A locked publication checks the Git marker and entry identity metadata before it stages the run.
+A locked publication syncs the selected entry before it removes a Git marker and syncs the Git directory.
+It adds no journal replay. The first locked check lists no old directory and creates no compatibility link.
+Only the complete pass reads and verifies both copies during migration.
 The ordinary creation path uses 19 before publication costs.
 The complete pass lists each resolved entry to check the owners of its files.
 These counts exclude Git discovery, the journal and the lock.
 
-| Path operation | Held edit | New linked identity |
+| Path operation | Held edit with entry marker | New linked identity |
 | --- | ---: | ---: |
-| Registration metadata | 3 | 5 |
-| Entry directory checks | 3 | 5 |
+| Registration metadata | 4 | 5 |
+| Entry directory checks | 4 | 5 |
 | Git identity opens | 2 | 2 |
 | Git identity metadata | 2 | 2 |
 | Entry identity opens | 2 | 3 |
 | Checks for a missing entry identity | 0 | 2 |
+| Git marker opens | 2 | 0 |
+| Entry marker opens | 2 | 0 |
 
-Only a hard link to `commondir` requires a search for another registration of the same file.
+A `commondir` file with more than one hard link requires a search for another registration of the same file.
+Each lookup lists the Git registrations and checks the other `commondir` files.
+Even a backup hard link increases these scans from three to four per held edit.
+The table excludes those scans.
+The complete pass checks the entry path once after Git removal.
 The complete pass lists the registrations, entries and compatibility links once.
 If it finds an old folder, it reads the Git identities before it moves any files.
 The measurements above predate these changes.

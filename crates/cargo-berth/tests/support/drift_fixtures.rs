@@ -104,7 +104,7 @@ pub(super) fn build_initialized_repository(repository_root: &Path) {
             .success()
     );
     git(repository_root, &["add", "--force", CONFIGURATION_PATH]);
-    // This unreserved trunk commit has no hook effect; gate.rs proves that contract.
+    // Init already saved the identity. The gate test checks that this commit leaves it unchanged.
     GIT.run_without_hooks(
         repository_root,
         ["commit", "--quiet", "-m", "configure berth"],

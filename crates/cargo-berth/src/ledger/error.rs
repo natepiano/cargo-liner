@@ -42,7 +42,7 @@ impl FileOperationError {
         }
         self.fmt(f)?;
         match self.path.as_deref() {
-            Some(path) if path.ends_with(IDENTITY) => f.write_str(". Restore access to this entry. If it is damaged, restore the matching identity.json from a verified backup."),
+            Some(path) if path.ends_with(IDENTITY) => f.write_str(". Restore access to this entry. If only the commondir modification time changed, restore it from the mark in identity.json. If it is damaged, restore the matching identity.json from a verified backup."),
             Some(path) if path.ends_with("commondir") => f.write_str(". Restore access to commondir. Preserve its registration time and inode."),
             _ => Ok(()),
         }

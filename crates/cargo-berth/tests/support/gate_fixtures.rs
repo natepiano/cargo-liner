@@ -68,8 +68,6 @@ pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 
 pub(super) const HOOK_PATH: &str = ".git/hooks/reference-transaction";
 
-pub(super) const MARKER_PATH: &str = ".git/cargo-berth-run-id";
-
 pub(super) const ORDERED_HOLDER_BRANCH: &str = "ordered-holder";
 
 pub(super) const ORDERED_HOLDER_PATH: &str = "src/holder.rs";
@@ -2172,7 +2170,7 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
         &["release", &marker_seed_id, "--json"],
     ));
     fs::write(
-        marker_repository.path().join(MARKER_PATH),
+        fixtures::main_marker(marker_repository.path()).expect("find the run marker"),
         format!("{FIRST_RUN}\n"),
     )
     .expect("stale marker should write");

@@ -134,8 +134,6 @@ const FOURTH_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
 
 const GIT_BINARY: &str = "git";
 
-const MARKER_PATH: &str = ".git/cargo-berth-run-id";
-
 const MARKER_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MARKER_PATH";
 
 const REAL_GIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_REAL_GIT";
@@ -1256,7 +1254,10 @@ fn run_berth_with_stale_marker(
         .current_dir(repository_root)
         .env("PATH", wrapped_path)
         .env(ALERT_BRANCH_ENVIRONMENT, alert_branch)
-        .env(MARKER_PATH_ENVIRONMENT, repository_root.join(MARKER_PATH))
+        .env(
+            MARKER_PATH_ENVIRONMENT,
+            fixtures::main_marker(repository_root).expect("find the run marker"),
+        )
         .env(REAL_GIT_ENVIRONMENT, git_binary())
         .env(STALE_RUN_ENVIRONMENT, FOURTH_RUN)
         .env_remove("CARGO_BERTH_RUN")

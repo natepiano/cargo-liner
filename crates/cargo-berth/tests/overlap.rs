@@ -70,8 +70,6 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
 
-const MARKER_PATH: &str = ".git/cargo-berth-run-id";
-
 const MUTATION_LOCK_READY_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
 
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
@@ -899,7 +897,7 @@ fn check_reuses_its_runs_reservation_without_git_or_a_duplicate_append() {
         "published"
     );
     assert_eq!(
-        fs::read_to_string(repository.path().join(MARKER_PATH))
+        fs::read_to_string(fixtures::main_marker(repository.path()).expect("find the run marker"))
             .expect("coordination marker should read")
             .trim(),
         FIRST_RUN
@@ -971,7 +969,7 @@ fn clear_check_without_session_creates_then_widens_one_exact_file_reservation() 
         "published"
     );
     assert_eq!(
-        fs::read_to_string(repository.path().join(MARKER_PATH))
+        fs::read_to_string(fixtures::main_marker(repository.path()).expect("find the run marker"))
             .expect("first-touch marker should read")
             .trim(),
         coordination_run_id
@@ -1834,8 +1832,8 @@ fn claims_without_run_continue_the_worktree_coordination_run() {
         .as_str()
         .expect("first claim should report its reservation")
         .to_owned();
-    let first_run = fs::read_to_string(repository.path().join(MARKER_PATH))
-        .expect("first coordination marker should read");
+    let marker = fixtures::main_marker(repository.path()).expect("find the run marker");
+    let first_run = fs::read_to_string(&marker).expect("first coordination marker should read");
 
     let second_claim = run_berth(repository.path(), &["claim", "tree:crates/b", "--json"]);
     assert!(second_claim.status.success());
@@ -1844,7 +1842,7 @@ fn claims_without_run_continue_the_worktree_coordination_run() {
         .expect("second claim should report its reservation")
         .to_owned();
     assert_eq!(
-        fs::read_to_string(repository.path().join(MARKER_PATH))
+        fs::read_to_string(fixtures::main_marker(repository.path()).expect("find the run marker"))
             .expect("second coordination marker should read"),
         first_run
     );
@@ -1867,7 +1865,7 @@ fn claims_without_run_continue_the_worktree_coordination_run() {
 #[test]
 fn reconciliation_removes_a_malformed_marker_directory_before_claim() {
     let repository = initialized_repository();
-    fs::create_dir(repository.path().join(MARKER_PATH))
+    fs::create_dir(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("marker destination directory should exist");
 
     let claim = run_berth(
@@ -2085,7 +2083,7 @@ fn unpaired_plan_flags_are_usage_errors_and_rejection_sweeps_stale_marker() {
     make_dirty(repository.path(), "Cargo.toml");
     reconcile_fixture(repository.path());
     fs::write(
-        repository.path().join(MARKER_PATH),
+        fixtures::main_marker(repository.path()).expect("find the run marker"),
         format!("{THIRD_RUN}\n"),
     )
     .expect("newer marker should write");
@@ -2094,7 +2092,9 @@ fn unpaired_plan_flags_are_usage_errors_and_rejection_sweeps_stale_marker() {
 
     assert_eq!(rejected.status.code(), Some(1));
     assert!(
-        !repository.path().join(MARKER_PATH).exists(),
+        !fixtures::main_marker(repository.path())
+            .expect("find the run marker")
+            .exists(),
         "reconciliation should sweep a marker without a matching active reservation"
     );
 }

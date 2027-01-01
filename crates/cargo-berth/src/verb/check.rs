@@ -879,7 +879,9 @@ mod cost_tests {
     #[test]
     fn held_publication_preserves_a_newer_run() -> Result<(), Box<dyn Error>> {
         held_publication_after(MarkerChange::DuringSync(CoordinationRunId::new()))?;
+        held_publication_after(MarkerChange::DuringReplacement(CoordinationRunId::new()))?;
         held_publication_after(MarkerChange::SameRun)?;
+        held_publication_after(MarkerChange::ChangedSource)?;
         held_publication_after(MarkerChange::Replacement(CoordinationRunId::new()))
     }
 
@@ -905,6 +907,8 @@ mod cost_tests {
     #[derive(Clone, Copy)]
     enum MarkerChange {
         SameRun,
+        ChangedSource,
+        DuringReplacement(CoordinationRunId),
         Replacement(CoordinationRunId),
         Release,
         SessionlessReleaseAfterRead,
@@ -969,10 +973,21 @@ mod cost_tests {
                 (None, CheckReservationSelection::Explicit(reservation_id))
             },
             MarkerChange::SameRun => {
-                context.move_marker_to_entry(worktree)?;
+                context.move_marker_to_git(worktree)?;
                 (Some(session), mapped)
             },
-            MarkerChange::Replacement(_) | MarkerChange::DuringSync(_) | MarkerChange::Release => {
+            MarkerChange::DuringSync(_) => {
+                assert_eq!(
+                    context.remove_coordination_run_marker(worktree, run)?,
+                    CoordinationRunMarkerRemoval::Removed
+                );
+                (Some(session), mapped)
+            },
+            MarkerChange::DuringReplacement(_) => {
+                context.publish_coordination_run_marker(worktree, CoordinationRunId::new())?;
+                (Some(session), mapped)
+            },
+            MarkerChange::ChangedSource | MarkerChange::Replacement(_) | MarkerChange::Release => {
                 (Some(session), mapped)
             },
         };
@@ -1046,6 +1061,7 @@ mod cost_tests {
             ));
             release()?;
         }
+        let observed = inputs.identity.marker;
         let decision = inputs
             .decide(repository, selection, &recovery)
             .map_err(|error| format!("{:?}", error.into_output(context)))?;
@@ -1059,6 +1075,13 @@ mod cost_tests {
                 let envelope = serde_json::to_value(parallel)?;
                 let acquisition = &envelope["payload"]["data"]["acquisition"];
                 assert_eq!(acquisition["marker_publication"]["status"], "published");
+                assert_eq!(context.observe_marker(worktree), observed);
+            },
+            MarkerChange::ChangedSource => {
+                context.move_marker_to_git(worktree)?;
+                let current = context.observe_marker(worktree);
+                assert_ne!(current, observed);
+                assert!(current.names(run));
             },
             MarkerChange::Replacement(next) => {
                 context.publish_coordination_run_marker(worktree, next)?;
@@ -1066,12 +1089,17 @@ mod cost_tests {
             MarkerChange::Release => release()?,
             MarkerChange::SessionlessReleaseAfterRead
             | MarkerChange::RestoreAfterRelease
-            | MarkerChange::DuringSync(_) => {},
+            | MarkerChange::DuringSync(_)
+            | MarkerChange::DuringReplacement(_) => {},
         }
-        let (acquisition, _) = if let MarkerChange::DuringSync(next) = change {
-            let result =
-                sync_tests::replace_marker_during_sync(context, next, || held.publish(context));
-            for item in fs::read_dir(context.administrative_directory())? {
+        let (acquisition, _) = if let MarkerChange::DuringSync(next)
+        | MarkerChange::DuringReplacement(next) = change
+        {
+            let marker = context.test_entry_marker(worktree)?;
+            let result = sync_tests::replace_marker_during_sync(marker.clone(), next, || {
+                held.publish(context)
+            });
+            for item in fs::read_dir(marker.parent().ok_or("missing entry")?)? {
                 assert!(!item?.file_name().to_string_lossy().ends_with(".tmp"));
             }
             result
@@ -1102,13 +1130,15 @@ mod cost_tests {
             ));
             return Ok(());
         }
-        if matches!(change, MarkerChange::SameRun) {
+        if matches!(change, MarkerChange::SameRun | MarkerChange::ChangedSource) {
             assert_eq!(answer["marker_publication"]["status"], "published");
             return Ok(());
         }
         assert!(match (change, marker) {
             (
-                MarkerChange::Replacement(next) | MarkerChange::DuringSync(next),
+                MarkerChange::Replacement(next)
+                | MarkerChange::DuringSync(next)
+                | MarkerChange::DuringReplacement(next),
                 ExistingCoordinationRun::Present(id),
             ) => id == next,
             (
@@ -1123,29 +1153,18 @@ mod cost_tests {
 
     #[test]
     fn held_check_reports_marker_publication_after_both_syncs() -> Result<(), Box<dyn Error>> {
-        assert_held_check_publication("marker_publication", |repository| {
-            repository
-                .context()
-                .administrative_directory()
-                .to_path_buf()
-        })
+        assert_held_check_publication("marker_publication")
     }
 
     #[test]
     fn held_check_reports_mapping_publication_after_both_syncs() -> Result<(), Box<dyn Error>> {
-        assert_held_check_publication("session_mapping_publication", |repository| {
-            repository.context().ledger_directory()
-        })
+        assert_held_check_publication("session_mapping_publication")
     }
 
-    fn assert_held_check_publication(
-        field: &str,
-        publication_directory: impl FnOnce(&RepositorySnapshot) -> PathBuf,
-    ) -> Result<(), Box<dyn Error>> {
+    fn assert_held_check_publication(field: &str) -> Result<(), Box<dyn Error>> {
         let directory = initialized_check_repository()?;
         let root = directory.path();
         let repository = RepositorySnapshot::discover(root)?;
-        let publication_directory = publication_directory(&repository);
         session::with_test_harness_session(Some("publication-test".parse()?), || {
             let check = || {
                 check_with_selection(
@@ -1156,7 +1175,30 @@ mod cost_tests {
             };
             let first = check()?;
             assert_eq!(first.exit_code(), BerthExit::Clear, "{first:?}");
+            let context = repository.context();
+            let worktree = ledger::read_worktree_identity(context)?;
+            let ExistingCoordinationRun::Present(run) =
+                context.existing_coordination_run(worktree)?
+            else {
+                return Err("missing first run".into());
+            };
+            let publication_directory = if field == "marker_publication" {
+                context
+                    .test_entry_marker(worktree)?
+                    .parent()
+                    .ok_or("missing entry")?
+                    .to_owned()
+            } else {
+                context.ledger_directory()
+            };
             let counter = WorkCounter::start();
+            if field == "marker_publication" {
+                let (result, steps) = sync_tests::record(&publication_directory, None, check);
+                let envelope = serde_json::to_value(result?)?;
+                let publication = &envelope["payload"]["data"]["acquisition"][field];
+                assert_eq!(publication["status"], "published");
+                assert_eq!(steps, [] as [SyncStep; 0]);
+            }
             for (fail_at, status, expected_steps) in [
                 (Some(SyncStep::File), "unavailable", &[SyncStep::File][..]),
                 (
@@ -1166,6 +1208,9 @@ mod cost_tests {
                 ),
                 (None, "published", &[SyncStep::File, SyncStep::Directory]),
             ] {
+                if field == "marker_publication" {
+                    context.remove_coordination_run_marker(worktree, run)?;
+                }
                 let (result, steps) = sync_tests::record(&publication_directory, fail_at, check);
                 let result = result?;
                 assert_eq!(result.exit_code(), BerthExit::Clear, "{result:?}");

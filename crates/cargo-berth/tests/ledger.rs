@@ -1817,8 +1817,11 @@ fn write_identity_markers(
     files
         .write_id(worktree_id)
         .expect("write the checkout identity");
-    fs::write(files.legacy_marker, format!("{coordination_run_id}\n"))
-        .expect("coordination run marker should write");
+    fs::write(
+        files.marker().expect("find the marker"),
+        format!("{coordination_run_id}\n"),
+    )
+    .expect("coordination run marker should write");
 }
 
 fn projection_size_with_replay_metadata_normalized(

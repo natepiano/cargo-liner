@@ -36,7 +36,11 @@ A symbolic link at the entry path prevents migration and cleanup.
 The locked pass reads each owner from the filename or `identity.json`.
 A readable regular file at the destination takes priority. An unreadable Git identity stops the move.
 It replaces or removes stale links at `worktrees/<name>` and keeps the relative link for install 27.
-It verifies the entry and link after the shared syncs, before it removes the Git identity.
+It syncs the shared directories once per batch before it verifies each entry and link.
+It copies the active Git marker into the entry unless the entry names another active run.
+It syncs and reads the copy before it verifies the source again through the open Git directory.
+It removes the Git marker and syncs that directory before it removes the Git identity.
+When two active runs disagree, Git supplies the run until a command selects one.
 During rollback, do not rename Git directories or reuse a removed checkout name.
 Install 27 cannot recover whole-second identities without the Git file.
 
@@ -67,8 +71,8 @@ An unreadable registration stops entry removal. Quick edits skip the sweep.
 | `mutation.lock` | The single file lock every mutating verb takes. |
 | `repo-instance-id` | Identifies the ledger's repository instance. |
 | `<entry>/identity.json` | Checkout identity with the registration time for a linked checkout. |
-| `cargo-berth-run-id` | Run marker in the Git directory. Removal uses a `retiring` suffix. |
-| `<entry>/run-<identity>` | Run marker that a later version can leave in the entry. |
+| `cargo-berth-run-id` | An older program can leave this marker in Git. Readers check it first. |
+| `<entry>/run-<identity>` | The writer publishes the run here. A held check keeps a matching marker. |
 | `<entry>/bash-<identity>.json` | Bash comparison baseline and its lock. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received, and the facts of each incursion line. `hook-told-repository.json` has the `holder_unread` alerts that the repository received. |
@@ -801,8 +805,8 @@ An explicit drift selection still requires an active reservation in the acting r
 A missing ownership record, no local claim or several active local claims leave the mismatch refusal in effect.
 This rule also applies to the Bash hook. It does not override an explicit `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 
-`WorktreeAdministrativeDirectory` holds the Git run marker and any identity that awaits migration.
-`SharedLedgerDirectory` holds checkout identities, the journal and session mappings.
+`WorktreeAdministrativeDirectory` can hold files from older programs until the next complete pass.
+`SharedLedgerDirectory` holds the checkout entries, the journal and the session mappings.
 
 Worktree identity is persistent, not derived from the environment. Every identified `EditAuthorization` variant therefore carries the worktree id alongside the run, created on first use by `create_or_read_worktree_id` so an invocation that precedes any claim still resolves it.
 

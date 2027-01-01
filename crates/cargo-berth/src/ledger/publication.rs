@@ -3,6 +3,8 @@
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::io::Result as IoResult;
 use std::io::Write;
 use std::path::Path;
 
@@ -29,6 +31,11 @@ pub(crate) fn replace(
     bytes: &[u8],
 ) -> Result<(), FileOperationError> {
     StagedFile::write(path, temporary_path, bytes)?.commit(directory)
+}
+
+pub(super) enum FileCreation {
+    Created,
+    Occupied,
 }
 
 /// Discard a temporary file if its writer cancels publication or encounters an error.
@@ -60,6 +67,21 @@ impl<'a> StagedFile<'a> {
         write_temporary_file(&mut file, temporary, bytes)?;
         sync_file(&file, path, temporary)?;
         Ok(staged)
+    }
+
+    /// Attach a complete file only if another writer has not already filled the gap.
+    pub(super) fn create(self, directory: &Path) -> Result<FileCreation, FileOperationError> {
+        match fs::hard_link(self.temporary, self.path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                return Ok(FileCreation::Occupied);
+            },
+            Err(error) => return Err(FileOperationError::new("create the file", self.path, error)),
+        }
+        let path = self.path;
+        drop(self);
+        sync_directory(directory, path)?;
+        Ok(FileCreation::Created)
     }
 
     pub(super) fn commit(mut self, directory: &Path) -> Result<(), FileOperationError> {
@@ -98,7 +120,7 @@ fn sync_file(file: &File, destination: &Path, path: &Path) -> Result<(), FileOpe
         .map_err(FileOperationError::at(operation, path))
 }
 
-pub(super) fn sync_parent(directory: &Path) -> std::io::Result<()> {
+pub(super) fn sync_parent(directory: &Path) -> IoResult<()> {
     #[cfg(test)]
     sync_tests::observe(directory, sync_tests::SyncStep::Directory)?;
     File::open(directory)?.sync_all()
@@ -115,9 +137,15 @@ fn sync_directory(directory: &Path, path: &Path) -> Result<(), FileOperationErro
         }
     };
     let parent = File::open(directory).map_err(directory_error("open"))?;
+    sync_open_directory(&parent, path).map_err(directory_error("sync"))
+}
+
+pub(super) fn sync_open_directory(folder: &File, path: &Path) -> IoResult<()> {
     #[cfg(test)]
-    sync_tests::observe(path, sync_tests::SyncStep::Directory).map_err(directory_error("sync"))?;
-    parent.sync_all().map_err(directory_error("sync"))
+    sync_tests::observe(path, sync_tests::SyncStep::Directory)?;
+    #[cfg(not(test))]
+    let _ = path;
+    folder.sync_all()
 }
 
 /// Replace one disposable record through a temporary file, so a reader never sees half of one.
@@ -158,6 +186,7 @@ pub(crate) mod sync_tests {
     use std::path::PathBuf;
 
     use crate::ids::CoordinationRunId;
+    use crate::ledger;
     use crate::ledger::WorktreeContext;
     use crate::ledger::constants::LOCK_FILE_NAME;
 
@@ -179,7 +208,7 @@ pub(crate) mod sync_tests {
             fail_at: Option<SyncStep>,
         },
         Marker {
-            path:    PathBuf,
+            context: Box<WorktreeContext>,
             lock:    File,
             outcome: MarkerSync,
         },
@@ -229,17 +258,11 @@ pub(crate) mod sync_tests {
     }
 
     pub(crate) fn replace_marker_during_sync<T>(
-        context: &WorktreeContext,
+        path: PathBuf,
         run: CoordinationRunId,
         action: impl FnOnce() -> T,
     ) -> T {
-        let (output, steps) = observe_syncs(
-            SyncTarget::ConcurrentMarker {
-                path: context.git_marker(),
-                run,
-            },
-            action,
-        );
+        let (output, steps) = observe_syncs(SyncTarget::ConcurrentMarker { path, run }, action);
         assert_eq!(steps, [SyncStep::File]);
         output
     }
@@ -254,10 +277,9 @@ pub(crate) mod sync_tests {
             .read(true)
             .write(true)
             .open(context.ledger_directory().join(LOCK_FILE_NAME))?;
-        let path = context.git_marker();
         let (output, steps) = observe_syncs(
             SyncTarget::Marker {
-                path,
+                context: Box::new(context.clone()),
                 lock,
                 outcome,
             },
@@ -286,10 +308,13 @@ pub(crate) mod sync_tests {
                     }
                 },
                 SyncTarget::Marker {
-                    path: marker,
+                    context,
                     lock,
                     outcome,
-                } if path == marker => {
+                } if ledger::read_worktree_identity(context)
+                    .and_then(|id| context.test_entry_marker(id))
+                    .is_ok_and(|marker| marker == path) =>
+                {
                     probe.steps.push(step);
                     assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
                     if *outcome == MarkerSync::Fail {
