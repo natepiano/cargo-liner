@@ -2806,6 +2806,15 @@ fn same_target_edge_refuses_integration_before_the_predecessor() {
                 "integrate reservation {predecessor_id} into integration"
             ))
     );
+
+    repo.git(repo.root(), &["worktree", "remove", "same-target-a"]);
+    let refused = repo.run(&successor, &["integrate", &successor_id]);
+    assert_eq!(refused.status.code(), denied.status.code());
+    let text = String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        text.contains(&format!("cargo-berth resolve {predecessor_id} --recovered")),
+        "{text}"
+    );
 }
 
 #[test]

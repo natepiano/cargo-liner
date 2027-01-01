@@ -1936,9 +1936,17 @@ The artifact holds four top-level keys — `$schema`, `contract`, `version`, `sc
 
 Types name their semantic role rather than their representation, and no domain-state `Option<T>` survives at a boundary that carried one: a state that could be "not known yet" is a named variant instead.
 
-`WorktreeComparability::{Comparable(WorktreeId), IdentityNotRecorded, DeferredPendingOperation}` is an enum rather than a `Result<Option<WorktreeId>>`, and the middle variant is named for absence because an identity-read failure must not be reported as unavailability. `EnvironmentCoordinationRunSelection::{NotSupplied, UnusableFallbackToMarker, Identified}` is internal to `EditAuthorization::resolve_from_sources` and converted before its single authorization read, preserving the one-read guarantee. `OverlapSelection` converts all six clap optionals in one place, called once with `?`, so no downstream helper receives a raw optional and the "choose only one overlap answer" arm stays reachable. `GitCommandOutputAvailability::{Available(Output), Unavailable(io::Error)}` carries the error and its exact diagnostic through the conversion. `FilesystemReferenceResolution::{Resolved, RequiresGitResolution { rejection_if_git_reports_missing }}` has the producer pick the fallback error, so the reader matches two arms and never inspects a payload — and no wire status, payload member, or diagnostic names the fallback.
+`WorktreeComparability::Comparable(WorktreeId)` identifies the checkout for comparison.
+`WorktreeComparability::DeferredPendingOperation` defers comparison while Git changes the checkout.
 
-Drift's stand-aside is narrow by construction. `comparable_worktree` stands aside for exactly one case — the identity file genuinely absent, under `DriftReservationSelection::EveryActiveForPostCommit` — and propagates every other ledger error as a `DriftExecutionError`, so a malformed worktree identity fails loudly instead of reading as no drift.
+`EnvironmentCoordinationRunSelection::{NotSupplied, UnusableFallbackToMarker, Identified}` is internal to `EditAuthorization::resolve_from_sources` and converted before its single authorization read, preserving the one-read guarantee. `OverlapSelection` converts all six clap optionals in one place, called once with `?`, so no downstream helper receives a raw optional and the "choose only one overlap answer" arm stays reachable. `GitCommandOutputAvailability::{Available(Output), Unavailable(io::Error)}` carries the error and its exact diagnostic through the conversion. `FilesystemReferenceResolution::{Resolved, RequiresGitResolution { rejection_if_git_reports_missing }}` has the producer pick the fallback error, so the reader matches two arms and never inspects a payload — and no wire status, payload member, or diagnostic names the fallback.
+
+Reconciliation creates the first identity for an enrolled checkout before the post-commit worker starts.
+This first creation takes the ledger lock one extra time.
+The wait limit is 60 seconds, the same as for a claim.
+Later identity reads need no ledger lock.
+The worker only reads the identity.
+If the identity is missing or unreadable, the worker reports a read error.
 
 `HarnessSessionId` is a type rather than a validated string: 1 to 256 **characters** — not bytes, so a 256-character multibyte id is valid — with no control characters. It travels as itself to every consumer, and none re-validates it.
 
@@ -2290,7 +2298,9 @@ If both deletion and truncation fail, the old baseline can still hide the write.
 
 **The occasion is recorded, not inferred.** `check`, `board`, and `drift` each serve a hook and a person running the verb directly. Letting the verb decide which event its words name would fuse two questions that move independently — which words a condition gets, and which occasion those words are for. `EngineAnswerOccasion` is recorded once by the hook that owns the process, so a response knows its occasion as a recorded fact rather than deriving one.
 
-**Semantic names over representational ones.** `Result<Option<WorktreeId>>` says how a value is stored; it says nothing about which absence occurred, and it invites a caller to flatten several distinct absences into one benign branch. That is exactly what happened: every identity-read failure read as "unchanged". A named variant per state makes the flattening visible as a match arm someone has to write on purpose, which is why the repaired name says `IdentityNotRecorded` and not `IdentityUnavailable`.
+**Name each state.** `IdentityLookup::Missing` tells reconciliation to check the registration again under the lock.
+The drift worker requires a recorded identity to compare files.
+Only a pending Git operation can cause `comparable_worktree` to defer comparison.
 
 **Integration proof survives a rewrite.** Ancestry against the protected tip is the cheap answer and the wrong *only* answer: rebasing, amending, and squashing are ordinary, and each one moves work onto trunk under a commit the reservation never named. Comparing the change the reservation made inside its own scopes asks the question that actually matters — did this work land — and answers it for a commit that no longer exists. Path existence would accept a file whose edits were later removed; whole-blob equality would reject the proof the moment trunk legitimately edits the same file again; the checkpoint's trunk snapshot as a baseline would attribute trunk's own concurrent commits to the reservation. Scoped content measured from the phase start is the predicate none of those failures reach.
 

@@ -296,19 +296,6 @@ impl Alert {
         alerts
     }
 
-    /// Omit recovery when the answer gives a command for the same reservation.
-    pub(crate) fn repeats_instruction(&self, message: &str) -> bool {
-        let Self::HolderWithoutCheckout { reservation_id, .. } = self else {
-            return false;
-        };
-        let id = reservation_id.to_string();
-        message
-            .split("`cargo-berth ")
-            .skip(1)
-            .filter_map(|part| part.split_once('`'))
-            .any(|(command, _)| command.split_whitespace().any(|word| word == id))
-    }
-
     /// These alerts address the caller that can change the files.
     pub(crate) const fn for_caller(&self) -> bool {
         matches!(

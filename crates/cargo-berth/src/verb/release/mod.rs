@@ -29,6 +29,7 @@ use removed_holder::holder_worktree_is_removed;
 use removed_holder::removed_holder_evidence;
 use removed_holder::removed_holder_operation;
 
+use crate::alert::Alert;
 use crate::alert::CoverCause;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -464,6 +465,7 @@ fn checkpoint_release_output(
     reconciliation_report: ReconciliationReport,
     target_upstreams: &mut TargetUpstreams,
 ) -> OutputEnvelope {
+    let mut alerts = reconciliation_report.alerts;
     let output_envelope = match release_result {
         Ok(Enrollment::Enrolled(release_output)) => {
             if release_output.records_release() {
@@ -480,16 +482,19 @@ fn checkpoint_release_output(
         }) => OutputEnvelope::unconfigured(CommandVerb::Release, &expected_configuration_path),
         Err(ReleaseError::Uncovered(detail)) => {
             let (target, cause) = *detail;
-            return OutputEnvelope::release_target_uncovered(
-                reservation_id,
-                target,
-                cause,
-                reconciliation_report.alerts,
-            );
+            return OutputEnvelope::release_target_uncovered(reservation_id, target, cause, alerts);
         },
-        Err(error) => release_error_output(error),
+        Err(error) => {
+            if matches!(error, ReleaseError::ReplacementCheckout(_)) {
+                alerts.retain(|alert| !matches!(
+                    alert,
+                    Alert::HolderWithoutCheckout { reservation_id: id, .. } if *id == reservation_id
+                ));
+            }
+            release_error_output(error)
+        },
     };
-    output_envelope.with_alerts(reconciliation_report.alerts)
+    output_envelope.with_alerts(alerts)
 }
 
 /// Borrow the observed evidence of a retained reservation.
@@ -611,7 +616,8 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             ),
         )
         .with_release_reservation_state(ReleaseReservationState::AlreadyEnded),
-        ReleaseError::ForeignActiveReservation(message) => {
+        ReleaseError::ForeignActiveReservation(message)
+        | ReleaseError::ReplacementCheckout(message) => {
             OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message)
                 .with_release_reservation_state(ReleaseReservationState::OPEN)
         },
@@ -912,6 +918,9 @@ fn release_rejection_error(
         ReleaseRejection::AlreadyReleased => ReleaseError::AlreadyReleased(reservation_id),
         ReleaseRejection::ForeignActiveReservation(message) => {
             ReleaseError::ForeignActiveReservation(message)
+        },
+        ReleaseRejection::ReplacementCheckout(message) => {
+            ReleaseError::ReplacementCheckout(message)
         },
         ReleaseRejection::Checkpoint {
             recovery,
@@ -1688,7 +1697,7 @@ fn absent_holder_checkpoint(
     if let Some((replacement, _)) = registry
         .replacement_at_holder_path(repository.context().common_git_directory(), reservation)
     {
-        return Err(refuse(format!(
+        return Err(ReleaseRejection::ReplacementCheckout(format!(
             "A replacement checkout with identity {replacement} occupies {}. \
              Reservation {id} belongs to the previous holder {}. \
              The reservation remains active. \
@@ -3279,6 +3288,7 @@ enum ReleaseRejection {
     UnknownReservation,
     AlreadyReleased,
     ForeignActiveReservation(String),
+    ReplacementCheckout(String),
     Checkpoint {
         recovery: CheckpointRecovery,
         target:   IntegrationTarget,
@@ -3305,6 +3315,7 @@ enum ReleaseError {
     NotObserved(ReservationId),
     AlreadyReleased(ReservationId),
     ForeignActiveReservation(String),
+    ReplacementCheckout(String),
     Checkpoint {
         recovery:       CheckpointRecovery,
         reservation_id: ReservationId,
@@ -3343,7 +3354,9 @@ impl Display for ReleaseError {
                     "reservation {reservation_id} is already released"
                 )
             },
-            Self::ForeignActiveReservation(message) => formatter.write_str(message),
+            Self::ForeignActiveReservation(message) | Self::ReplacementCheckout(message) => {
+                formatter.write_str(message)
+            },
             Self::Checkpoint {
                 recovery,
                 reservation_id,

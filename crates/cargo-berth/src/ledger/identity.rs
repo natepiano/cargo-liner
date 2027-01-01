@@ -53,7 +53,8 @@ pub(crate) enum IdentityLookup {
     Missing(Registration),
 }
 
-/// A failed read is an error. Only a missing recording lets post-commit drift stand aside.
+/// Reconciliation creates a missing identity under the ledger lock.
+/// The post-commit worker only reads the identity and reports an error if it is absent.
 pub(crate) enum RecordedIdentity {
     Present(WorktreeId),
     Absent,

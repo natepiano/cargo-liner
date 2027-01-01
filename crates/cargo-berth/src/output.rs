@@ -5916,9 +5916,6 @@ impl OutputEnvelope {
             }
         }
         for alert in &self.payload.alerts {
-            if alert.repeats_instruction(&self.message) {
-                continue;
-            }
             let text = alert.to_string();
             if (self.saved_checkpoint()
                 || matches!(alert, Alert::HolderWithoutCheckout { caller: true, .. }))

@@ -3339,6 +3339,21 @@ fn release_names_the_replacement_checkout_and_recorded_holder()
     assert!(text.starts_with(&expected));
     assert!(text.contains(&format!("cargo-berth resolve {other_id} --recovered")));
     assert!(!text.contains(&format!("cargo-berth resolve {id} --recovered")));
+
+    let json = run_berth(root, &["release", id, "--json"]);
+    assert_eq!(json.status.code(), Some(USAGE_ERROR_EXIT_CODE));
+    let answer = json_output(&json);
+    let alerts = answer["payload"]["alerts"]
+        .as_array()
+        .ok_or("missing alerts")?;
+    let has_recovery = |reservation: &str| {
+        alerts.iter().any(|alert| {
+            alert["kind"] == "holder_without_checkout"
+                && alert["data"]["reservation_id"] == reservation
+        })
+    };
+    assert!(!has_recovery(id));
+    assert!(has_recovery(&other_id));
     Ok(())
 }
 

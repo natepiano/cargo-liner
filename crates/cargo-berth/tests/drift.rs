@@ -2349,7 +2349,7 @@ fn first_linked_commit_claims_the_remaining_untracked_file() -> Result<(), Box<d
     let files = fixtures::checkout_files(&root.join(".git/worktrees/lane"))?;
     assert!(!files.identity.try_exists()?);
     assert!(!files.legacy_identity.try_exists()?);
-    assert!(journal_events(root, "claim").is_empty());
+    assert_eq!(journal_events(root, "claim"), [] as [serde_json::Value; 0]);
 
     fs::write(lane.join("first.txt"), "commit this file\n")?;
     fs::write(lane.join("second.txt"), "keep this file\n")?;
