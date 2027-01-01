@@ -172,11 +172,10 @@ fn record_scale_successor(
     let mut event = predecessor.clone();
     let worktree_id = uuid::Uuid::now_v7().to_string();
     let administrative_directory = linked_checkout::administrative_directory(successor_root);
-    fs::write(
-        administrative_directory.join("cargo-berth-worktree-id"),
-        &worktree_id,
-    )
-    .expect("successor identity should write");
+    fixtures::checkout_files(&administrative_directory)
+        .expect("find the entry")
+        .write_id(&worktree_id)
+        .expect("successor identity should write");
     let scopes = serde_json::json!([{"path": format!("successors/{branch}.rs"), "kind": "file"}]);
     event["actor"]["worktree"] = serde_json::json!(worktree_id);
     event["actor"]["run"] = serde_json::json!(uuid::Uuid::now_v7().to_string());

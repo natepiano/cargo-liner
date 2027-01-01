@@ -7,6 +7,7 @@ use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::DisplacedEntries;
 use crate::ledger::LedgerError;
 use crate::ledger::RecordedIdentity;
 use crate::ledger::WorktreeAdministrativeLocator;
@@ -25,8 +26,9 @@ pub(super) enum RegisteredWorktreeIdentity {
 
 impl RegisteredWorktreeIdentity {
     /// Share the observed identity with every reader of this registry snapshot.
-    pub(super) fn observe(candidate: &WorktreeContext) -> Self {
+    pub(super) fn observe(candidate: &WorktreeContext, displaced: &mut DisplacedEntries) -> Self {
         Self::read(
+            displaced,
             candidate.common_git_directory(),
             candidate.administrative_directory(),
             candidate.worktree_kind(),
@@ -34,20 +36,21 @@ impl RegisteredWorktreeIdentity {
     }
 
     pub(super) fn prunable(common: &Path, directory: &Path) -> Self {
-        Self::read(common, directory, WorktreeKind::Linked)
+        Self::read(
+            &mut DisplacedEntries::default(),
+            common,
+            directory,
+            WorktreeKind::Linked,
+        )
     }
 
-    fn read(common: &Path, directory: &Path, kind: WorktreeKind) -> Self {
-        match RecordedIdentity::registered(common, directory, kind) {
-            Ok(RecordedIdentity::Present(id)) => Self::Resolved(id),
-            Ok(RecordedIdentity::Absent) => Self::after_not_found(directory),
-            Err(_) => Self::Unavailable,
-        }
-    }
-
-    fn after_not_found(directory: &Path) -> Self {
-        // Another command can restore the identity between the two reads.
-        match RecordedIdentity::git(directory) {
+    fn read(
+        displaced: &mut DisplacedEntries,
+        common: &Path,
+        directory: &Path,
+        kind: WorktreeKind,
+    ) -> Self {
+        match RecordedIdentity::registered(displaced, common, directory, kind) {
             Ok(RecordedIdentity::Present(id)) => Self::Resolved(id),
             Ok(RecordedIdentity::Absent) if directory.is_dir() => Self::Missing,
             Ok(RecordedIdentity::Absent) | Err(_) => Self::Unavailable,
@@ -178,20 +181,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::RegisteredWorktreeIdentity;
-    use crate::ids::WorktreeId;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
-
-    #[test]
-    fn the_registry_reads_an_identity_restored_after_not_found() -> io::Result<()> {
-        let directory = tempdir()?;
-        let id = WorktreeId::new();
-        fs::write(directory.path().join(WORKTREE_ID_FILE_NAME), id.to_string())?;
-        assert!(matches!(
-            RegisteredWorktreeIdentity::after_not_found(directory.path()),
-            RegisteredWorktreeIdentity::Resolved(found) if found == id
-        ));
-        Ok(())
-    }
 
     #[test]
     fn a_broken_identity_link_or_a_lost_git_directory_prevents_verification() -> io::Result<()> {

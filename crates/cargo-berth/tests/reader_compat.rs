@@ -110,6 +110,9 @@ impl RollbackMarkers {
     fn migrate(admin: &Path, entry: &Path) -> TestResult<Self> {
         let files = fixtures::checkout_files(admin)?;
         fs::create_dir_all(entry)?;
+        if files.legacy_identity.is_file() {
+            files.write_id(fs::read_to_string(&files.legacy_identity)?.trim())?;
+        }
         let markers = Self {
             entry: files.marker()?,
             git:   files.legacy_marker,
@@ -149,6 +152,8 @@ fn board_keeps_the_active_git_marker_with_a_damaged_entry() -> TestResult {
     let root = repository.path();
     let git_marker = root.join(".git/cargo-berth-run-id");
     let original = fs::read(&git_marker)?;
+    let files = fixtures::checkout_files(&root.join(".git"))?;
+    assert!(files.legacy_identity.is_file());
     let entry = root.join(".git/cargo-berth/main-worktree");
     if entry.is_dir() {
         fs::remove_dir_all(&entry)?;

@@ -963,12 +963,15 @@ In that measurement, the first pass wrote all entries under the ledger lock with
 The Bash hook call with this pass took 29.0 ms for 185 checkouts and 22.0 ms for 58 checkouts.
 The pass that removed 184 entries took 13.2 ms. The next pass took 11.5 ms.
 
-The current reader checks the Git identity file type before it reads the ID.
-A missing Git file selects the entry read and a linked checkout needs the `commondir` time.
-A quick edit with a Git identity adds one metadata check per lookup.
-It adds no file content read, directory list, Git process or lock.
-A complete pass lists each checkout entry to detect unfinished cleanup.
-It syncs each repair and checks for an idle Git baseline.
+A successful held edit reads the identity twice, for authorization and for the Bash baseline.
+A successful `--accept-held` check can finish after one lookup.
+Each migrated lookup opens the missing Git path, checks its metadata and reads one JSON entry.
+A linked lookup also checks the metadata of `commondir`.
+A matching entry adds no directory list, Git process, sync or mutation lock.
+A readable Git identity needs one read. Only a complete pass migrates it.
+A missing or mismatched linked entry can require recovery under the ledger lock.
+The registry shares one search across these lookups. It never waits for the recovery lock.
+A clean complete pass lists the shared entry directory once and syncs no identity files.
 The measurements above predate these changes.
 
 ### Post-Bash hook in daily use

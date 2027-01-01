@@ -9,8 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Identity readers accept a matching checkout entry when Git has no identity file (List 7478).
-  A complete pass also moves idle Bash baselines.
+- The ledger keeps checkout identities across Git directory renames and moves idle Bash baselines (List 7478).
 
 - Slow calls record pass times, reasons and remote read results (List 7534).
   They show target changes when both commits use the same known proof ref.
@@ -18,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When Git has no run marker, marker readers check the checkout entry (List 7478).
   Publication tries to remove the entry marker. Retirement removes only a marker for the released run.
   A sweep tries to remove inactive or malformed markers.
-- The ledger can restore a lost Git identity and keeps a separate Bash baseline for each checkout identity (List 7478, row A).
 
 - Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).
 - The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).

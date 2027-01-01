@@ -973,9 +973,9 @@ impl Ledger {
             ),
         };
         let worktree_context = WorktreeContext::discover(&self.paths.repository_root)?;
-        let worktree = identity::worktree_identity(&worktree_context)?;
+        let worktree = identity::ensure_locked(&worktree_context)?;
         self.conclude(transaction, |transaction| {
-            let appended = transaction.append(worktree.id, run, operation)?;
+            let appended = transaction.append(worktree, run, operation)?;
             transaction.publish(&self.paths)?;
             require_session_publication(appended.session_mapping_publication)?;
             Ok(CurrentSessionMappingRemoval::Removed)

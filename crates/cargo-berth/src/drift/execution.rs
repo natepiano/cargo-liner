@@ -558,12 +558,36 @@ impl PreLockReservations {
     }
 }
 
-fn git_operation_in_progress(invocation_directory: &Path) -> bool {
-    matches!(
-        WorktreeContext::discover(invocation_directory)
-            .map(|context| WorktreeSettlement::observe(context.administrative_directory())),
-        Ok(WorktreeSettlement::GitOperationInProgress)
-    )
+/// Post-commit drift must not create an identity during reconciliation.
+fn before_reconciliation(
+    invocation_directory: &Path,
+    request: DriftRequest,
+) -> Option<DriftOutcome> {
+    let context = WorktreeContext::discover(invocation_directory).ok()?;
+    if matches!(
+        WorktreeSettlement::observe(context.administrative_directory()),
+        WorktreeSettlement::GitOperationInProgress
+    ) {
+        return Some(DriftOutcome::NotChecked {
+            not_checked: DriftNotCheckedReason::GitOperationInProgress,
+        });
+    }
+    if matches!(
+        request.reservation,
+        DriftReservationSelection::EveryActiveForPostCommit { .. }
+    ) && matches!(
+        RecordedIdentity::observe(&context),
+        Ok(RecordedIdentity::Absent)
+    ) && matches!(
+        BerthConfig::read(&context.configuration_lookup()),
+        Ok(Enrollment::Enrolled(_))
+    ) {
+        return Some(DriftOutcome::Checked(Box::new(DriftReport::unchanged(
+            request.comparison.report_mode(),
+            &[],
+        ))));
+    }
+    None
 }
 
 /// Execute one cheap or full drift observation and reconcile any changed paths.
@@ -580,10 +604,8 @@ pub(crate) fn execute(
         },
     };
     // Check before reconciliation writes journal events or caches.
-    if git_operation_in_progress(&invocation_directory) {
-        return OutputEnvelope::drift(DriftOutcome::NotChecked {
-            not_checked: DriftNotCheckedReason::GitOperationInProgress,
-        });
+    if let Some(outcome) = before_reconciliation(&invocation_directory, request) {
+        return OutputEnvelope::drift(outcome);
     }
     let _step = GateStep::DriftComparison.enter();
     let mut dirty_files = BashObservation::default();
@@ -1209,29 +1231,14 @@ fn prepare_drift_execution(
 ) -> Result<PreparedDriftExecution, DriftExecutionError> {
     let worktree_context = repository.context();
     let bash = completed_bash_call();
-    let comparison = || comparison_readiness(worktree_context, &request);
-    let (resolved_edit_authorization, worktree_id) = match request.reservation {
-        DriftReservationSelection::EveryActiveForPostCommit { .. } => {
-            let worktree_id = match comparison()? {
-                WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
-                WorktreeComparisonReadiness::CompletedUnchanged(report) => {
-                    return Ok(PreparedDriftExecution::CompletedUnchanged(report));
-                },
-            };
-            (ledger::resolve_identity(worktree_context)?, worktree_id)
-        },
-        DriftReservationSelection::Explicit(_)
-        | DriftReservationSelection::SessionMappingOrSingleActive => {
-            let resolved_edit_authorization = ledger::resolve_identity(worktree_context)?;
-            let worktree_id = match comparison()? {
-                WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
-                WorktreeComparisonReadiness::CompletedUnchanged(report) => {
-                    return Ok(PreparedDriftExecution::CompletedUnchanged(report));
-                },
-            };
-            (resolved_edit_authorization, worktree_id)
+    let worktree_id = match comparison_readiness(worktree_context, &request)? {
+        WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
+        WorktreeComparisonReadiness::CompletedUnchanged(report) => {
+            return Ok(PreparedDriftExecution::CompletedUnchanged(report));
         },
     };
+    let resolved_edit_authorization =
+        ledger::authorization_for_identity(worktree_context, worktree_id);
     let resolved_edit_authorization = drift_authorization(
         request.reservation,
         resolved_edit_authorization,

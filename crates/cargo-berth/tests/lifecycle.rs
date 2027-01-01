@@ -356,7 +356,9 @@ mod integration_cover {
             .expect("the prepared main hook creates a cover");
         let (integration_worktree, integration_run) =
             fixtures::worktree_identity_and_marker_run(&repo.integration);
-        let main_worktree = fs::read_to_string(repo.root().join(".git/cargo-berth-worktree-id"))
+        let main_worktree = fixtures::checkout_files(&repo.root().join(".git"))
+            .expect("find the main entry")
+            .entry_id()
             .expect("main worktree identity reads");
         assert_ne!(integration_worktree, main_worktree.trim());
         assert_eq!(cover["source"]["covered_branch"], "refs/heads/integration");

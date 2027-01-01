@@ -199,12 +199,7 @@ fn baseline_path(context: &WorktreeContext) -> Option<PathBuf> {
     let directory = context.administrative_directory();
     let id = ledger::read_worktree_identity(context).ok()?;
     let entry = CheckoutEntry::for_context(context);
-    let path = entry.baseline(id);
-    let old = directory.join(LEGACY_BASELINE);
-    if old.is_file() && entry.move_baseline(&old, &path).is_err() && old.is_file() {
-        return Some(old);
-    }
-    Some(path)
+    Some(entry.baseline_path(directory, id))
 }
 
 /// Serialize marks and comparisons on the checkout baseline file.
@@ -430,6 +425,7 @@ mod tests {
     use crate::ids::WorktreeId;
     use crate::ledger;
     use crate::ledger::CheckoutEntry;
+    use crate::ledger::LEGACY_BASELINE;
     use crate::ledger::WorktreeContext;
 
     #[test]
@@ -492,7 +488,7 @@ mod tests {
             .expect("save the baseline");
         drop(storage);
         let other = CheckoutEntry::for_context(&context).baseline(WorktreeId::new());
-        let old = admin.join(super::LEGACY_BASELINE);
+        let old = admin.join(LEGACY_BASELINE);
         fs::copy(&current, &other).expect("save another identity's baseline");
         fs::copy(&current, &old).expect("save the old Git baseline");
         fs::write(admin.join(ledger::WORKTREE_ID_FILE_NAME), "invalid")

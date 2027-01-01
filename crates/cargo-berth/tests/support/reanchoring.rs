@@ -3038,16 +3038,23 @@ fn retained_tip(fixture: &RewriteFixture, id: &str) -> String {
 pub(super) fn two_rebase_history_copies_keep_owners_and_drain_their_markers() {
     let first_copy = RewriteFixture::from_repository(TWO_REBASE_HISTORY.instantiate());
     let second_copy = RewriteFixture::from_repository(TWO_REBASE_HISTORY.instantiate());
-    for path in [
-        ".git/cargo-berth/repo-instance-id",
-        ".git/cargo-berth-worktree-id",
-        ".git/worktrees/fixture-holder/cargo-berth-worktree-id",
-    ] {
-        let first_identity = fs::read_to_string(first_copy.root().join(path))
-            .expect("first copy identity should read");
-        let second_identity = fs::read_to_string(second_copy.root().join(path))
-            .expect("second copy identity should read");
-        assert_ne!(first_identity, second_identity, "copies must renew {path}");
+    let repository = ".git/cargo-berth/repo-instance-id";
+    assert_ne!(
+        fs::read(first_copy.root().join(repository)).expect("read the first repository ID"),
+        fs::read(second_copy.root().join(repository)).expect("read the second repository ID")
+    );
+    for path in [".git", ".git/worktrees/fixture-holder"] {
+        let owner = |root: &Path| {
+            fixtures::checkout_files(&root.join(path))
+                .expect("find the checkout")
+                .entry_id()
+                .expect("read the checkout ID")
+        };
+        assert_ne!(
+            owner(first_copy.root()),
+            owner(second_copy.root()),
+            "copies must renew {path}"
+        );
     }
     for fixture in [first_copy, second_copy] {
         let history: TwoRebaseHistoryState = reanchoring_templates::read_state(fixture.root());

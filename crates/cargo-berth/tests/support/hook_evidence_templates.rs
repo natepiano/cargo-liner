@@ -114,7 +114,7 @@ pub(super) const RESET_HOLDER: LedgerTemplate = saved_history("hook-reset-holder
 pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |root| {
     SAVED_LANE_WITH_HELD_FILE.restore_into(root);
     let baseline = hook_repository::begin_bash(root, "reader").and_then(|_| {
-        // The snapshot renews the Bash name. The fingerprint needs a separate rename.
+        // DirectorySnapshot::replace_text renews the Bash name. Rename HELD_FINGERPRINT separately.
         fs::rename(reader_fingerprint(root)?, root.join(HELD_FINGERPRINT))?;
         Ok(())
     });
@@ -122,7 +122,7 @@ pub(super) const HELD_BASH: LedgerTemplate = saved_history("hook-held-bash", |ro
 });
 
 pub(super) fn reader_fingerprint(root: &Path) -> TestResult<PathBuf> {
-    let id = fixtures::checkout_files(&root.join(".git"))?.id()?;
+    let id = fixtures::checkout_files(&root.join(".git"))?.entry_id()?;
     Ok(fingerprint_path(root, id.trim()))
 }
 

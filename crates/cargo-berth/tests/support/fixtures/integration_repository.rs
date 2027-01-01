@@ -16,6 +16,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use super::berth_command;
+use super::checkout_files;
 use super::constants::REPOSITORY_DIRECTORY_NAME;
 use super::constants::SESSION_ENVIRONMENT;
 use super::directory_snapshot::DirectorySnapshot;
@@ -33,7 +34,6 @@ use super::integration_constants::SECOND_RUN;
 use super::integration_constants::SLOW_CALL_LIMIT_ENVIRONMENT;
 use super::recorded_history;
 use super::repository_seed;
-use super::repository_template;
 use super::repository_template::IdentityRenewal;
 use super::repository_template::LedgerTemplate;
 use super::repository_template::RepositoryTemplate;
@@ -1158,8 +1158,7 @@ pub fn reservation_row<'board>(board: &'board Value, id: &str) -> &'board Value 
         .expect("reservation appears on board")
 }
 
-/// The worktree identity and coordination run marker berth recorded in
-/// `checkout`'s git administrative directory.
+/// Read the entry identity and the Git run marker for `checkout`.
 ///
 /// # Panics
 ///
@@ -1178,9 +1177,9 @@ pub fn worktree_identity_and_marker_run(checkout: &Path) -> (String, String) {
             .expect("linked worktree git pointer names its administrative directory");
         checkout.join(directory)
     };
-    let files = repository_template::checkout_files(&administrative_directory)
-        .expect("find the checkout files");
-    let worktree = files.id().expect("read the checkout identity");
+    let files =
+        checkout_files::for_admin(&administrative_directory).expect("find the checkout files");
+    let worktree = files.entry_id().expect("read the checkout identity");
     let run = fs::read_to_string(files.legacy_marker)
         .expect("worktree coordination marker reads")
         .trim()

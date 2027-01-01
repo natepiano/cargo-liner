@@ -6133,7 +6133,10 @@ fn observe_repository_facts(
     let evidence_read = &reconciliation_evidence_context.evidence_read;
     let _step = GateStep::MergeEvidence.enter();
     thread::scope(|scope| {
-        let worktree_registry = scope.spawn(|| WorktreeRegistry::read(repository));
+        // A registration rename can need the lock that the validation thread already holds.
+        let registry_worker =
+            (!ledger::holds_validation_lock(&worktree_context.ledger_directory()))
+                .then(|| scope.spawn(|| WorktreeRegistry::read(repository)));
         let repository_trunk =
             configured_repository_trunk(reconciliation_evidence_context.berth_config)?;
         let TargetReservationGroups {
@@ -6211,9 +6214,12 @@ fn observe_repository_facts(
         let landed_kept_work =
             landed_kept_work(reservations, &reservation_targets, &reachabilities);
         let trunk_reachability = reachabilities.remove(&repository_trunk).unwrap_or_default();
-        let worktree_registry = worktree_registry.join().map_err(|_| {
-            WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
-        })??;
+        let worktree_registry = match registry_worker {
+            Some(worker) => worker.join().map_err(|_| {
+                WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
+            })?,
+            None => WorktreeRegistry::read(repository),
+        }?;
         Ok::<_, ReconciliationBuildError>(ObservedRepositoryFacts {
             worktree_registry,
             repository_trunk,

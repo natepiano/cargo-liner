@@ -13559,7 +13559,7 @@ fn bash_preserves_files_when_identity_recovery_fails() -> TestResult {
     let identity = files.legacy_identity;
     fs::write(&old, &saved)?;
     fs::write(&record, "{")?;
-    fs::remove_file(&identity)?;
+    assert!(!identity.try_exists()?);
     let output = run_post_tool_use(root, &payload)?;
     assert_foreign_files_unavailable(&output)?;
     assert!(!identity.try_exists()?);
@@ -13580,12 +13580,11 @@ fn a_linked_checkout_without_commondir_keeps_its_saved_identity() -> TestResult 
     let files = fixtures::checkout_files(&admin)?;
     let identity = files.legacy_identity;
     let record = files.identity;
-    let original = fs::read(&identity)?;
     let saved = fs::read(&record)?;
     let mark = admin.join("commondir");
     let backup = admin.join("commondir.saved");
     fs::rename(&mark, &backup)?;
-    fs::remove_file(&identity)?;
+    assert!(!identity.try_exists()?);
 
     let hook = run_post_tool_use(&lane, &bash_payload(&lane, HOLDER_SESSION))?;
     hook_feedback(&hook, HookResponseEvent::PostToolUse, "missing commondir")?;
@@ -13600,7 +13599,8 @@ fn a_linked_checkout_without_commondir_keeps_its_saved_identity() -> TestResult 
 
     fs::rename(backup, mark)?;
     require_success(&board()?, "restore the linked identity")?;
-    assert_eq!(fs::read(identity)?, original);
+    assert_eq!(fs::read(record)?, saved);
+    assert!(!identity.try_exists()?);
     Ok(())
 }
 
@@ -13620,7 +13620,7 @@ fn bash_ignores_the_previous_checkout_with_the_same_name() -> TestResult {
     add_named_worktree(&repository, "replacement", &lane)?;
     // An older program can give the new checkout an identity before any repair.
     fs::write(
-        root.join(".git/worktrees/lane/cargo-berth-worktree-id"),
+        fixtures::checkout_files(&root.join(".git/worktrees/lane"))?.legacy_identity,
         format!("{}\n", Uuid::now_v7()),
     )?;
     assert_first_bash_claim(&lane, root)

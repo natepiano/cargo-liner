@@ -722,24 +722,59 @@ If the file is absent, the program checks the shared ledger under `<common Git d
 - The main checkout uses `main-worktree/identity.json`.
 - A linked checkout uses `worktrees/<registration name>/identity.json`.
 - The linked entry must match the modification time of `commondir`, including its fractional second.
+- For a whole-second time, the mark also includes the inode of `commondir`.
 
-The program still creates and restores the Git identity file.
-A linked checkout with a whole-second time keeps only the Git identity as proof.
-If the program cannot write the entry, the Git identity stays available.
-The next complete pass tries the repair again.
+The program creates the identity in the entry under the ledger lock.
+If creation fails, the program tries to remove the new record. Restore write access before you retry.
+Only a complete pass migrates a Git identity. It writes the entry only if it differs or is absent.
+It syncs the file and directories and reads the entry again.
+It removes the Git file only after the ID and birth mark match.
+If the program cannot write the entry, it keeps the Git file and retries on the next complete pass.
+A read-only ledger can return an existing identity. First creation requires write access.
+On a file system with only whole seconds, Git can reuse the same name, second and inode.
+In this case the replacement checkout receives the previous identity.
+
+After a Git directory rename, even the first quick check looks for the previous entry.
+The previous registration can be absent or have a different mark after name reuse.
+A unique entry and registration with the same mark permit a move to a free name.
+The replacement checkout protects the previous entry before it creates its own.
+The program moves the entire directory, including the Bash baseline and any entry marker.
+An occupied destination or an ambiguous match prevents the move.
+Keep all copies if the program cannot identify the entry.
+The journal retains the old Git directory name.
+An open holder at the same root shows `unknown` because the owner check still requires that name.
+
 A complete pass also moves an idle `cargo-berth-bash.json` to `<entry>/bash-<identity>.json`.
-If a hook holds either file lock, the pass defers the move.
+If the rename fails, the hook uses the old file while it exists.
 
 ### Repository copies that change file times
 
 A copy that includes the Git identity files keeps the identities.
 Without these files, a changed `commondir` time gives a linked checkout a new identity.
+A copy can also change the inode. A whole-second mark then changes even if the time stays the same.
 A copy of the main checkout can use its saved entry without a time check.
 Old reservations can remain open under the previous identity.
 
 1. Check the old reservations with `cargo-berth board`.
 2. Confirm that the work landed or that you no longer need it.
 3. Run `cargo-berth resolve <id> --retire-orphan --why <reason>` for each such orphan.
+
+### Return to install 27
+
+1. Stop commands and hooks that write to the repository.
+2. Verify each active identity, birth mark and run against the journal.
+3. Save the complete ledger and the Git registration directories.
+4. Restore the verified install 27 program from revision `9fd44be0915fc95dd133a2353ad7f2b8823737db`.
+5. Run `cargo-berth board --json` in each active checkout.
+6. Compare the reservation IDs, checkout IDs, run IDs and lifecycle states before you resume work.
+
+Keep the Git directory names unchanged during rollback.
+Install 27 reads main entries and fractional marks and restores the Git file.
+It cannot read a whole-second mark with an inode. It creates a new identity for that checkout.
+The previous reservation keeps its original holder.
+The new program accepts that file again on return.
+Programs before the entry reader can assign another identity.
+Use them only on repositories that still have the original Git files.
 
 ### First Bash call after a way back
 
@@ -751,12 +786,18 @@ Later calls give correct results when the program can save the baseline.
 
 ### Damaged checkout entry
 
-The error names `<entry>/identity.json`.
+The error names `<entry>/identity.json` or the registration file `commondir`.
+Restore access before you retry. Preserve the time and inode of `commondir`.
+After repository discovery, an edit hook reports an identity read failure without a permission decision.
 
-1. Preserve both identity files and the journal before repair.
-2. If the Git file contains the correct ID, run `cargo-berth board` to repair the entry.
-3. If the Git file is absent, restore the matching entry from a verified copy.
-4. Check the holder ID and run with `cargo-berth board --json`.
+1. Save the journal and all available identity files before repair.
+2. If a file occupies the entry directory, save it elsewhere and restore the directory.
+3. If the Git file contains the correct ID, run `cargo-berth board` to repair the entry.
+4. If the Git file is absent, restore the matching entry from a verified copy.
+5. Verify that the entry contains the correct ID and the Git identity file is gone.
+6. Check the holder ID and run with `cargo-berth board --json`.
+
+A successful board command can still use the Git identity when migration fails.
 
 If neither source proves the ID, keep the evidence.
 Removing the only entry can give the checkout a new identity and leave its reservations open.

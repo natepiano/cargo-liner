@@ -21,6 +21,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use super::checkout_names;
+use super::checkout_names::LEDGER_DIRECTORY_NAME;
+use super::checkout_names::LINKED;
+use super::checkout_names::MAIN;
 use super::fixture_cache;
 use super::fixture_command::FixtureCommand as Command;
 use crate::git::CommandDeadlineExt as _;
@@ -105,22 +109,26 @@ impl DirectorySnapshot {
     /// Panics when a file that contains `from` is not UTF-8 text.
     #[must_use]
     pub fn replace_text(&mut self, from: &str, to: &str) -> Vec<PathBuf> {
-        let baseline = format!("bash-{from}.json");
-        let marker = format!("run-{from}");
+        let ledger = Path::new(".git").join(LEDGER_DIRECTORY_NAME);
+        let main = ledger.join(MAIN);
+        let linked = ledger.join(LINKED);
+        let names = [
+            (checkout_names::baseline(from), checkout_names::baseline(to)),
+            (checkout_names::marker(from), checkout_names::marker(to)),
+        ];
         let mut changed = Vec::new();
         for entry in &mut self.entries {
             let SnapshotEntry::File { path, contents, .. } = entry else {
                 continue;
             };
-            let keyed = path.starts_with(".git/cargo-berth/main-worktree")
-                || path.starts_with(".git/cargo-berth/worktrees");
+            let replacement = names.iter().find(|(old, _)| {
+                path.ends_with(old) && (path.starts_with(&main) || path.starts_with(&linked))
+            });
             let replace = contents
                 .windows(from.len())
                 .any(|window| window == from.as_bytes());
-            if keyed && path.ends_with(&baseline) {
-                path.set_file_name(format!("bash-{to}.json"));
-            } else if keyed && path.ends_with(&marker) {
-                path.set_file_name(format!("run-{to}"));
+            if let Some((_, new)) = replacement {
+                path.set_file_name(new);
             } else if !replace {
                 continue;
             }

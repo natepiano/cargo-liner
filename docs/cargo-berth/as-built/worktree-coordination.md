@@ -26,42 +26,45 @@ The main checkout uses `main-worktree/` there.
 A linked checkout uses `worktrees/<name>/`, where Git assigns the name of its administrative directory.
 The table calls either directory `<entry>`.
 
-The Git directory of each checkout holds the authoritative identity and the primary run marker.
-Older programs can use both files.
+The ledger entry holds the checkout identity.
+The Git directory still holds the primary run marker.
 During rollback, the reader also checks the checkout entry if Git has no marker.
 If both files are absent, it checks Git again to catch a concurrent publication.
 A clone gets a new ledger.
 
 Git creates `commondir` when it registers a linked checkout.
 Its modification time gives the birth mark in seconds and nanoseconds.
-The mark needs nanosecond precision.
-Checks on both machines confirmed this precision on ext4 (natedev) and APFS (the Mac).
-A zero nanosecond part means the mark is unknown.
-For such a checkout the pass saves no identity, and an older record gives no recovery.
+A whole-second time also needs the inode of `commondir`.
+Install 27 cannot read this mark and creates a new identity on rollback.
+A file system with only whole seconds can reuse the name, second and inode together.
+The new checkout then inherits the previous identity.
 The main checkout needs no mark.
 
-If the Git identity file disappears, all identity readers use the saved identity when the mark matches.
-Session routing, drift comparison and the registry can read this identity without restoring the file.
-A broken link or failed read prevents creation.
-A call in that checkout can restore the Git file with the same identity.
-A missing `commondir` stops recovery for a linked checkout.
-A different mark or a missing entry gives a new identity.
-An invalid entry or a read error stops recovery.
-Creation checks the mark again after publication.
-If the mark changes, creation removes its own file and reports failure.
+A readable Git identity takes priority. Reading an identity does not migrate it.
+If Git has no identity, the reader checks the entry and its mark.
+A missing entry or a link to a missing entry target gives `NotFound`.
+Other read errors prevent creation. A broken Git identity link also prevents creation.
+A linked checkout needs a readable `commondir`.
 
-Only a complete reconciliation updates entry identities under the ledger lock.
-The pass skips matching records when no old baseline or obsolete file needs work.
-For a repair, it checks the identity and mark again.
-It writes and syncs the record and its directories.
-It reads the record again and verifies the ID and mark before cleanup.
-It removes obsolete Bash baselines and run markers.
-It tries to move the old Git baseline even when the checkout has no Bash calls.
-A busy file lock defers the move.
-It removes a linked entry only when Git's registration directory is absent.
-The main entry stays.
+Before creation, the program searches for a displaced entry with the same mark.
+The old registration can be absent or have another mark after name reuse.
+One matching entry and one registration permit a move to a free name.
+Before a replacement checkout writes its entry, it preserves the previous entry for its registered owner.
+The ledger lock protects creation and moves. The journal retains the original Git name.
+The registry shares one search and tries the lock without a wait.
+An unavailable identity preserves the Git run marker. A confirmed missing identity permits marker removal.
+
+Only a complete pass migrates a Git identity.
+It writes the entry if needed, syncs the file and directories, then verifies the ID and mark.
+It checks the Git ID again before removal.
+A remaining Git file triggers a retry, including after power loss.
+The pass also tries to remove obsolete keyed files.
+A failed baseline move leaves the Git baseline available to the hook.
+The hook and the pass use the same rename without a lock.
+The sweep keeps a displaced entry until its registration has a matching entry or no registration needs it.
+
 The journal keeps the original identity of each open reservation.
-Quick edit answers skip this work.
+Quick edits skip the sweep.
 
 | File | Role |
 | --- | --- |
@@ -77,7 +80,7 @@ Quick edit answers skip this work.
 | `replay-checkpoint.json.<uuid v7>.tmp` | Uniquely named staging path for the rename that publishes a replay checkpoint. |
 | `mutation.lock` | The single file lock every mutating verb takes. |
 | `repo-instance-id` | Identifies the ledger's repository instance. |
-| `<entry>/identity.json` | Copy of `cargo-berth-worktree-id` with the registration time for a linked checkout. |
+| `<entry>/identity.json` | Checkout identity with the registration time for a linked checkout. |
 | `cargo-berth-run-id` | Run marker in the Git directory. Removal uses a `retiring` suffix. |
 | `<entry>/run-<identity>` | Run marker that a later version can leave in the entry. |
 | `<entry>/bash-<identity>.json` | Bash comparison baseline and its lock. |
@@ -814,7 +817,8 @@ An explicit drift selection still requires an active reservation in the acting r
 A missing ownership record, no local claim or several active local claims leave the mismatch refusal in effect.
 This rule also applies to the Bash hook. It does not override an explicit `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 
-`WorktreeContext` distinguishes its two directories by type: `WorktreeAdministrativeDirectory` owns the worktree and run identity markers, `SharedLedgerDirectory` owns the journal and session mappings.
+`WorktreeAdministrativeDirectory` holds the Git run marker and any identity that awaits migration.
+`SharedLedgerDirectory` holds checkout identities, the journal and session mappings.
 
 Worktree identity is persistent, not derived from the environment. Every identified `EditAuthorization` variant therefore carries the worktree id alongside the run, created on first use by `create_or_read_worktree_id` so an invocation that precedes any claim still resolves it.
 

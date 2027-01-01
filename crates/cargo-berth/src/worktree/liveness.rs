@@ -47,6 +47,7 @@ use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::CheckoutEntry;
 use crate::ledger::ClaimHeadSnapshot;
+use crate::ledger::DisplacedEntries;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
@@ -172,8 +173,12 @@ impl WorktreeMarkerSweepContext {
         &self,
         is_active: impl Fn(WorktreeId, CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        let RegisteredWorktreeIdentity::Resolved(worktree_id) = self.identity else {
-            return self.context.sweep_unidentified_git_marker();
+        let worktree_id = match self.identity {
+            RegisteredWorktreeIdentity::Resolved(id) => id,
+            RegisteredWorktreeIdentity::Missing => {
+                return self.context.sweep_unidentified_git_marker();
+            },
+            RegisteredWorktreeIdentity::Unavailable => return Ok(()),
         };
         self.context
             .sweep_coordination_run_marker(worktree_id, |run| is_active(worktree_id, run))
@@ -331,11 +336,13 @@ impl WorktreeRegistry {
             worktree_context.common_git_directory(),
             porcelain,
         )?;
+        let mut displaced = DisplacedEntries::default();
         for registration in &mut registry.registrations {
             if matches!(registration.state, WorktreeRegistrationState::Prunable) {
                 continue;
             }
             registration.location = registered_worktree_location(
+                &mut displaced,
                 &registration.root,
                 worktree_context.common_git_directory(),
             )?;
@@ -821,6 +828,7 @@ fn registered_head(head: WorktreeHead, attachment: &mut WorktreeBranchAttachment
 }
 
 fn registered_worktree_location(
+    displaced: &mut DisplacedEntries,
     root: &Path,
     common_git_directory: &Path,
 ) -> Result<RegisteredWorktreeLocation, WorktreeRegistryError> {
@@ -831,7 +839,7 @@ fn registered_worktree_location(
         }
     })? {
         RegisteredWorktreeAvailability::Readable(context) => {
-            let identity = RegisteredWorktreeIdentity::observe(&context);
+            let identity = RegisteredWorktreeIdentity::observe(&context, displaced);
             let backlink = RegisteredWorktreeBacklink::observe(&context);
             Ok(RegisteredWorktreeLocation::Discovered {
                 context,
@@ -957,6 +965,7 @@ mod tests {
     use crate::git::RepositorySnapshot;
     use crate::ids::GitObjectId;
     use crate::ids::WorktreeKind;
+    use crate::ledger::DisplacedEntries;
     use crate::ledger::JournalEvent;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
@@ -1408,9 +1417,12 @@ mod tests {
         let worktree_context =
             WorktreeContext::discover(&repository_root).expect("main worktree should be readable");
 
-        let location =
-            registered_worktree_location(&repository_root, worktree_context.common_git_directory())
-                .expect("registered main worktree should be readable");
+        let location = registered_worktree_location(
+            &mut DisplacedEntries::default(),
+            &repository_root,
+            worktree_context.common_git_directory(),
+        )
+        .expect("registered main worktree should be readable");
 
         assert!(matches!(
             location,
@@ -1521,8 +1533,12 @@ mod tests {
         let mut registry = WorktreeRegistry::from_porcelain(root, &common, &porcelain)
             .expect("parse the registrations");
         for registration in &mut registry.registrations {
-            registration.location = registered_worktree_location(&registration.root, &common)
-                .expect("read the registration");
+            registration.location = registered_worktree_location(
+                &mut DisplacedEntries::default(),
+                &registration.root,
+                &common,
+            )
+            .expect("read the registration");
         }
         let claim: JournalEvent = serde_json::from_value(json!({
             "schema_version": 2,

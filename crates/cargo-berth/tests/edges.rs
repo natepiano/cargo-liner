@@ -1033,8 +1033,11 @@ fn readiness_for_predecessor_liveness(
         },
         ObservedPredecessorLiveness::Unknown => {
             fs::write(
-                linked_worktree_administrative_directory(predecessor_root)
-                    .join("cargo-berth-worktree-id"),
+                fixtures::checkout_files(&linked_worktree_administrative_directory(
+                    predecessor_root,
+                ))
+                .expect("find the predecessor entry")
+                .identity,
                 "invalid",
             )
             .expect("invalidate the predecessor identity");
@@ -1298,11 +1301,11 @@ fn initialized_main_copies_keep_independent_owners_and_hook_contexts() {
         GIT.stdout(second.path(), ["rev-parse", "HEAD"])
     );
     for identity in [
-        ".git/cargo-berth/repo-instance-id",
-        ".git/cargo-berth-worktree-id",
+        Path::new(".git/cargo-berth/repo-instance-id").to_owned(),
+        fixtures::main_identity_path(),
     ] {
         assert_ne!(
-            fs::read(first.path().join(identity)).expect("first identity should read"),
+            fs::read(first.path().join(&identity)).expect("first identity should read"),
             fs::read(second.path().join(identity)).expect("second identity should read")
         );
     }
@@ -1335,19 +1338,19 @@ fn integration_fixture_copies_keep_checkout_owners_and_ledger_state_private() {
     let first = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let second = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     for relative in [
-        ".git/cargo-berth/repo-instance-id",
-        ".git/cargo-berth-worktree-id",
+        Path::new(".git/cargo-berth/repo-instance-id").to_owned(),
+        fixtures::main_identity_path(),
     ] {
         assert_ne!(
-            fs::read_to_string(first.root().join(relative)).expect("first owner should read"),
+            fs::read_to_string(first.root().join(&relative)).expect("first owner should read"),
             fs::read_to_string(second.root().join(relative)).expect("second owner should read"),
         );
     }
     let linked_owner = |checkout: &Path| {
-        fs::read_to_string(
-            linked_checkout::administrative_directory(checkout).join("cargo-berth-worktree-id"),
-        )
-        .expect("linked owner should read")
+        fixtures::checkout_files(&linked_checkout::administrative_directory(checkout))
+            .expect("find the linked entry")
+            .entry_id()
+            .expect("linked owner should read")
     };
     assert_ne!(
         linked_owner(&first.integration),
@@ -2720,7 +2723,9 @@ fn predecessor_liveness_observations_have_live_edge_readiness_parity() {
         &predecessor_id,
     ));
     let identity_path =
-        linked_worktree_administrative_directory(&predecessor_root).join("cargo-berth-worktree-id");
+        fixtures::checkout_files(&linked_worktree_administrative_directory(&predecessor_root))
+            .expect("find the predecessor entry")
+            .identity;
     let baseline_journal =
         fs::read(fixture.repository.path().join(JOURNAL_PATH)).expect("pair journal should read");
     let identity = fs::read(&identity_path).expect("worktree identity should read");

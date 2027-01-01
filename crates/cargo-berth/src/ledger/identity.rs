@@ -1,23 +1,27 @@
-//! The non-recyclable identities stored beside the journal and in each worktree.
+//! Repository and checkout identities in the shared ledger.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::fs::File;
 use std::fs::OpenOptions;
-use std::io;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
-
-use uuid::Uuid;
+use std::time::Duration;
 
 use super::authorization::EditAuthorization;
 use super::authorization::ResolvedEditAuthorization;
-use super::checkout_entry::BirthMark;
+use super::birth_mark::BirthMark;
 use super::checkout_entry::CheckoutEntry;
+use super::constants::LEDGER_DIRECTORY_NAME;
+use super::constants::LOCK_FILE_NAME;
+use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::constants::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
 use super::journal::JournalReplay;
+use super::lock::MutationLock;
+use super::preparation;
+use super::renamed_entry::DisplacedEntries;
+use super::renamed_entry::Recovery;
 use super::worktree_context::WorktreeContext;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
@@ -30,6 +34,88 @@ pub(crate) struct WorktreeIdentity {
     pub(crate) id: WorktreeId,
     /// Whether this is the main or a linked worktree.
     kind:          WorktreeKind,
+}
+
+/// Read the old file first during upgrades and after a rollback.
+pub(super) enum CheckoutIdentityObservation {
+    Git(WorktreeId),
+    Entry(WorktreeId),
+    Missing(BirthMark),
+    DifferentRegistration {
+        mark:     BirthMark,
+        previous: BirthMark,
+    },
+}
+
+/// A failed read is an error. Only a missing recording lets post-commit drift stand aside.
+pub(crate) enum RecordedIdentity {
+    Present(WorktreeId),
+    Absent,
+}
+
+impl RecordedIdentity {
+    pub(crate) fn require(self, context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
+        match self {
+            Self::Present(id) => Ok(id),
+            Self::Absent => Err(LedgerError::io(
+                "read the worktree identity",
+                &CheckoutEntry::for_context(context).identity_path(),
+                ErrorKind::NotFound.into(),
+            )),
+        }
+    }
+
+    pub(crate) fn observe(context: &WorktreeContext) -> Result<Self, LedgerError> {
+        let observed = probe(
+            context.common_git_directory(),
+            context.administrative_directory(),
+            context.worktree_kind(),
+        )?;
+        Ok(Self::from_observation(observed))
+    }
+
+    pub(super) fn git(directory: &Path) -> Result<Self, LedgerError> {
+        match read_git_identity(directory) {
+            Ok(id) => Ok(Self::Present(id)),
+            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
+                Self::after_not_found(directory)
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// An older program can restore the Git file between the first read and the entry lookup.
+    fn after_not_found(directory: &Path) -> Result<Self, LedgerError> {
+        let path = directory.join(WORKTREE_ID_FILE_NAME);
+        match path.symlink_metadata() {
+            Ok(_) => read_git_identity(directory).map(Self::Present),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Absent),
+            Err(error) => Err(LedgerError::io(
+                "inspect the worktree identity",
+                &path,
+                error,
+            )),
+        }
+    }
+
+    pub(crate) fn registered(
+        displaced: &mut DisplacedEntries,
+        common: &Path,
+        directory: &Path,
+        kind: WorktreeKind,
+    ) -> Result<Self, LedgerError> {
+        recover_identity(common, directory, kind, displaced, Duration::ZERO)
+    }
+
+    const fn from_observation(observed: CheckoutIdentityObservation) -> Self {
+        match observed {
+            CheckoutIdentityObservation::Git(id) | CheckoutIdentityObservation::Entry(id) => {
+                Self::Present(id)
+            },
+            CheckoutIdentityObservation::Missing(_)
+            | CheckoutIdentityObservation::DifferentRegistration { .. } => Self::Absent,
+        }
+    }
 }
 
 pub(super) fn read_repo_instance_id(path: &Path) -> Result<RepoInstanceId, LedgerError> {
@@ -101,82 +187,49 @@ pub(super) fn read_or_create_repo_instance_id(path: &Path) -> Result<RepoInstanc
     }
 }
 
-/// Only a verified entry can restore a missing Git file.
-pub(super) enum CheckoutIdentityObservation {
-    Git(WorktreeId),
-    Entry { id: WorktreeId, mark: BirthMark },
-    Missing(BirthMark),
-    DifferentRegistration(BirthMark),
-    UnknownBirthMark(BirthMark),
-}
-
-/// A failed read is an error. Only a missing recording lets post-commit drift stand aside.
-pub(crate) enum RecordedIdentity {
-    Present(WorktreeId),
-    Absent,
-}
-
-impl RecordedIdentity {
-    pub(crate) fn require(self, context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
-        match self {
-            Self::Present(id) => Ok(id),
-            Self::Absent => Err(LedgerError::io(
-                "read the worktree identity",
-                &context
-                    .administrative_directory()
-                    .join(WORKTREE_ID_FILE_NAME),
-                ErrorKind::NotFound.into(),
-            )),
-        }
-    }
-
-    pub(crate) fn observe(context: &WorktreeContext) -> Result<Self, LedgerError> {
-        Self::registered(
-            context.common_git_directory(),
-            context.administrative_directory(),
-            context.worktree_kind(),
-        )
-    }
-
-    pub(crate) fn git(directory: &Path) -> Result<Self, LedgerError> {
-        let path = directory.join(WORKTREE_ID_FILE_NAME);
-        match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_file() => read_git_identity(directory).map(Self::Present),
-            Ok(_) => Err(LedgerError::io(
-                "read the worktree identity",
-                &path,
-                io::Error::other("expected a regular file"),
-            )),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Absent),
-            Err(error) => Err(LedgerError::io(
-                "inspect the worktree identity",
-                &path,
-                error,
-            )),
-        }
-    }
-
-    pub(crate) fn registered(
-        common: &Path,
-        directory: &Path,
-        kind: WorktreeKind,
-    ) -> Result<Self, LedgerError> {
-        Ok(match observe_checkout_identity(common, directory, kind)? {
-            CheckoutIdentityObservation::Git(id)
-            | CheckoutIdentityObservation::Entry { id, .. } => Self::Present(id),
-            CheckoutIdentityObservation::Missing(_)
-            | CheckoutIdentityObservation::DifferentRegistration(_)
-            | CheckoutIdentityObservation::UnknownBirthMark(_) => Self::Absent,
-        })
-    }
-}
-
-/// Return the identity without restoring or creating a file.
+/// Read an identity without issuing a new one.
 pub(crate) fn read_worktree_identity(context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
     RecordedIdentity::observe(context)?.require(context)
 }
 
-fn observe_checkout_identity(
+/// Recover a renamed holder without creating an identity for an unknown holder.
+pub(crate) fn recover_worktree_identity(
+    context: &WorktreeContext,
+) -> Result<WorktreeId, LedgerError> {
+    recover_identity(
+        context.common_git_directory(),
+        context.administrative_directory(),
+        context.worktree_kind(),
+        &mut DisplacedEntries::default(),
+        MUTATING_VERB_CONTENTION_TOLERANCE,
+    )?
+    .require(context)
+}
+
+fn recover_identity(
+    common: &Path,
+    directory: &Path,
+    kind: WorktreeKind,
+    displaced: &mut DisplacedEntries,
+    tolerance: Duration,
+) -> Result<RecordedIdentity, LedgerError> {
+    let observed = probe(common, directory, kind)?;
+    if kind == WorktreeKind::Linked
+        && let CheckoutIdentityObservation::Missing(mark)
+        | CheckoutIdentityObservation::DifferentRegistration { mark, .. } = observed
+    {
+        if let Recovery::Candidate(source) = displaced.find(common, mark)? {
+            serialized(common, tolerance, || {
+                DisplacedEntries::recover(common, directory, mark, &source)
+            })?;
+        }
+        // Another caller can move the entry after the first probe and before the search.
+        return probe(common, directory, kind).map(RecordedIdentity::from_observation);
+    }
+    Ok(RecordedIdentity::from_observation(observed))
+}
+
+fn probe(
     common: &Path,
     directory: &Path,
     kind: WorktreeKind,
@@ -187,7 +240,22 @@ fn observe_checkout_identity(
     }
 }
 
-/// Resolve the checkout identity and restore its Git file when necessary.
+fn serialized<T>(
+    common: &Path,
+    tolerance: Duration,
+    action: impl FnOnce() -> Result<T, LedgerError>,
+) -> Result<T, LedgerError> {
+    let ledger = common.join(LEDGER_DIRECTORY_NAME);
+    let path = ledger.join(LOCK_FILE_NAME);
+    if preparation::holds_validation_lock(&ledger) {
+        return action();
+    }
+    fs::create_dir_all(&ledger).map_err(LedgerError::io_at("create the ledger", &ledger))?;
+    let _lock = MutationLock::acquire(&path, tolerance)?;
+    action()
+}
+
+/// Resolve the checkout identity before selecting a run.
 pub(crate) fn worktree_identity(
     context: &WorktreeContext,
 ) -> Result<WorktreeIdentity, LedgerError> {
@@ -202,77 +270,58 @@ pub(crate) fn resolve_identity(
     worktree_context: &WorktreeContext,
 ) -> Result<ResolvedEditAuthorization, LedgerError> {
     let worktree_identity = worktree_identity(worktree_context)?;
-    let edit_authorization =
-        EditAuthorization::resolve_for_worktree(worktree_context, worktree_identity.id);
-    Ok(ResolvedEditAuthorization::for_edit_authorization(
+    Ok(authorization_for_identity(
+        worktree_context,
         worktree_identity.id,
-        edit_authorization,
     ))
 }
 
-/// Create the worktree's identity on first use and read it on every later one.
+/// A drift worker uses the identity that it already read without acquiring the mutation lock.
+pub(crate) fn authorization_for_identity(
+    context: &WorktreeContext,
+    id: WorktreeId,
+) -> ResolvedEditAuthorization {
+    ResolvedEditAuthorization::for_edit_authorization(
+        id,
+        EditAuthorization::resolve_for_worktree(context, id),
+    )
+}
+
 fn create_or_read_worktree_id(context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
+    if let RecordedIdentity::Present(id) = RecordedIdentity::observe(context)? {
+        return Ok(id);
+    }
+    serialized(
+        context.common_git_directory(),
+        MUTATING_VERB_CONTENTION_TOLERANCE,
+        || ensure_locked(context),
+    )
+}
+
+/// The caller holds this checkout's ledger lock.
+pub(super) fn ensure_locked(context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
+    let common = context.common_git_directory();
     let directory = context.administrative_directory();
     let kind = context.worktree_kind();
-    let observed = observe_checkout_identity(context.common_git_directory(), directory, kind)?;
-    let (id, mark) = match observed {
-        CheckoutIdentityObservation::Git(id) => return Ok(id),
-        CheckoutIdentityObservation::Entry { id, mark } => (id, mark),
+    let observed = probe(common, directory, kind)?;
+    let mark = match observed {
+        CheckoutIdentityObservation::Git(id) | CheckoutIdentityObservation::Entry(id) => {
+            return Ok(id);
+        },
         CheckoutIdentityObservation::Missing(mark)
-        | CheckoutIdentityObservation::DifferentRegistration(mark)
-        | CheckoutIdentityObservation::UnknownBirthMark(mark) => (WorktreeId::new(), mark),
+        | CheckoutIdentityObservation::DifferentRegistration { mark, .. } => mark,
     };
-    let path = directory.join(WORKTREE_ID_FILE_NAME);
-    let temporary = path.with_extension(format!("{}.tmp", Uuid::now_v7()));
-    let file = File::create_new(&temporary).map_err(LedgerError::io_at(
-        "create the worktree identity",
-        &temporary,
-    ))?;
-    let result = write_identity(file, id)
-        .and_then(|()| publish_identity(fs::hard_link(&temporary, &path), &path, id));
-    drop(fs::remove_file(temporary));
-    match result {
-        Ok(()) => {},
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+    if kind == WorktreeKind::Linked {
+        let mut displaced = DisplacedEntries::default();
+        if let Recovery::Candidate(source) = displaced.find(common, mark)? {
+            DisplacedEntries::recover(common, directory, mark, &source)?;
             return read_worktree_identity(context);
-        },
-        Err(error) => return Err(LedgerError::io("write the worktree identity", &path, error)),
-    }
-    let current_mark = BirthMark::read(directory, kind);
-    if current_mark.as_ref().ok() != Some(&mark) {
-        if read_git_identity(directory).is_ok_and(|current| current == id) {
-            drop(fs::remove_file(&path));
         }
-        current_mark?;
-        let error = io::Error::other("checkout birth mark changed");
-        return Err(LedgerError::io(
-            "verify the identity",
-            &directory.join("commondir"),
-            error,
-        ));
+        if let CheckoutIdentityObservation::DifferentRegistration { previous, .. } = observed {
+            displaced.protect(common, previous)?;
+        }
     }
-    Ok(id)
-}
-
-fn write_identity(mut file: File, id: WorktreeId) -> io::Result<()> {
-    writeln!(file, "{id}")?;
-    file.sync_all()
-}
-
-/// A hard link exposes the complete file at once. A file system without hard links needs exclusive
-/// creation.
-fn publish_identity(link: io::Result<()>, path: &Path, id: WorktreeId) -> io::Result<()> {
-    match link {
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::Unsupported | ErrorKind::PermissionDenied
-            ) =>
-        {
-            write_identity(File::create_new(path)?, id)
-        },
-        result => result,
-    }
+    CheckoutEntry::create(context, mark)
 }
 
 /// Read an existing worktree identity without creating a replacement.
@@ -293,46 +342,66 @@ fn read_git_identity(administrative_directory: &Path) -> Result<WorktreeId, Ledg
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
-    use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
 
     use tempfile::tempdir;
 
     use super::Path;
+    use super::RecordedIdentity;
+    use super::WORKTREE_ID_FILE_NAME;
     use super::WorktreeContext;
     use super::validate_repositories;
     use super::worktree_identity;
     use crate::ids::RepoInstanceId;
     use crate::ids::WorktreeId;
     use crate::ids::WorktreeKind;
-    use crate::ledger::constants::LEDGER_DIRECTORY_NAME;
+    use crate::ledger::constants::LOCK_FILE_NAME;
 
     #[test]
     fn a_read_only_ledger_keeps_the_git_file_answers() -> std::io::Result<()> {
         let directory = tempdir()?;
         fs::write(directory.path().join(".git"), "gitdir: .")?;
         let context = WorktreeContext::discover(directory.path()).expect("discover the checkout");
-        let ledger = directory.path().join(LEDGER_DIRECTORY_NAME);
+        let ledger = context.ledger_directory();
         fs::create_dir(&ledger)?;
+        let git = directory.path().join(WORKTREE_ID_FILE_NAME);
+        let saved = WorktreeId::new();
         let original = fs::metadata(&ledger)?.permissions();
         fs::set_permissions(&ledger, fs::Permissions::from_mode(0o555))?;
-        let identity = worktree_identity(&context).expect("create the Git identity");
-        let saved = super::read_git_identity(directory.path()).expect("read the identity");
-        assert_eq!(saved, identity.id);
-        fs::set_permissions(ledger, original)
+        let error = worktree_identity(&context).expect_err("first creation needs the ledger lock");
+        assert!(
+            error
+                .to_string()
+                .contains(&ledger.join(LOCK_FILE_NAME).display().to_string())
+        );
+        assert!(!git.try_exists()?);
+        fs::write(&git, saved.to_string())?;
+        let identity = worktree_identity(&context).expect("read the Git identity");
+        assert_eq!(identity.id, saved);
+        assert!(git.is_file());
+        fs::set_permissions(ledger, original)?;
+        assert_eq!(
+            worktree_identity(&context)
+                .expect("read without migration")
+                .id,
+            saved
+        );
+        assert!(git.is_file());
+        Ok(())
     }
 
     #[test]
-    fn exclusive_creation_without_hard_links() {
-        let directory = tempdir().expect("create a directory");
-        let path = directory.path().join(super::WORKTREE_ID_FILE_NAME);
+    fn the_registry_reads_an_identity_restored_after_not_found() -> std::io::Result<()> {
+        let directory = tempdir()?;
         let id = WorktreeId::new();
-        let publish = || super::publish_identity(Err(ErrorKind::Unsupported.into()), &path, id);
-        publish().expect("create the identity");
-        let saved = super::read_git_identity(directory.path()).expect("read the identity");
-        assert_eq!(saved, id);
-        let error = publish().expect_err("preserve the first file");
-        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        fs::write(directory.path().join("saved"), id.to_string())?;
+        symlink("saved", directory.path().join(WORKTREE_ID_FILE_NAME))?;
+        assert!(matches!(
+            RecordedIdentity::after_not_found(directory.path()),
+            Ok(RecordedIdentity::Present(found)) if found == id
+        ));
+        Ok(())
     }
 
     #[test]
@@ -369,6 +438,10 @@ mod tests {
         fs::create_dir_all(&administrative_directory)
             .expect("administrative directory should recreate");
         fs::write(administrative_directory.join("commondir"), "../..\n").expect("write commondir");
+        fs::File::open(administrative_directory.join("commondir"))
+            .expect("open the new registration")
+            .set_modified(std::time::UNIX_EPOCH)
+            .expect("give the registration a distinct time");
         let second_identity =
             worktree_identity(&context).expect("second identity should be created");
 

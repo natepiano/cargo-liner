@@ -7,6 +7,7 @@ use std::fmt::Formatter;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::checkout_names::IDENTITY;
 use super::journal::JournalError;
 use super::lock;
 use super::lock::MutationLockError;
@@ -350,6 +351,28 @@ impl Display for LedgerError {
             Self::SessionPublication(diagnostic) => f.write_str(diagnostic),
             Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(f),
             Self::Config(error) => write!(f, "ledger configuration failed: {error}"),
+            Self::Io(error)
+                if error
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| path.ends_with(IDENTITY)) =>
+            {
+                write!(
+                    f,
+                    "{error}. Restore access to this entry. If it is damaged, restore the matching identity.json from a verified backup."
+                )
+            },
+            Self::Io(error)
+                if error
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| path.ends_with("commondir")) =>
+            {
+                write!(
+                    f,
+                    "{error}. Restore access to commondir. Preserve its registration time and inode."
+                )
+            },
             Self::Io(error)
             | Self::Journal(JournalError::Io(error))
             | Self::Projection(ProjectionError::Io(error)) => error.fmt(f),

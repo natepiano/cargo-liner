@@ -38,36 +38,51 @@ pub(crate) fn replace(
                 temporary_path,
             ))?;
         write_temporary_file(&mut file, temporary_path, bytes)?;
-        #[cfg(test)]
-        sync_tests::observe(path, sync_tests::SyncStep::File).map_err(FileOperationError::at(
-            "sync the temporary file",
-            temporary_path,
-        ))?;
-        file.sync_all().map_err(FileOperationError::at(
-            "sync the temporary file",
-            temporary_path,
-        ))?;
+        sync_file(&file, path, temporary_path)?;
         fs::rename(temporary_path, path)
             .map_err(FileOperationError::at("replace the file", path))?;
-        let directory_error = |operation: &'static str| {
-            move |source| {
-                FileOperationError::new(
-                    format!("{operation} the directory for {}", path.display()),
-                    directory,
-                    source,
-                )
-            }
-        };
-        let parent = File::open(directory).map_err(directory_error("open"))?;
-        #[cfg(test)]
-        sync_tests::observe(path, sync_tests::SyncStep::Directory)
-            .map_err(directory_error("sync"))?;
-        parent.sync_all().map_err(directory_error("sync"))
+        sync_directory(directory, path)
     })();
     if publication.is_err() {
         std::mem::drop(fs::remove_file(temporary_path));
     }
     publication
+}
+
+/// Finish a previous publication without replacing its matching record.
+pub(super) fn sync_existing(directory: &Path, path: &Path) -> Result<(), FileOperationError> {
+    let file = File::open(path).map_err(FileOperationError::at("open the existing file", path))?;
+    sync_file(&file, path, path)?;
+    sync_directory(directory, path)
+}
+
+fn sync_file(file: &File, destination: &Path, path: &Path) -> Result<(), FileOperationError> {
+    let operation = if destination == path {
+        "sync the existing file"
+    } else {
+        "sync the temporary file"
+    };
+    #[cfg(test)]
+    sync_tests::observe(destination, sync_tests::SyncStep::File)
+        .map_err(FileOperationError::at(operation, path))?;
+    file.sync_all()
+        .map_err(FileOperationError::at(operation, path))
+}
+
+fn sync_directory(directory: &Path, path: &Path) -> Result<(), FileOperationError> {
+    let directory_error = |operation: &'static str| {
+        move |source| {
+            FileOperationError::new(
+                format!("{operation} the directory for {}", path.display()),
+                directory,
+                source,
+            )
+        }
+    };
+    let parent = File::open(directory).map_err(directory_error("open"))?;
+    #[cfg(test)]
+    sync_tests::observe(path, sync_tests::SyncStep::Directory).map_err(directory_error("sync"))?;
+    parent.sync_all().map_err(directory_error("sync"))
 }
 
 /// Replace one disposable record through a temporary file, so a reader never sees half of one.

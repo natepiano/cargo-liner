@@ -5,67 +5,47 @@ use std::fs::File;
 use std::io;
 use std::io::BufReader;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
-use libc::O_NOFOLLOW;
-use libc::O_NONBLOCK;
 use serde::Deserialize;
 use serde::Serialize;
-use uuid::Uuid;
 
+use super::birth_mark::BirthMark;
+use super::checkout_names;
+use super::checkout_names::IDENTITY;
+use super::checkout_names::LINKED;
+use super::checkout_names::MAIN;
 use super::constants::COORDINATION_RUN_MARKER_ENTRY_PREFIX;
 use super::constants::LEDGER_DIRECTORY_NAME;
 use super::constants::LEGACY_BASELINE;
+use super::constants::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
-use super::identity;
 use super::identity::CheckoutIdentityObservation;
+use super::identity::RecordedIdentity;
 use super::publication;
+use super::renamed_entry::DisplacedEntries;
 use super::worktree_context::WorktreeContext;
 use crate::ids::WorktreeId;
 use crate::ids::WorktreeKind;
 
-const LINKED: &str = "worktrees";
-const IDENTITY: &str = "identity.json";
-
 /// The ledger directory for a checkout.
-pub(crate) struct CheckoutEntry(PathBuf);
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) enum BirthMark {
-    Main,
-    Linked { seconds: i64, nanoseconds: u32 },
-}
+pub(crate) struct CheckoutEntry(pub(super) PathBuf);
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct CheckoutIdentity {
-    id:   WorktreeId,
-    mark: BirthMark,
+pub(super) struct CheckoutIdentity {
+    pub(super) id:   WorktreeId,
+    pub(super) mark: BirthMark,
 }
 
 impl BirthMark {
-    const fn usable(self) -> bool { !matches!(self, Self::Linked { nanoseconds: 0, .. }) }
-
     pub(super) fn read(directory: &Path, kind: WorktreeKind) -> Result<Self, LedgerError> {
         if kind == WorktreeKind::Main {
             return Ok(Self::Main);
         }
         let path = directory.join("commondir");
-        let failure = |error| LedgerError::io("read the checkout birth mark", &path, error);
-        let metadata = fs::metadata(&path).map_err(failure)?;
-        if !metadata.is_file() {
-            return Err(failure(io::Error::other("commondir must be a file")));
-        }
-        Ok(Self::Linked {
-            seconds:     metadata.mtime(),
-            nanoseconds: u32::try_from(metadata.mtime_nsec())
-                .map_err(io::Error::other)
-                .map_err(failure)?,
-        })
+        Self::linked(&path).map_err(LedgerError::io_at("read the checkout birth mark", &path))
     }
 }
 
@@ -78,9 +58,9 @@ impl CheckoutEntry {
         )
     }
 
-    fn new(ledger: &Path, directory: &Path, kind: WorktreeKind) -> Self {
+    pub(super) fn new(ledger: &Path, directory: &Path, kind: WorktreeKind) -> Self {
         match kind {
-            WorktreeKind::Main => Self(ledger.join("main-worktree")),
+            WorktreeKind::Main => Self(ledger.join(MAIN)),
             WorktreeKind::Linked => Self(
                 ledger
                     .join(LINKED)
@@ -89,30 +69,25 @@ impl CheckoutEntry {
         }
     }
 
+    pub(super) fn identity_path(&self) -> PathBuf { self.0.join(IDENTITY) }
+
     pub(crate) fn baseline(&self, id: WorktreeId) -> PathBuf {
-        self.0.join(format!("bash-{id}.json"))
+        self.0.join(checkout_names::baseline(id))
     }
 
     pub(super) fn run_marker(&self, id: WorktreeId) -> PathBuf {
-        self.0
-            .join(format!("{COORDINATION_RUN_MARKER_ENTRY_PREFIX}{id}"))
+        self.0.join(checkout_names::marker(id))
     }
 
-    pub(crate) fn prepare(&self) -> io::Result<()> { fs::create_dir_all(&self.0) }
+    pub(super) fn prepare(&self) -> io::Result<()> { fs::create_dir_all(&self.0) }
 
-    fn read(&self, kind: WorktreeKind) -> io::Result<CheckoutIdentity> {
-        let file = File::options()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(self.0.join(IDENTITY))?;
+    pub(super) fn read(&self, kind: WorktreeKind) -> io::Result<CheckoutIdentity> {
+        let file = File::open(self.identity_path())?;
         let identity: CheckoutIdentity = serde_json::from_reader(BufReader::new(file))?;
         match (kind, identity.mark) {
-            (WorktreeKind::Main, BirthMark::Main) => Ok(identity),
-            (WorktreeKind::Linked, BirthMark::Linked { nanoseconds, .. })
-                if nanoseconds < 1_000_000_000 =>
-            {
-                Ok(identity)
-            },
+            (WorktreeKind::Main, BirthMark::Main)
+            | (WorktreeKind::Linked, BirthMark::LinkedWholeSecond { .. })
+            | (WorktreeKind::Linked, BirthMark::Linked { .. }) => Ok(identity),
             _ => Err(io::Error::other("invalid checkout birth mark")),
         }
     }
@@ -125,80 +100,119 @@ impl CheckoutEntry {
         let mark = BirthMark::read(directory, kind)?;
         let entry = Self::new(&common.join(LEDGER_DIRECTORY_NAME), directory, kind);
         let failure =
-            |error| LedgerError::io("read the checkout entry", &entry.0.join(IDENTITY), error);
+            |error| LedgerError::io("read the checkout entry", &entry.identity_path(), error);
         let saved = match entry.read(kind) {
             Ok(saved) => saved,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                // A dangling directory link can also give NotFound.
-                for path in entry.0.ancestors().take_while(|path| *path != common) {
-                    match path.symlink_metadata() {
-                        Ok(metadata) if metadata.is_dir() => break,
-                        Ok(_) => return Err(failure(io::Error::other("expected a directory"))),
-                        Err(error) if error.kind() == ErrorKind::NotFound => {},
-                        Err(error) => return Err(failure(error)),
-                    }
-                }
                 return Ok(CheckoutIdentityObservation::Missing(mark));
             },
             Err(error) => return Err(failure(error)),
         };
-        Ok(if !mark.usable() {
-            CheckoutIdentityObservation::UnknownBirthMark(mark)
-        } else if saved.mark != mark {
-            CheckoutIdentityObservation::DifferentRegistration(mark)
+        Ok(if saved.mark != mark {
+            CheckoutIdentityObservation::DifferentRegistration {
+                mark,
+                previous: saved.mark,
+            }
         } else {
-            CheckoutIdentityObservation::Entry { id: saved.id, mark }
+            CheckoutIdentityObservation::Entry(saved.id)
         })
     }
 
-    /// The complete pass holds the ledger lock. Check the source again before cleanup.
+    pub(super) fn create(
+        context: &WorktreeContext,
+        mark: BirthMark,
+    ) -> Result<WorktreeId, LedgerError> {
+        let entry = Self::for_context(context);
+        let expected = CheckoutIdentity {
+            id: WorktreeId::new(),
+            mark,
+        };
+        let publication = entry.publish(context, &expected);
+        let published = publication.is_ok();
+        if let Err(error) = publication.and_then(|()| entry.verify(context, &expected)) {
+            if published
+                || entry
+                    .read(context.worktree_kind())
+                    .is_ok_and(|saved| saved == expected)
+            {
+                drop(fs::remove_file(entry.identity_path()));
+            }
+            return Err(error);
+        }
+        entry.remove_obsolete(expected.id);
+        Ok(expected.id)
+    }
+
+    fn verify(
+        &self,
+        context: &WorktreeContext,
+        expected: &CheckoutIdentity,
+    ) -> Result<(), LedgerError> {
+        let kind = context.worktree_kind();
+        let path = self.identity_path();
+        let failure = |error| LedgerError::io("verify the checkout identity", &path, error);
+        if self.read(kind).map_err(failure)? != *expected
+            || BirthMark::read(context.administrative_directory(), kind)? != expected.mark
+        {
+            return Err(failure(io::Error::other("checkout identity changed")));
+        }
+        Ok(())
+    }
+
+    /// The caller holds the ledger lock. Check the source again before cleanup.
     pub(crate) fn repair(context: &WorktreeContext, registered: WorktreeId) {
         let directory = context.administrative_directory();
         let kind = context.worktree_kind();
+        let git = directory.join(WORKTREE_ID_FILE_NAME);
+        let old = directory.join(LEGACY_BASELINE);
+        if !git.is_file() && !old.is_file() {
+            return;
+        }
         let Ok(mark) = BirthMark::read(directory, kind) else {
             return;
         };
-        if !mark.usable() {
-            return;
-        }
         let entry = Self::for_context(context);
         let expected = CheckoutIdentity {
             id: registered,
             mark,
         };
-        let current = || {
-            identity::read_worktree_identity(context).ok() == Some(registered)
-                && BirthMark::read(directory, kind).ok() == Some(mark)
+        let Ok(source) = RecordedIdentity::git(directory) else {
+            return;
         };
-        let old = directory.join(LEGACY_BASELINE);
-        if entry
-            .0
-            .symlink_metadata()
-            .is_ok_and(|metadata| !metadata.is_dir())
-        {
-            return;
+        if let RecordedIdentity::Present(id) = source {
+            if id != registered
+                || entry.migrate(context, &expected).is_err()
+                || entry.verify(context, &expected).is_err()
+                || !matches!(RecordedIdentity::git(directory), Ok(RecordedIdentity::Present(now)) if now == registered)
+            {
+                return;
+            }
+            if fs::remove_file(&git).is_err() {
+                return;
+            }
+            entry.remove_obsolete(id);
         }
-        let obsolete = entry.obsolete_files(registered);
-        if obsolete.is_empty()
-            && !old.is_file()
-            && entry.read(kind).is_ok_and(|saved| saved == expected)
-        {
-            return;
+        if old.is_file() && entry.read(kind).is_ok_and(|saved| saved == expected) {
+            drop(entry.baseline_path(directory, registered));
         }
-        // A stop after replacement can leave the new record visible before the sync.
-        if !current()
-            || entry.publish(context, &expected).is_err()
-            || !entry.read(kind).is_ok_and(|saved| saved == expected)
-            || !current()
-        {
-            return;
+    }
+
+    fn migrate(
+        &self,
+        context: &WorktreeContext,
+        expected: &CheckoutIdentity,
+    ) -> Result<(), LedgerError> {
+        if let Ok(saved) = self.read(context.worktree_kind()) {
+            if saved == *expected {
+                publication::sync_existing(&self.0, &self.identity_path())
+                    .map_err(LedgerError::Io)?;
+                return self.sync_parents(context);
+            }
+            if saved.mark != expected.mark {
+                DisplacedEntries::default().protect(context.common_git_directory(), saved.mark)?;
+            }
         }
-        for path in obsolete {
-            drop(fs::remove_file(path));
-        }
-        if old.is_file() {
-            drop(entry.move_baseline(&old, &entry.baseline(registered)));
-        }
+        self.publish(context, expected)
     }
 
     fn publish(
@@ -208,12 +222,26 @@ impl CheckoutEntry {
     ) -> Result<(), LedgerError> {
         self.prepare()
             .map_err(LedgerError::io_at("create the checkout entry", &self.0))?;
-        let path = self.0.join(IDENTITY);
-        let temporary = path.with_extension(format!("{}.tmp", Uuid::now_v7()));
+        let path = self.identity_path();
+        let temporary = path.with_extension("tmp");
+        // Only the lock holder writes this file. Remove a partial write before exclusive creation.
+        if let Err(error) = fs::remove_file(&temporary)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(LedgerError::io(
+                "remove the unfinished identity",
+                &temporary,
+                error,
+            ));
+        }
         let bytes = serde_json::to_vec(identity).map_err(|error| {
             LedgerError::io("encode the checkout identity", &path, error.into())
         })?;
         publication::replace(&self.0, &path, &temporary, &bytes).map_err(LedgerError::Io)?;
+        self.sync_parents(context)
+    }
+
+    fn sync_parents(&self, context: &WorktreeContext) -> Result<(), LedgerError> {
         for parent in self.0.ancestors().skip(1) {
             File::open(parent)
                 .and_then(|file| file.sync_all())
@@ -225,33 +253,36 @@ impl CheckoutEntry {
         Ok(())
     }
 
-    fn obsolete_files(&self, id: WorktreeId) -> Vec<PathBuf> {
+    fn remove_obsolete(&self, id: WorktreeId) {
         let baseline = self.baseline(id);
         let marker = self.run_marker(id);
-        self.files_matching(|name| {
-            Self::is_baseline(name)
-                || name
-                    .strip_prefix(COORDINATION_RUN_MARKER_ENTRY_PREFIX)
-                    .is_some_and(|id| id.parse::<WorktreeId>().is_ok())
-        })
-        .filter(|path| path != &baseline && path != &marker)
-        .collect()
+        for path in self
+            .files_matching(|name| {
+                Self::is_baseline(name)
+                    || name
+                        .strip_prefix(COORDINATION_RUN_MARKER_ENTRY_PREFIX)
+                        .is_some_and(|id| id.parse::<WorktreeId>().is_ok())
+            })
+            .filter(|path| path != &baseline && path != &marker)
+        {
+            drop(fs::remove_file(path));
+        }
     }
 
-    /// Never replace a baseline while a hook holds either file.
-    pub(crate) fn move_baseline(&self, old: &Path, path: &Path) -> io::Result<()> {
-        let mut options = File::options();
-        options.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
-        let source = options.open(old)?;
-        source.try_lock()?;
-        self.prepare()?;
-        let destination = match options.open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return fs::rename(old, path),
-            Err(error) => return Err(error),
-        };
-        destination.try_lock()?;
-        fs::rename(old, path)
+    /// An older program can write a newer comparison. Keep using it if the rename fails.
+    pub(crate) fn baseline_path(&self, directory: &Path, id: WorktreeId) -> PathBuf {
+        let path = self.baseline(id);
+        let old = directory.join(LEGACY_BASELINE);
+        if old.is_file()
+            && self
+                .prepare()
+                .and_then(|()| fs::rename(&old, &path))
+                .is_err()
+            && old.is_file()
+        {
+            return old;
+        }
+        path
     }
 
     pub(crate) fn baselines(&self) -> impl Iterator<Item = PathBuf> {
@@ -273,33 +304,21 @@ impl CheckoutEntry {
             .map(|file| file.path())
     }
 
-    pub(crate) fn sweep(common: &Path) {
-        let Ok(entries) = fs::read_dir(common.join(LEDGER_DIRECTORY_NAME).join(LINKED)) else {
-            return;
-        };
-        let registrations = common.join(LINKED);
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && fs::symlink_metadata(registrations.join(entry.file_name()))
-                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-            {
-                drop(fs::remove_dir_all(entry.path()));
-            }
-        }
-    }
+    pub(crate) fn sweep(common: &Path) { DisplacedEntries::sweep(common); }
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
     use std::fs;
-    use std::fs::File;
+    use std::os::unix::fs::MetadataExt;
 
     use super::CheckoutEntry;
     use super::WorktreeContext;
-    use super::identity;
     use crate::ids::WorktreeId;
+    use crate::ledger::LEGACY_BASELINE;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
+    use crate::ledger::identity;
     use crate::ledger::publication::sync_tests;
     use crate::ledger::publication::sync_tests::SyncStep;
     use crate::ledger::test_support;
@@ -308,42 +327,67 @@ mod tests {
     fn repair_keeps_only_the_current_baseline_and_marker() -> Result<(), Box<dyn Error>> {
         let root = test_support::scratch_repository();
         let context = WorktreeContext::discover(root.path())?;
-        let id = identity::worktree_identity(&context)?.id;
-        let old = WorktreeId::new();
         let entry = CheckoutEntry::for_context(&context);
-        entry.prepare()?;
+        let (failed, _) = sync_tests::record(&entry.0, Some(SyncStep::Directory), || {
+            identity::worktree_identity(&context)
+        });
+        assert!(failed.is_err());
+        assert!(!entry.identity_path().try_exists()?);
+        let id = identity::worktree_identity(&context)?.id;
+        let admin = context.administrative_directory();
+        let git = admin.join(WORKTREE_ID_FILE_NAME);
+        assert!(!git.try_exists()?);
+        fs::write(&git, id.to_string())?;
+        let original = fs::File::open(entry.identity_path())?;
+        let repair = || CheckoutEntry::repair(&context, id);
+        let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::File), repair);
+        assert_eq!(steps, [SyncStep::File]);
+        assert_eq!(fs::read_to_string(&git)?.trim(), id.to_string());
+        let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::Directory), repair);
+        assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
+        assert_eq!(fs::read_to_string(&git)?.trim(), id.to_string());
+        assert_eq!(entry.read(context.worktree_kind())?.id, id);
+        let ((), steps) = sync_tests::record(&entry.0, None, repair);
+        assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
+        assert!(!git.try_exists()?);
+
+        let ((), steps) = sync_tests::record(&entry.0, None, repair);
+        assert_eq!(steps, Vec::<SyncStep>::new());
+
+        assert_eq!(
+            entry.identity_path().metadata()?.ino(),
+            original.metadata()?.ino()
+        );
+        let old = WorktreeId::new();
         for checkout in [old, id] {
             fs::write(entry.baseline(checkout), "baseline")?;
             fs::write(entry.run_marker(checkout), "marker")?;
         }
-        let admin = context.administrative_directory();
-        let git = admin.join(WORKTREE_ID_FILE_NAME);
-        let legacy = admin.join(super::LEGACY_BASELINE);
+        let legacy = admin.join(LEGACY_BASELINE);
         fs::write(&legacy, "newer")?;
-        let repair = || CheckoutEntry::repair(&context, id);
-        let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::Directory), repair);
-        assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
-        assert_eq!(fs::read_to_string(&git)?.trim(), id.to_string());
-        assert_eq!(fs::read_to_string(&legacy)?, "newer");
-        assert!(entry.baseline(old).is_file());
-        assert!(entry.run_marker(old).is_file());
-        assert_eq!(entry.read(context.worktree_kind())?.id, id);
-
-        // Resume with a visible entry and a hook that still holds the old file.
-        let hook = File::open(&legacy)?;
-        hook.try_lock()?;
-        let ((), steps) = sync_tests::record(&entry.0, None, repair);
-        assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
+        fs::write(&git, id.to_string())?;
+        fs::remove_file(entry.identity_path())?;
+        fs::write(entry.identity_path().with_extension("tmp"), "unfinished")?;
+        repair();
         assert!(!entry.baseline(old).try_exists()?);
         assert!(!entry.run_marker(old).try_exists()?);
-        assert_eq!(fs::read_to_string(entry.baseline(id))?, "baseline");
         assert_eq!(fs::read_to_string(entry.run_marker(id))?, "marker");
-        drop(hook);
+        assert!(!git.try_exists()?);
+        assert!(!legacy.try_exists()?);
+        assert_eq!(fs::read_to_string(entry.baseline(id))?, "newer");
+
+        // An occupied destination defers the rename without another identity publication.
+        fs::remove_file(entry.baseline(id))?;
+        fs::create_dir(entry.baseline(id))?;
+        fs::write(&legacy, "newer")?;
+        let ((), steps) = sync_tests::record(&entry.0, None, repair);
+        assert_eq!(steps, Vec::<SyncStep>::new());
+        assert_eq!(fs::read_to_string(&legacy)?, "newer");
+        fs::remove_dir(entry.baseline(id))?;
         repair();
         assert!(!legacy.try_exists()?);
         assert_eq!(fs::read_to_string(entry.baseline(id))?, "newer");
 
-        fs::remove_file(&git)?;
         assert_eq!(identity::read_worktree_identity(&context)?, id);
         assert!(!git.try_exists()?);
         Ok(())

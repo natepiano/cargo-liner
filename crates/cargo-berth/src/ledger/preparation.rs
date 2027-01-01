@@ -1,13 +1,30 @@
 //! Optimistic mutation preparation with a serialized fallback under sustained contention.
 
+use std::cell::RefCell;
 use std::hash::BuildHasher;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::constants::MUTATION_PREPARATION_ATTEMPTS;
 use super::constants::MUTATION_RETRY_WINDOW_BASE_MILLISECONDS;
 use super::error::LedgerError;
 use super::lock::MutationLock;
+
+thread_local! {
+    static VALIDATION_LOCK: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
+}
+
+/// A cover can need a checkout identity during the serialized validation retry.
+pub(crate) fn holds_validation_lock(ledger: &Path) -> bool {
+    VALIDATION_LOCK.with_borrow(|held| held.parent() == Some(ledger))
+}
+
+struct ValidationLock(PathBuf);
+
+impl Drop for ValidationLock {
+    fn drop(&mut self) { VALIDATION_LOCK.replace(std::mem::take(&mut self.0)); }
+}
 
 /// Whether preparation can race another writer or already owns the mutation lock.
 enum MutationPreparation {
@@ -61,6 +78,7 @@ where
                 };
             },
             MutationPreparation::Locked(lock) => {
+                let _scope = ValidationLock(VALIDATION_LOCK.replace(lock_path.to_owned()));
                 let prepared = prepare(&mut state)?;
                 return Ok((lock, state, prepared));
             },

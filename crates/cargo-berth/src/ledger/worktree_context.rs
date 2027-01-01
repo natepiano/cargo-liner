@@ -147,7 +147,7 @@ pub(crate) enum ExistingCoordinationRun {
     Absent,
 }
 
-/// The per-worktree Git directory that owns worktree and run identity markers.
+/// The Git directory that holds the run marker and any identity awaiting migration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WorktreeAdministrativeDirectory(PathBuf);
 
@@ -576,7 +576,7 @@ impl WorktreeContext {
         }
     }
 
-    /// Without an identity, the sweep removes the Git marker and does not touch the entry.
+    /// Only a confirmed missing identity permits removal of the unidentified Git marker.
     pub(crate) fn sweep_unidentified_git_marker(&self) -> Result<(), LedgerError> {
         Self::sweep_marker(self.git_marker(), |_| false)
     }

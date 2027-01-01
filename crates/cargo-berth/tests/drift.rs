@@ -177,8 +177,6 @@ const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
 const TRACE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_TRACE";
 
-const WORKTREE_ID_PATH: &str = ".git/cargo-berth-worktree-id";
-
 const TRACING_GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ]; then
     printf '%s\n' "$2" >> "$CARGO_BERTH_TEST_GIT_TRACE"
@@ -2038,21 +2036,26 @@ fn drift_reports_an_index_lock_without_comparing_or_writing() {
 #[test]
 fn unconfigured_drift_does_not_create_a_worktree_identity() {
     let repository = scratch_repository();
-    let worktree_id_path = repository.path().join(WORKTREE_ID_PATH);
-    assert!(!worktree_id_path.exists());
+    let files =
+        fixtures::checkout_files(&repository.path().join(".git")).expect("find the checkout files");
+    assert!(!files.legacy_identity.exists());
+    assert!(!files.identity.exists());
 
     let output = drift(repository.path(), &["--full"]);
     let envelope = json_output(&output);
 
     assert_eq!(envelope["status"], "unconfigured");
-    assert!(!worktree_id_path.exists());
+    assert!(!files.legacy_identity.exists());
+    assert!(!files.identity.exists());
 }
 
 #[test]
 fn post_commit_drift_rejects_a_malformed_recorded_worktree_identity() {
     let repository = initialized_repository();
     claim(repository.path(), "file:claimed.txt", FIRST_RUN);
-    let worktree_id_path = repository.path().join(WORKTREE_ID_PATH);
+    let worktree_id_path = fixtures::checkout_files(&repository.path().join(".git"))
+        .expect("find the checkout files")
+        .legacy_identity;
     fs::write(&worktree_id_path, "not-a-worktree-identity\n")
         .expect("malformed worktree identity should write");
 

@@ -1,7 +1,9 @@
 //! Shared-ledger location, initialization, identity storage, and transactions.
 
 mod authorization;
+mod birth_mark;
 mod checkout_entry;
+pub(crate) mod checkout_names;
 mod compaction;
 mod constants;
 mod coordination_run_marker;
@@ -18,6 +20,7 @@ mod preparation;
 mod projection;
 pub(crate) mod publication;
 mod record_size;
+mod renamed_entry;
 mod replay_checkpoint;
 mod target;
 #[cfg(test)]
@@ -68,7 +71,9 @@ pub(crate) use handle::ReplayedLedgerState;
 pub(crate) use handle::TransactionValidation;
 pub(crate) use history::FINISHED_HISTORY_RETENTION;
 pub(crate) use identity::RecordedIdentity;
+pub(crate) use identity::authorization_for_identity;
 pub(crate) use identity::read_worktree_identity;
+pub(crate) use identity::recover_worktree_identity;
 pub(crate) use identity::resolve_identity;
 pub(crate) use identity::worktree_identity;
 pub(crate) use journal::AnswerSubject;
@@ -141,8 +146,10 @@ pub(crate) use ordering_repair::OrderingCycleRepair;
 pub(crate) use path::AncestorCanonicalizationError;
 pub(crate) use path::canonicalize_through_nearest_existing_ancestor;
 pub(crate) use path::normalize_absolute_path;
+pub(crate) use preparation::holds_validation_lock;
 pub(crate) use projection::JournalPosition;
 pub(crate) use projection::ReplayPosition;
+pub(crate) use renamed_entry::DisplacedEntries;
 pub(crate) use replay_checkpoint::CheckpointReservationParts;
 #[cfg(test)]
 pub(crate) use replay_checkpoint::count_checkpoint_decodes;
