@@ -1059,8 +1059,8 @@ mod tests {
             let repository = super::RepositorySnapshot::discover(root)?;
             let config = super::BerthConfig::default();
             let target = config.repository_trunk()?;
-            let purpose = super::GatePurpose::Hook {
-                phase:             super::ReferenceTransactionPhase::Prepared,
+            let purpose = GatePurpose::Hook {
+                phase:             ReferenceTransactionPhase::Prepared,
                 issuing_directory: root.to_owned(),
             };
             let result = super::evaluate_updates::<()>(&repository, &config, &purpose, |_, _| {

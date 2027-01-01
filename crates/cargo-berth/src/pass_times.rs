@@ -323,14 +323,13 @@ mod tests {
         drop(DecisionTime::start());
         let _cover = PassReason::NewCover.enter();
         let decision = DecisionTime::start();
-        {
-            let mut times = PassTimes::lock().ok_or("missing recorder")?;
-            let pass = times.passes.last_mut().ok_or("missing pass")?;
-            let super::PassState::Running(start) = &mut pass.state else {
-                return Err("missing timer".into());
-            };
-            *start = start.checked_sub(Duration::from_millis(5)).ok_or("start")?;
-        }
+        let mut times = PassTimes::lock().ok_or("missing recorder")?;
+        let pass = times.passes.last_mut().ok_or("missing pass")?;
+        let super::PassState::Running(start) = &mut pass.state else {
+            return Err("missing timer".into());
+        };
+        *start = start.checked_sub(Duration::from_millis(5)).ok_or("start")?;
+        drop(times);
         drop(decision);
         drop(DecisionTime::file_retry());
         let _file = PassReason::FileDecision.enter();
