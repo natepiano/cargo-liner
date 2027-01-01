@@ -213,7 +213,7 @@ mod tests {
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
-    use crate::ledger::constants::COORDINATION_RUN_MARKER_FILE_NAME;
+    use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
     use crate::ledger::identity;
     use crate::ledger::test_support;
     use crate::ledger::worktree_context::WorktreeContext;

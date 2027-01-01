@@ -268,6 +268,7 @@ fn assert_repeat(root: &Path, reason: &str) {
 mod integration_cover {
     use std::error::Error;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
 
     use super::ENDED_FIRST_COVER;
     use super::FIRST_RUN;
@@ -528,8 +529,6 @@ mod integration_cover {
 
     #[test]
     fn a_new_cover_gets_its_marker_when_the_entry_list_fails() -> Result<(), Box<dyn Error>> {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
         fixtures::assert_success(&repo.run(&repo.integration, &["board", "--json"]));
         let lane = repo.lane("cover-lane", "integration");

@@ -23,11 +23,11 @@ use rustix::fs::unlinkat;
 use uuid::Uuid;
 
 use super::birth_mark::Registration;
+use super::checkout_entry;
 use super::checkout_entry::CheckoutEntry;
-use super::checkout_entry::file_at;
-use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
+use super::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
+use super::checkout_names::LEDGER_DIRECTORY_NAME;
 use super::constants::COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX;
-use super::constants::LEDGER_DIRECTORY_NAME;
 use super::coordination_run_marker::CoordinationRunMarkerAtRetirement;
 use super::coordination_run_marker::CoordinationRunMarkerRemoval;
 use super::coordination_run_marker::DetachedCoordinationRunMarker;
@@ -740,7 +740,8 @@ impl WorktreeContext {
                 Err(rustix::io::Errno::NOENT) => return Ok(()),
                 other => other?,
             }
-            let result = file_at(&folder, private.as_str()).and_then(io::read_to_string);
+            let result =
+                checkout_entry::file_at(&folder, private.as_str()).and_then(io::read_to_string);
             let restore = result
                 .as_ref()
                 .map_or(true, |text| text.trim().parse().is_ok_and(active));

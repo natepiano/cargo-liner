@@ -37,6 +37,9 @@ pub(crate) use birth_mark::Registration;
 pub(crate) use checkout_entry::CheckoutEntry;
 pub(crate) use checkout_entry::CheckoutRepairs;
 pub(crate) use checkout_entry::ResolvedCheckout;
+pub(crate) use checkout_names::LEGACY_BASELINE;
+#[cfg(test)]
+pub(crate) use checkout_names::WORKTREE_ID_FILE_NAME;
 pub(crate) use compaction::JournalCompaction;
 pub(crate) use compaction::JournalCompactionError;
 pub(crate) use compaction::JournalRecords;
@@ -47,10 +50,7 @@ pub(crate) use constants::GATE_DEADLINE_ENVIRONMENT;
 pub(crate) use constants::GATE_TARGETS_FILE_NAME;
 pub(crate) use constants::HARNESS_SESSION_ENVIRONMENT;
 pub(crate) use constants::JOURNAL_FILE_NAME;
-pub(crate) use constants::LEGACY_BASELINE;
 pub(crate) use constants::MUTATING_VERB_CONTENTION_TOLERANCE;
-#[cfg(test)]
-pub(crate) use constants::WORKTREE_ID_FILE_NAME;
 pub(crate) use constants::shortened_by_environment;
 pub(crate) use coordination_run_marker::CoordinationRunMarkerRemoval;
 pub(crate) use error::FileOperationError;

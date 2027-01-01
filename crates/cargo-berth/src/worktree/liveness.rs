@@ -49,6 +49,8 @@ use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
+#[cfg(test)]
+use crate::ledger::Registration;
 use crate::ledger::ResolvedCheckout;
 use crate::ledger::WorktreeContext;
 use crate::reservation::Reservation;
@@ -167,7 +169,7 @@ impl WorktreeMarkerSweepContext {
         Self {
             context,
             attachment: WorktreeBranchAttachment::Unreported,
-            identity: RegisteredWorktreeIdentity::Resolved(id, crate::ledger::Registration::Main),
+            identity: RegisteredWorktreeIdentity::Resolved(id, Registration::Main),
         }
     }
 
@@ -1053,7 +1055,7 @@ mod tests {
                 super::WorktreeMarkerSweepContext {
                     context,
                     identity,
-                    attachment: super::WorktreeBranchAttachment::Unreported,
+                    attachment: WorktreeBranchAttachment::Unreported,
                 },
                 directory,
                 id,

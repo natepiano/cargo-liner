@@ -29,6 +29,7 @@ use crate::coordination_identity::RecoveryCommandLine;
 use crate::gate_timing::GateStep;
 use crate::git::RepositorySnapshot;
 use crate::hook;
+use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger::CheckIdentity;
 use crate::ledger::EmptyReservationScopeSet;
@@ -102,10 +103,7 @@ enum CheckDecisionError {
     /// The retained reservation set could not be replayed.
     ReservationReplay(ReservationReplayError),
     /// The process identity is stale or belongs to another worktree.
-    CoordinationIdentity(
-        Box<CoordinationIdentityRejection>,
-        Vec<crate::ids::ReservationId>,
-    ),
+    CoordinationIdentity(Box<CoordinationIdentityRejection>, Vec<ReservationId>),
     /// More than one reservation declares the edit and the caller has not selected an owner.
     AmbiguousEditHookOwners(Vec<PhaseReservationCandidate>),
 }
@@ -124,7 +122,7 @@ impl From<CoordinationIdentityValidationError> for CheckDecisionError {
 }
 
 impl CheckDecisionError {
-    fn displaced_holder(&self, id: crate::ids::ReservationId) -> bool {
+    fn displaced_holder(&self, id: ReservationId) -> bool {
         matches!(self, Self::CoordinationIdentity(_, ids) if ids.contains(&id))
     }
 

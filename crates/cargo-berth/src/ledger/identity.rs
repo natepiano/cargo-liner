@@ -10,9 +10,9 @@ use std::path::Path;
 use super::authorization::ResolvedEditAuthorization;
 use super::birth_mark::Registration;
 use super::checkout_entry::CheckoutEntry;
+use super::checkout_names::WORKTREE_ID_FILE_NAME;
 use super::constants::LOCK_FILE_NAME;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
-use super::constants::WORKTREE_ID_FILE_NAME;
 use super::error::LedgerError;
 use super::journal::JournalReplay;
 use super::lock::MutationLock;
@@ -55,13 +55,13 @@ pub(crate) enum IdentityLookup {
 
 /// Reconciliation creates a missing identity under the ledger lock.
 /// The post-commit worker only reads the identity and reports an error if it is absent.
-pub(crate) enum RecordedIdentity {
+pub(super) enum RecordedIdentity {
     Present(WorktreeId),
     Absent,
 }
 
 impl RecordedIdentity {
-    pub(crate) fn require(self, context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
+    fn require(self, context: &WorktreeContext) -> Result<WorktreeId, LedgerError> {
         match self {
             Self::Present(id) => Ok(id),
             Self::Absent => Err(LedgerError::io(
@@ -72,7 +72,7 @@ impl RecordedIdentity {
         }
     }
 
-    pub(crate) fn observe(context: &WorktreeContext) -> Result<Self, LedgerError> {
+    fn observe(context: &WorktreeContext) -> Result<Self, LedgerError> {
         Ok(match IdentityLookup::observe(context)? {
             IdentityLookup::Found(id, _) => Self::Present(id),
             IdentityLookup::Missing(_) => Self::Absent,
@@ -322,6 +322,7 @@ mod tests {
     use crate::ids::RepoInstanceId;
     use crate::ids::WorktreeId;
     use crate::ids::WorktreeKind;
+    use crate::ledger::ResolvedCheckout;
     use crate::ledger::constants::LOCK_FILE_NAME;
 
     #[test]
@@ -419,12 +420,12 @@ mod tests {
         let other = WorktreeContext::discover(&replacement)?;
         assert_eq!(super::read_worktree_identity(&owner)?, first);
         let checkouts = [
-            crate::ledger::ResolvedCheckout {
+            ResolvedCheckout {
                 context:      &owner,
                 id:           first,
                 registration: Registration::linked(&renamed.join("commondir"))?,
             },
-            crate::ledger::ResolvedCheckout {
+            ResolvedCheckout {
                 context:      &other,
                 id:           second,
                 registration: Registration::linked(&directory.join("commondir"))?,

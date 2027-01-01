@@ -157,6 +157,7 @@ pub(crate) mod sync_tests {
     use std::path::Path;
     use std::path::PathBuf;
 
+    use crate::ids::CoordinationRunId;
     use crate::ledger::WorktreeContext;
     use crate::ledger::constants::LOCK_FILE_NAME;
 
@@ -184,7 +185,7 @@ pub(crate) mod sync_tests {
         },
         ConcurrentMarker {
             path: PathBuf,
-            run:  crate::ids::CoordinationRunId,
+            run:  CoordinationRunId,
         },
     }
 
@@ -229,7 +230,7 @@ pub(crate) mod sync_tests {
 
     pub(crate) fn replace_marker_during_sync<T>(
         context: &WorktreeContext,
-        run: crate::ids::CoordinationRunId,
+        run: CoordinationRunId,
         action: impl FnOnce() -> T,
     ) -> T {
         let (output, steps) = observe_syncs(
