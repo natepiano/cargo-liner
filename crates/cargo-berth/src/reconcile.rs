@@ -2609,7 +2609,8 @@ fn read_observed_reservations(
         .map_err(|error| ReconcileError::Replay(worktree_context.journal_path(), error))
 }
 
-/// Read the reservations, and take the mutation lock only when the run marker must change.
+/// First identity creation and marker changes require the mutation lock.
+/// Read an existing identity without the lock.
 fn drift_observation_reservations_after_current_marker_sweep(
     worktree_context: &WorktreeContext,
     ledger: &Ledger,

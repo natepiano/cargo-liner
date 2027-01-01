@@ -92,7 +92,6 @@ use crate::ledger::LedgerError;
 use crate::ledger::LedgerReconciliationOutcome;
 use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
-use crate::ledger::RecordedIdentity;
 use crate::ledger::ReplayPosition;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::ReservationScopeSet;
@@ -558,36 +557,12 @@ impl PreLockReservations {
     }
 }
 
-/// Post-commit drift must not create an identity during reconciliation.
-fn before_reconciliation(
-    invocation_directory: &Path,
-    request: DriftRequest,
-) -> Option<DriftOutcome> {
-    let context = WorktreeContext::discover(invocation_directory).ok()?;
-    if matches!(
-        WorktreeSettlement::observe(context.administrative_directory()),
-        WorktreeSettlement::GitOperationInProgress
-    ) {
-        return Some(DriftOutcome::NotChecked {
-            not_checked: DriftNotCheckedReason::GitOperationInProgress,
-        });
-    }
-    if matches!(
-        request.reservation,
-        DriftReservationSelection::EveryActiveForPostCommit { .. }
-    ) && matches!(
-        RecordedIdentity::observe(&context),
-        Ok(RecordedIdentity::Absent)
-    ) && matches!(
-        BerthConfig::read(&context.configuration_lookup()),
-        Ok(Enrollment::Enrolled(_))
-    ) {
-        return Some(DriftOutcome::Checked(Box::new(DriftReport::unchanged(
-            request.comparison.report_mode(),
-            &[],
-        ))));
-    }
-    None
+fn git_operation_in_progress(invocation_directory: &Path) -> bool {
+    matches!(
+        WorktreeContext::discover(invocation_directory)
+            .map(|context| WorktreeSettlement::observe(context.administrative_directory())),
+        Ok(WorktreeSettlement::GitOperationInProgress)
+    )
 }
 
 /// Execute one cheap or full drift observation and reconcile any changed paths.
@@ -604,8 +579,10 @@ pub(crate) fn execute(
         },
     };
     // Check before reconciliation writes journal events or caches.
-    if let Some(outcome) = before_reconciliation(&invocation_directory, request) {
-        return OutputEnvelope::drift(outcome);
+    if git_operation_in_progress(&invocation_directory) {
+        return OutputEnvelope::drift(DriftOutcome::NotChecked {
+            not_checked: DriftNotCheckedReason::GitOperationInProgress,
+        });
     }
     let _step = GateStep::DriftComparison.enter();
     let mut dirty_files = BashObservation::default();
@@ -1217,7 +1194,7 @@ fn comparison_readiness(
     worktree: &WorktreeContext,
     request: &DriftRequest,
 ) -> Result<WorktreeComparisonReadiness, DriftExecutionError> {
-    let state = comparable_worktree(worktree, request)?;
+    let state = comparable_worktree(worktree)?;
     Ok(prepare_worktree_comparison(state, request.comparison))
 }
 
@@ -1811,8 +1788,6 @@ fn validated_drift_identity(
 enum WorktreeComparability {
     /// The worktree has an identity and Git has no pending operation.
     Comparable(WorktreeId),
-    /// No identity has been recorded yet for the worktree.
-    IdentityNotRecorded,
     /// Git has a pending operation, so its intermediate changes are not lane work.
     DeferredPendingOperation,
 }
@@ -1825,27 +1800,12 @@ enum WorktreeComparisonReadiness {
     CompletedUnchanged(Box<DriftReport>),
 }
 
-/// Determine whether this run can compare the current worktree now.
-///
-/// A post-commit run stands aside for a worktree with no recorded identity, and every run
-/// stands aside while Git records a rebase, merge, cherry-pick, or revert in progress.
-/// Their intermediate paths and history are not this phase's edits. This decision
-/// precedes fingerprint observation and committed-path attribution, including upstream
-/// lookup, so none of those reads can acquire or accuse paths from a pending operation.
+/// Reconciliation creates the identity. The worker only reads it.
+/// Defer comparison while Git changes the worktree.
 fn comparable_worktree(
     worktree_context: &WorktreeContext,
-    request: &DriftRequest,
 ) -> Result<WorktreeComparability, DriftExecutionError> {
-    let identity = RecordedIdentity::observe(worktree_context)?;
-    if matches!(identity, RecordedIdentity::Absent)
-        && matches!(
-            request.reservation,
-            DriftReservationSelection::EveryActiveForPostCommit { .. }
-        )
-    {
-        return Ok(WorktreeComparability::IdentityNotRecorded);
-    }
-    let worktree_id = identity.require(worktree_context)?;
+    let worktree_id = ledger::read_worktree_identity(worktree_context)?;
     Ok(
         match WorktreeOperation::observe(worktree_context.administrative_directory()) {
             WorktreeOperation::Idle => WorktreeComparability::Comparable(worktree_id),
@@ -1866,8 +1826,7 @@ fn prepare_worktree_comparison(
         WorktreeComparability::Comparable(worktree_id) => {
             WorktreeComparisonReadiness::Ready(worktree_id)
         },
-        WorktreeComparability::IdentityNotRecorded
-        | WorktreeComparability::DeferredPendingOperation => {
+        WorktreeComparability::DeferredPendingOperation => {
             WorktreeComparisonReadiness::CompletedUnchanged(Box::new(DriftReport::unchanged(
                 comparison.report_mode(),
                 &[],
@@ -2519,7 +2478,7 @@ mod tests {
     }
 
     #[test]
-    fn drift_reports_no_change_when_worktree_identity_is_not_recorded() {
+    fn drift_worker_reports_a_missing_identity_without_creating_one() {
         let worktree_comparison_fixture = WorktreeComparisonFixture::new();
         let drift_request = post_commit_request();
 
@@ -2533,15 +2492,13 @@ mod tests {
             &RecoveryCommandLine::current_process(),
             &mut BashObservation::default(),
             &mut PriorBaseline::default(),
-        )
-        .expect("missing post-commit identity should be accepted");
-
-        worktree_comparison_fixture.assert_worktree_identity_absent();
-        assert_eq!(
-            worktree_comparison_fixture.fingerprint_cache_paths(),
-            [] as [PathBuf; 0]
         );
-        assert_unchanged_empty_report(prepared);
+        assert!(matches!(
+            prepared,
+            Err(DriftExecutionError::Ledger(LedgerError::Io(error)))
+                if error.cause().kind() == ErrorKind::NotFound
+        ));
+        worktree_comparison_fixture.assert_worktree_identity_absent();
         assert_eq!(
             worktree_comparison_fixture.fingerprint_cache_paths(),
             [] as [PathBuf; 0]

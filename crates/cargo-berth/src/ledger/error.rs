@@ -66,7 +66,9 @@ impl FileOperationError {
         })
     }
 
-    pub(super) fn path(&self) -> Option<&Path> { self.path.as_deref() }
+    pub(super) fn path_or<'a>(&'a self, fallback: &'a Path) -> &'a Path {
+        self.path.as_deref().unwrap_or(fallback)
+    }
 
     pub(crate) const fn cause(&self) -> &std::io::Error { &self.source }
 

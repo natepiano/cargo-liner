@@ -3297,7 +3297,8 @@ fn release_ignores_a_detached_build_among_153_registrations() {
 }
 
 #[test]
-fn release_names_the_replacement_checkout_and_recorded_holder() {
+fn release_names_the_replacement_checkout_and_recorded_holder()
+-> Result<(), Box<dyn std::error::Error>> {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let root = repository.path();
     let history: AbsentHolderHistory = recorded_history::read(root);
@@ -3306,10 +3307,7 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
     GIT.add_worktree_without_hooks(root, &history.holder, "replacement", "HEAD");
     let admin = linked_worktree_administrative_directory(&history.holder);
     let replacement = "00000000-0000-7000-8000-000000000123";
-    fixtures::checkout_files(&admin)
-        .expect("find the entry")
-        .write_id(replacement)
-        .expect("write the identity");
+    fixtures::checkout_files(&admin)?.write_id(replacement)?;
 
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
     assert_eq!(release.status.code(), Some(USAGE_ERROR_EXIT_CODE));
@@ -3329,16 +3327,19 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
     assert_eq!(envelope["message"], expected);
     let terminal = run_berth(root, &["release", id]);
     assert_eq!(terminal.status.code(), Some(USAGE_ERROR_EXIT_CODE));
-    let path = history.holder.display();
-    let recovery = format!(
-        "The holder of open reservation {id} has no checkout. The old checkout was {old} at {path}. \
-         A copy or restore can leave the new checkout without its own identity. Verify the work. \
-         Run `cargo-berth resolve {id} --recovered` in checkout {replacement} at {path}."
-    );
-    assert_eq!(
-        terminal.stdout,
-        format!("{expected}\n{recovery}\n").as_bytes()
-    );
+    assert_eq!(terminal.stdout, format!("{expected}\n").as_bytes());
+
+    let parent = tempdir()?;
+    let (other, _, other_id) = claimed_lane(root, parent.path(), "other", 123, SECOND_RUN);
+    commit_file(&other, "other", "work", "keep the other reservation open");
+    remove_lane(root, &other);
+    let repeated = run_berth(root, &["release", id]);
+    assert_eq!(repeated.status.code(), Some(USAGE_ERROR_EXIT_CODE));
+    let text = String::from_utf8(repeated.stdout)?;
+    assert!(text.starts_with(&expected));
+    assert!(text.contains(&format!("cargo-berth resolve {other_id} --recovered")));
+    assert!(!text.contains(&format!("cargo-berth resolve {id} --recovered")));
+    Ok(())
 }
 
 #[test]

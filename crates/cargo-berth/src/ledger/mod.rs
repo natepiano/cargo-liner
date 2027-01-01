@@ -75,7 +75,6 @@ pub(crate) use handle::TransactionValidation;
 pub(crate) use history::FINISHED_HISTORY_RETENTION;
 pub(crate) use identity::CheckIdentity;
 pub(crate) use identity::IdentityLookup;
-pub(crate) use identity::RecordedIdentity;
 pub(crate) use identity::authorization_for_identity;
 pub(crate) use identity::read_worktree_identity;
 pub(crate) use identity::resolve_identity;

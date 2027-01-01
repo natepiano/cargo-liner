@@ -594,7 +594,7 @@ impl CheckoutEntry {
 
     fn migration_failure(&self, error: &LedgerError) -> RepairFailure {
         let path = match error {
-            LedgerError::Io(io) => io.path().unwrap_or(&self.0),
+            LedgerError::Io(io) => io.path_or(&self.0),
             _ => &self.0,
         };
         (path.to_owned(), error.to_string())
@@ -759,16 +759,12 @@ mod tests {
         );
     }
 
-    fn assert_repairs(
-        result: Result<super::CheckoutRepairs, super::RepairFailure>,
-        failed: Option<&std::path::Path>,
-    ) {
-        let repairs = result.expect("list all checkout entries");
+    fn assert_repairs(repairs: &super::CheckoutRepairs, failed: Option<&std::path::Path>) {
         assert!(repairs.unregistered.is_empty());
         assert_eq!(repairs.failures.len(), usize::from(failed.is_some()));
         if let Some(path) = failed {
             assert_eq!(repairs.failures[0].0, path);
-            assert!(!repairs.failures[0].1.is_empty());
+            assert_ne!(repairs.failures[0].1, "");
         }
     }
 
@@ -804,25 +800,23 @@ mod tests {
             )?;
             registrations.push((context, id, mark));
         }
-        let repair = |failed| {
-            assert_repairs(
-                CheckoutEntry::repair_all(
-                    &common,
-                    registrations
-                        .iter()
-                        .map(|(context, id, mark)| super::ResolvedCheckout {
-                            context,
-                            id: *id,
-                            registration: *mark,
-                        }),
-                    |_| false,
-                ),
-                failed,
-            );
+        let repair = || {
+            CheckoutEntry::repair_all(
+                &common,
+                registrations
+                    .iter()
+                    .map(|(context, id, mark)| super::ResolvedCheckout {
+                        context,
+                        id: *id,
+                        registration: *mark,
+                    }),
+                |_| false,
+            )
+            .map_err(|(_, error)| error)
         };
         let parent = common.parent().ok_or("missing parent")?;
-        let ((), steps) =
-            sync_tests::record(parent, Some(SyncStep::Directory), || repair(Some(&common)));
+        let (result, steps) = sync_tests::record(parent, Some(SyncStep::Directory), repair);
+        assert_repairs(&result?, Some(&common));
         assert_eq!(steps, [SyncStep::Directory]);
         for (context, id, mark) in &registrations {
             assert_eq!(
@@ -839,10 +833,9 @@ mod tests {
             assert_eq!(saved.id, *id);
             assert_eq!(saved.mark, mark.mark());
         }
-        let ((), steps) =
-            sync_tests::record(&common.join(super::LEDGER_DIRECTORY_NAME), None, || {
-                repair(None)
-            });
+        let (result, steps) =
+            sync_tests::record(&common.join(super::LEDGER_DIRECTORY_NAME), None, repair);
+        assert_repairs(&result?, None);
         assert_eq!(steps, [SyncStep::Directory, SyncStep::Directory]);
         for (context, id, _) in &registrations {
             assert!(
@@ -872,38 +865,37 @@ mod tests {
         assert!(!git.try_exists()?);
         fs::write(&git, id.to_string())?;
         let original = fs::File::open(entry.identity_path())?;
-        let repair = |failed| {
-            assert_repairs(
-                CheckoutEntry::repair_all(
-                    context.common_git_directory(),
-                    std::iter::once(super::ResolvedCheckout {
-                        context: &context,
-                        id,
-                        registration: Registration::Main,
-                    }),
-                    |_| false,
-                ),
-                failed,
-            );
+        let repair = || {
+            CheckoutEntry::repair_all(
+                context.common_git_directory(),
+                std::iter::once(super::ResolvedCheckout {
+                    context: &context,
+                    id,
+                    registration: Registration::Main,
+                }),
+                |_| false,
+            )
+            .map_err(|(_, error)| error)
         };
         let identity = entry.identity_path();
-        let ((), steps) =
-            sync_tests::record(&entry.0, Some(SyncStep::File), || repair(Some(&identity)));
+        let (result, steps) = sync_tests::record(&entry.0, Some(SyncStep::File), repair);
+        assert_repairs(&result?, Some(&identity));
         assert_eq!(steps, [SyncStep::File]);
         assert_eq!(fs::read_to_string(&git)?.trim(), id.to_string());
-        let ((), steps) = sync_tests::record(&entry.0, Some(SyncStep::Directory), || {
-            repair(Some(&entry.0))
-        });
+        let (result, steps) = sync_tests::record(&entry.0, Some(SyncStep::Directory), repair);
+        assert_repairs(&result?, Some(&entry.0));
         assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
         assert_eq!(fs::read_to_string(&git)?.trim(), id.to_string());
         let saved = entry.read()?;
         assert_eq!(saved.id, id);
         assert_eq!(saved.mark, Registration::Main.mark());
-        let ((), steps) = sync_tests::record(&entry.0, None, || repair(None));
+        let (result, steps) = sync_tests::record(&entry.0, None, repair);
+        assert_repairs(&result?, None);
         assert_eq!(steps, [SyncStep::File, SyncStep::Directory]);
         assert!(!git.try_exists()?);
 
-        let ((), steps) = sync_tests::record(&entry.0, None, || repair(None));
+        let (result, steps) = sync_tests::record(&entry.0, None, repair);
+        assert_repairs(&result?, None);
         assert_eq!(steps, Vec::<SyncStep>::new());
 
         assert_eq!(
@@ -920,7 +912,7 @@ mod tests {
         fs::write(&git, id.to_string())?;
         fs::remove_file(entry.identity_path())?;
         fs::write(entry.identity_path().with_extension("tmp"), "unfinished")?;
-        repair(None);
+        assert_repairs(&repair()?, None);
         assert!(!entry.baseline(old).try_exists()?);
         assert!(!entry.run_marker(old).try_exists()?);
         assert_eq!(fs::read_to_string(entry.run_marker(id))?, "marker");
@@ -932,11 +924,12 @@ mod tests {
         fs::remove_file(entry.baseline(id))?;
         fs::create_dir(entry.baseline(id))?;
         fs::write(&legacy, "newer")?;
-        let ((), steps) = sync_tests::record(&entry.0, None, || repair(None));
+        let (result, steps) = sync_tests::record(&entry.0, None, repair);
+        assert_repairs(&result?, None);
         assert_eq!(steps, Vec::<SyncStep>::new());
         assert_eq!(fs::read_to_string(&legacy)?, "newer");
         fs::remove_dir(entry.baseline(id))?;
-        repair(None);
+        assert_repairs(&repair()?, None);
         assert!(!legacy.try_exists()?);
         assert_eq!(fs::read_to_string(entry.baseline(id))?, "newer");
 

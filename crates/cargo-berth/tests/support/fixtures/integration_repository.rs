@@ -254,12 +254,6 @@ impl IntegrationRepository {
             &integration,
             ["commit", "--quiet", "-m", "integration start"],
         );
-        // Create the linked identity before the template copies renew their owners.
-        exit_code::assert_success(&berth_output(
-            executable,
-            &integration,
-            &["board", "--json"],
-        ));
     }
 
     /// Copy an initialized `main` template with its berth policy already committed.

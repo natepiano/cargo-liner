@@ -2341,6 +2341,35 @@ fn explicit_reservation_widens_its_holder_until_release() {
 }
 
 #[test]
+fn first_linked_commit_claims_the_remaining_untracked_file() -> Result<(), Box<dyn Error>> {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir()?;
+    let lane = add_worktree(root, parent.path(), "lane");
+    let files = fixtures::checkout_files(&root.join(".git/worktrees/lane"))?;
+    assert!(!files.identity.try_exists()?);
+    assert!(!files.legacy_identity.try_exists()?);
+    assert!(journal_events(root, "claim").is_empty());
+
+    fs::write(lane.join("first.txt"), "commit this file\n")?;
+    fs::write(lane.join("second.txt"), "keep this file\n")?;
+    git(&lane, &["add", "first.txt"]);
+    git(&lane, &["commit", "--quiet", "-m", "add the first file"]);
+
+    let claims = journal_events(root, "claim");
+    assert_eq!(claims.len(), 1);
+    let claim = &claims[0];
+    assert_eq!(claim["actor"]["worktree"], files.entry_id()?);
+    assert_eq!(claim["source"]["kind"], "first_touch");
+    assert!(claim["scopes"].as_array().is_some_and(|scopes| {
+        scopes
+            .iter()
+            .any(|scope| scope["kind"] == "file" && scope["path"] == "second.txt")
+    }));
+    Ok(())
+}
+
+#[test]
 fn post_write_drift_creates_a_first_touch_reservation_when_none_exists() {
     let repository = initialized_repository();
     fs::write(repository.path().join("written-by-bash.rs"), "new\n")
