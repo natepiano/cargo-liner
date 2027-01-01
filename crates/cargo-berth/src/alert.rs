@@ -178,6 +178,7 @@ pub(crate) enum Alert {
         cause:                CoverCause,
     },
     /// A checkout matches the missing holder's branch, path, or registration name.
+    /// Its HEAD contains the reservation's last recorded commit.
     HolderWithoutCheckout {
         #[serde(skip)]
         caller:         bool,

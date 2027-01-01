@@ -37,6 +37,7 @@ use crate::git;
 use crate::git::GitError;
 use crate::git::HeadAttachment;
 use crate::git::ObservedWorktreeHead;
+use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeHeadComparison;
 use crate::ids::CoordinationRunId;
@@ -54,6 +55,8 @@ use crate::ledger::Registration;
 use crate::ledger::ResolvedCheckout;
 use crate::ledger::WorktreeContext;
 use crate::reservation::Reservation;
+use crate::reservation::ReservationLifecycle;
+use crate::reservation::phase_boundary;
 
 /// Whether the worktree that owns a retained reservation can be validated now.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -158,6 +161,7 @@ enum RegisteredWorktreeLocation {
 
 /// One worktree context and identity observed for marker retention in this pass.
 pub(crate) struct WorktreeMarkerSweepContext {
+    head:       WorktreeHead,
     attachment: WorktreeBranchAttachment,
     context:    WorktreeContext,
     identity:   RegisteredWorktreeIdentity,
@@ -174,6 +178,7 @@ impl WorktreeMarkerSweepContext {
         Self {
             context,
             attachment: WorktreeBranchAttachment::Unreported,
+            head: WorktreeHead::Unavailable,
             identity: RegisteredWorktreeIdentity::Resolved(id, Registration::Main),
         }
     }
@@ -190,18 +195,43 @@ impl WorktreeMarkerSweepContext {
             return CheckoutRecovery::NoCandidate;
         }
         let root: &Path = reservation.worktree_root().as_ref();
-        all.iter()
-            .find(|item| matches!(
+        let tip = match reservation.lifecycle() {
+            ReservationLifecycle::Outstanding { protected_tip } => protected_tip.as_ref(),
+            ReservationLifecycle::Active => phase_boundary::recorded_claim_tip(reservation),
+            ReservationLifecycle::Released { .. } => return CheckoutRecovery::NoCandidate,
+        };
+        let mut fallback = CheckoutRecovery::NoCandidate;
+        for item in all {
+            let branch_matches = matches!(
                 (&item.attachment, reservation.head_snapshot()),
-                (WorktreeBranchAttachment::Attached(branch), ClaimHeadSnapshot::Branch { full_ref, .. }) if branch == full_ref
-            ))
-            .or_else(|| all.iter().find(|item| item.context.repository_root() == root))
-            .or_else(|| {
-                all.iter().find(|item| {
-                    item.context.administrative_locator() == reservation.worktree_locator()
-                })
-            })
-            .map_or(CheckoutRecovery::NoCandidate, CheckoutRecovery::Candidate)
+                (WorktreeBranchAttachment::Attached(branch), ClaimHeadSnapshot::Branch { full_ref, .. })
+                    if branch == full_ref
+            );
+            let path_matches = item.context.repository_root() == root;
+            if !branch_matches
+                && !path_matches
+                && item.context.administrative_locator() != reservation.worktree_locator()
+            {
+                continue;
+            }
+            let WorktreeHead::Resolved(head) = &item.head else {
+                continue;
+            };
+            // The ancestry check compares equal commits before it starts Git.
+            if !matches!(
+                git::reachability(item.context.repository_root(), tip, head),
+                Ok(Reachability::Ancestor)
+            ) {
+                continue;
+            }
+            if branch_matches {
+                return CheckoutRecovery::Candidate(item);
+            }
+            if path_matches || matches!(fallback, CheckoutRecovery::NoCandidate) {
+                fallback = CheckoutRecovery::Candidate(item);
+            }
+        }
+        fallback
     }
 
     pub(crate) fn recovery_message(&self, reservation: &Reservation) -> String {
@@ -692,6 +722,7 @@ impl WorktreeRegistry {
                     context, identity, ..
                 } if context.common_git_directory() == common_git_directory => {
                     Some(WorktreeMarkerSweepContext {
+                        head:       registration.head.clone(),
                         attachment: registration.attachment.clone(),
                         context:    context.clone(),
                         identity:   *identity,
@@ -1078,6 +1109,7 @@ mod tests {
                     context,
                     identity,
                     attachment: WorktreeBranchAttachment::Unreported,
+                    head: WorktreeHead::Unavailable,
                 },
                 directory,
                 id,

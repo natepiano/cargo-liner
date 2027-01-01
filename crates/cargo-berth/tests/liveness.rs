@@ -3334,7 +3334,7 @@ fn release_names_the_replacement_checkout_and_recorded_holder()
     let (other, _, other_id) = claimed_lane(root, parent.path(), "other", 123, SECOND_RUN);
     commit_file(&other, "other", "work", "keep the other reservation open");
     remove_lane(root, &other);
-    GIT.add_worktree_without_hooks(root, &other, "other-replacement", "HEAD");
+    GIT.add_worktree_without_hooks(root, &other, "other-replacement", "lane-other");
     let repeated = run_berth(root, &["release", id]);
     assert_eq!(repeated.status.code(), Some(USAGE_ERROR_EXIT_CODE));
     let text = String::from_utf8(repeated.stdout)?;
@@ -4659,6 +4659,14 @@ fn check_name_reuse(remove: impl Fn(&Path, &Path), reserve: bool) {
     );
     if let Some(id) = reservation {
         let response = json_output(&replacement_board);
+        assert!(
+            response["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("read alerts")
+                .iter()
+                .all(|alert| alert["kind"] != "holder_without_checkout"
+                    || alert["reservation_id"] != id)
+        );
         let snapshot = board_reservation_snapshot(&response["payload"]["data"], &id);
         assert_eq!(snapshot["holder"]["worktree_id"], original);
         assert_archived(root, &original);
@@ -4790,6 +4798,7 @@ fn the_first_edit_after_a_copy_keeps_work_and_retires_an_empty_holder() {
     let (empty, _, ended) = claimed_lane(root, parent.path(), "empty", 123, FIRST_RUN);
     let (lane, owner, id) = claimed_lane(root, parent.path(), "work", 456, SECOND_RUN);
     commit_file(&lane, "work", "new", "keep the work");
+    fs::write(lane.join("work"), "unfinished").expect("leave an uncommitted edit");
     complete_pass(root);
 
     let copy = parent.path().join("copy");

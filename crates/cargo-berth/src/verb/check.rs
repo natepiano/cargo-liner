@@ -671,19 +671,21 @@ impl CheckInputs {
             // A copy can retain a marker or session from another path.
             if let CheckDecisionError::CoordinationIdentity(rejection, ids) = &mut error
                 && let Some(run) = rejection.displaced_run()
-                && let Ok(registry) = WorktreeRegistry::read(&repository)
             {
-                let contexts =
-                    registry.marker_sweep_contexts(worktree_context.common_git_directory());
+                let contexts = WorktreeRegistry::read(&repository).map(|registry| {
+                    registry.marker_sweep_contexts(worktree_context.common_git_directory())
+                });
                 ids.extend(
                     reservations
                         .iter()
                         .filter(|r| r.is_active_for_coordination_run(run))
-                        .filter(|r| {
-                            matches!(
-                                WorktreeMarkerSweepContext::recovery_candidate(&contexts, r),
+                        .filter(|r| match &contexts {
+                            Ok(all) => matches!(
+                                WorktreeMarkerSweepContext::recovery_candidate(all, r),
                                 CheckoutRecovery::Candidate(_)
-                            )
+                            ),
+                            // Let reconciliation decide for every active reservation of this run.
+                            Err(_) => true,
                         })
                         .map(Reservation::id),
                 );

@@ -836,7 +836,9 @@ Preserved modification times and links cannot transfer an identity.
 An open reservation keeps its holder until recovery. The same rule applies when a tool replaces `commondir`.
 The `holder_without_checkout` alert requires a possible replacement for the missing holder.
 A registered checkout must match the recorded branch, path, or Git registration name (`worktrees/<name>`).
-The recovery message names that checkout. Removal alone gives no such alert.
+The checkout's HEAD must equal or descend from the reservation's last recorded commit.
+If Git cannot confirm this, the checkout does not qualify.
+The recovery message names the qualifying checkout. Removal alone gives no such alert.
 
 1. Run `cargo-berth board --json`.
 2. Match the old checkout and the reservation to the surviving work.
