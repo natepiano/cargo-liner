@@ -37,6 +37,7 @@ use crate::git;
 use crate::git::GitError;
 use crate::git::HeadAttachment;
 use crate::git::ObservedWorktreeHead;
+use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeHeadComparison;
 use crate::ids::CoordinationRunId;
@@ -45,13 +46,17 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
-use crate::ledger::CheckoutEntry;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
+#[cfg(test)]
+use crate::ledger::Registration;
+use crate::ledger::ResolvedCheckout;
 use crate::ledger::WorktreeContext;
 use crate::reservation::Reservation;
+use crate::reservation::ReservationLifecycle;
+use crate::reservation::phase_boundary;
 
 /// Whether the worktree that owns a retained reservation can be validated now.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -156,14 +161,108 @@ enum RegisteredWorktreeLocation {
 
 /// One worktree context and identity observed for marker retention in this pass.
 pub(crate) struct WorktreeMarkerSweepContext {
-    context:  WorktreeContext,
-    identity: RegisteredWorktreeIdentity,
+    head:       WorktreeHead,
+    attachment: WorktreeBranchAttachment,
+    context:    WorktreeContext,
+    identity:   RegisteredWorktreeIdentity,
+}
+
+pub(crate) enum CheckoutRecovery<'a> {
+    Candidate(&'a WorktreeMarkerSweepContext),
+    NoCandidate,
 }
 
 impl WorktreeMarkerSweepContext {
-    pub(crate) fn repair_entry(&self) {
-        if let RegisteredWorktreeIdentity::Resolved(id) = self.identity {
-            CheckoutEntry::repair(&self.context, id);
+    #[cfg(test)]
+    pub(crate) const fn for_main_test(context: WorktreeContext, id: WorktreeId) -> Self {
+        Self {
+            context,
+            attachment: WorktreeBranchAttachment::Unreported,
+            head: WorktreeHead::Unavailable,
+            identity: RegisteredWorktreeIdentity::Resolved(id, Registration::Main),
+        }
+    }
+
+    pub(crate) fn recovery_candidate<'a>(
+        all: &'a [Self],
+        reservation: &Reservation,
+    ) -> CheckoutRecovery<'a> {
+        if all
+            .iter()
+            .filter_map(Self::resolved_checkout)
+            .any(|c| c.id == reservation.actor().worktree)
+        {
+            return CheckoutRecovery::NoCandidate;
+        }
+        let root: &Path = reservation.worktree_root().as_ref();
+        let tip = match reservation.lifecycle() {
+            ReservationLifecycle::Outstanding { protected_tip } => protected_tip.as_ref(),
+            ReservationLifecycle::Active => phase_boundary::recorded_claim_tip(reservation),
+            ReservationLifecycle::Released { .. } => return CheckoutRecovery::NoCandidate,
+        };
+        let mut fallback = CheckoutRecovery::NoCandidate;
+        for item in all {
+            let branch_matches = matches!(
+                (&item.attachment, reservation.head_snapshot()),
+                (WorktreeBranchAttachment::Attached(branch), ClaimHeadSnapshot::Branch { full_ref, .. })
+                    if branch == full_ref
+            );
+            let path_matches = item.context.repository_root() == root;
+            if !branch_matches
+                && !path_matches
+                && item.context.administrative_locator() != reservation.worktree_locator()
+            {
+                continue;
+            }
+            let WorktreeHead::Resolved(head) = &item.head else {
+                continue;
+            };
+            // The ancestry check compares equal commits before it starts Git.
+            if !matches!(
+                git::reachability(item.context.repository_root(), tip, head),
+                Ok(Reachability::Ancestor)
+            ) {
+                continue;
+            }
+            if branch_matches {
+                return CheckoutRecovery::Candidate(item);
+            }
+            if path_matches || matches!(fallback, CheckoutRecovery::NoCandidate) {
+                fallback = CheckoutRecovery::Candidate(item);
+            }
+        }
+        fallback
+    }
+
+    pub(crate) fn recovery_message(&self, reservation: &Reservation) -> String {
+        let root: &Path = reservation.worktree_root().as_ref();
+        let path = self.context.repository_root().display();
+        let location = self.resolved_checkout().map_or_else(
+            || format!("the checkout at {path}"),
+            |checkout| format!("checkout {} at {path}", checkout.id),
+        );
+        let id = reservation.id();
+        let old = reservation.actor().worktree;
+        let root = root.display();
+        format!(
+            "The holder of open reservation {id} has no checkout. The old checkout was {old} at {root}. A copy or restore can leave the new checkout without its own identity. Verify that {location} contains the work of this reservation, also the work without a commit. If it does, run `cargo-berth resolve {id} --recovered` there. If it does not, restore the old checkout."
+        )
+    }
+
+    pub(crate) fn administrative_directory(&self) -> &Path {
+        self.context.administrative_directory()
+    }
+
+    pub(crate) const fn resolved_checkout(&self) -> Option<ResolvedCheckout<'_>> {
+        match self.identity {
+            RegisteredWorktreeIdentity::Resolved(id, registration) => Some(ResolvedCheckout {
+                context: &self.context,
+                id,
+                registration,
+            }),
+            RegisteredWorktreeIdentity::Missing(_) | RegisteredWorktreeIdentity::Unavailable => {
+                None
+            },
         }
     }
 
@@ -172,11 +271,29 @@ impl WorktreeMarkerSweepContext {
         &self,
         is_active: impl Fn(WorktreeId, CoordinationRunId) -> bool,
     ) -> Result<(), LedgerError> {
-        let RegisteredWorktreeIdentity::Resolved(worktree_id) = self.identity else {
-            return self.context.sweep_unidentified_git_marker();
+        let (worktree_id, mark) = match self.identity {
+            RegisteredWorktreeIdentity::Resolved(id, mark) => (id, mark),
+            RegisteredWorktreeIdentity::Missing(saved) => {
+                if matches!(RegisteredWorktreeIdentity::observe(&self.context), RegisteredWorktreeIdentity::Missing(now) if now == saved)
+                {
+                    return self.context.sweep_unidentified_git_marker(saved);
+                }
+                return Ok(());
+            },
+            RegisteredWorktreeIdentity::Unavailable => return Ok(()),
         };
+        if mark
+            .verify(self.context.administrative_directory())
+            .is_err()
+        {
+            return Ok(());
+        }
+        let entry = mark.checkout(&self.context);
+        if entry.check_directory().is_err() {
+            return Ok(());
+        }
         self.context
-            .sweep_coordination_run_marker(worktree_id, |run| is_active(worktree_id, run))
+            .sweep_checkout_markers(mark, worktree_id, |run| is_active(worktree_id, run))
     }
 }
 
@@ -197,7 +314,7 @@ impl WorktreeRegistration {
     const fn resolved_identity(&self) -> Option<WorktreeId> {
         match self.location {
             RegisteredWorktreeLocation::Discovered {
-                identity: RegisteredWorktreeIdentity::Resolved(identity),
+                identity: RegisteredWorktreeIdentity::Resolved(identity, _),
                 ..
             } => Some(identity),
             RegisteredWorktreeLocation::Discovered { .. }
@@ -240,6 +357,7 @@ impl WorktreeRegistration {
 
     fn holder_presence(
         &self,
+        common: &Path,
         lookup: impl FnOnce(&Path) -> Result<PathBuf, String>,
         reservation: &Reservation,
     ) -> ReservationHolderPresence {
@@ -267,7 +385,7 @@ impl WorktreeRegistration {
                             directory.display()
                         ));
                     }
-                    RegisteredWorktreeIdentity::prunable(&directory)
+                    RegisteredWorktreeIdentity::prunable(common, &directory)
                 } else {
                     RegisteredWorktreeIdentity::Unavailable
                 };
@@ -275,7 +393,7 @@ impl WorktreeRegistration {
             },
         };
         let reason = match identity {
-            RegisteredWorktreeIdentity::Resolved(id) => {
+            RegisteredWorktreeIdentity::Resolved(id, _) => {
                 if id != reservation.actor().worktree {
                     return ReservationHolderPresence::Absent;
                 }
@@ -287,7 +405,7 @@ impl WorktreeRegistration {
             RegisteredWorktreeIdentity::Unavailable => {
                 "cannot read the cargo-berth identity".to_owned()
             },
-            RegisteredWorktreeIdentity::Missing => {
+            RegisteredWorktreeIdentity::Missing(_) => {
                 let holder: &Path = reservation.worktree_root().as_ref();
                 if matches!(self.attachment, WorktreeBranchAttachment::UnreadableHead) {
                     "no cargo-berth identity, and its HEAD cannot be read".to_owned()
@@ -305,7 +423,7 @@ impl WorktreeRegistration {
                 }
             },
         };
-        let advice = if matches!(identity, RegisteredWorktreeIdentity::Missing)
+        let advice = if matches!(identity, RegisteredWorktreeIdentity::Missing(_))
             && matches!(self.location, RegisteredWorktreeLocation::Discovered { .. })
             && self.root.is_dir()
         {
@@ -381,7 +499,7 @@ impl WorktreeRegistry {
     }
 
     /// Integration without a checkpoint counts every registration, including one with
-    /// `RegisteredWorktreeIdentity::Missing`.
+    /// `RegisteredWorktreeIdentity::Missing(_)`.
     pub(crate) fn holder_identity_presence(&self, holder: WorktreeId) -> HolderIdentityPresence {
         Self::identity_presence(self.registrations.iter(), holder)
     }
@@ -400,7 +518,7 @@ impl WorktreeRegistry {
                     .get_or_init(|| git::registration_directory(common, &mut blockers))
                     .lookup(common, root)
             };
-            match registration.holder_presence(lookup, reservation) {
+            match registration.holder_presence(common, lookup, reservation) {
                 ReservationHolderPresence::Live => return ReservationHolderPresence::Live,
                 ReservationHolderPresence::Absent => {},
                 ReservationHolderPresence::Unverifiable(detail) => blockers.push(detail),
@@ -421,16 +539,16 @@ impl WorktreeRegistry {
         for registration in registrations {
             match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    identity: RegisteredWorktreeIdentity::Resolved(identity, _),
                     ..
                 } if *identity == holder => return HolderIdentityPresence::Live,
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Resolved(_),
+                    identity: RegisteredWorktreeIdentity::Resolved(..),
                     ..
                 } => {},
                 RegisteredWorktreeLocation::Discovered {
                     identity:
-                        RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable,
+                        RegisteredWorktreeIdentity::Missing(_) | RegisteredWorktreeIdentity::Unavailable,
                     ..
                 }
                 | RegisteredWorktreeLocation::Unavailable => {
@@ -574,7 +692,7 @@ impl WorktreeRegistry {
             .find_map(|registration| match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
                     context,
-                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    identity: RegisteredWorktreeIdentity::Resolved(identity, _),
                     backlink: RegisteredWorktreeBacklink::Matches,
                 } if registration.root == reservation.worktree_root().as_ref()
                     && context.common_git_directory() == common_git_directory
@@ -604,8 +722,10 @@ impl WorktreeRegistry {
                     context, identity, ..
                 } if context.common_git_directory() == common_git_directory => {
                     Some(WorktreeMarkerSweepContext {
-                        context:  context.clone(),
-                        identity: *identity,
+                        head:       registration.head.clone(),
+                        attachment: registration.attachment.clone(),
+                        context:    context.clone(),
+                        identity:   *identity,
                     })
                 },
                 RegisteredWorktreeLocation::Discovered { .. }
@@ -959,7 +1079,70 @@ mod tests {
     use crate::ledger::JournalEvent;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
+    use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
     use crate::reservation::RetainedReservationSet;
+
+    #[test]
+    fn exchanged_registrations_keep_both_git_markers() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let common = root.path().canonicalize()?;
+        let register = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
+            let directory = common.join("worktrees").join(name);
+            let lane = common.join(name);
+            fs::create_dir_all(&directory)?;
+            fs::create_dir(&lane)?;
+            fs::write(directory.join("commondir"), "../..")?;
+            fs::write(
+                lane.join(".git"),
+                format!("gitdir: {}", directory.display()),
+            )?;
+            let context = WorktreeContext::discover(&lane)?;
+            let id = crate::ids::WorktreeId::new();
+            let run = crate::ids::CoordinationRunId::new();
+            fs::write(directory.join(WORKTREE_ID_FILE_NAME), id.to_string())?;
+            context.publish_coordination_run_marker(id, run)?;
+            context.move_marker_to_git(id)?;
+            let identity = super::RegisteredWorktreeIdentity::observe(&context);
+            assert!(
+                matches!(identity, super::RegisteredWorktreeIdentity::Resolved(found, _) if found == id)
+            );
+            Ok((
+                super::WorktreeMarkerSweepContext {
+                    context,
+                    identity,
+                    attachment: WorktreeBranchAttachment::Unreported,
+                    head: WorktreeHead::Unavailable,
+                },
+                directory,
+                id,
+                run,
+            ))
+        };
+        let (first, a, x, first_run) = register("first")?;
+        let (second, b, y, second_run) = register("second")?;
+        let temporary = common.join("temporary");
+        fs::rename(&a, &temporary)?;
+        fs::rename(&b, &a)?;
+        fs::rename(temporary, &b)?;
+        for (name, directory) in [("first", &b), ("second", &a)] {
+            fs::write(
+                common.join(name).join(".git"),
+                format!("gitdir: {}", directory.display()),
+            )?;
+        }
+        for checkout in [first, second] {
+            checkout.sweep_coordination_run_marker(|id, run| {
+                (id, run) == (x, first_run) || (id, run) == (y, second_run)
+            })?;
+        }
+        for (directory, run) in [(a, second_run), (b, first_run)] {
+            assert_eq!(
+                fs::read_to_string(directory.join(COORDINATION_RUN_MARKER_FILE_NAME))?.trim(),
+                run.to_string()
+            );
+        }
+        Ok(())
+    }
 
     const HOLDER_HEAD: &str = "2222222222222222222222222222222222222222";
     const HOLDER_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
@@ -1495,6 +1678,11 @@ mod tests {
         ] {
             fs::write(path, text).expect("write the registration");
         }
+        // Give these synthetic registrations distinct marks even on one clock tick.
+        fs::File::open(administrative.join("commondir"))
+            .expect("open the registration")
+            .set_modified(std::time::UNIX_EPOCH)
+            .expect("use the inode in the mark");
         folder
     }
 

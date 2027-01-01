@@ -60,8 +60,6 @@ pub(super) const RECOVERY_SOURCES: RepositoryTemplate = RepositoryTemplate {
     build:      build_recovery_sources,
 };
 
-pub(super) const MARKER_PATH: &str = ".git/cargo-berth-run-id";
-
 pub(super) const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
 
 pub(super) const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
@@ -567,7 +565,7 @@ fn build_history_assert_stale_marker_check_and_new_claim(destination: &Path) {
         &["release", &first_reservation_id],
     ));
     fs::write(
-        repository.path().join(MARKER_PATH),
+        fixtures::main_marker(repository.path()).expect("find the run marker"),
         format!("{FIRST_RUN}\n"),
     )
     .expect("stale marker should write");

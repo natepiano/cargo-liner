@@ -170,7 +170,6 @@ const HELD_LOCK_TOLERANCE: Duration = Duration::from_millis(50);
 const GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
-const MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const PAUSING_GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
     : > "$CARGO_BERTH_TEST_GIT_READY"
@@ -268,6 +267,7 @@ fn assert_repeat(root: &Path, reason: &str) {
 mod integration_cover {
     use std::error::Error;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
 
     use super::ENDED_FIRST_COVER;
     use super::FIRST_RUN;
@@ -275,7 +275,6 @@ mod integration_cover {
     use super::SECOND_RUN;
     use crate::fixtures;
     use crate::fixtures::IntegrationRepository;
-    use crate::fixtures::RUN_MARKER_FILE_NAME;
     use crate::linked_checkout;
 
     #[test]
@@ -358,7 +357,9 @@ mod integration_cover {
             .expect("the prepared main hook creates a cover");
         let (integration_worktree, integration_run) =
             fixtures::worktree_identity_and_marker_run(&repo.integration);
-        let main_worktree = fs::read_to_string(repo.root().join(".git/cargo-berth-worktree-id"))
+        let main_worktree = fixtures::checkout_files(&repo.root().join(".git"))
+            .expect("find the main entry")
+            .entry_id()
             .expect("main worktree identity reads");
         assert_ne!(integration_worktree, main_worktree.trim());
         assert_eq!(cover["source"]["covered_branch"], "refs/heads/integration");
@@ -505,8 +506,8 @@ mod integration_cover {
         let ended = cover["actor"]["run"].as_str().ok_or("missing run")?;
         let id = cover["reservation_id"].as_str().ok_or("missing cover ID")?;
         claim_later_lane(&repo);
-        let marker =
-            linked_checkout::administrative_directory(&repo.integration).join(RUN_MARKER_FILE_NAME);
+        let admin = linked_checkout::administrative_directory(&repo.integration);
+        let marker = fixtures::checkout_files(&admin)?.marker()?;
         fs::write(&marker, format!("{ended}\n"))?;
         let board = repo.board();
         assert_eq!(
@@ -525,22 +526,58 @@ mod integration_cover {
     }
 
     #[test]
+    fn a_new_cover_gets_its_marker_when_the_entry_list_fails() -> Result<(), Box<dyn Error>> {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        fixtures::assert_success(&repo.run(&repo.integration, &["board", "--json"]));
+        let lane = repo.lane("cover-lane", "integration");
+        fixtures::assert_success(&repo.claim(&lane, "file:lane.txt", FIRST_RUN, None));
+        let admin = linked_checkout::administrative_directory(&repo.integration);
+        let marker = fixtures::checkout_files(&admin)?.marker()?;
+        assert!(!marker.try_exists()?);
+        let entries = repo.root().join(".git/cargo-berth/checkouts");
+        let saved = entries.metadata()?.permissions();
+        fs::set_permissions(&entries, fs::Permissions::from_mode(0o300))?;
+        let board = repo.run(repo.root(), &["board", "--json"]);
+        fs::set_permissions(&entries, saved)?;
+        fixtures::assert_success(&board);
+        let answer: serde_json::Value = serde_json::from_slice(&board.stdout)?;
+        assert!(
+            answer["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .ok_or("missing alerts")?
+                .iter()
+                .any(|alert| alert["kind"] == "checkout_repair_failed")
+        );
+        let claims = repo.cover_claims();
+        let [cover] = claims.as_slice() else {
+            return Err("expected one cover".into());
+        };
+        let run = cover["actor"]["run"].as_str().ok_or("missing run")?;
+        assert_eq!(fs::read_to_string(&marker)?.trim(), run);
+        let _ = repo.board();
+        assert_eq!(fs::read_to_string(marker)?.trim(), run);
+        Ok(())
+    }
+
+    #[test]
     fn cover_uses_existing_marker_and_unmapped_session_respects_its_held_paths() {
         for existing_marker in [false, true] {
             let repo =
                 IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
             let lane = repo.lane("session-cover-lane", "integration");
-            let marker = linked_checkout::administrative_directory(&repo.integration)
-                .join(RUN_MARKER_FILE_NAME);
+            let admin = linked_checkout::administrative_directory(&repo.integration);
+            let files = fixtures::checkout_files(&admin).expect("find the integration entry");
             let claimed = repo.claim(&lane, "file:lane.txt", FIRST_RUN, None);
             fixtures::assert_success(&claimed);
             if existing_marker {
-                fs::write(&marker, format!("{SECOND_RUN}\n")).expect("marker writes");
+                // Only a Git marker can supply a run with no retained history.
+                fs::write(&files.legacy_marker, format!("{SECOND_RUN}\n")).expect("marker writes");
             }
             let _ = repo.board();
             let covers = repo.cover_claims();
             assert_eq!(covers.len(), 1);
             let run = covers[0]["actor"]["run"].as_str().expect("cover run");
+            let marker = files.marker().expect("find the cover marker");
             assert_eq!(
                 fs::read_to_string(&marker).expect("cover marker").trim(),
                 run
@@ -1686,13 +1723,17 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
         json_output(&released)["payload"]["data"]["marker"]["status"],
         "removed"
     );
-    assert!(!sole_repository.path().join(MARKER_PATH).exists());
+    assert!(
+        !fixtures::main_marker(sole_repository.path())
+            .expect("find the run marker")
+            .exists()
+    );
 
     let newer_run_repository = initialized_repository();
     let newer_run_claim = claim(newer_run_repository.path(), "file:a", FIRST_RUN);
     let newer_run_reservation_id = reservation_id(&newer_run_claim);
     fs::write(
-        newer_run_repository.path().join(MARKER_PATH),
+        fixtures::main_marker(newer_run_repository.path()).expect("find the run marker"),
         format!("{SECOND_RUN}\n"),
     )
     .expect("newer run marker should write");
@@ -1702,7 +1743,9 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
     );
     fixtures::assert_integrated(&released);
     assert!(
-        !newer_run_repository.path().join(MARKER_PATH).exists(),
+        !fixtures::main_marker(newer_run_repository.path())
+            .expect("find the run marker")
+            .exists(),
         "reconciliation should sweep a marker with no matching active reservation"
     );
     let checkpoint_event = journal_events(newer_run_repository.path(), "checkpoint")
@@ -1732,9 +1775,11 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
         "preserved_for_active_reservation"
     );
     assert_eq!(
-        fs::read_to_string(shared_run_repository.path().join(MARKER_PATH))
-            .expect("shared marker should remain")
-            .trim(),
+        fs::read_to_string(
+            fixtures::main_marker(shared_run_repository.path()).expect("find the run marker"),
+        )
+        .expect("shared marker should remain")
+        .trim(),
         FIRST_RUN
     );
 }
@@ -1944,7 +1989,7 @@ fn assert_accepted_without_writes(root: &Path, path: &str, session: &str, expect
     let files = [
         root.join(JOURNAL_PATH),
         root.join(SESSION_MAPPING_PATH),
-        root.join(MARKER_PATH),
+        fixtures::main_marker(root).expect("find the run marker"),
         baseline,
     ];
     let snapshot = || {
@@ -2181,7 +2226,8 @@ fn ordinary_check_result(
     }
     match case {
         OrdinaryCheck::MissingMarker => {
-            fs::remove_file(root.join(MARKER_PATH)).expect("remove the run marker");
+            fs::remove_file(fixtures::main_marker(root).expect("find the run marker"))
+                .expect("remove the run marker");
         },
         OrdinaryCheck::DamagedIndex => {
             fs::write(root.join(SESSION_MAPPING_PATH), b"{").expect("damage the session index");

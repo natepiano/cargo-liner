@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The ledger now stores each checkout's identity, run marker and Bash baseline together (List 7478).
+  Renaming a Git folder keeps the run. A held check leaves a matching marker in place.
+  After a copy, check each open reservation of a linked checkout.
+  Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+  If it does, run `cargo-berth resolve <id> --recovered` there.
+  If it does not, restore the old checkout.
+
 - Slow calls record pass times, reasons and remote read results (List 7534).
   They show target changes when both commits use the same known proof ref.
-
-- When Git has no run marker, marker readers check the checkout entry (List 7478).
-  Publication tries to remove the entry marker. Retirement removes only a marker for the released run.
-  A sweep tries to remove inactive or malformed markers.
-- The ledger can restore a lost Git identity and keeps a separate Bash baseline for each checkout identity (List 7478, row A).
 
 - Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).
 - The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
@@ -249,10 +251,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
-
-- Plain claims and enrollment publish run markers under the ledger lock. Held checks preserve marker changes they detect (List 7478).
-- Covers skip known runs without active work in the checkout (List 7478).
-  Retirement reads each marker before it renames a matching file.
 
 - Linked worktrees now use all settings from the main worktree when its configuration file exists. A stale limit or a damaged linked file no longer blocks claims or first edits (List 7581).
 - After a squash, a local edit to a regular file that only the target changed no longer keeps the last stale reservation open. The board explains why a reservation stays open and how to end it (List 7343).

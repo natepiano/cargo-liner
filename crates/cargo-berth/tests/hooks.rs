@@ -15,7 +15,6 @@ use hook_evidence_templates::ACTIVE_LANE;
 use hook_evidence_templates::ACTIVE_READER;
 use hook_evidence_templates::BUSY_SPARE;
 use hook_evidence_templates::CLAIM_ID;
-use hook_evidence_templates::HELD_BASELINE;
 use hook_evidence_templates::HELD_BASH;
 use hook_evidence_templates::HELD_BEFORE_CHECKPOINT;
 use hook_evidence_templates::HELD_FINGERPRINT;
@@ -298,7 +297,6 @@ const RESERVATION_LIMIT_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
 const RETIRED_MISSING_PRESENTATION_DIAGNOSTIC: &str =
     "the engine returned a blocking check answer without a presentation";
-const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SAVED_MERGES_PATH: &str = ".git/cargo-berth/merge-answers-v2.json";
 const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
@@ -370,6 +368,18 @@ fn ledger_listing(root: &Path) -> TestResult<Vec<PathBuf>> {
     Ok(paths)
 }
 
+fn assert_no_checkout_files(directory: &Path) -> TestResult {
+    for item in fs::read_dir(directory)? {
+        let name = item?.file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("cargo-berth-"),
+            "{}",
+            name.display()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn git_folder_enrolled() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -381,6 +391,7 @@ fn git_folder_enrolled() -> TestResult {
     require_success(&seed, "seed the journal")?;
     let journal = fs::read(root.join(JOURNAL_PATH))?;
     let listing = ledger_listing(root)?;
+    assert_no_checkout_files(&root.join(".git"))?;
     let output = git_edit(root, ".git/info/exclude")?;
     assert_eq!(fs::read(root.join(JOURNAL_PATH))?, journal);
     assert_eq!(ledger_listing(root)?, listing);
@@ -826,7 +837,7 @@ fn linked_claim_and_first_edit_use_the_main_reservation_limit() -> TestResult {
     assert_only_new_claim(root, 2, "third.rs");
     claim_path(&linked, "fourth.rs", "fourth")?;
     assert_only_new_claim(root, 3, "fourth.rs");
-    Ok(())
+    assert_no_checkout_files(&root.join(".git/worktrees/linked"))
 }
 
 #[test]
@@ -2633,7 +2644,7 @@ impl PreflightFailure {
                 (output?, "ledger_unreadable")
             },
             Self::MarkerSweep => {
-                let marker = root.join(RUN_MARKER_PATH);
+                let marker = fixtures::main_marker(root)?;
                 fs::write(&marker, SECOND_RUN)?;
                 let lock = hold_mutation_lock(root)?;
                 let output = command
@@ -3130,7 +3141,7 @@ fn assert_earlier_commit_notice(check: EarlierCommitCheck) -> TestResult {
             claimed_reservation_id(&sibling)?
         );
         // The hook uses the session that selected the first reservation.
-        fs::remove_file(root.join(RUN_MARKER_PATH))?;
+        fs::remove_file(fixtures::main_marker(root)?)?;
     }
     claim_path(&other, "taken.rs", HOLDER_SESSION)?;
     if matches!(
@@ -8069,7 +8080,7 @@ fn pre_tool_use_adds_a_plan_shrink_to_the_active_markerless_worktree_reservation
         "/payload/data/acquisition/reservation_id",
         "the running phase's check",
     )?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     let before = read_journal(root);
 
     let output = run_pre_tool_use(root, &edit_payload(root, plan, Some("director")))?;
@@ -8184,7 +8195,7 @@ fn post_tool_use_without_an_identified_run_does_not_widen_an_incumbent() -> Test
     let claimed = run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], "phase-15")?;
     require_success(&claimed, "the incumbent reservation")?;
     let incumbent_id = claimed_reservation_id(&claimed)?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     let before = read_journal(root);
     begin_bash(root, "unidentified-director")?;
     fs::write(root.join("unheld.rs"), "// unidentified Bash write\n")?;
@@ -9976,27 +9987,15 @@ fn session_start_rejects_a_payload_it_cannot_read() -> TestResult {
     Ok(())
 }
 
-/// A deliberate divergence from `berth_session_start.sh`, not parity with it.
+/// The shell hook `berth_session_start.sh` passed the ambient session to `board`.
+/// The verb selects no session when the payload has no usable session ID.
+/// The control confirms that the ambient session causes a refusal for a command that uses it.
 ///
-/// The installed shell hook reads no `session_id` and sets no `CARGO_BERTH_SESSION_ID`, so
-/// whatever the surrounding process exported stayed visible to the `board` it ran. The verb
-/// publishes a no-session selection when the payload names no usable session, so an ambient
-/// value cannot reach identity selection. The control below proves the ambient value is live
-/// in this repository: a verb that does consult it refuses under the same environment.
-///
-/// What this cannot reach, stated rather than implied. The board verb does resolve a harness
-/// session identity on every run — `board::execute` reconciles, and `reconcile_with_open_ledger`
-/// reaches `EditAuthorization::resolve_for_worktree`, which resolves the session mapping — and
-/// then throws the result away: it asks that authorization for
-/// `journal_mutation_actor_for(CoordinationRunId::new())`, and that method discards the
-/// authorization's own coordination run in favour of the caller's fresh one, keeping only the
-/// worktree, which never depends on the session. So session-start's response is invariant under
-/// the selection by construction, and no comparison of that response can fail when the binding
-/// is removed. The guarantee is pinned where it has a consumer that reads the resolved identity
-/// instead of discarding it, by
-/// `post_tool_use_runs_drift_under_the_payload_session_not_the_ambient_one`; both verbs bind
-/// through the same `select_for_current_process` helper. What this test does prove is the half
-/// it can: the ambient value is live in this repository, and this response does not carry it.
+/// During reconciliation, `ResolvedEditAuthorization::resolve_for_worktree` reads the session.
+/// `journal_mutation_actor_for(CoordinationRunId::new())` keeps the checkout and selects a new run.
+/// Thus the board response alone cannot prove which session the hook selected.
+/// `post_tool_use_runs_drift_under_the_payload_session_not_the_ambient_one` checks the selection
+/// through drift. Both hooks use `select_for_current_process`.
 #[test]
 fn session_start_answers_the_same_with_and_without_an_ambient_session_identity() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
@@ -11451,7 +11450,7 @@ fn post_tool_use_checks_foreign_files_without_a_mapping_or_marker() -> TestResul
         HOLDER_SESSION,
     )?;
     require_success(&clear, "clear the selection")?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     dirty_source(root, "own.rs")?;
     let own = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
     let other = run_post_tool_use(root, &bash_payload(root, "other-key"))?;
@@ -13554,12 +13553,13 @@ fn bash_preserves_files_when_identity_recovery_fails() -> TestResult {
     let payload = begin_bash(root, HOLDER_SESSION)?;
     let baseline = support::bash_baseline(root)?;
     let saved = fs::read(&baseline)?;
-    let old = root.join(".git/cargo-berth-bash.json");
-    let record = baseline.with_file_name("identity.json");
-    let identity = root.join(".git/cargo-berth-worktree-id");
+    let files = fixtures::checkout_files(&root.join(".git"))?;
+    let old = files.legacy_baseline;
+    let record = files.identity;
+    let identity = files.legacy_identity;
     fs::write(&old, &saved)?;
     fs::write(&record, "{")?;
-    fs::remove_file(&identity)?;
+    assert!(!identity.try_exists()?);
     let output = run_post_tool_use(root, &payload)?;
     assert_foreign_files_unavailable(&output)?;
     assert!(!identity.try_exists()?);
@@ -13577,14 +13577,14 @@ fn a_linked_checkout_without_commondir_keeps_its_saved_identity() -> TestResult 
     require_success(&board()?, "save the linked identity")?;
     let git = repository.path().join(".git");
     let admin = git.join("worktrees/lane");
-    let identity = admin.join("cargo-berth-worktree-id");
-    let record = git.join("cargo-berth/worktrees/lane/identity.json");
-    let original = fs::read(&identity)?;
+    let files = fixtures::checkout_files(&admin)?;
+    let identity = files.legacy_identity;
+    let record = files.identity;
     let saved = fs::read(&record)?;
     let mark = admin.join("commondir");
     let backup = admin.join("commondir.saved");
     fs::rename(&mark, &backup)?;
-    fs::remove_file(&identity)?;
+    assert!(!identity.try_exists()?);
 
     let hook = run_post_tool_use(&lane, &bash_payload(&lane, HOLDER_SESSION))?;
     hook_feedback(&hook, HookResponseEvent::PostToolUse, "missing commondir")?;
@@ -13599,7 +13599,8 @@ fn a_linked_checkout_without_commondir_keeps_its_saved_identity() -> TestResult 
 
     fs::rename(backup, mark)?;
     require_success(&board()?, "restore the linked identity")?;
-    assert_eq!(fs::read(identity)?, original);
+    assert_eq!(fs::read(record)?, saved);
+    assert!(!identity.try_exists()?);
     Ok(())
 }
 
@@ -13619,7 +13620,7 @@ fn bash_ignores_the_previous_checkout_with_the_same_name() -> TestResult {
     add_named_worktree(&repository, "replacement", &lane)?;
     // An older program can give the new checkout an identity before any repair.
     fs::write(
-        root.join(".git/worktrees/lane/cargo-berth-worktree-id"),
+        fixtures::checkout_files(&root.join(".git/worktrees/lane"))?.legacy_identity,
         format!("{}\n", Uuid::now_v7()),
     )?;
     assert_first_bash_claim(&lane, root)
@@ -14816,7 +14817,7 @@ fn an_edit_after_an_ended_hook_uses_its_claim() -> TestResult {
     // With a second open reservation, only the session index shows which one is its own.
     claim_path(root, "other.rs", "other-session")?;
     fs::write(&index, behind)?;
-    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    fs::remove_file(fixtures::main_marker(root)?)?;
     let before = read_journal(root);
 
     for payload in [
@@ -15499,7 +15500,7 @@ impl SavedLane {
         let root = lane.root();
         let fingerprint = hook_evidence_templates::reader_fingerprint(root)?;
         fs::rename(root.join(HELD_FINGERPRINT), &fingerprint)?;
-        fs::rename(root.join(HELD_BASELINE), support::bash_baseline(root)?)?;
+        fs::metadata(support::bash_baseline(root)?)?;
         let baseline: Value = from_slice(&fs::read(fingerprint)?)?;
         assert_eq!(baseline["tracked_paths"], json!([]));
         assert_eq!(baseline["untracked_paths"], json!([]));
@@ -17152,7 +17153,7 @@ impl UnsavedState {
         let git_directory = self.repository.path().join(".git");
         let mut files = BTreeMap::new();
         let ledger = git_directory.join("cargo-berth");
-        let linked = ledger.join("worktrees");
+        let linked = ledger.join("checkouts");
         let mut directories = vec![git_directory, ledger.join("main-worktree"), ledger];
         if linked.try_exists()? {
             for entry in fs::read_dir(linked)? {

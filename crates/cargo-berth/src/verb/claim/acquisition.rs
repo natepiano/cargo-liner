@@ -75,6 +75,7 @@ use crate::ledger::LedgerCommittedActionOutcome;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionOutcome;
 use crate::ledger::MarkerObservation;
+use crate::ledger::MarkerRestore;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::RefusedVerb;
 use crate::ledger::ReleaseSource;
@@ -210,27 +211,36 @@ pub(crate) fn execute(
             },
             Err(error) => return error.into_output(CommandVerb::Claim),
         };
-    let ClaimRequest {
-        reservation_selection,
-        target: _,
-        declared_scopes: _,
-        source: _,
-        purpose: _,
-        coordination_run_selection: _,
-        phase_start: _,
-        overlap_authorization: _,
-        answer_recovery,
-    } = &claim_request;
-    let answer_recovery = answer_recovery.clone();
-    let reservation_selection = *reservation_selection;
+    let answer_recovery = claim_request.answer_recovery.clone();
+    let reservation_selection = claim_request.reservation_selection;
     let target_upstreams = reconciliation_report.target_upstreams.clone();
     let mut observations = ClaimObservations {
         report:            &mut reconciliation_report,
         capacity_recovery: ClaimCapacityRecovery::default(),
         caller_alerts:     None,
     };
+    let outcome = acquire(claim_request, recovery_command_line, &mut observations);
+    let reservations = observations.report.journal_snapshot.shared_reservations();
+    let recovery = observations.report.blocked_recovery(|id| match &outcome {
+        Ok(Enrollment::Enrolled(ClaimExecution::Blocked { conflicts, .. })) => {
+            conflicts.iter().any(|c| c.reservation_id == id)
+        },
+        Ok(Enrollment::Enrolled(ClaimExecution::IncompleteAnswer { rejection, .. })) => {
+            rejection.conflicts.iter().any(|c| c.reservation_id == id)
+        },
+        Err(ClaimError::CoordinationIdentity(reason)) => reason.displaced_run().map_or_else(
+            || reason.reservation_ids().contains(&id),
+            |run| {
+                reservations
+                    .reservation(id)
+                    .is_ok_and(|r| r.is_active_for_coordination_run(run))
+            },
+        ),
+        Err(ClaimError::HolderUnread(refusal)) => refusal.reservations.contains(&id),
+        _ => false,
+    });
     let answer = claim_acquisition_output(
-        acquire(claim_request, recovery_command_line, &mut observations),
+        outcome,
         reservation_selection,
         &answer_recovery,
         recovery_command_line,
@@ -245,6 +255,7 @@ pub(crate) fn execute(
         Some(alerts) => alerts.show_on(answer),
         None => answer,
     }
+    .with_caller_alerts(recovery)
     .with_blocking_holder_notices(&reconciliation_report);
     let output = reconciliation_report.into_output(answer);
     capacity_recovery
@@ -726,13 +737,21 @@ impl HeldCheckAcquisition {
     }
 
     fn publish_if_current(&self, context: &WorktreeContext) -> CoordinationRunMarkerPublication {
-        let current = context.observe_marker(self.worktree_id);
-        if current != self.observed && !current.names(self.coordination_run_id) {
-            return CoordinationRunMarkerPublication::Unavailable {
-                diagnostic: "The run marker changed during the check.".to_owned(),
-            };
+        let reason = match context.restore_marker_if_current(
+            self.worktree_id,
+            self.coordination_run_id,
+            self.observed,
+        ) {
+            Ok(MarkerRestore::Published) => return CoordinationRunMarkerPublication::Published,
+            Ok(MarkerRestore::Changed) => "The run marker changed during the check.",
+            Ok(MarkerRestore::Unreadable) => "The check could not read the run marker.",
+            Ok(MarkerRestore::OtherGitRun) => "The Git marker names another run.",
+            Ok(MarkerRestore::DamagedGit) => "The Git marker contains an invalid run ID.",
+            Err(error) => return Err(error).into(),
+        };
+        CoordinationRunMarkerPublication::Unavailable {
+            diagnostic: reason.to_owned(),
         }
-        publish_coordination_run_marker(context, self.worktree_id, self.coordination_run_id)
     }
 }
 
@@ -4450,6 +4469,7 @@ mod tests {
     use crate::ledger::ScopeKind;
     use crate::ledger::WorktreeContext;
     use crate::ledger::publication::sync_tests;
+    use crate::ledger::publication::sync_tests::MarkerSync;
     use crate::reconcile;
     use crate::scope::DeclaredReservationScopeSet;
     use crate::session;
@@ -4461,6 +4481,13 @@ mod tests {
 
     #[test]
     fn plain_claim_publishes_before_unlock() -> Result<(), Box<dyn Error>> {
+        for outcome in [MarkerSync::Succeed, MarkerSync::Fail] {
+            plain_claim_marker_write(outcome)?;
+        }
+        Ok(())
+    }
+
+    fn plain_claim_marker_write(outcome: MarkerSync) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let git = GitDriver {
@@ -4507,15 +4534,35 @@ mod tests {
                 .map(Into::into)
                 .collect::<Vec<_>>(),
         )?;
-        let result = sync_tests::require_locked_marker(&context, || {
+        let result = sync_tests::require_locked_marker(&context, outcome, || {
             session::with_test_harness_session(None, || {
                 super::acquire_new(root, request, &recovery, &mut observations)
             })
         })??;
+        let Enrollment::Enrolled(ClaimExecution::Claimed {
+            reservation_id,
+            coordination_run_id,
+            marker_publication,
+            ..
+        }) = result
+        else {
+            return Err("missing claim".into());
+        };
         assert!(matches!(
-            result,
-            Enrollment::Enrolled(ClaimExecution::Claimed { .. })
+            (outcome, marker_publication),
+            (
+                MarkerSync::Succeed,
+                super::CoordinationRunMarkerPublication::Published
+            ) | (
+                MarkerSync::Fail,
+                super::CoordinationRunMarkerPublication::Unavailable { .. }
+            )
         ));
+        let events = Ledger::for_command_check(&context).journal_events_for_test()?;
+        assert!(events.iter().any(|event| {
+            event.actor.run == coordination_run_id
+                && matches!(&event.operation, super::JournalOperation::Claim { reservation_id: id, .. } if *id == reservation_id)
+        }));
         Ok(())
     }
 }

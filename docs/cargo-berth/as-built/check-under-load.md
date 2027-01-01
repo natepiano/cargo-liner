@@ -3,7 +3,10 @@
 ## What it is
 
 Both agent harnesses call `cargo-berth check` before an edit.
-The fast path applies when the selected run already protects the requested paths and the snapshot shows no conflict.
+The fast path requires a recorded identity at the current registration or in Git.
+Ordinary identity lookup reads no link and lists no directories.
+First creation and recovery after a copy take the ledger mutation lock.
+The selected run must protect the requested paths. The snapshot must show no conflict.
 It returns `clear` and `already_held` even if it skips the marker write or publication fails.
 It takes no ledger mutation lock and runs no reconciliation.
 The edit hook must answer while another command holds the lock.
@@ -116,13 +119,14 @@ The answer is built by the helpers the locked path uses:
 - `CheckIdentity::read` saves the marker when it identifies the caller.
 - `HeldCheckAcquisition::publish` updates the session index when the session requires an entry.
   If the selection changes, the check skips the marker write.
-- Otherwise the check reads the marker again before publication.
-  It writes if the location, run and read result match or if the second read names the selected run.
-  A skipped write reports `unavailable` for the marker.
-  Two identical reads can miss a release when the marker is absent or names another run.
-  A release after the last read can also precede the rename.
-  See `operations.md` for the publication races and recovery steps.
-- Each publication writes and syncs a temporary file, replaces the destination, and syncs the directory before reporting `published`.
+- The check reads the marker again. If both reads name the selected run, the check writes no marker.
+  A matching second read reports `published` even if the marker changed location.
+  A change to another run reports `unavailable`.
+- If both reads find no marker, the check uses a hard link to create it without replacing a concurrent publication.
+  If both reads find the same other run in the entry, the check can replace it.
+  Only a command with the ledger lock can move a different Git marker.
+  See `operations.md` for the remaining races and recovery steps.
+- Each write syncs a temporary file before publication and syncs the directory afterwards.
 - A failed sync reports `unavailable` with its diagnostic. An explicit selection without a harness session applies only to the current invocation.
 
 The message is "No foreign reservation overlaps the requested paths; the acting run already holds them." (`output.rs::clear_check`).
@@ -230,7 +234,7 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
   - Concurrency launches up to one `git status` per live holder key at once, about 20 processes in hana.
 - **Remaining costs.** The fast path decodes the checkpoint parts that the edit needs. A synthetic repository with a 77 MB journal and a 50 MB `replay-checkpoint.json` gave these peak values: an edit of a held path 36 MB, a Bash hook with no change 36 MB, a Bash hook with a changed held file 58–81 MB, a first-touch claim about 163 MB. A new incursion loads the small state two times, with a peak of 86–88 MB. A rebuild without a usable checkpoint used 505 MB and 5 s with a 301 MB journal, in one process. A request that compares commits keeps one ancestor set for each tip. Each set holds one bit for each commit of the history that the request loaded. The fast path also pays for `PathCase::read` and head-containment reads, which touch git only when a foreign holder keeps keyed committed protection.
 - **Stale holder state.** The fast path trusts retained foreign protection. If a foreign worktree dirtied a held path since the last reconcile, this edit does not see it; the next reconcile finds it, and resolving it falls to the foreign holder as an incursion. A Bash call with a valid quiet note does not reconcile, so the note can delay that reconcile by up to five minutes. "The quiet note" in [worktree-coordination.md](worktree-coordination.md) gives an example with two units that hold one file.
-- The fast path reports `published` only after the file sync and the directory sync. A sync failure reports `unavailable` with a diagnostic. The session index uses its own publication lock to preserve concurrent updates.
+- The fast path reports `published` for a matching marker or after both syncs for a new write. A sync failure reports `unavailable` with a diagnostic. The session index uses its own publication lock to preserve concurrent updates.
 - **Sibling coverage answers with the caller's reservation.** A path held by a same-run sibling answers `already_held` naming the caller's mapped reservation, not the sibling, as the locked path does.
 - Sibling coverage for an unmapped session reports `left_unmapped`. A mapped session reports `already_held` under its selected reservation. A plan shrink hold leaves the reservation unmapped and reports `left_unmapped` when a harness session exists.
 - **Explicit selections.**

@@ -25,10 +25,7 @@ pub(crate) fn assert_passes(record: &Value, expected: &[&str]) {
 }
 
 pub(crate) fn bash_baseline(root: &Path) -> std::io::Result<PathBuf> {
-    let id = std::fs::read_to_string(root.join(".git/cargo-berth-worktree-id"))?;
-    Ok(root
-        .join(".git/cargo-berth/main-worktree")
-        .join(format!("bash-{}.json", id.trim())))
+    fixtures::checkout_files(&root.join(".git"))?.baseline()
 }
 
 #[expect(unused_imports, reason = "Each root uses only some fixture exports.")]

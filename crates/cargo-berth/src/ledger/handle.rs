@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
 
+use super::checkout_names::LEDGER_DIRECTORY_NAME;
 use super::compaction;
 use super::constants;
 use super::constants::CREATE_REPLACEMENT_JOURNAL;
@@ -25,7 +26,6 @@ use super::constants::JOURNAL_COMPACTION_REFUSAL_FILE_NAME;
 use super::constants::JOURNAL_COMPACTION_THRESHOLD_BYTES;
 use super::constants::JOURNAL_FILE_NAME;
 use super::constants::JOURNAL_REINITIALIZATION_TEMPORARY_FILE_NAME;
-use super::constants::LEDGER_DIRECTORY_NAME;
 use super::constants::LOCK_FILE_NAME;
 use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
@@ -891,8 +891,7 @@ impl Ledger {
         if matches!(
             EngineAnswerOccasion::current(),
             EngineAnswerOccasion::CompletedBashCall
-        ) && let Ok(worktree) =
-            identity::read_worktree_identity(worktree_context.administrative_directory())
+        ) && let Ok(worktree) = identity::read_worktree_identity(worktree_context)
         {
             ledger.first_load = FirstLoad::Drift(BTreeSet::from([worktree]));
         }
@@ -989,12 +988,9 @@ impl Ledger {
             ),
         };
         let worktree_context = WorktreeContext::discover(&self.paths.repository_root)?;
-        let worktree = identity::worktree_identity(
-            worktree_context.administrative_directory(),
-            worktree_context.worktree_kind(),
-        )?;
+        let worktree = identity::ensure_locked(&worktree_context)?;
         self.conclude(transaction, |transaction| {
-            let appended = transaction.append(worktree.id, run, operation)?;
+            let appended = transaction.append(worktree, run, operation)?;
             transaction.publish(&self.paths)?;
             require_session_publication(appended.session_mapping_publication)?;
             Ok(CurrentSessionMappingRemoval::Removed)
@@ -1160,7 +1156,6 @@ impl Ledger {
         worktree_id: WorktreeId,
     ) -> bool {
         // An unreadable path counts as a marker so the sweep runs.
-        // Only an error in the Git folder stops the sweep.
         worktree_context
             .probe_marker(worktree_id, false, |path| fs::metadata(path).map(|_| true))
             .unwrap_or(true)

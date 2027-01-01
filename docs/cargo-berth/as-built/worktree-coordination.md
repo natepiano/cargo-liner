@@ -23,41 +23,38 @@ The edit check reads loose or packed target refs without a lock.
 
 All checkouts share the ledger in `<common Git directory>/cargo-berth/`.
 The main checkout uses `main-worktree/` there.
-A linked checkout uses `worktrees/<name>/`, where Git assigns the name of its administrative directory.
-The table calls either directory `<entry>`.
+A linked checkout uses `checkouts/<birth-seconds>-<nanoseconds>-<inode>/`. The table calls either directory `<entry>`.
+One metadata read gives the birth time, modification time and inode of `commondir`. Only the JSON mark uses the modification time.
+Nanoseconds have nine digits. A rename preserves the entry. The journal keeps the original name.
 
-The Git directory of each checkout holds the authoritative identity and the primary run marker.
-Older programs can use both files.
-During rollback, the reader also checks the checkout entry if Git has no marker.
-If both files are absent, it checks Git again to catch a concurrent publication.
-A clone gets a new ledger.
+The reader checks the registration before lookup and again before accepting a Git identity.
+Ordinary lookup reads no link and lists no directories.
+Only a hard link to `commondir` requires a search for another registration with the same device and inode.
+The Git marker sweep checks the registration through the same directory descriptor that it uses for removal.
+A symbolic link at the entry path prevents migration and cleanup.
 
-Git creates `commondir` when it registers a linked checkout.
-Its modification time gives the birth mark in seconds and nanoseconds.
-The mark needs nanosecond precision.
-Checks on both machines confirmed this precision on ext4 (natedev) and APFS (the Mac).
-A zero nanosecond part means the mark is unknown.
-For such a checkout the pass saves no identity, and an older record gives no recovery.
-The main checkout needs no mark.
+The locked pass reads each owner from the filename or `identity.json`.
+A readable regular file at the destination takes priority. An unreadable Git identity stops the move.
+It replaces or removes stale links at `worktrees/<name>` and keeps the relative link for install 27.
+It syncs the shared directories once per batch before it verifies each entry and link.
+It copies the active Git marker into the entry unless the entry names another active run.
+It syncs and reads the copy before it verifies the source again through the open Git directory.
+It removes the Git marker and syncs that directory before it removes the Git identity.
+When two active runs disagree, Git supplies the run until a command selects one.
+During rollback, do not rename Git directories or reuse a removed checkout name.
+Install 27 cannot recover whole-second identities without the Git file.
 
-If the Git identity file disappears, the registry uses the saved identity when the mark matches.
-The registry writes nothing.
-A call in that checkout can restore the Git file with the same identity.
-A missing `commondir` stops recovery for a linked checkout.
-A different mark or a missing entry gives a new identity.
-An invalid entry or a read error stops recovery.
-Creation checks the mark again after publication.
-If the mark changes, creation removes its own file and reports failure.
+A copy keeps the main identity. A linked checkout without a matching entry or Git identity receives a new ID.
+A rename or a move on the same disk keeps the entry.
+The pass removes stale links and saves each open holder without a registration under `checkouts/<identity>/`.
+Verify that the replacement checkout contains all the work of the reservation, including uncommitted edits.
+If it does, run `cargo-berth resolve <id> --recovered` there.
+If it does not, restore the old checkout.
+The pass also moves idle Bash baselines. The hook uses the old baseline if the move fails.
 
-Only a complete reconciliation updates entry identities under the ledger lock.
-It skips matching records.
-For a repair, it reads the Git identity between two equal marks.
-It removes the Bash baselines and run markers of other identities.
-It then publishes the new record.
-It removes a linked entry only when Git's registration directory is absent.
-The main entry stays.
-The journal keeps the original identity of each open reservation.
-Quick edit answers skip this work.
+The sweep removes links for absent registrations.
+It keeps each registered entry, including prunable registrations, and each identity with an open reservation.
+An unreadable registration stops entry removal. Quick edits skip the sweep.
 
 | File | Role |
 | --- | --- |
@@ -73,9 +70,9 @@ Quick edit answers skip this work.
 | `replay-checkpoint.json.<uuid v7>.tmp` | Uniquely named staging path for the rename that publishes a replay checkpoint. |
 | `mutation.lock` | The single file lock every mutating verb takes. |
 | `repo-instance-id` | Identifies the ledger's repository instance. |
-| `<entry>/identity.json` | Copy of `cargo-berth-worktree-id` with the registration time for a linked checkout. |
-| `cargo-berth-run-id` | Run marker in the Git directory. Removal uses a `retiring` suffix. |
-| `<entry>/run-<identity>` | Run marker that a later version can leave in the entry. |
+| `<entry>/identity.json` | Checkout identity with the registration time for a linked checkout. |
+| `cargo-berth-run-id` | An older program can leave this marker in Git. Readers check it first. |
+| `<entry>/run-<identity>` | The writer publishes the run here. A held check keeps a matching marker. |
 | `<entry>/bash-<identity>.json` | Bash comparison baseline and its lock. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received, and the facts of each incursion line. `hook-told-repository.json` has the `holder_unread` alerts that the repository received. |
@@ -562,15 +559,14 @@ The hook emits nothing for background launches with `tool_input.run_in_backgroun
 Drift keeps the commit comparisons from `f828a9c82`.
 For foreground Bash calls, the hook filters only the dirty paths.
 The hook reads `cargo-berth-worktree-id` first.
+If the file is absent, the hook checks the checkout entry.
 Without a readable identity, the hook skips the comparison.
 The old Git file `cargo-berth-bash.json` is newer when it exists: an older program wrote it, or a rename failed.
 The hook then renames it to `<entry>/bash-<identity>.json` before the comparison.
 After a failed rename, the hook uses the old file if it is still there.
-After a successful rename, the first Bash call with an older program has no Git baseline.
-That call can miss a rewrite after `--keep-work`.
-The older program does not update `<entry>/bash-<identity>.json`.
-When you return to the new program, the first Bash call can compare against stale contents if the Git baseline is absent.
-It can report a rewrite that did not occur or miss a rewrite.
+Install 27 reads and updates the same baseline through the link when the identity stays the same.
+A Git-only reader, changed identity or missing link can leave a stale or absent comparison.
+The first Bash call can miss a rewrite after `--keep-work` or report a rewrite that did not occur.
 The hook locks the baseline file directly.
 This file can exist before the first complete pass writes `identity.json`.
 Without a baseline, drift can miss a rewrite of a path that its fingerprint already lists.
@@ -809,7 +805,8 @@ An explicit drift selection still requires an active reservation in the acting r
 A missing ownership record, no local claim or several active local claims leave the mismatch refusal in effect.
 This rule also applies to the Bash hook. It does not override an explicit `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 
-`WorktreeContext` distinguishes its two directories by type: `WorktreeAdministrativeDirectory` owns the worktree and run identity markers, `SharedLedgerDirectory` owns the journal and session mappings.
+`WorktreeAdministrativeDirectory` can hold files from older programs until the next complete pass.
+`SharedLedgerDirectory` holds the checkout entries, the journal and the session mappings.
 
 Worktree identity is persistent, not derived from the environment. Every identified `EditAuthorization` variant therefore carries the worktree id alongside the run, created on first use by `create_or_read_worktree_id` so an invocation that precedes any claim still resolves it.
 
@@ -1945,9 +1942,17 @@ The artifact holds four top-level keys — `$schema`, `contract`, `version`, `sc
 
 Types name their semantic role rather than their representation, and no domain-state `Option<T>` survives at a boundary that carried one: a state that could be "not known yet" is a named variant instead.
 
-`WorktreeComparability::{Comparable(WorktreeId), IdentityNotRecorded, DeferredPendingOperation}` is an enum rather than a `Result<Option<WorktreeId>>`, and the middle variant is named for absence because an identity-read failure must not be reported as unavailability. `EnvironmentCoordinationRunSelection::{NotSupplied, UnusableFallbackToMarker, Identified}` is internal to `EditAuthorization::resolve_from_sources` and converted before its single authorization read, preserving the one-read guarantee. `OverlapSelection` converts all six clap optionals in one place, called once with `?`, so no downstream helper receives a raw optional and the "choose only one overlap answer" arm stays reachable. `GitCommandOutputAvailability::{Available(Output), Unavailable(io::Error)}` carries the error and its exact diagnostic through the conversion. `FilesystemReferenceResolution::{Resolved, RequiresGitResolution { rejection_if_git_reports_missing }}` has the producer pick the fallback error, so the reader matches two arms and never inspects a payload — and no wire status, payload member, or diagnostic names the fallback.
+`WorktreeComparability::Comparable(WorktreeId)` identifies the checkout for comparison.
+`WorktreeComparability::DeferredPendingOperation` defers comparison while Git changes the checkout.
 
-Drift's stand-aside is narrow by construction. `comparable_worktree` stands aside for exactly one case — the identity file genuinely absent, under `DriftReservationSelection::EveryActiveForPostCommit` — and propagates every other ledger error as a `DriftExecutionError`, so a malformed worktree identity fails loudly instead of reading as no drift.
+`EnvironmentCoordinationRunSelection::{NotSupplied, UnusableFallbackToMarker, Identified}` is internal to `EditAuthorization::resolve_from_sources` and converted before its single authorization read, preserving the one-read guarantee. `OverlapSelection` converts all six clap optionals in one place, called once with `?`, so no downstream helper receives a raw optional and the "choose only one overlap answer" arm stays reachable. `GitCommandOutputAvailability::{Available(Output), Unavailable(io::Error)}` carries the error and its exact diagnostic through the conversion. `FilesystemReferenceResolution::{Resolved, RequiresGitResolution { rejection_if_git_reports_missing }}` has the producer pick the fallback error, so the reader matches two arms and never inspects a payload — and no wire status, payload member, or diagnostic names the fallback.
+
+Reconciliation creates the first identity for an enrolled checkout before the post-commit worker starts.
+This first creation takes the ledger lock one extra time.
+The wait limit is 60 seconds, the same as for a claim.
+Later identity reads need no ledger lock.
+The worker only reads the identity.
+If the identity is missing or unreadable, the worker reports a read error.
 
 `HarnessSessionId` is a type rather than a validated string: 1 to 256 **characters** — not bytes, so a 256-character multibyte id is valid — with no control characters. It travels as itself to every consumer, and none re-validates it.
 
@@ -2299,7 +2304,9 @@ If both deletion and truncation fail, the old baseline can still hide the write.
 
 **The occasion is recorded, not inferred.** `check`, `board`, and `drift` each serve a hook and a person running the verb directly. Letting the verb decide which event its words name would fuse two questions that move independently — which words a condition gets, and which occasion those words are for. `EngineAnswerOccasion` is recorded once by the hook that owns the process, so a response knows its occasion as a recorded fact rather than deriving one.
 
-**Semantic names over representational ones.** `Result<Option<WorktreeId>>` says how a value is stored; it says nothing about which absence occurred, and it invites a caller to flatten several distinct absences into one benign branch. That is exactly what happened: every identity-read failure read as "unchanged". A named variant per state makes the flattening visible as a match arm someone has to write on purpose, which is why the repaired name says `IdentityNotRecorded` and not `IdentityUnavailable`.
+**Name each state.** `IdentityLookup::Missing` tells reconciliation to check the registration again under the lock.
+The drift worker requires a recorded identity to compare files.
+Only a pending Git operation can cause `comparable_worktree` to defer comparison.
 
 **Integration proof survives a rewrite.** Ancestry against the protected tip is the cheap answer and the wrong *only* answer: rebasing, amending, and squashing are ordinary, and each one moves work onto trunk under a commit the reservation never named. Comparing the change the reservation made inside its own scopes asks the question that actually matters — did this work land — and answers it for a commit that no longer exists. Path existence would accept a file whose edits were later removed; whole-blob equality would reject the proof the moment trunk legitimately edits the same file again; the checkpoint's trunk snapshot as a baseline would attribute trunk's own concurrent commits to the reservation. Scoped content measured from the phase start is the predicate none of those failures reach.
 

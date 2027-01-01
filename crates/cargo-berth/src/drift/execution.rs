@@ -949,7 +949,7 @@ impl FailureFingerprint {
             return;
         }
         if let Ok(context) = WorktreeContext::discover(directory)
-            && let Ok(worktree) = ledger::read_worktree_identity(context.administrative_directory())
+            && let Ok(worktree) = ledger::read_worktree_identity(&context)
         {
             self.apply(context.common_git_directory(), worktree);
         }
@@ -1194,7 +1194,7 @@ fn comparison_readiness(
     worktree: &WorktreeContext,
     request: &DriftRequest,
 ) -> Result<WorktreeComparisonReadiness, DriftExecutionError> {
-    let state = comparable_worktree(worktree, request)?;
+    let state = comparable_worktree(worktree)?;
     Ok(prepare_worktree_comparison(state, request.comparison))
 }
 
@@ -1208,29 +1208,14 @@ fn prepare_drift_execution(
 ) -> Result<PreparedDriftExecution, DriftExecutionError> {
     let worktree_context = repository.context();
     let bash = completed_bash_call();
-    let comparison = || comparison_readiness(worktree_context, &request);
-    let (resolved_edit_authorization, worktree_id) = match request.reservation {
-        DriftReservationSelection::EveryActiveForPostCommit { .. } => {
-            let worktree_id = match comparison()? {
-                WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
-                WorktreeComparisonReadiness::CompletedUnchanged(report) => {
-                    return Ok(PreparedDriftExecution::CompletedUnchanged(report));
-                },
-            };
-            (ledger::resolve_identity(worktree_context)?, worktree_id)
-        },
-        DriftReservationSelection::Explicit(_)
-        | DriftReservationSelection::SessionMappingOrSingleActive => {
-            let resolved_edit_authorization = ledger::resolve_identity(worktree_context)?;
-            let worktree_id = match comparison()? {
-                WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
-                WorktreeComparisonReadiness::CompletedUnchanged(report) => {
-                    return Ok(PreparedDriftExecution::CompletedUnchanged(report));
-                },
-            };
-            (resolved_edit_authorization, worktree_id)
+    let worktree_id = match comparison_readiness(worktree_context, &request)? {
+        WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
+        WorktreeComparisonReadiness::CompletedUnchanged(report) => {
+            return Ok(PreparedDriftExecution::CompletedUnchanged(report));
         },
     };
+    let resolved_edit_authorization =
+        ledger::authorization_for_identity(worktree_context, worktree_id);
     let resolved_edit_authorization = drift_authorization(
         request.reservation,
         resolved_edit_authorization,
@@ -1803,8 +1788,6 @@ fn validated_drift_identity(
 enum WorktreeComparability {
     /// The worktree has an identity and Git has no pending operation.
     Comparable(WorktreeId),
-    /// No identity has been recorded yet for the worktree.
-    IdentityNotRecorded,
     /// Git has a pending operation, so its intermediate changes are not lane work.
     DeferredPendingOperation,
 }
@@ -1817,30 +1800,12 @@ enum WorktreeComparisonReadiness {
     CompletedUnchanged(Box<DriftReport>),
 }
 
-/// Determine whether this run can compare the current worktree now.
-///
-/// A post-commit run stands aside for a worktree with no recorded identity, and every run
-/// stands aside while Git records a rebase, merge, cherry-pick, or revert in progress.
-/// Their intermediate paths and history are not this phase's edits. This decision
-/// precedes fingerprint observation and committed-path attribution, including upstream
-/// lookup, so none of those reads can acquire or accuse paths from a pending operation.
+/// Reconciliation creates the identity. The worker only reads it.
+/// Defer comparison while Git changes the worktree.
 fn comparable_worktree(
     worktree_context: &WorktreeContext,
-    request: &DriftRequest,
 ) -> Result<WorktreeComparability, DriftExecutionError> {
-    let worktree_id =
-        match ledger::read_worktree_identity(worktree_context.administrative_directory()) {
-            Ok(worktree_id) => worktree_id,
-            Err(LedgerError::Io(error))
-                if matches!(
-                    request.reservation,
-                    DriftReservationSelection::EveryActiveForPostCommit { .. }
-                ) && error.cause().kind() == ErrorKind::NotFound =>
-            {
-                return Ok(WorktreeComparability::IdentityNotRecorded);
-            },
-            Err(error) => return Err(error.into()),
-        };
+    let worktree_id = ledger::read_worktree_identity(worktree_context)?;
     Ok(
         match WorktreeOperation::observe(worktree_context.administrative_directory()) {
             WorktreeOperation::Idle => WorktreeComparability::Comparable(worktree_id),
@@ -1861,8 +1826,7 @@ fn prepare_worktree_comparison(
         WorktreeComparability::Comparable(worktree_id) => {
             WorktreeComparisonReadiness::Ready(worktree_id)
         },
-        WorktreeComparability::IdentityNotRecorded
-        | WorktreeComparability::DeferredPendingOperation => {
+        WorktreeComparability::DeferredPendingOperation => {
             WorktreeComparisonReadiness::CompletedUnchanged(Box::new(DriftReport::unchanged(
                 comparison.report_mode(),
                 &[],
@@ -2474,9 +2438,8 @@ mod tests {
         }
 
         fn assert_worktree_identity_absent(&self) {
-            let error =
-                ledger::read_worktree_identity(self.worktree_context.administrative_directory())
-                    .expect_err("worktree identity file should remain absent");
+            let error = ledger::read_worktree_identity(&self.worktree_context)
+                .expect_err("worktree identity file should remain absent");
             let LedgerError::Io(error) = error else {
                 panic!("missing worktree identity should report a filesystem error");
             };
@@ -2515,7 +2478,7 @@ mod tests {
     }
 
     #[test]
-    fn drift_reports_no_change_when_worktree_identity_is_not_recorded() {
+    fn drift_worker_reports_a_missing_identity_without_creating_one() {
         let worktree_comparison_fixture = WorktreeComparisonFixture::new();
         let drift_request = post_commit_request();
 
@@ -2529,15 +2492,13 @@ mod tests {
             &RecoveryCommandLine::current_process(),
             &mut BashObservation::default(),
             &mut PriorBaseline::default(),
-        )
-        .expect("missing post-commit identity should be accepted");
-
-        worktree_comparison_fixture.assert_worktree_identity_absent();
-        assert_eq!(
-            worktree_comparison_fixture.fingerprint_cache_paths(),
-            [] as [PathBuf; 0]
         );
-        assert_unchanged_empty_report(prepared);
+        assert!(matches!(
+            prepared,
+            Err(DriftExecutionError::Ledger(LedgerError::Io(error)))
+                if error.cause().kind() == ErrorKind::NotFound
+        ));
+        worktree_comparison_fixture.assert_worktree_identity_absent();
         assert_eq!(
             worktree_comparison_fixture.fingerprint_cache_paths(),
             [] as [PathBuf; 0]

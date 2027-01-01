@@ -1,7 +1,9 @@
 //! Shared-ledger location, initialization, identity storage, and transactions.
 
 mod authorization;
+mod birth_mark;
 mod checkout_entry;
+pub(crate) mod checkout_names;
 mod compaction;
 mod constants;
 mod coordination_run_marker;
@@ -31,7 +33,13 @@ mod worktree_context;
 pub(crate) use authorization::EditAuthorization;
 pub(crate) use authorization::ResolvedEditAuthorization;
 pub(crate) use authorization::ResolvedJournalMutationActor;
+pub(crate) use birth_mark::Registration;
 pub(crate) use checkout_entry::CheckoutEntry;
+pub(crate) use checkout_entry::CheckoutRepairs;
+pub(crate) use checkout_entry::ResolvedCheckout;
+pub(crate) use checkout_names::LEGACY_BASELINE;
+#[cfg(test)]
+pub(crate) use checkout_names::WORKTREE_ID_FILE_NAME;
 pub(crate) use compaction::JournalCompaction;
 pub(crate) use compaction::JournalCompactionError;
 pub(crate) use compaction::JournalRecords;
@@ -43,7 +51,6 @@ pub(crate) use constants::GATE_TARGETS_FILE_NAME;
 pub(crate) use constants::HARNESS_SESSION_ENVIRONMENT;
 pub(crate) use constants::JOURNAL_FILE_NAME;
 pub(crate) use constants::MUTATING_VERB_CONTENTION_TOLERANCE;
-pub(crate) use constants::WORKTREE_ID_FILE_NAME;
 pub(crate) use constants::shortened_by_environment;
 pub(crate) use coordination_run_marker::CoordinationRunMarkerRemoval;
 pub(crate) use error::FileOperationError;
@@ -67,6 +74,8 @@ pub(crate) use handle::ReplayedLedgerState;
 pub(crate) use handle::TransactionValidation;
 pub(crate) use history::FINISHED_HISTORY_RETENTION;
 pub(crate) use identity::CheckIdentity;
+pub(crate) use identity::IdentityLookup;
+pub(crate) use identity::authorization_for_identity;
 pub(crate) use identity::read_worktree_identity;
 pub(crate) use identity::resolve_identity;
 pub(crate) use identity::worktree_identity;
@@ -163,5 +172,6 @@ pub(crate) use test_support::scratch_repository;
 pub(crate) use worktree_context::ExistingCoordinationRun;
 pub(crate) use worktree_context::GitFileLocation;
 pub(crate) use worktree_context::MarkerObservation;
+pub(crate) use worktree_context::MarkerRestore;
 pub(crate) use worktree_context::RegisteredWorktreeAvailability;
 pub(crate) use worktree_context::WorktreeContext;

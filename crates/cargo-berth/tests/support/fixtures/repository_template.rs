@@ -30,6 +30,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+use super::checkout_files;
 use super::directory_snapshot::DirectorySnapshot;
 use super::fixture_cache;
 use super::fixture_directory;
@@ -52,8 +53,6 @@ const LEDGER_DIRECTORY: &str = ".git/cargo-berth";
 const RECORDED_TEMPLATE_LIFETIME: Duration = Duration::from_hours(12);
 /// The repository identity `cargo-berth init` writes, relative to the repository root.
 const REPOSITORY_IDENTITY_PATH: &str = ".git/cargo-berth/repo-instance-id";
-/// The main worktree's identity, relative to the repository root.
-pub const WORKTREE_IDENTITY_PATH: &str = ".git/cargo-berth-worktree-id";
 
 /// What journal state a repository template is allowed to keep.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,26 +92,40 @@ pub(super) struct IdentityRenewal(Vec<(String, String)>);
 
 impl IdentityRenewal {
     pub(super) fn read(root: &Path) -> Self {
-        let mut paths = vec![
-            root.join(REPOSITORY_IDENTITY_PATH),
-            root.join(WORKTREE_IDENTITY_PATH),
-        ];
-        if let Ok(entries) = fs::read_dir(root.join(".git/worktrees")) {
-            paths.extend(entries.map(|entry| {
-                entry
-                    .expect("worktree entry should read")
-                    .path()
-                    .join("cargo-berth-worktree-id")
-            }));
+        let mut ids = Vec::new();
+        let repository = root.join(REPOSITORY_IDENTITY_PATH);
+        if repository.is_file() {
+            let id = fs::read_to_string(repository).expect("read the repository identity");
+            ids.push(id.trim().to_owned());
+        }
+        let git = root.join(".git");
+        let mut add_checkout = |admin: &Path| {
+            let files = checkout_files::for_admin(admin).expect("find the checkout files");
+            if files.legacy_identity.is_file() {
+                ids.push(
+                    fs::read_to_string(&files.legacy_identity)
+                        .expect("read the Git identity")
+                        .trim()
+                        .to_owned(),
+                );
+            } else if files.identity.is_file() {
+                ids.push(files.entry_id().expect("read the checkout identity"));
+            }
+        };
+        if git.is_dir() {
+            add_checkout(&git);
+        }
+        if let Ok(entries) = fs::read_dir(git.join("worktrees")) {
+            for entry in entries {
+                let path = entry.expect("read the registration").path();
+                if path.is_dir() {
+                    add_checkout(&path);
+                }
+            }
         }
         Self(
-            paths
-                .into_iter()
-                .filter(|path| path.is_file())
-                .map(|path| {
-                    let identity = fs::read_to_string(path).expect("template identity should read");
-                    (identity.trim().to_owned(), Uuid::now_v7().to_string())
-                })
+            ids.into_iter()
+                .map(|id| (id, Uuid::now_v7().to_string()))
                 .collect(),
         )
     }
@@ -264,12 +277,9 @@ impl LedgerTemplate {
     ) {
         let source = self.built_root();
         let path = |repository: &Path| {
-            let identity = repository
-                .join(".git/worktrees")
-                .join(checkout)
-                .join("cargo-berth-worktree-id");
-            let id = fs::read_to_string(identity).expect("linked worktree ID should read");
-            file(id.trim())
+            let admin = repository.join(".git/worktrees").join(checkout);
+            let files = checkout_files::for_admin(&admin).expect("find the checkout files");
+            file(&files.entry_id().expect("read the linked identity"))
         };
         let previous = path(&source);
         self.restore_from(&source, root);
@@ -305,6 +315,7 @@ impl LedgerTemplate {
             "the template ledger records its root in {relocated:?}; build this fixture in place"
         );
         IdentityRenewal::read(template_root).apply(&mut snapshot);
+        // Snapshot restoration also updates entry names, marks and links for the new inodes.
         snapshot.restore(&repository_root);
         if self.ledger == LedgerFixture::Recorded {
             for name in ["reservations.json", "replay-checkpoint.json"] {

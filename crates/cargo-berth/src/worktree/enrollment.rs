@@ -17,6 +17,7 @@ use super::liveness::WorktreeEnrollmentCandidate;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
+use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::drift;
 use crate::drift::WorkingTreeFingerprint;
@@ -167,6 +168,26 @@ struct EnrollmentFootprint {
 }
 
 impl EnrollmentFootprint {
+    fn marker_failure(
+        &self,
+        error: &LedgerError,
+        run: CoordinationRunId,
+        reservation_id: ReservationId,
+    ) -> WorktreeEnrollmentFailure {
+        let (scope, _) = self.scopes.first_and_rest();
+        let argument = coordination_identity::shell_quote(&format!("file:{}", scope.path.as_str()));
+        let diagnostic = format!(
+            "Cannot publish the run marker. {error}. The claim remains active. \
+             In this checkout, run `CARGO_BERTH_RUN={run} cargo-berth check \
+             --reservation {reservation_id} {argument} --json`. Then run `cargo-berth board --json`."
+        );
+        failure(
+            self.context.repository_root(),
+            WorktreeEnrollmentFailureReason::GitFailure,
+            diagnostic,
+        )
+    }
+
     fn containment(
         &self,
         reservations: &ReservationFacts,
@@ -294,10 +315,7 @@ pub(crate) fn enroll_worktrees(
                 ));
             },
             WorktreeEnrollmentCandidate::Eligible(candidate_context) => {
-                let identity = match ledger::worktree_identity(
-                    candidate_context.administrative_directory(),
-                    candidate_context.worktree_kind(),
-                ) {
+                let identity = match ledger::worktree_identity(&candidate_context) {
                     Ok(identity) => identity,
                     Err(error) => {
                         report.failures.push(failure(
@@ -949,9 +967,7 @@ fn enroll_candidate(
             event: ClaimAppend::Claim { publication, .. },
             ..
         } => {
-            publication.map_err(|error| {
-                git_failure(format!("publish coordination run marker: {error}"))
-            })?;
+            publication.map_err(|error| candidate.marker_failure(&error, run, reservation_id))?;
             Ok(EnrollmentOutcome::Enrolled(EnrolledWorktree {
                 reservation_id,
                 worktree_root: root.to_path_buf(),
@@ -1047,6 +1063,7 @@ mod tests {
     use crate::ledger::Ledger;
     use crate::ledger::WorktreeContext;
     use crate::ledger::publication::sync_tests;
+    use crate::ledger::publication::sync_tests::MarkerSync;
 
     /// The repositories of these tests have no hooks, so Git does not start `executable`.
     const GIT: GitDriver = GitDriver {
@@ -1057,6 +1074,13 @@ mod tests {
 
     #[test]
     fn enrollment_publishes_before_unlock() -> Result<(), Box<dyn std::error::Error>> {
+        for outcome in [MarkerSync::Succeed, MarkerSync::Fail] {
+            enrollment_marker_write(outcome)?;
+        }
+        Ok(())
+    }
+
+    fn enrollment_marker_write(outcome: MarkerSync) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let parent = directory.path().canonicalize()?;
         let root = parent.join("main");
@@ -1070,14 +1094,37 @@ mod tests {
         let repository = RepositorySnapshot::discover(&root)?;
         let trunk = IntegrationTarget::from_branch_argument("main")?;
         let context = WorktreeContext::discover(&linked)?;
-        let report = sync_tests::require_locked_marker(&context, || {
+        let report = sync_tests::require_locked_marker(&context, outcome, || {
             super::enroll_worktrees(
                 &repository,
                 &trunk,
                 BerthConfig::default().maximum_reservations,
             )
         })??;
-        assert_eq!(report.enrolled.len(), 1, "{report:?}");
+        if outcome == MarkerSync::Succeed {
+            assert_eq!(report.enrolled.len(), 1, "{report:?}");
+            return Ok(());
+        }
+        let [failure] = report.failures.as_slice() else {
+            return Err(format!("expected one failure: {report:?}").into());
+        };
+        let events = Ledger::for_command_check(&context).journal_events_for_test()?;
+        let (run, id) = events
+            .iter()
+            .find_map(|event| match &event.operation {
+                super::JournalOperation::Claim { reservation_id, .. } => {
+                    Some((event.actor.run, *reservation_id))
+                },
+                _ => None,
+            })
+            .ok_or("missing enrollment claim")?;
+        assert!(
+            failure.diagnostic.contains(&format!(
+                "CARGO_BERTH_RUN={run} cargo-berth check --reservation {id} "
+            )),
+            "{failure:?}"
+        );
+        assert!(failure.diagnostic.contains("file:README.md"), "{failure:?}");
         Ok(())
     }
 

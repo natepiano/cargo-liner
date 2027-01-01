@@ -2326,6 +2326,46 @@
               "type": "object"
             },
             {
+              "properties": {
+                "kind": {
+                  "const": "holder_without_checkout",
+                  "type": "string"
+                },
+                "recovery": {
+                  "type": "string"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                }
+              },
+              "required": [
+                "kind",
+                "reservation_id",
+                "recovery"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "failure": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "checkout_repair_failed",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path",
+                "failure"
+              ],
+              "type": "object"
+            },
+            {
               "description": "A failed branch observation retains the preceding protection evidence.",
               "properties": {
                 "failure": {
@@ -7221,6 +7261,63 @@
               "type": "object"
             },
             {
+              "description": "A checkout matches the missing holder's branch, path, or registration name.\nIts HEAD contains the reservation's last recorded commit.",
+              "properties": {
+                "data": {
+                  "properties": {
+                    "recovery": {
+                      "type": "string"
+                    },
+                    "reservation_id": {
+                      "$ref": "#/$defs/uuid_v7_identifier"
+                    }
+                  },
+                  "required": [
+                    "reservation_id",
+                    "recovery"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "holder_without_checkout",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "properties": {
+                    "failure": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "failure"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "checkout_repair_failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
               "description": "A failed branch observation retains protection until the repository can answer again.",
               "properties": {
                 "data": {
@@ -11475,6 +11572,46 @@
                 "kind",
                 "target",
                 "waiting_reservations"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "holder_without_checkout",
+                  "type": "string"
+                },
+                "recovery": {
+                  "type": "string"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                }
+              },
+              "required": [
+                "kind",
+                "reservation_id",
+                "recovery"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "failure": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "checkout_repair_failed",
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "path",
+                "failure"
               ],
               "type": "object"
             },

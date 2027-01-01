@@ -86,7 +86,6 @@ use gate_fixtures::IntegrateMovesThePresentTargetAndMissingTargetFallsBackToMain
 use gate_fixtures::JOURNAL_PATH;
 use gate_fixtures::ListedTargetHistory;
 use gate_fixtures::ListedTargetInRepositoryPathWithBackslashIsGatedState;
-use gate_fixtures::MARKER_PATH;
 use gate_fixtures::OBSERVED_TRUNK_UPDATE_OF_ONE_HELD_RESERVATION;
 use gate_fixtures::ORDERED_HOLDER_BRANCH;
 use gate_fixtures::ORDERED_HOLDER_PATH;
@@ -315,8 +314,6 @@ const TRACE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_TRACE";
 /// path for itself before running it. Resolving `rm` under `/bin` instead only works where
 /// `/bin` holds more than `sh`.
 const UTILITY_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_UTILITY_PATH";
-
-const WORKTREE_IDENTITY_PATH: &str = ".git/cargo-berth-worktree-id";
 
 /// A `git` that records its arguments under the `TRACE_ENVIRONMENT` directory, then runs the
 /// real git or the failure `RAW_GIT_BEHAVIOR_ENVIRONMENT` names.
@@ -745,12 +742,15 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     let mapped_id = mapping["identities"][mismatch_session]["reservation_id"]
         .as_str()
         .expect("mapped reservation");
-    let holding_worktree_id =
-        fs::read_to_string(holding_root.join(WORKTREE_IDENTITY_PATH)).expect("holder worktree id");
+    let holding_worktree_id = fixtures::checkout_files(&holding_root.join(".git"))
+        .expect("holder files")
+        .entry_id()
+        .expect("holder worktree id");
     let issuing_git_dir = git_stdout(&issuing_root, &["rev-parse", "--absolute-git-dir"]);
-    let issuing_worktree_id =
-        fs::read_to_string(Path::new(&issuing_git_dir).join("cargo-berth-worktree-id"))
-            .expect("issuing worktree id");
+    let issuing_worktree_id = fixtures::checkout_files(Path::new(&issuing_git_dir))
+        .expect("issuer files")
+        .entry_id()
+        .expect("issuing worktree id");
     let holding_root = holding_root.display();
     let issuing_root = issuing_root.display();
     assert_eq!(
@@ -2980,8 +2980,7 @@ fn hooked_worktree_add_of_a_new_branch_leaves_the_repository_unchanged() {
 /// `initialized_repository` and `IntegrationRepository::new` commit the configuration without
 /// the hooks this test runs. The hooked commit starts `cargo-berth` at both reference-transaction
 /// phases and for the post-commit drift check, and every file under the git directory apart from
-/// git's own records of the commit reads the same after it. Only the entry of the main checkout is
-/// new, because the first complete pass after `init` saves it.
+/// Git's own records of the commit reads the same after it. Initialization saves the identity.
 #[test]
 fn hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged() {
     for source_baseline in [false, true] {
@@ -3020,9 +3019,7 @@ fn hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchang
             .chain(after.keys())
             .filter(|path| !commit_record(path) && before.get(*path) != after.get(*path))
             .collect();
-        let entry = PathBuf::from("cargo-berth/main-worktree/identity.json");
-        assert_eq!(changed, [&entry]);
-        assert!(!before.contains_key(&entry));
+        assert_eq!(changed, Vec::<&PathBuf>::new());
     }
 }
 
@@ -3051,7 +3048,11 @@ fn repository_template_copy_matches_its_recipe_built_in_place() {
         in_place_root.to_string_lossy().into_owned(),
         copy_root.to_string_lossy().into_owned(),
     )];
-    for path in [REPOSITORY_IDENTITY_PATH, WORKTREE_IDENTITY_PATH] {
+    let main = fixtures::main_identity_path();
+    for path in [
+        REPOSITORY_IDENTITY_PATH,
+        main.to_str().expect("use the main entry path"),
+    ] {
         assert_ne!(
             identity(&copy_root, path),
             identity(other_copy.path(), path)
@@ -4063,7 +4064,7 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
         "published"
     );
     let reservation_id = reservation_id(&claimed);
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
 
     let mapped = run_berth_with_session(
@@ -4099,7 +4100,7 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
         "phase-after-checkpoint",
     );
     assert!(next_claim.status.success());
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
     let retired = run_berth_with_session(
         repository.path(),
@@ -4358,7 +4359,9 @@ fn integrate_rejects_every_invalid_coordination_identity() {
 
     let administrative_root = git_stdout(&integration_root, &["rev-parse", "--absolute-git-dir"]);
     fs::write(
-        Path::new(&administrative_root).join("cargo-berth-run-id"),
+        fixtures::checkout_files(Path::new(&administrative_root))
+            .and_then(|files| files.marker())
+            .expect("find the run marker"),
         format!("{FIRST_RUN}\n"),
     )
     .expect("stale marker should write");
@@ -4375,9 +4378,14 @@ fn integrate_rejects_every_invalid_coordination_identity() {
 fn reference_transaction_gate_rejects_every_invalid_coordination_identity() {
     let repository = initialized_repository();
     assert_reference_transaction_rejects_stale_marker(&repository);
-    fs::remove_file(repository.path().join(MARKER_PATH)).expect("stale marker should remove");
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
+        .expect("stale marker should remove");
     assert_reference_transaction_rejects_stale_session_mapping(&repository);
-    assert!(!repository.path().join(MARKER_PATH).exists());
+    assert!(
+        !fixtures::main_marker(repository.path())
+            .expect("find the run marker")
+            .exists()
+    );
     assert_reference_transaction_rejects_session_worktree_mismatch(&repository);
 }
 
@@ -4570,7 +4578,7 @@ fn unavailable_session_mapping_falls_through_to_marker_and_environment() {
     assert!(absent_marker_fallback.status.success());
 
     fs::write(&mapping_path, "not json\n").expect("corrupt mapping should write");
-    fs::remove_file(repository.path().join(MARKER_PATH))
+    fs::remove_file(fixtures::main_marker(repository.path()).expect("find the run marker"))
         .expect("coordination marker should remove");
     let environment_fallback = run_berth_with_session_and_run(
         repository.path(),
@@ -4594,15 +4602,14 @@ fn unavailable_session_mapping_falls_through_to_marker_and_environment() {
 #[test]
 fn session_mapping_survives_unavailable_marker_publication() {
     let repository = initialized_repository();
-    let marker_path = repository.path().join(MARKER_PATH);
-    let git_directory = repository.path().join(".git");
-    let original_permissions = fs::metadata(&git_directory)
-        .expect("git directory metadata should read")
+    let marker_path = fixtures::main_marker(repository.path()).expect("find the run marker");
+    let entry = marker_path.parent().expect("find the checkout entry");
+    let original_permissions = fs::metadata(entry)
+        .expect("entry metadata should read")
         .permissions();
     let mut read_only_permissions = original_permissions.clone();
     read_only_permissions.set_mode(0o555);
-    fs::set_permissions(&git_directory, read_only_permissions)
-        .expect("git directory should become read-only");
+    fs::set_permissions(entry, read_only_permissions).expect("entry should become read-only");
     let claimed = run_berth_with_session(
         repository.path(),
         &[
@@ -4616,8 +4623,7 @@ fn session_mapping_survives_unavailable_marker_publication() {
         ],
         "session-without-marker",
     );
-    fs::set_permissions(&git_directory, original_permissions)
-        .expect("git directory permissions should restore");
+    fs::set_permissions(entry, original_permissions).expect("entry permissions should restore");
     assert!(claimed.status.success());
     assert_eq!(
         json_output(&claimed)["payload"]["data"]["marker_publication"]["status"],

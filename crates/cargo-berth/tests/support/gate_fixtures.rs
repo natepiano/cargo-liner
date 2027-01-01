@@ -68,8 +68,6 @@ pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 
 pub(super) const HOOK_PATH: &str = ".git/hooks/reference-transaction";
 
-pub(super) const MARKER_PATH: &str = ".git/cargo-berth-run-id";
-
 pub(super) const ORDERED_HOLDER_BRANCH: &str = "ordered-holder";
 
 pub(super) const ORDERED_HOLDER_PATH: &str = "src/holder.rs";
@@ -232,9 +230,7 @@ pub(super) fn initialized_repository() -> TempDir {
 
 /// A scratch repository with berth initialized and its configuration committed on `main`.
 ///
-/// The configuration commit skips the hooks: with no reservation yet they write only the entry of
-/// the main checkout, which
-/// `hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged` proves.
+/// The configuration commit skips the hooks. Initialization already saved the main identity.
 pub(super) fn build_initialized_repository(repository_root: &Path) {
     STAGED_CONFIGURATION_REPOSITORY.restore_into(repository_root);
     git(
@@ -2174,7 +2170,7 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
         &["release", &marker_seed_id, "--json"],
     ));
     fs::write(
-        marker_repository.path().join(MARKER_PATH),
+        fixtures::main_marker(marker_repository.path()).expect("find the run marker"),
         format!("{FIRST_RUN}\n"),
     )
     .expect("stale marker should write");

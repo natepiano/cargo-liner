@@ -134,8 +134,6 @@ const FOURTH_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
 
 const GIT_BINARY: &str = "git";
 
-const MARKER_PATH: &str = ".git/cargo-berth-run-id";
-
 const MARKER_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MARKER_PATH";
 
 const REAL_GIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_REAL_GIT";
@@ -1033,8 +1031,11 @@ fn readiness_for_predecessor_liveness(
         },
         ObservedPredecessorLiveness::Unknown => {
             fs::write(
-                linked_worktree_administrative_directory(predecessor_root)
-                    .join("cargo-berth-worktree-id"),
+                fixtures::checkout_files(&linked_worktree_administrative_directory(
+                    predecessor_root,
+                ))
+                .expect("find the predecessor entry")
+                .identity,
                 "invalid",
             )
             .expect("invalidate the predecessor identity");
@@ -1253,7 +1254,10 @@ fn run_berth_with_stale_marker(
         .current_dir(repository_root)
         .env("PATH", wrapped_path)
         .env(ALERT_BRANCH_ENVIRONMENT, alert_branch)
-        .env(MARKER_PATH_ENVIRONMENT, repository_root.join(MARKER_PATH))
+        .env(
+            MARKER_PATH_ENVIRONMENT,
+            fixtures::main_marker(repository_root).expect("find the run marker"),
+        )
         .env(REAL_GIT_ENVIRONMENT, git_binary())
         .env(STALE_RUN_ENVIRONMENT, FOURTH_RUN)
         .env_remove("CARGO_BERTH_RUN")
@@ -1298,11 +1302,11 @@ fn initialized_main_copies_keep_independent_owners_and_hook_contexts() {
         GIT.stdout(second.path(), ["rev-parse", "HEAD"])
     );
     for identity in [
-        ".git/cargo-berth/repo-instance-id",
-        ".git/cargo-berth-worktree-id",
+        Path::new(".git/cargo-berth/repo-instance-id").to_owned(),
+        fixtures::main_identity_path(),
     ] {
         assert_ne!(
-            fs::read(first.path().join(identity)).expect("first identity should read"),
+            fs::read(first.path().join(&identity)).expect("first identity should read"),
             fs::read(second.path().join(identity)).expect("second identity should read")
         );
     }
@@ -1335,19 +1339,19 @@ fn integration_fixture_copies_keep_checkout_owners_and_ledger_state_private() {
     let first = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let second = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     for relative in [
-        ".git/cargo-berth/repo-instance-id",
-        ".git/cargo-berth-worktree-id",
+        Path::new(".git/cargo-berth/repo-instance-id").to_owned(),
+        fixtures::main_identity_path(),
     ] {
         assert_ne!(
-            fs::read_to_string(first.root().join(relative)).expect("first owner should read"),
+            fs::read_to_string(first.root().join(&relative)).expect("first owner should read"),
             fs::read_to_string(second.root().join(relative)).expect("second owner should read"),
         );
     }
     let linked_owner = |checkout: &Path| {
-        fs::read_to_string(
-            linked_checkout::administrative_directory(checkout).join("cargo-berth-worktree-id"),
-        )
-        .expect("linked owner should read")
+        fixtures::checkout_files(&linked_checkout::administrative_directory(checkout))
+            .expect("find the linked entry")
+            .entry_id()
+            .expect("linked owner should read")
     };
     assert_ne!(
         linked_owner(&first.integration),
@@ -2720,7 +2724,9 @@ fn predecessor_liveness_observations_have_live_edge_readiness_parity() {
         &predecessor_id,
     ));
     let identity_path =
-        linked_worktree_administrative_directory(&predecessor_root).join("cargo-berth-worktree-id");
+        fixtures::checkout_files(&linked_worktree_administrative_directory(&predecessor_root))
+            .expect("find the predecessor entry")
+            .identity;
     let baseline_journal =
         fs::read(fixture.repository.path().join(JOURNAL_PATH)).expect("pair journal should read");
     let identity = fs::read(&identity_path).expect("worktree identity should read");
@@ -2800,6 +2806,34 @@ fn same_target_edge_refuses_integration_before_the_predecessor() {
             .contains(&format!(
                 "integrate reservation {predecessor_id} into integration"
             ))
+    );
+
+    repo.git(repo.root(), &["worktree", "remove", "same-target-a"]);
+    let removed = repo.run(&successor, &["integrate", &successor_id, "--json"]);
+    assert_eq!(removed.status.code(), denied.status.code());
+    assert!(
+        json(&removed)["payload"]["alerts"]
+            .as_array()
+            .expect("read alerts")
+            .iter()
+            .all(|alert| alert["kind"] != "holder_without_checkout")
+    );
+    let replacement = repo.recorded_lane("same-target-a");
+    repo.git_without_hooks(
+        repo.root(),
+        &[
+            "worktree",
+            "add",
+            replacement.to_str().expect("read the path"),
+            "same-target-a",
+        ],
+    );
+    let refused = repo.run(&successor, &["integrate", &successor_id]);
+    assert_eq!(refused.status.code(), denied.status.code());
+    let text = String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        text.contains(&format!("cargo-berth resolve {predecessor_id} --recovered")),
+        "{text}"
     );
 }
 
