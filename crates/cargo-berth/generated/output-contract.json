@@ -7261,7 +7261,7 @@
               "type": "object"
             },
             {
-              "description": "A checkout matches the missing holder's branch, path, or registration name.",
+              "description": "A checkout matches the missing holder's branch, path, or registration name.\nIts HEAD contains the reservation's last recorded commit.",
               "properties": {
                 "data": {
                   "properties": {
