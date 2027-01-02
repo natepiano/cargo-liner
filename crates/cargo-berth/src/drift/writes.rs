@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(test)]
+use std::error::Error;
 
 use super::git_output;
 use super::git_output::DriftFingerprintError;
@@ -19,6 +21,8 @@ use crate::git::LogReason;
 use crate::git::PathLogHistory;
 use crate::git::PhaseMergeHistory;
 use crate::git::PhaseStartTargetFirstParentHistories;
+#[cfg(test)]
+use crate::git::RepositorySnapshot as GitRepositorySnapshot;
 use crate::git::ScopedPatchTargetHistory;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -402,10 +406,35 @@ fn integration_authorship_tips(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use std::collections::BTreeMap;
+type SelectedWrites = (
+    HashMap<GitObjectId, Vec<ReservationScopePath>>,
+    Vec<ReservationScopePath>,
+);
+
+#[cfg(test)]
+pub(super) fn selected_writes(
+    repository: &GitRepositorySnapshot,
+    ancestry: &PhaseStartTargetFirstParentHistories,
+    starts: &[GitObjectId],
+    ranges: &[HashSet<GitObjectId>],
+    commits: &[IncursionPathCommit],
+    head: &GitObjectId,
+) -> Result<SelectedWrites, Box<dyn Error>> {
+    let CommittedWriteSelection::UnitWrites {
+        by_phase_start,
+        head_paths,
+    } = CommittedWriteSelection::writes_outside_targets(
+        repository, ancestry, starts, ranges, commits, head,
+    )
+    else {
+        return Err("expected unit writes".into());
+    };
+    Ok((by_phase_start, head_paths))
+}
+
+#[cfg(test)]
+mod tests {
     use std::collections::HashMap;
-    use std::collections::HashSet;
     use std::error::Error;
     use std::fs;
     use std::io::Write as _;
@@ -417,44 +446,17 @@ pub(super) mod tests {
     use super::CommittedWriteSelection;
     use super::FullPhaseHistoryObservation;
     use super::IncursionAttributionAnchorState;
-    use super::IncursionPathCommit;
-    use super::LogKind;
     use super::LogReason;
-    use super::PathLogHistory;
-    use super::PhaseStartTargetFirstParentHistories;
-    use super::RepositorySnapshot;
-    use super::ReservationScopePath;
-    use super::git_output;
-    use crate::edge::CrossTargetPredecessorEvidence;
-    use crate::edge::RepositoryReservationSnapshot;
-    use crate::edge::TargetObservation;
+    use crate::drift::test_support;
     use crate::git;
+    #[cfg(debug_assertions)]
+    use crate::git::FinishedGit;
     use crate::git::HistoryCommit;
     use crate::git::PathLogRange;
+    use crate::git::RepositorySnapshot;
     use crate::git::slow_log_fixture;
     use crate::ids::GitObjectId;
-    use crate::ledger::IntegrationTarget;
     use crate::test_work::WorkCounter;
-
-    pub(in crate::drift) fn integration_snapshot(
-        root: &Path,
-        base: &GitObjectId,
-        reservations: Vec<RepositoryReservationSnapshot>,
-    ) -> Result<RepositorySnapshot, Box<dyn Error>> {
-        fs::write(
-            root.join(".git/refs/heads/integration"),
-            format!("{base}\n"),
-        )?;
-        let integration = IntegrationTarget::from_branch_argument("integration")?;
-        Ok(RepositorySnapshot::new(
-            integration.clone(),
-            BTreeMap::from([(integration, TargetObservation::Resolved(base.clone()))]),
-            HashMap::new(),
-            reservations,
-            Vec::new(),
-            CrossTargetPredecessorEvidence::default(),
-        ))
-    }
 
     #[test]
     fn sibling_start_limits_unit_writes() -> Result<(), Box<dyn Error>> {
@@ -471,8 +473,8 @@ pub(super) mod tests {
             let [base, inside, sibling, head] = ids.as_slice() else {
                 return Err("expected four commits".into());
             };
-            let snapshot = integration_snapshot(root, base, Vec::new())?;
-            let repository = git::RepositorySnapshot::discover(root)?;
+            let snapshot = test_support::integration_snapshot(root, base, Vec::new())?;
+            let repository = RepositorySnapshot::discover(root)?;
             let starts = [sibling.clone(), inside.clone()];
             let unknown: GitObjectId = "1111111111111111111111111111111111111111".parse()?;
             let paths = ["x".parse()?, "y".parse()?];
@@ -527,7 +529,7 @@ pub(super) mod tests {
             }
             #[cfg(debug_assertions)]
             {
-                let record = serde_json::to_value(git::FinishedGit::snapshot())?;
+                let record = serde_json::to_value(FinishedGit::snapshot())?;
                 let log = record["git_logs"]
                     .as_array()
                     .ok_or("missing logs")?
@@ -542,12 +544,12 @@ pub(super) mod tests {
             let FullPhaseHistoryObservation::Anchored { ancestry, .. } = &observation else {
                 return Err("expected phase starts".into());
             };
-            let expected = selected_writes(
+            let expected = super::selected_writes(
                 &repository,
                 ancestry,
                 &starts,
                 &history.ranges,
-                &read_log(&repository, head, &PathLogRange::default())?,
+                &test_support::read_log(&repository, head, &PathLogRange::default())?,
                 head,
             )?;
             for selection in observed {
@@ -633,8 +635,8 @@ pub(super) mod tests {
         sibling: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<(), Box<dyn Error>> {
-        let snapshot = integration_snapshot(root, main, Vec::new())?;
-        let repository = git::RepositorySnapshot::discover(root)?;
+        let snapshot = test_support::integration_snapshot(root, main, Vec::new())?;
+        let repository = RepositorySnapshot::discover(root)?;
         let starts = std::slice::from_ref(sibling);
         let ancestry = git::head_commit_reachability(&repository, starts)?.target_histories;
         let observation = FullPhaseHistoryObservation::Anchored {
@@ -667,7 +669,7 @@ pub(super) mod tests {
     fn assert_history_settings() -> Result<(), Box<dyn Error>> {
         #[cfg(debug_assertions)]
         {
-            let record = serde_json::to_value(git::FinishedGit::snapshot())?;
+            let record = serde_json::to_value(FinishedGit::snapshot())?;
             let log = record["git_logs"]
                 .as_array()
                 .ok_or("missing logs")?
@@ -705,95 +707,21 @@ pub(super) mod tests {
                     if start == sibling {
                         fs::write(root.join(".git/shallow"), format!("{base}\n"))?;
                     }
-                    let repository = git::RepositorySnapshot::discover(root)?;
+                    let repository = RepositorySnapshot::discover(root)?;
                     let ancestry =
                         git::head_commit_reachability(&repository, std::slice::from_ref(start))?
                             .target_histories;
-                    compare_merge_writes(&repository, &ancestry, base, start, main, head)?;
+                    test_support::compare_merge_writes(
+                        &repository,
+                        &ancestry,
+                        base,
+                        start,
+                        main,
+                        head,
+                    )?;
                 }
                 assert_history_settings()
             },
         )
-    }
-
-    pub(in crate::drift) fn compare_merge_writes(
-        repository: &git::RepositorySnapshot,
-        ancestry: &PhaseStartTargetFirstParentHistories,
-        base: &GitObjectId,
-        start: &GitObjectId,
-        main: &GitObjectId,
-        head: &GitObjectId,
-    ) -> Result<(), Box<dyn Error>> {
-        let starts = std::slice::from_ref(start);
-        let history = git::unit_write_history(
-            repository.repository_root(),
-            head,
-            std::slice::from_ref(main),
-            starts,
-        )?;
-        assert_eq!(history.boundary.excluded(), std::slice::from_ref(base));
-        let paths = ["x".parse()?, "y".parse()?];
-        let select = |range: &PathLogRange| -> Result<_, Box<dyn Error>> {
-            let mut commits = read_log(repository, head, range)?;
-            assert!(commits.iter().any(|commit| &commit.commit == main));
-            super::include_head_resolution(repository, ancestry, head, &paths, &mut commits);
-            selected_writes(
-                repository,
-                ancestry,
-                starts,
-                &history.ranges,
-                &commits,
-                head,
-            )
-        };
-        let selected = select(&history.boundary)?;
-        assert_eq!(selected, select(&PathLogRange::default())?);
-        assert_eq!(selected.0[start], paths[..1]);
-        assert_eq!(selected.1, paths[..1]);
-        Ok(())
-    }
-
-    type SelectedWrites = (
-        HashMap<GitObjectId, Vec<ReservationScopePath>>,
-        Vec<ReservationScopePath>,
-    );
-
-    fn selected_writes(
-        repository: &git::RepositorySnapshot,
-        ancestry: &PhaseStartTargetFirstParentHistories,
-        starts: &[GitObjectId],
-        ranges: &[HashSet<GitObjectId>],
-        commits: &[IncursionPathCommit],
-        head: &GitObjectId,
-    ) -> Result<SelectedWrites, Box<dyn Error>> {
-        let CommittedWriteSelection::UnitWrites {
-            by_phase_start,
-            head_paths,
-        } = CommittedWriteSelection::writes_outside_targets(
-            repository, ancestry, starts, ranges, commits, head,
-        )
-        else {
-            return Err("expected unit writes".into());
-        };
-        Ok((by_phase_start, head_paths))
-    }
-
-    fn read_log(
-        repository: &git::RepositorySnapshot,
-        head: &GitObjectId,
-        range: &PathLogRange,
-    ) -> Result<Vec<IncursionPathCommit>, Box<dyn Error>> {
-        let paths = ["x".parse()?, "y".parse()?];
-        let output = git_output::completed_git_output(git::incursion_path_log(
-            repository.repository_root(),
-            head,
-            range,
-            &paths,
-            PathLogHistory::Simplified,
-            LogKind::UnitWrites,
-            LogReason::Requested,
-        ))?;
-        Ok(git_output::parse_incursion_path_log(&output.output.stdout)
-            .map_err(|error| error.output_at(&output.source))?)
     }
 }

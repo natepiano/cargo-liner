@@ -1401,13 +1401,17 @@ mod tests {
     use crate::drift::identity::DriftActingIdentity;
     use crate::drift::observation;
     use crate::drift::selection::DriftComparisonChoice;
-    use crate::drift::writes::tests as write_tests;
+    use crate::drift::test_support;
+    use crate::edge::CrossTargetPredecessorEvidence;
     use crate::edge::RepositoryReservationEvidence;
     use crate::edge::RepositoryReservationSnapshot;
     use crate::edge::RepositorySnapshot;
     use crate::edge::TargetObservation;
     use crate::git;
+    #[cfg(debug_assertions)]
+    use crate::git::FinishedGit;
     use crate::git::HistoryCommit;
+    use crate::git::RepositorySnapshot as GitRepositorySnapshot;
     use crate::git::slow_log_fixture;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
@@ -1553,7 +1557,7 @@ mod tests {
         let checkout = tempfile::tempdir()?;
         let commits = git::import_commits(checkout.path(), &history)?;
         let ancestry = git::head_commit_reachability(
-            &git::RepositorySnapshot::discover(checkout.path())?,
+            &GitRepositorySnapshot::discover(checkout.path())?,
             &commits[..1],
         )?
         .target_histories;
@@ -1601,7 +1605,7 @@ mod tests {
 
     #[cfg(debug_assertions)]
     fn assert_holder_logs(fixtures: usize) -> Result<(), Box<dyn Error>> {
-        let record = serde_json::to_value(git::FinishedGit::snapshot())?;
+        let record = serde_json::to_value(FinishedGit::snapshot())?;
         let logs = record["git_logs"]
             .as_array()
             .ok_or("missing logs")?
@@ -1649,7 +1653,7 @@ mod tests {
         journal.worktree = WorktreeId::new();
         let subject = journal.claim("y", base)?;
         let reservations = RetainedReservationSet::replay(&journal.events)?;
-        let snapshot = write_tests::integration_snapshot(
+        let snapshot = test_support::integration_snapshot(
             root,
             first,
             vec![RepositoryReservationSnapshot {
@@ -1659,7 +1663,7 @@ mod tests {
                 evidence:          RepositoryReservationEvidence::Active,
             }],
         )?;
-        let repository = git::RepositorySnapshot::discover(root)?;
+        let repository = GitRepositorySnapshot::discover(root)?;
         let changes = observation::observe(
             DriftComparisonChoice::FullPhaseStart,
             &repository,
@@ -1675,7 +1679,7 @@ mod tests {
         let FullPhaseHistoryObservation::Anchored { ancestry, .. } = full.phase_history() else {
             return Err("expected phase starts".into());
         };
-        write_tests::compare_merge_writes(&repository, ancestry, base, base, &ids[2], head)?;
+        test_support::compare_merge_writes(&repository, ancestry, base, base, &ids[2], head)?;
         let classification = PreLockForeignPathClassification::build(
             &reservations,
             &reservations,
@@ -1744,7 +1748,7 @@ mod tests {
         let (target, first_parent) = (&commits[11], &commits[10]);
         let starts = [commits[4].clone(), commits[5].clone()];
         let ancestry =
-            git::head_commit_reachability(&git::RepositorySnapshot::discover(root)?, &starts)?
+            git::head_commit_reachability(&GitRepositorySnapshot::discover(root)?, &starts)?
                 .target_histories;
         let mut anchors = starts
             .each_ref()
@@ -1787,14 +1791,14 @@ mod tests {
     }
 
     #[test]
-    fn absent_committed_paths_are_not_reported_as_unavailable_history()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let reservations = crate::reservation::RetainedReservationSet::replay(&[])?;
+    fn absent_committed_paths_are_not_reported_as_unavailable_history() -> Result<(), Box<dyn Error>>
+    {
+        let reservations = RetainedReservationSet::replay(&[])?;
         let reservation = ReservationId::new();
         let phase_start = "1111111111111111111111111111111111111111".parse()?;
         let path = "src/lib.rs".parse()?;
         let authorship = super::path_commit_authorship(
-            &super::CommittedForeignPathHistory::NoCommittedPaths,
+            &CommittedForeignPathHistory::NoCommittedPaths,
             reservation,
             &phase_start,
             &path,
@@ -1803,11 +1807,11 @@ mod tests {
         );
         assert!(matches!(
             authorship,
-            super::PathCommitAuthorship::NoEnteringCommits
+            PathCommitAuthorship::NoEnteringCommits
         ));
         for history in [
-            super::CommittedForeignPathHistory::NotRead,
-            super::CommittedForeignPathHistory::Unavailable,
+            CommittedForeignPathHistory::NotRead,
+            CommittedForeignPathHistory::Unavailable,
         ] {
             assert!(matches!(
                 super::path_commit_authorship(
@@ -1818,15 +1822,14 @@ mod tests {
                     &reservations,
                     reservation,
                 ),
-                super::PathCommitAuthorship::HistoryUnavailable
+                PathCommitAuthorship::HistoryUnavailable
             ));
         }
         Ok(())
     }
 
     #[test]
-    fn origin_targets_batch_by_session_or_reporting_reservations()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn origin_targets_batch_by_session_or_reporting_reservations() -> Result<(), Box<dyn Error>> {
         let trunk = IntegrationTarget::from_branch_argument("main")?;
         let integration = IntegrationTarget::from_branch_argument("integration")?;
         let session = ReservationId::new();
@@ -1845,7 +1848,7 @@ mod tests {
             ]),
             Vec::new(),
             Vec::new(),
-            crate::edge::CrossTargetPredecessorEvidence::default(),
+            CrossTargetPredecessorEvidence::default(),
         );
         let session_identity = DriftActingIdentity::Session {
             run:         CoordinationRunId::new(),
