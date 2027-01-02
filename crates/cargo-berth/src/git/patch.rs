@@ -10,6 +10,8 @@ use std::path::Path;
 use std::process::Output;
 use std::thread;
 use std::thread::ScopedJoinHandle;
+use std::time::Duration;
+use std::time::Instant;
 
 use ScopedRangeComparison::Compared;
 
@@ -67,6 +69,7 @@ use super::reachability;
 use super::reachability::PhaseStartTargetFirstParentHistories;
 use super::target_introductions;
 use super::target_introductions::TargetIntroductions;
+use super::timing;
 use crate::ids::GitObjectId;
 use crate::ledger::ReservationScopeSet;
 
@@ -1732,21 +1735,35 @@ fn scoped_merge_tree(
         replay_arguments.push(format!("{GIT_MERGE_BASE_ARG_PREFIX}{commit}"));
     }
     replay_arguments.extend([first.to_string(), second.to_string()]);
+    let started = Instant::now();
     let replay_output = scoped_patch_command_output(
         command::git_output_dynamic(repository_root, &replay_arguments).into(),
     )
     .map_err(|_| ScopedPatchComparisonError::ReplayFailed(GIT_MERGE_TREE_COMMAND))?;
-    match replay_output.status.code() {
+    scoped_merge_reply(
+        replay_output.status.code(),
+        &replay_output.stdout,
+        scopes,
+        [first, second],
+        started.elapsed(),
+    )
+}
+
+fn scoped_merge_reply(
+    status: Option<i32>,
+    output: &[u8],
+    scopes: &ReservationScopeSet,
+    parents: [&GitObjectId; 2],
+    elapsed: Duration,
+) -> Result<ScopedMergeTree, ScopedPatchComparisonError> {
+    match status {
         Some(GIT_MERGE_TREE_CLEAN_EXIT_CODE) => {},
         Some(GIT_MERGE_TREE_CONFLICT_EXIT_CODE) => {
-            match conflict::scoped_merge_conflict_coverage(
-                &replay_output.stdout,
-                scopes,
-                [first, second],
-            ) {
+            match conflict::scoped_merge_conflict_coverage(output, scopes, parents) {
                 ScopedMergeConflictCoverage::OutsideReservationScopes => {},
                 ScopedMergeConflictCoverage::CoveredByReservation
                 | ScopedMergeConflictCoverage::DisplacedReservedFile => {
+                    timing::record_merge(elapsed);
                     return Ok(ScopedMergeTree::Conflict);
                 },
                 ScopedMergeConflictCoverage::Unreadable => {
@@ -1760,7 +1777,7 @@ fn scoped_merge_tree(
             ));
         },
     }
-    let Some(replayed_tree) = replay_output.stdout.split(|byte| *byte == b'\0').next() else {
+    let Some(replayed_tree) = output.split(|byte| *byte == b'\0').next() else {
         return Ok(ScopedMergeTree::Unavailable);
     };
     let Ok(replayed_tree) = str::from_utf8(replayed_tree) else {
@@ -1769,6 +1786,7 @@ fn scoped_merge_tree(
     let Ok(replayed_tree) = replayed_tree.parse::<GitObjectId>() else {
         return Ok(ScopedMergeTree::Unavailable);
     };
+    timing::record_merge(elapsed);
     Ok(ScopedMergeTree::Merged(replayed_tree))
 }
 
@@ -2373,6 +2391,7 @@ mod tests {
     use std::io::Seek as _;
     use std::io::SeekFrom;
     use std::path::Path;
+    use std::time::Duration;
 
     use PhaseHistory as Case;
     use serde_json::Value;
@@ -2390,6 +2409,7 @@ mod tests {
     use super::ProtectedChangeReplay;
     use super::ProtectedUnmatchedCommit;
     use super::RestoredFiles;
+    use super::ScopedMergeTree;
     use super::ScopedPatchComparison;
     use super::ScopedPatchComparisonError;
     use super::ScopedPatchTargetHistory;
@@ -2442,6 +2462,8 @@ mod tests {
     use crate::git::object;
     use crate::git::reachability;
     use crate::git::refs;
+    use crate::git::slow_log_fixture;
+    use crate::git::timing::FinishedGit;
     use crate::ids::GitObjectId;
     use crate::ledger::ProtectedPhaseStartHead;
     use crate::ledger::ReservationScopeSet;
@@ -2469,6 +2491,49 @@ mod tests {
         GIT_MERGE_TREE_COMMAND, // Replay from one scoped phase commit.
         GIT_DIFF_COMMAND,
     ];
+
+    #[test]
+    fn only_valid_merge_replies_add_their_durations() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("only_valid_merge_replies_add_their_durations", || {
+            let tree = UNAVAILABLE_OBJECT_ID.parse()?;
+            let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
+            let reply = |code, bytes: &[u8], ms| {
+                super::scoped_merge_reply(
+                    Some(code),
+                    bytes,
+                    &scopes,
+                    [&tree, &tree],
+                    Duration::from_millis(ms),
+                )
+            };
+            let invalid = format!("{tree}\0bad conflict\0");
+            assert!(matches!(
+                reply(0, b"bad tree", 5),
+                Ok(ScopedMergeTree::Unavailable)
+            ));
+            assert!(matches!(
+                reply(1, invalid.as_bytes(), 7),
+                Ok(ScopedMergeTree::Unavailable)
+            ));
+            let failed = serde_json::to_value(FinishedGit::snapshot())?;
+            assert!(failed.get("merge_tree_requests").is_none());
+            assert!(failed.get("merge_tree_ms").is_none());
+            let clean = format!("{tree}\0");
+            let conflict = format!("bad tree\x00100644 {tree} 1\t{PRIMARY_PATH}\0\0");
+            assert!(matches!(
+                reply(0, clean.as_bytes(), 11),
+                Ok(ScopedMergeTree::Merged(_))
+            ));
+            assert!(matches!(
+                reply(1, conflict.as_bytes(), 17),
+                Ok(ScopedMergeTree::Conflict)
+            ));
+            let recorded = serde_json::to_value(FinishedGit::snapshot())?;
+            assert_eq!(recorded["merge_tree_requests"], 2);
+            assert_eq!(recorded["merge_tree_ms"], 28);
+            Ok(())
+        })
+    }
 
     #[test]
     fn malformed_scoped_history_names_the_log_directory_and_record() -> FixtureResult {

@@ -139,10 +139,29 @@ pub(super) enum LogSave {
 }
 
 #[derive(Clone, Serialize)]
+struct MergeTimes {
+    merge_tree_requests: u64,
+    #[serde(serialize_with = "serialize_milliseconds")]
+    merge_tree_ms:       Duration,
+}
+
+impl MergeTimes {
+    const fn is_empty(&self) -> bool { self.merge_tree_requests == 0 }
+}
+
+pub(super) fn record_merge(elapsed: Duration) {
+    let mut finished = FINISHED_GIT.lock().unwrap_or_else(PoisonError::into_inner);
+    finished.merges.merge_tree_requests += 1;
+    finished.merges.merge_tree_ms += elapsed;
+}
+
+#[derive(Clone, Serialize)]
 pub(crate) struct FinishedGit {
     #[serde(rename = "git_ms", serialize_with = "serialize_milliseconds")]
     total:           Duration,
     slowest_git:     SlowestGit,
+    #[serde(flatten, skip_serializing_if = "MergeTimes::is_empty")]
+    merges:          MergeTimes,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     git_logs:        Vec<SlowLog>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -157,6 +176,10 @@ impl FinishedGit {
     pub(super) const EMPTY: Self = Self {
         total:           Duration::ZERO,
         slowest_git:     SlowestGit::NoProcess,
+        merges:          MergeTimes {
+            merge_tree_requests: 0,
+            merge_tree_ms:       Duration::ZERO,
+        },
         git_logs:        Vec::new(),
         scope_fallbacks: Vec::new(),
         log_lookups:     BTreeMap::new(),
@@ -235,6 +258,50 @@ pub(super) struct LogContext {
     pub(super) history: PathLogHistory,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+#[serde(untagged)]
+pub(crate) enum LogStarts {
+    #[default]
+    Unknown,
+    Known {
+        starts_in_head:     usize,
+        starts_beside_head: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub(super) enum CompleteLogReason {
+    HistorySettings,
+    StartBesideHead,
+    MissingObject,
+    TooManyEdges,
+    GitFailed,
+    NoBoundary,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub(super) struct LogExtent {
+    pub(super) commits:         Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) complete_reason: Option<CompleteLogReason>,
+    #[serde(flatten)]
+    pub(super) starts:          LogStarts,
+}
+
+impl LogExtent {
+    pub(super) const HISTORY_SETTINGS: Self = Self {
+        commits:         None,
+        complete_reason: Some(CompleteLogReason::HistorySettings),
+        starts:          LogStarts::Unknown,
+    };
+
+    pub(super) const fn failed(mut self) -> Self {
+        self.commits = None;
+        self.complete_reason = Some(CompleteLogReason::GitFailed);
+        self
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct SlowLog {
     #[serde(flatten)]
@@ -244,7 +311,8 @@ pub(super) struct SlowLog {
     pub(super) lookup:   LogLookup,
     pub(super) save:     LogSave,
     pub(super) paths:    usize,
-    pub(super) commits:  Option<usize>,
+    #[serde(flatten)]
+    pub(super) extent:   LogExtent,
     pub(super) checkout: String,
     pub(super) question: String,
 }

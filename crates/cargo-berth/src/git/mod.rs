@@ -49,7 +49,7 @@ mod fixture;
 #[path = "../../tests/support/fixtures/command_deadline.rs"]
 mod fixture_commands;
 #[cfg(test)]
-mod slow_log_fixture;
+pub(crate) mod slow_log_fixture;
 #[cfg(test)]
 #[path = "../../tests/support/fixtures/spawn_observation.rs"]
 mod spawn_observation;
@@ -92,6 +92,8 @@ pub(crate) use fixture::import_commits;
 pub(crate) use fixture::import_line;
 #[cfg(test)]
 pub(crate) use fixture::path_log;
+#[cfg(test)]
+pub(crate) use fixture::run_git;
 #[cfg(test)]
 pub(crate) use fixture_commands::ChildDeadlineExt;
 #[cfg(test)]
@@ -182,6 +184,7 @@ pub(crate) use reachability::reachability;
 pub(crate) use reachability::reachability_to_target;
 pub(crate) use reachability::reachable_commits;
 pub(crate) use reachability::reservation_checkpoint_commits;
+pub(crate) use reachability::unit_write_history;
 pub(crate) use read::files_that_status_can_show;
 pub(crate) use read::has_complete_history;
 pub(crate) use refs::AppendedRecords;

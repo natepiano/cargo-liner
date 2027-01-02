@@ -165,7 +165,7 @@ Reconciliation can first record a holder's work on a file that no holder protect
 This can start a history read during full drift after a commit.
 It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
 For new holders alone, drift skips the attribution read when each phase is linear and starts at the local target without an upstream or cover.
-With a usable phase start, drift reads the commit ranges and path logs in parallel.
+With a usable phase start, drift reads the holder ranges and holder logs in parallel.
 It requests one simplified log for files with known holders.
 For new holders, it requests the full history to retain commits that a merge rejected.
 Without a usable saved reply, Git runs `git log` or `git log --full-history` for the corresponding request.
@@ -184,6 +184,35 @@ The claim time check uses this history without another Git call.
 Before full drift widens a reservation to a committed file, it checks if `HEAD` came by a fast-forward to the claim branch of a holder.
 This check reads the reflog and the file of each claim branch in process.
 It starts no Git process, except one `git rev-list --first-parent` for each interval that needs Git.
+
+### Unit writes
+
+A linear phase with no new integration history needs no unit log.
+Other phases with no new integration history use the first-parent intervals from the HEAD graph.
+Neither path reads another graph.
+
+For other unit writes, drift reads one graph of HEAD, the integration tips and all readable starts.
+It uses that graph for membership and for the log boundary.
+The log excludes only history common to the first parent of HEAD and every readable start.
+Integration tips affect membership only. A start beside HEAD can share a boundary with HEAD.
+Drift keeps all requested paths and uses the original HEAD graph for merge attribution.
+An unknown start stays unknown. It supplies no evidence of integration.
+The log no longer reports a damaged commit record before the boundary.
+
+Drift reads the graph before it requests the log.
+It reads the graph in process or starts one `git rev-list`.
+A graph error stops selection before the log.
+If the log fails, drift can already have started one `git rev-list` for the graph.
+
+Drift opens the repository once more in process for each unit or holder history read.
+It checks the settings even when the graph gives no boundary.
+If the open fails or `check_history_settings` refuses the repository, Git reads the complete log.
+The check covers replacements, grafts, shallow history and `diff.orderFile`.
+It also checks `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+An entry in `.git/objects/info/alternates` alone does not require a complete log.
+The check follows the graph read and controls both the exclusions and the start counts.
+It assumes that the history settings and refs stay stable across both reads.
+The saved log check also opens the repository. A cache miss alone does not identify unsafe history settings.
 
 ### Saved path logs
 
@@ -1167,13 +1196,37 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   It excludes options, paths and revisions. It is `null` if no Git process finished.
   The line does not show whether a Git process still ran when the recorder took the measurement.
   After a gate timeout, the line can omit the slowest process.
+- `merge_tree_requests` counts clean and conflicted `git merge-tree` replies across the call.
+  `MergeTreeProcess::merge` counts each reply from a persistent process.
+  `BranchMergeSession::paths` in `git/reachability.rs` starts this process for branch comparisons.
+  `open_checkpoint_merge` in `git/paths.rs` starts it for checkpoint comparisons.
+  Both the original and inherited checkpoint comparisons count.
+  `scoped_merge_tree` in `git/patch.rs` counts each single replay process that returns a reply.
+  The test in `git/saved_merge.rs` runs Git directly to simulate an old reader. That fixture runs outside the recorder.
+  A saved reply adds nothing. `merge_tree_ms` sums request times in milliseconds.
+  Parallel requests each contribute their full time.
+  The recorder omits both fields when Git answers no request.
 - `git_logs` lists up to eight drift logs that took at least 500 ms, longest first.
   The recorder omits an empty list. Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
   - `kind` identifies `UnitWrites`, `HolderIncursions` or `ReservationRemoval`.
   - `history` is `AllParents` when Git uses `--full-history` and `Simplified` otherwise.
   - `ms` measures the process lifetime. `paths` counts pathspecs.
   - `commits` counts the commits that the boundary calculation visits before Git filters paths.
-    The recorder reports `null` for removal logs, unavailable boundaries and failed queries.
+    Separate roots give a complete walk with a known count. Other complete walks and failed queries report `null`.
+  - `starts_in_head` and `starts_beside_head` count readable starts inside and outside HEAD history.
+    The unit log counts all readable starts. A holder log counts only its usable ancestor starts.
+    The recorder omits both counts when drift has no graph or lacks a required object or parent record.
+    A shallow root has a record with no parents.
+  - `complete_reason` identifies a complete walk or a failed query. A successful limited walk omits it.
+    - `StartBesideHead` means a readable start lies outside a complete graph of HEAD alone.
+    - `HistorySettings` means drift could not open the repository in process or could not confirm the history settings.
+      The recorder reports `commits: null` and omits both start counts.
+    - `MissingObject` means the graph lacks HEAD or a required start or parent record.
+    - `TooManyEdges` means the boundary needs more than 500 distinct commits.
+    - `NoBoundary` means drift retained no graph, HEAD has no first parent, or the histories have no common base.
+    - `GitFailed` means the log query failed. This takes precedence over the boundary reason.
+  - `ReservationRemoval` reports `commits: null` and omits both start counts. Only a failed query adds `complete_reason`.
+    Older records can omit all new fields.
   - `reason` gives the reason for the history read.
     `Requested` means a full comparison. `StateUnavailable` covers missing or unreadable state.
     `StateUnavailable` also covers state that `cargo-berth` removed after a refusal, another blocking effect or a failed attempt to mark history as unchecked.
@@ -1230,7 +1283,10 @@ Each step adds four clock reads and two updates to the timing map under a mutex.
 With a current engine and a held file, the usual edit hook enters three steps without a retry or lock wait.
 `EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
 A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
-Each Git process adds two clock reads. Each successful status read inside the program adds four.
+Each Git process adds two clock reads.
+Each merge request starts another timer.
+Each recorded reply reads that timer and takes the timing mutex once.
+Each successful status read inside the program adds four.
 A failed status read or a status read that requires Git adds two initial clock reads.
 A completed comparison of committed paths inside the program adds two clock reads.
 A comparison that requires Git adds three clock reads and one short lock for the record.
@@ -1253,7 +1309,9 @@ It copies the operation name only when the process sets a new maximum.
 The interactive board, argument errors and calls that end before the program finds the ledger directory produce no line.
 The recorder creates no directory. A missing or unwritable directory prevents a record.
 A signal or a panic on the main thread can prevent a record.
-Unknown measurements use `null`. An unknown target change uses `Unknown`. The record excludes arguments, paths and file contents.
+The recorder omits unknown start counts.
+An unknown target change uses `Unknown`. Other unknown measurements use `null`.
+The record excludes arguments, paths and file contents.
 
 The recorder ignores write errors. It appends a line directly if the file stays within 1 MiB.
 Otherwise, it reads the file and keeps the newest complete lines that fit in 512 KiB.

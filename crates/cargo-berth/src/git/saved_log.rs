@@ -322,6 +322,7 @@ mod tests {
     use crate::git::timing::LAST_EXIT;
     use crate::git::timing::LogKind;
     use crate::git::timing::LogReason;
+    use crate::git::timing::LogStarts;
     use crate::git::timing::PathLogHistory;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
@@ -367,9 +368,10 @@ mod tests {
                 let reply = paths::incursion_path_log(
                     root,
                     target,
-                    &PathLogRange {
+                    &PathLogRange::Limited {
                         excluded,
-                        commits: Some(1),
+                        commits: 1,
+                        starts: LogStarts::default(),
                     },
                     &files,
                     PathLogHistory::Simplified,

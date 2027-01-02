@@ -277,7 +277,7 @@ fn write_file(repository_root: &Path, path: &str, contents: &str) -> io::Result<
     fs::write(path, contents)
 }
 
-fn run_git(repository_root: &Path, arguments: &[&str]) -> io::Result<()> {
+pub(crate) fn run_git(repository_root: &Path, arguments: &[&str]) -> io::Result<()> {
     let output = fixtures::fixture_git_command()
         .arg("--no-optional-locks")
         .args(arguments)

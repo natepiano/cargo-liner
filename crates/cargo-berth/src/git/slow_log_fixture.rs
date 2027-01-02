@@ -1,6 +1,7 @@
 //! Run one test in a child process with the slow log limit set to zero.
 
 use std::env;
+use std::path::Path;
 use std::process::Command;
 
 use super::CommandDeadlineExt as _;
@@ -16,11 +17,25 @@ use crate::constants::SLOW_LOG_LIMIT_ENVIRONMENT;
 const CHILD: &str = "CARGO_BERTH_SAVED_LOG_TEST";
 
 // Set the limit in a separate process so other tests keep their own limit.
-pub(super) fn with_slow_logs(name: &str, check: impl FnOnce() -> FixtureResult) -> FixtureResult {
+pub(crate) fn with_slow_logs(name: &str, check: impl FnOnce() -> FixtureResult) -> FixtureResult {
     if env::var(CHILD).as_deref() == Ok(name) {
         return check();
     }
     run_child(name, |_| {})
+}
+
+pub(crate) fn with_graft_file(
+    name: &str,
+    check: impl FnOnce(&Path) -> FixtureResult,
+) -> FixtureResult {
+    if env::var(CHILD).as_deref() == Ok(name) {
+        let file = env::var_os("GIT_GRAFT_FILE").ok_or("missing graft file")?;
+        return check(Path::new(&file));
+    }
+    let directory = tempfile::tempdir()?;
+    run_child(name, |command| {
+        command.env("GIT_GRAFT_FILE", directory.path().join("grafts"));
+    })
 }
 
 pub(super) fn run_child(name: &str, configure: impl FnOnce(&mut Command)) -> FixtureResult {

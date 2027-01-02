@@ -46,6 +46,16 @@ impl AncestorSet {
         }
     }
 
+    pub(super) fn commits(&self) -> impl Iterator<Item = &GitObjectId> {
+        let words = self
+            .commit_bits()
+            .into_iter()
+            .flat_map(|bits| bits.words().iter().copied());
+        self.parent_graph
+            .commits_in_words(words)
+            .chain(self.unnumbered_tip())
+    }
+
     /// Keep only the commits that `other`, a set of the same graph, also has.
     pub(super) fn retain_common(&mut self, other: &Self) {
         match (&mut self.members, &other.members) {
