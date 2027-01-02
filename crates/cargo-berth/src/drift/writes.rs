@@ -440,9 +440,6 @@ mod tests {
     use std::io::Write as _;
     use std::path::Path;
 
-    #[cfg(debug_assertions)]
-    use serde_json::Value;
-
     use super::CommittedWriteSelection;
     use super::FullPhaseHistoryObservation;
     use super::IncursionAttributionAnchorState;
@@ -451,11 +448,13 @@ mod tests {
     use crate::git;
     #[cfg(debug_assertions)]
     use crate::git::FinishedGit;
+    use crate::git::GitError;
     use crate::git::HistoryCommit;
     use crate::git::PathLogRange;
     use crate::git::RepositorySnapshot;
     use crate::git::slow_log_fixture;
     use crate::ids::GitObjectId;
+    use crate::ids::ReservationScopePath;
     use crate::test_work::WorkCounter;
 
     #[test]
@@ -557,6 +556,76 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_missing_start_or_integration_tip_stops_selection() -> Result<(), Box<dyn Error>> {
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path();
+        let ids = git::import_commits(root, &[(&[], &[]), (&[1], &[("x", "unit")])])?;
+        let missing: GitObjectId = "1111111111111111111111111111111111111111".parse()?;
+        let absent = std::slice::from_ref(&missing);
+        let base = &ids[..1];
+        for (tips, starts) in [(base, absent), (absent, base)] {
+            assert!(matches!(
+                git::unit_write_history(root, &ids[1], tips, starts),
+                Err(GitError::MissingCommitExpression { expression, .. })
+                    if expression == missing.to_string()
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebase_onto_an_older_base_keeps_the_replayed_write() -> Result<(), Box<dyn Error>> {
+        check_rewrite(3, &["y"], "y")
+    }
+
+    #[test]
+    fn reset_to_an_older_commit_keeps_only_the_head_write() -> Result<(), Box<dyn Error>> {
+        check_rewrite(1, &[], "x")
+    }
+
+    fn check_rewrite(
+        head_index: usize,
+        phase_paths: &[&str],
+        head_path: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path();
+        let ids = git::import_commits(
+            root,
+            &[
+                (&[], &[("x", "base")]),
+                (&[1], &[("x", "older")]),
+                (&[2], &[("y", "unit")]),
+                (&[1], &[("y", "unit")]),
+            ],
+        )?;
+        let head = &ids[head_index];
+        fs::write(root.join(".git/HEAD"), format!("{head}\n"))?;
+        let repository = RepositorySnapshot::discover(root)?;
+        let starts = &ids[2..3];
+        let ancestry = git::head_commit_reachability(&repository, starts)?.target_histories;
+        let history = git::unit_write_history(root, head, &ids[..1], starts)?;
+        assert_eq!(history.boundary.excluded(), &ids[..1]);
+        let select = |range| {
+            let commits = test_support::read_log(&repository, head, range)?;
+            super::selected_writes(
+                &repository,
+                &ancestry,
+                starts,
+                &history.ranges,
+                &commits,
+                head,
+            )
+        };
+        let limited = select(&history.boundary)?;
+        assert_eq!(limited, select(&PathLogRange::default())?);
+        let paths = limited.0[&ids[2]].iter().map(ReservationScopePath::as_str);
+        assert!(paths.eq(phase_paths.iter().copied()));
+        assert_eq!(limited.1, [head_path.parse::<ReservationScopePath>()?]);
+        Ok(())
     }
 
     #[test]
@@ -663,23 +732,19 @@ mod tests {
         };
         assert_eq!(by_phase_start[sibling], paths);
         assert_eq!(head_paths, paths);
-        assert_history_settings()
+        #[cfg(debug_assertions)]
+        assert_limited_log(1)?;
+        Ok(())
     }
 
-    fn assert_history_settings() -> Result<(), Box<dyn Error>> {
-        #[cfg(debug_assertions)]
-        {
-            let record = serde_json::to_value(FinishedGit::snapshot())?;
-            let log = record["git_logs"]
-                .as_array()
-                .ok_or("missing logs")?
-                .iter()
-                .find(|log| log["complete_reason"] == "HistorySettings")
-                .ok_or("missing settings refusal")?;
-            assert_eq!(log.get("commits"), Some(&Value::Null));
-            assert!(log.get("starts_in_head").is_none());
-            assert!(log.get("starts_beside_head").is_none());
-        }
+    #[cfg(debug_assertions)]
+    fn assert_limited_log(commits: usize) -> Result<(), Box<dyn Error>> {
+        let record = serde_json::to_value(FinishedGit::snapshot())?;
+        let logs = record["git_logs"].as_array().ok_or("missing logs")?;
+        assert!(logs.iter().any(|log| log["commits"] == commits
+            && log["starts_in_head"] == 0
+            && log["starts_beside_head"] == 1
+            && log.get("complete_reason").is_none()));
         Ok(())
     }
 
@@ -720,7 +785,9 @@ mod tests {
                         head,
                     )?;
                 }
-                assert_history_settings()
+                #[cfg(debug_assertions)]
+                assert_limited_log(4)?;
+                Ok(())
             },
         )
     }

@@ -69,8 +69,6 @@ use super::reachability::MergeTreeProcess;
 use super::reachability::MergeTreeReply;
 use super::reachability::MergeTreeStatus;
 use super::reachability::PathLogRange;
-use super::read;
-use super::read::RepositoryRead;
 use super::saved_log;
 use super::saved_log::SavedLog;
 use super::saved_log::SavedReply;
@@ -1566,15 +1564,7 @@ pub(crate) fn incursion_path_log(
     kind: LogKind,
     reason: LogReason,
 ) -> Result<GitReply, GitError> {
-    // Both exclusions and start counts depend on agreement about parents.
-    let (boundary, extent) = if matches!(read::open(root), Ok(RepositoryRead::InProcess(repository))
-            if read::check_history_settings(&repository).is_ok())
-    {
-        (range.excluded(), range.extent())
-    } else {
-        (&[][..], LogExtent::HISTORY_SETTINGS)
-    };
-    let args = path_log_arguments(target, boundary, paths, history);
+    let args = path_log_arguments(target, range.excluded(), paths, history);
     query_log(
         root,
         &args,
@@ -1585,7 +1575,7 @@ pub(crate) fn incursion_path_log(
             history,
         },
         Some(target),
-        extent,
+        range.extent(),
         slow_log_limit(),
     )
 }
@@ -1877,11 +1867,10 @@ mod tests {
                 reason:  LogReason::Requested,
                 history: PathLogHistory::Simplified,
             };
-            let range =
-                PathLogRange::Complete(CompleteHistory::StartBesideHead(LogStarts::Known {
-                    starts_in_head:     1,
-                    starts_beside_head: 2,
-                }));
+            let range = PathLogRange::Complete(CompleteHistory::TooManyEdges(LogStarts::Known {
+                starts_in_head:     1,
+                starts_beside_head: 2,
+            }));
             let query = || -> FixtureResult {
                 super::query_log(
                     root,
@@ -1924,7 +1913,7 @@ mod tests {
             let logs = record["git_logs"].as_array().ok_or("no slow logs")?;
             assert_eq!(logs.len(), 4);
             for log in logs {
-                assert_eq!(log["complete_reason"], "StartBesideHead");
+                assert_eq!(log["complete_reason"], "TooManyEdges");
                 assert_eq!(log["starts_in_head"], 1);
                 assert_eq!(log["starts_beside_head"], 2);
                 assert!(log["commits"].is_null());

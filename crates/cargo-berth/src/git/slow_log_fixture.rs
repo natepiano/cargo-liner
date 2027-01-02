@@ -24,6 +24,18 @@ pub(crate) fn with_slow_logs(name: &str, check: impl FnOnce() -> FixtureResult) 
     run_child(name, |_| {})
 }
 
+pub(crate) fn with_config_parameters(
+    name: &str,
+    check: impl FnOnce() -> FixtureResult,
+) -> FixtureResult {
+    if env::var(CHILD).as_deref() == Ok(name) {
+        return check();
+    }
+    run_child(name, |command| {
+        command.env(GIT_CONFIG_PARAMETERS_ENVIRONMENT, "'gc.auto'='0'");
+    })
+}
+
 pub(crate) fn with_graft_file(
     name: &str,
     check: impl FnOnce(&Path) -> FixtureResult,

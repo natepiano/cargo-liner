@@ -197,22 +197,33 @@ The log excludes only history common to the first parent of HEAD and every reada
 Integration tips affect membership only. A start beside HEAD can share a boundary with HEAD.
 Drift keeps all requested paths and uses the original HEAD graph for merge attribution.
 An unknown start stays unknown. It supplies no evidence of integration.
-The log no longer reports a damaged commit record before the boundary.
+If the unit graph lacks a previously resolved start or integration tip, drift returns a missing object error.
+The graph walk can still detect a damaged commit before the boundary.
+A limited log can skip an error in an older tree or a subject with invalid UTF-8.
 
-Drift reads the graph before it requests the log.
-It reads the graph in process or starts one `git rev-list`.
-A graph error stops selection before the log.
-If the log fails, drift can already have started one `git rev-list` for the graph.
+Drift reads the graph before it requests the log. A graph error stops selection.
+The graph reader checks history settings on the repository it already has open.
+If parent links can differ, Git supplies the graph with one `git rev-list` call.
+This covers grafts, replacements and shallow history.
+Git also supplies the graph when the reader must delegate, for example with `GIT_CONFIG_PARAMETERS` or SHA-256.
+Drift uses the same parents for the boundary and the ranges.
+Neither `diff.orderFile` nor an object directory override alone removes a boundary.
+The holder and first-parent logs use the earlier HEAD graph.
+The settings, grafts and refs must stay stable from the graph read through the log read.
 
-Drift opens the repository once more in process for each unit or holder history read.
-It checks the settings even when the graph gives no boundary.
-If the open fails or `check_history_settings` refuses the repository, Git reads the complete log.
-The check covers replacements, grafts, shallow history and `diff.orderFile`.
-It also checks `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
-An entry in `.git/objects/info/alternates` alone does not require a complete log.
-The check follows the graph read and controls both the exclusions and the start counts.
-It assumes that the history settings and refs stay stable across both reads.
-The saved log check also opens the repository. A cache miss alone does not identify unsafe history settings.
+The table counts calls to `read::open` and graph requests for one log, starting after the HEAD graph read.
+It excludes other drift work. An open request can return `GitRequired` before gix opens a repository.
+
+| Work | Opens at `9054910dd` | Opens now | Graph requests before and now |
+| --- | ---: | ---: | ---: |
+| Unit graph for membership and boundary | 1 | 1 | 1 |
+| Reuse the HEAD graph for a holder or first-parent log | 0 | 0 | 0 |
+| Check the boundary in `incursion_path_log` | 1 | 0 | 0 |
+| Check for a saved reply | 1 | 1 | 0 |
+| Check again before saving a successful slow reply with an initial cache key | 1 | 1 | 0 |
+
+Add the applicable rows. A saved reply skips the last row and starts no log process.
+A live query starts one `git log`. The time difference per call is not measured.
 
 ### Saved path logs
 
@@ -1218,9 +1229,6 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
     The recorder omits both counts when drift has no graph or lacks a required object or parent record.
     A shallow root has a record with no parents.
   - `complete_reason` identifies a complete walk or a failed query. A successful limited walk omits it.
-    - `StartBesideHead` means a readable start lies outside a complete graph of HEAD alone.
-    - `HistorySettings` means drift could not open the repository in process or could not confirm the history settings.
-      The recorder reports `commits: null` and omits both start counts.
     - `MissingObject` means the graph lacks HEAD or a required start or parent record.
     - `TooManyEdges` means the boundary needs more than 500 distinct commits.
     - `NoBoundary` means drift retained no graph, HEAD has no first parent, or the histories have no common base.

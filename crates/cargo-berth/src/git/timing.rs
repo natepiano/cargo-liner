@@ -271,8 +271,6 @@ pub(crate) enum LogStarts {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub(super) enum CompleteLogReason {
-    HistorySettings,
-    StartBesideHead,
     MissingObject,
     TooManyEdges,
     GitFailed,
@@ -289,12 +287,6 @@ pub(super) struct LogExtent {
 }
 
 impl LogExtent {
-    pub(super) const HISTORY_SETTINGS: Self = Self {
-        commits:         None,
-        complete_reason: Some(CompleteLogReason::HistorySettings),
-        starts:          LogStarts::Unknown,
-    };
-
     pub(super) const fn failed(mut self) -> Self {
         self.commits = None;
         self.complete_reason = Some(CompleteLogReason::GitFailed);

@@ -1391,6 +1391,7 @@ mod tests {
     use super::CommittedForeignPathHistory;
     use super::FirstParentChain;
     use super::FullPhaseHistoryObservation;
+    use super::HolderLogRequest;
     use super::IncursionAnchorAttribution;
     use super::IncursionAttributionAnchorState;
     use super::IncursionAttributionSubjectAnchor;
@@ -1411,6 +1412,9 @@ mod tests {
     #[cfg(debug_assertions)]
     use crate::git::FinishedGit;
     use crate::git::HistoryCommit;
+    use crate::git::LogReason;
+    use crate::git::PathLogHistory;
+    use crate::git::PathLogRange;
     use crate::git::RepositorySnapshot as GitRepositorySnapshot;
     use crate::git::slow_log_fixture;
     use crate::ids::CoordinationRunId;
@@ -1591,6 +1595,37 @@ mod tests {
     }
 
     #[test]
+    fn git_config_parameters_keep_log_limits() -> Result<(), Box<dyn Error>> {
+        slow_log_fixture::with_config_parameters("git_config_parameters_keep_log_limits", || {
+            let checkout = tempfile::tempdir()?;
+            let root = checkout.path();
+            let ids =
+                git::import_commits(root, &[(&[], &[("x", "base")]), (&[1], &[("x", "unit")])])?;
+            let starts = &ids[..1];
+            let head = &ids[1];
+            let repository = GitRepositorySnapshot::discover(root)?;
+            let ancestry = git::head_commit_reachability(&repository, starts)?.target_histories;
+            let history = git::unit_write_history(root, head, starts, starts)?;
+            let unit = test_support::read_log(&repository, head, &history.boundary)?;
+            let holder = HolderLogRequest {
+                paths:    vec!["x".parse()?, "y".parse()?],
+                starts:   starts.to_vec(),
+                boundary: ancestry.path_log_range(starts),
+            }
+            .read(root, head, PathLogHistory::Simplified, LogReason::Requested)?;
+            let complete = test_support::read_log(&repository, head, &PathLogRange::default())?;
+            assert_eq!(complete.len(), 2);
+            assert_eq!(&complete[0].commit, head);
+            for log in [unit, holder.commits] {
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].commit, complete[0].commit);
+                assert_eq!(log[0].paths, complete[0].paths);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn limited_log_keeps_the_rejected_holder_change() -> Result<(), Box<dyn Error>> {
         slow_log_fixture::with_slow_logs("limited_log_keeps_the_rejected_holder_change", || {
             check_holder_merge(&[])?;
@@ -1612,15 +1647,9 @@ mod tests {
             .iter()
             .filter(|log| log["kind"] == "HolderIncursions");
         assert_eq!(
-            logs.clone()
-                .filter(|log| log["commits"].is_number() && log.get("complete_reason").is_none())
+            logs.filter(|log| log["commits"].is_number() && log.get("complete_reason").is_none())
                 .count(),
-            fixtures
-        );
-        assert_eq!(
-            logs.filter(|log| log["complete_reason"] == "HistorySettings")
-                .count(),
-            fixtures
+            2 * fixtures
         );
         Ok(())
     }

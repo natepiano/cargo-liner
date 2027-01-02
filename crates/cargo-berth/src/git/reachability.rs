@@ -159,17 +159,10 @@ pub(crate) struct CommitTargetReachabilityObservation {
     pub(crate) target_histories:    PhaseStartTargetFirstParentHistories,
 }
 
-#[derive(Clone, Copy)]
-enum GraphScope {
-    HeadOnly,
-    AllTips,
-}
-
 pub(crate) enum CompleteHistory {
     NoGraph,
     MissingObject,
     Root(LogStarts),
-    StartBesideHead(LogStarts),
     TooManyEdges(LogStarts),
     SeparateRoots { starts: LogStarts, commits: usize },
 }
@@ -212,9 +205,6 @@ impl PathLogRange {
             ),
             Self::Complete(CompleteHistory::Root(starts)) => {
                 (None, Some(CompleteLogReason::NoBoundary), starts)
-            },
-            Self::Complete(CompleteHistory::StartBesideHead(starts)) => {
-                (None, Some(CompleteLogReason::StartBesideHead), starts)
             },
             Self::Complete(CompleteHistory::TooManyEdges(starts)) => {
                 (None, Some(CompleteLogReason::TooManyEdges), starts)
@@ -360,9 +350,7 @@ impl PhaseStartTargetFirstParentHistories {
     pub(crate) fn path_log_range(&self, starts: &[GitObjectId]) -> PathLogRange {
         match &self.candidate_history {
             HistoricalCandidateHistory::Available(history) => {
-                history
-                    .graph
-                    .boundary_after(&history.target, starts, GraphScope::HeadOnly)
+                history.graph.boundary_after(&history.target, starts)
             },
             HistoricalCandidateHistory::NeedsGitQuery => PathLogRange::default(),
         }
@@ -781,12 +769,7 @@ impl CommitAncestryGraph {
     /// Those ancestors also precede the HEAD merge. Name every crossing parent with `^` so Git
     /// still compares that parent when it simplifies a merge. A start alone can miss an older
     /// parent.
-    fn boundary_after(
-        &self,
-        target: &GitObjectId,
-        starts: &[GitObjectId],
-        scope: GraphScope,
-    ) -> PathLogRange {
+    fn boundary_after(&self, target: &GitObjectId, starts: &[GitObjectId]) -> PathLogRange {
         let head = self.ancestors_including(target);
         let inside = starts.iter().filter(|start| head.contains(start)).count();
         let counts = LogStarts::Known {
@@ -798,16 +781,10 @@ impl CommitAncestryGraph {
             return missing;
         };
         // A missing link can hide a start even beyond the proposed boundary.
-        if inside < starts.len() && head.commits().any(|id| !self.contains(id)) {
+        if starts.iter().any(|start| !self.contains(start))
+            || (inside < starts.len() && head.commits().any(|id| !self.contains(id)))
+        {
             return missing;
-        }
-        if starts.iter().any(|start| !self.contains(start)) {
-            return match scope {
-                GraphScope::HeadOnly if inside < starts.len() => {
-                    PathLogRange::Complete(CompleteHistory::StartBesideHead(counts))
-                },
-                GraphScope::HeadOnly | GraphScope::AllTips => missing,
-            };
         }
         let Some(first_parent) = parents.first() else {
             return PathLogRange::Complete(CompleteHistory::Root(counts));
@@ -2184,9 +2161,15 @@ pub(crate) fn unit_write_history(
         .chain(anchors.clone())
         .collect::<Vec<_>>();
     let graph = tip_ancestry_graph(root, &tips)?;
+    if let Some(missing) = anchors.clone().find(|tip| !graph.contains(tip)) {
+        return Err(GitError::MissingCommitExpression {
+            root:       root.to_owned(),
+            expression: missing.to_string(),
+        });
+    }
     Ok(UnitWriteHistory {
         ranges:   graph.ranges(anchors, target),
-        boundary: graph.boundary_after(target, starts, GraphScope::AllTips),
+        boundary: graph.boundary_after(target, starts),
     })
 }
 
@@ -2596,7 +2579,6 @@ mod tests {
     use super::CommitAncestryGraph;
     use super::CommitListExtent;
     use super::CompleteHistory;
-    use super::GraphScope;
     use super::HEAD_COMMIT_LIMIT;
     use super::HeadCommitRecord;
     use super::LogStarts;
@@ -3065,7 +3047,7 @@ mod tests {
             ..CommitAncestryGraph::default()
         };
         assert!(matches!(
-            incomplete.boundary_after(head, starts, GraphScope::HeadOnly),
+            incomplete.boundary_after(head, starts),
             PathLogRange::Complete(CompleteHistory::MissingObject)
         ));
         let mut links = HashMap::from([(head.clone(), Vec::new())]);
@@ -3074,7 +3056,7 @@ mod tests {
                 parents_by_commit: links,
                 ..CommitAncestryGraph::default()
             }
-            .boundary_after(head, starts, GraphScope::AllTips)
+            .boundary_after(head, starts)
         };
         assert!(matches!(
             range(links.clone()),
@@ -3125,11 +3107,7 @@ mod tests {
                 parents_by_commit,
                 ..super::CommitAncestryGraph::default()
             };
-            let range = graph.boundary_after(
-                &new[count - 1],
-                std::slice::from_ref(start),
-                GraphScope::AllTips,
-            );
+            let range = graph.boundary_after(&new[count - 1], std::slice::from_ref(start));
             if named == 0 {
                 assert!(matches!(
                     range,
