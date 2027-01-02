@@ -341,7 +341,10 @@ impl ProjectFields for Workspace {
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
     fn crates_io_name(&self) -> CratesIoQuery<'_> {
-        CratesIoQuery::of(self.rust.cargo.publish_status(), self.name())
+        self.rust
+            .cargo
+            .publish_status()
+            .crates_io_query(self.name())
     }
 }
 

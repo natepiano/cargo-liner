@@ -3,7 +3,6 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::cargo::PublishStatus;
 use super::constants::NOT_GIT;
 use super::git;
 use super::git::CheckoutDetection;
@@ -69,18 +68,6 @@ pub(crate) enum ProjectName<S> {
 pub(crate) enum CratesIoQuery<'a> {
     NotApplicable,
     NamedCrate(&'a str),
-}
-
-impl<'a> CratesIoQuery<'a> {
-    pub(crate) const fn of(status: PublishStatus, name: ProjectName<&'a str>) -> Self {
-        match (status, name) {
-            (PublishStatus::Publishable, ProjectName::Named(name)) => Self::NamedCrate(name),
-            (PublishStatus::Publishable, ProjectName::Unnamed)
-            | (PublishStatus::NotPublishable, ProjectName::Unnamed | ProjectName::Named(_)) => {
-                Self::NotApplicable
-            },
-        }
-    }
 }
 
 /// Shared field access for every concrete project-list node.
