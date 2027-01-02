@@ -27,6 +27,7 @@ use crate::project::ProjectPrUnavailable;
 use crate::project::PullRequestInfoAccess;
 use crate::project::PullRequestUnavailableReason;
 use crate::project::RepoInfo;
+use crate::project::RepoPrFetchReadiness;
 use crate::project::RepositoryProbe;
 use crate::scan;
 use crate::scan::BackgroundMsg;
@@ -105,7 +106,10 @@ impl App {
                     data
                 },
             };
-            if data.pr_data.needs_fetch() {
+            if matches!(
+                data.pr_data.fetch_readiness(),
+                RepoPrFetchReadiness::Required
+            ) {
                 let _ = sender.send(BackgroundMsg::RepoFetchQueued {
                     repo: owner_repo.clone(),
                 });

@@ -167,6 +167,7 @@ pub(crate) use pull_requests::PullRequestInfoAccess;
 pub(crate) use pull_requests::PullRequestObservationTime;
 pub(crate) use pull_requests::PullRequestState;
 pub(crate) use pull_requests::PullRequestUnavailableReason;
+pub(crate) use pull_requests::RepoPrFetchReadiness;
 pub(crate) use root_item::RootCiDisplayStatus;
 pub(crate) use root_item::RootCiPathStatus;
 pub(crate) use root_item::RootItem;

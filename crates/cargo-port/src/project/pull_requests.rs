@@ -189,6 +189,15 @@ pub(crate) enum PullRequestInfoAccess<'a> {
     Available(&'a ProjectPrInfo),
 }
 
+/// Whether the repository needs a pull request fetch.
+pub(crate) enum RepoPrFetchReadiness {
+    /// `ProjectPrData::Unfetched` or `ProjectPrData::Unavailable`.
+    Required,
+    /// `ProjectPrData::Loading` or `ProjectPrData::Loaded`. The result can be stale during
+    /// `Loading`.
+    Current,
+}
+
 /// Persisted pull-request metadata for a single GitHub repository.
 #[derive(Clone, Default)]
 pub(crate) enum ProjectPrData {
@@ -214,7 +223,10 @@ impl ProjectPrData {
         }
     }
 
-    pub(crate) const fn needs_fetch(&self) -> bool {
-        matches!(self, Self::Unfetched | Self::Unavailable(_))
+    pub(crate) const fn fetch_readiness(&self) -> RepoPrFetchReadiness {
+        match self {
+            Self::Unfetched | Self::Unavailable(_) => RepoPrFetchReadiness::Required,
+            Self::Loading(_) | Self::Loaded(_) => RepoPrFetchReadiness::Current,
+        }
     }
 }
