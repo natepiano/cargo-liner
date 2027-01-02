@@ -61,6 +61,7 @@ use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::saved_merge::SavedMerges;
 use super::timing;
+use super::timing::MergePurpose;
 use super::worktree;
 use super::worktree::ObservedWorktreeHead;
 use super::worktree::WorktreeHeadComparison;
@@ -634,10 +635,11 @@ impl RepositorySnapshot {
         checkout: &Path,
         trunk: &GitObjectId,
         head: &GitObjectId,
+        purpose: MergePurpose,
     ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
         self.branch_paths(checkout, trunk, head, || {
             Self::history_or_merge(self.trunk_history_has(checkout, trunk, head)?, || {
-                self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head))
+                self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head), purpose)
             })
         })
     }
@@ -654,7 +656,7 @@ impl RepositorySnapshot {
             let merge_comparison = MergeComparison::into_trunk(target, head);
             self.saved_merges.paths(root, &merge_comparison, || {
                 Self::history_or_merge(self.trunk_history_has(root, target, head)?, || {
-                    self.run_merge(root, &merge_comparison)
+                    self.run_merge(root, &merge_comparison, MergePurpose::HolderFiles)
                 })
             })
         })
@@ -742,6 +744,7 @@ impl RepositorySnapshot {
             self.merge_paths(
                 self.repository_root(),
                 &MergeComparison::of_merge_commit(commit, parents),
+                MergePurpose::ManualMerge,
             )
             .map(|observation| observation.paths)
         })
@@ -803,7 +806,7 @@ impl RepositorySnapshot {
             .paths(&root, &merge_comparison, || {
                 // Without a stable key, a history walk would repeat on every check.
                 Self::history_or_merge(settings.is_ok() && contains_target(), || {
-                    self.run_merge(&root, &merge_comparison)
+                    self.run_merge(&root, &merge_comparison, MergePurpose::UncoveredWork)
                 })
             })
             .map(|answer| answer.paths)
@@ -821,10 +824,11 @@ impl RepositorySnapshot {
         &self,
         checkout: &Path,
         merge_comparison: &MergeComparison,
+        purpose: MergePurpose,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let checkout = canonical_checkout(checkout)?;
         self.saved_merges.paths(&checkout, merge_comparison, || {
-            self.run_merge(&checkout, merge_comparison)
+            self.run_merge(&checkout, merge_comparison, purpose)
         })
     }
 
@@ -832,11 +836,12 @@ impl RepositorySnapshot {
         &self,
         checkout: &Path,
         merge_comparison: &MergeComparison,
+        purpose: MergePurpose,
     ) -> Result<UnmergedBranchPaths, GitError> {
         self.merge_session(checkout.to_owned())
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paths(checkout, merge_comparison)
+            .paths(checkout, merge_comparison, purpose)
     }
 
     fn merge_session(&self, checkout: PathBuf) -> Arc<Mutex<BranchMergeSession>> {
@@ -879,8 +884,12 @@ impl RepositorySnapshot {
         if let Ok(paths) = self.dirty_files_to_protect(acting, holder, requested) {
             return Ok((paths, 0));
         }
-        let (mut paths, queries) =
-            self.unmerged_branch_paths(self.repository_root(), acting, holder)?;
+        let (mut paths, queries) = self.unmerged_branch_paths(
+            self.repository_root(),
+            acting,
+            holder,
+            MergePurpose::Containment,
+        )?;
         paths.retain(|path| requested.contains(&path));
         Ok((paths, queries))
     }
@@ -994,6 +1003,7 @@ mod tests {
 
     use super::RepositorySnapshot;
     use crate::git::HeadAttachment;
+    use crate::git::MergePurpose;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::test_work::ReaderStart;
@@ -1053,7 +1063,12 @@ mod tests {
             let path = name.parse()?;
             let snapshot = RepositorySnapshot::discover(fixture.root())?;
             let (actual, queries) = snapshot.dirty_file_remainders(acting, tip, &[&path])?;
-            let (merged, _) = snapshot.unmerged_branch_paths(fixture.root(), acting, tip)?;
+            let (merged, _) = snapshot.unmerged_branch_paths(
+                fixture.root(),
+                acting,
+                tip,
+                MergePurpose::Containment,
+            )?;
             assert_eq!(
                 actual.contains(&path),
                 merged.contains(&path),
@@ -1089,7 +1104,12 @@ mod tests {
             (&conflict, "src/primary.rs"),
             (&second, "other.txt"),
         ] {
-            let (paths, queries) = snapshot.unmerged_branch_paths(fixture.root(), &trunk, head)?;
+            let (paths, queries) = snapshot.unmerged_branch_paths(
+                fixture.root(),
+                &trunk,
+                head,
+                MergePurpose::HolderFiles,
+            )?;
             assert_eq!(paths, vec![expected.parse()?]);
             starts += queries;
         }
@@ -1098,7 +1118,12 @@ mod tests {
             "three distinct pairs, including a conflict, share one Git process"
         );
         let fresh = snapshot.fresh_observation();
-        let (_, starts) = fresh.unmerged_branch_paths(fixture.root(), &first, &second)?;
+        let (_, starts) = fresh.unmerged_branch_paths(
+            fixture.root(),
+            &first,
+            &second,
+            MergePurpose::HolderFiles,
+        )?;
         assert_eq!(
             starts, 0,
             "a new pair after a decision retry uses the same process"
@@ -1130,15 +1155,25 @@ mod tests {
             ),
         ] {
             let error = snapshot
-                .unmerged_branch_paths(fixture.root(), &base, &invalid)
+                .unmerged_branch_paths(fixture.root(), &base, &invalid, MergePurpose::HolderFiles)
                 .err()
                 .ok_or("invalid pair must fail")?;
             assert!(error.to_string().contains("merge-tree"), "{error}");
             // A fatal Git error must not become an empty extent or poison an independent pair.
-            let (paths, _) = snapshot.unmerged_branch_paths(fixture.root(), &base, valid)?;
+            let (paths, _) = snapshot.unmerged_branch_paths(
+                fixture.root(),
+                &base,
+                valid,
+                MergePurpose::HolderFiles,
+            )?;
             assert_eq!(paths, expected);
         }
-        let (_, starts) = snapshot.unmerged_branch_paths(fixture.root(), &head, &base)?;
+        let (_, starts) = snapshot.unmerged_branch_paths(
+            fixture.root(),
+            &head,
+            &base,
+            MergePurpose::HolderFiles,
+        )?;
         assert_eq!(
             starts, 0,
             "an already integrated head needs no merge process"
@@ -1204,7 +1239,12 @@ mod tests {
         let snapshot = RepositorySnapshot::discover(fixture.root())?;
         let work = crate::test_work::WorkCounter::start();
         for head in [&first, &second] {
-            let (paths, queries) = snapshot.unmerged_branch_paths(fixture.root(), &trunk, head)?;
+            let (paths, queries) = snapshot.unmerged_branch_paths(
+                fixture.root(),
+                &trunk,
+                head,
+                MergePurpose::HolderFiles,
+            )?;
             assert_eq!(paths, Vec::new());
             assert_eq!(queries, 0);
         }
@@ -1486,7 +1526,12 @@ mod tests {
             let readers = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
-                        snapshot.unmerged_branch_paths(fixture.root(), &head, current_head)
+                        snapshot.unmerged_branch_paths(
+                            fixture.root(),
+                            &head,
+                            current_head,
+                            MergePurpose::HolderFiles,
+                        )
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1502,7 +1547,12 @@ mod tests {
             );
             Ok(())
         })?;
-        let (_, queries) = fresh.unmerged_branch_paths(fixture.root(), &head, current_head)?;
+        let (_, queries) = fresh.unmerged_branch_paths(
+            fixture.root(),
+            &head,
+            current_head,
+            MergePurpose::HolderFiles,
+        )?;
         assert_eq!(
             queries, 1,
             "a fresh pass reads its own branch-path evidence"

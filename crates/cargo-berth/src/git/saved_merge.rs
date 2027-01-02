@@ -478,6 +478,7 @@ mod tests {
     use super::SavedMerges;
     use super::SettingsNumber;
     use super::UncertainSetting;
+    use crate::git::MergePurpose;
     use crate::git::RepositorySnapshot;
     use crate::git::WarningHistory;
     use crate::git::fixture::FixtureResult;
@@ -549,8 +550,12 @@ mod tests {
             expected: &[&str],
         ) -> FixtureResult<u64> {
             let root = self.repository.root();
-            let (paths, starts) =
-                RepositorySnapshot::discover(root)?.unmerged_branch_paths(root, trunk, head)?;
+            let (paths, starts) = RepositorySnapshot::discover(root)?.unmerged_branch_paths(
+                root,
+                trunk,
+                head,
+                MergePurpose::HolderFiles,
+            )?;
             assert_eq!(paths, scope_paths(expected)?);
             Ok(starts)
         }
@@ -773,7 +778,12 @@ mod tests {
         branches
             .repository
             .git(&["config", "merge.renames", "false"])?;
-        call.unmerged_branch_paths(root, &branches.trunk, &branches.head)?;
+        call.unmerged_branch_paths(
+            root,
+            &branches.trunk,
+            &branches.head,
+            MergePurpose::HolderFiles,
+        )?;
         drop(call);
         assert!(!branches.saved_file().exists());
         assert_eq!(branches.branch_starts()?, 1);
@@ -859,7 +869,12 @@ mod tests {
         let root = branches.repository.root();
         assert!(
             RepositorySnapshot::discover(root)?
-                .unmerged_branch_paths(root, &branches.trunk, &UNAVAILABLE_OBJECT_ID.parse()?)
+                .unmerged_branch_paths(
+                    root,
+                    &branches.trunk,
+                    &UNAVAILABLE_OBJECT_ID.parse()?,
+                    MergePurpose::HolderFiles
+                )
                 .is_err()
         );
         assert!(!branches.saved_file().exists());

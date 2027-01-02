@@ -357,6 +357,25 @@ pub(crate) fn kept_holder_paths(
     kept
 }
 
+fn parents_can_differ_from_git(repository: &Repository) -> bool {
+    // history_repository checks shallow roots and local grafts. Delegate other parent
+    // overrides to Git before the walk. Diff order and object directories alone are safe.
+    read::check_history_settings(repository).is_err()
+        && (repository
+            .objects
+            .store_ref()
+            .replacements()
+            .next()
+            .is_some()
+            || repository.namespace().is_some()
+            || ["GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_NAMESPACE"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some())
+            || !repository
+                .shallow_file()
+                .is_ok_and(|path| path == repository.common_dir().join("shallow")))
+}
+
 fn walk_parents(
     reader: &CommitRepositoryReader<'_>,
     object_ids: Vec<ObjectId>,
@@ -365,6 +384,11 @@ fn walk_parents(
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
+    if parents_can_differ_from_git(repository) {
+        return Ok(RepositoryRead::GitRequired(
+            GitReadRequirement::HistoryOverrides,
+        ));
+    }
     let walk = repository
         .rev_walk(object_ids)
         .all()

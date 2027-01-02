@@ -47,6 +47,7 @@ use crate::fixtures::MAIN_COORDINATION_RUN_ID;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::PENDING_PREFIX;
 use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::SLOW_CALL_LIMIT_ENVIRONMENT;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
@@ -1909,6 +1910,7 @@ fn run_berth<const ARGUMENT_COUNT: usize>(
     berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
         .args(arguments)
         .current_dir(repository_root)
+        .env_remove(SLOW_CALL_LIMIT_ENVIRONMENT)
         .env_remove(RUN_ENVIRONMENT)
         .env_remove(SESSION_ENVIRONMENT)
         .env_remove(GIT_DIRECTORY_ENVIRONMENT)
@@ -2790,6 +2792,8 @@ mod slow_calls {
 
     use super::BERTH_EXECUTABLE;
     use super::HOOK_WORKTREE;
+    use super::JOURNAL_PATH;
+    use super::LIVE_FOREIGN_HOLDER;
     use super::PROJECTION_HISTORY;
     use super::RUN_ENVIRONMENT;
     use super::SESSION_ENVIRONMENT;
@@ -2942,7 +2946,7 @@ mod slow_calls {
             let lines = records(root);
             assert_eq!(lines.len(), count);
             let line = lines.last().expect("a measurement");
-            assert_eq!(line.as_object().expect("object").len(), 17);
+            assert_eq!(line.as_object().expect("object").len(), 20);
             crate::support::assert_passes(line, &["First"]);
             assert!(line.get("remote_reads").is_none());
             assert_eq!(line["call"], "board");
@@ -2995,8 +2999,50 @@ mod slow_calls {
         }
     }
 
+    fn assert_record_work(root: &Path, board: &Value) {
+        let checkpoint = fs::read_to_string(root.join(".git/cargo-berth/replay-checkpoint.json"))
+            .expect("read the saved state");
+        let header: Value = from_str(checkpoint.lines().next().expect("header")).expect("JSON");
+        let offset = usize::try_from(header["end_offset"].as_u64().expect("journal offset"))
+            .expect("offset fits in memory");
+        let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the journal");
+        let tail = &journal[offset..];
+        assert!(tail.ends_with('\n'));
+        let work = &board["record_work"];
+        assert_eq!(work["checkpoint_loads"], 1);
+        assert_eq!(work["complete_load_us"], 0);
+        assert_eq!(work["checkpoint_bytes"], checkpoint.len());
+        assert_eq!(work["tail_records"], tail.lines().count());
+        assert_eq!(work["tail_bytes"], tail.len());
+        let comparisons = work["stale_comparisons"]
+            .as_object()
+            .expect("stale comparisons");
+        assert_eq!(comparisons.len(), 4);
+        for field in [
+            "target_count",
+            "target_us",
+            "protected_count",
+            "protected_us",
+        ] {
+            assert_eq!(comparisons[field], 0, "{field} in {board}");
+        }
+        let milliseconds = board["ms"].as_u64().expect("call time");
+        for field in [
+            "validator_us",
+            "small_load_us",
+            "complete_load_us",
+            "history_probe_us",
+            "stale_scope_us",
+            "conclude_us",
+            "compaction_us",
+        ] {
+            let micros = work[field].as_u64().expect("timer");
+            assert!(micros / 1000 <= milliseconds, "{field} in {board}");
+        }
+    }
+
     #[test]
-    fn full_drift_counts_in_process_status_reads() {
+    fn full_drift_counts_status_reads_and_board_measures_foreign_holder_reads() {
         let repository = PROJECTION_HISTORY.instantiate();
         let root = repository.path();
         assert_success(&measured(root, &["drift", "--full", "--json"], b""));
@@ -3007,6 +3053,39 @@ mod slow_calls {
             line["status_reads"].as_u64().is_some_and(|count| count > 0),
             "{line}"
         );
+
+        let linked = LIVE_FOREIGN_HOLDER.instantiate();
+        let main = linked.path();
+        let arguments = ["board", "--json"];
+        // The engine refresh saves a checkpoint before the board records the change to
+        // `foreign.rs`.
+        fs::write(main.join(".git/cargo-berth/engine-version"), "previous")
+            .expect("request an engine refresh");
+        assert_success(&run_berth(main, arguments));
+        let expected = run_berth(main, arguments);
+        assert_success(&expected);
+        assert_eq!(measured(main, &arguments, b""), expected);
+        let board = assert_call(main, 1, "board");
+        assert_record_work(main, &board);
+        crate::support::assert_passes(&board, &["First"]);
+        let passes = board["holder_reads"]
+            .as_array()
+            .map_or_default(Vec::as_slice);
+        assert_eq!(
+            passes.len(),
+            1,
+            "expected one holder_reads entry in {board}"
+        );
+        let reads = &passes[0];
+        assert_eq!(reads["pass"], 0);
+        assert_eq!(reads["readers"], 1);
+        assert_eq!(reads["complete"], 1);
+        assert_eq!(reads["selected"], 0);
+        assert_eq!(reads["promoted"], 0);
+        assert_eq!(reads["index"]["count"], reads["complete"]);
+        // `open.count` includes the extra repository open for `claim_branch_tip`.
+        assert_eq!(reads["open"]["count"], 2);
+        assert_eq!(reads["setup"]["count"], reads["open"]["count"]);
     }
 
     #[test]

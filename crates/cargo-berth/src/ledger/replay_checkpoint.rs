@@ -94,6 +94,9 @@ use crate::ids::JournalByteOffset;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
+use crate::record_times::Admission;
+use crate::record_times::Interval;
+use crate::record_times::RECORD_WORK;
 use crate::reservation::IncursionIncident;
 use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::LiveReservationFacts;
@@ -504,6 +507,7 @@ impl CheckpointBody {
     }
 
     fn defer(mut self, end_offset: JournalByteOffset) -> Option<DeferredReplay> {
+        RECORD_WORK.checkpoint_load();
         let [core_length, reservations_length, ..] = self.lengths;
         let CheckpointCore {
             replay: core,
@@ -528,6 +532,11 @@ impl CheckpointBody {
     }
 }
 
+enum DriftReplayPurpose<'a> {
+    Load(Interval<'a>),
+    HistoryProbe,
+}
+
 impl DeferredReplay {
     pub(super) fn reservation_replay(&self) -> &ReservationReplay {
         self.appended
@@ -540,6 +549,7 @@ impl DeferredReplay {
             return Ok(Some(self));
         }
         let mut coordination = Vec::new();
+        let fold = RECORD_WORK.tail_records.begin();
         let Some(replay) = self
             .checkpoint
             .clone()
@@ -551,6 +561,7 @@ impl DeferredReplay {
         else {
             return Ok(None);
         };
+        fold.applied(self.checkpoint.core.record_count, replay.core.record_count);
         let new_claims = coordination
             .iter()
             .filter_map(|event| match &event.operation {
@@ -689,10 +700,13 @@ impl DeferredReplay {
             history: ReplayHistory::Complete,
         };
         match self.appended {
-            Some(tail) => replay
-                .extended_over(&tail.bytes)
-                .ok()
-                .map(|(replay, _)| replay),
+            Some(tail) => {
+                let before = replay.record_count;
+                let fold = RECORD_WORK.tail_records.begin();
+                let (replay, _) = replay.extended_over(&tail.bytes).ok()?;
+                fold.applied(before, replay.record_count);
+                Some(replay)
+            },
             None => Some(replay),
         }
     }
@@ -706,6 +720,7 @@ impl DeferredReplay {
         mut self,
         worktrees: &BTreeSet<WorktreeId>,
         appended: &[u8],
+        purpose: DriftReplayPurpose<'_>,
     ) -> Result<Option<(JournalReplay, usize)>, JournalError> {
         let Ok(live) = self.checkpoint.reservations.clone() else {
             return Ok(None);
@@ -722,7 +737,7 @@ impl DeferredReplay {
             return Ok(None);
         }
         let core = self.checkpoint.core;
-        JournalReplay {
+        let replay = JournalReplay {
             reservations:        Ok(reservations),
             coordination_events: Vec::new(),
             repositories:        core.repositories,
@@ -737,9 +752,18 @@ impl DeferredReplay {
                 claim_ids: self.claim_ids,
                 ordering,
             })),
-        }
-        .extended_over(appended)
-        .map(Some)
+        };
+        let before = replay.record_count;
+        let fold = match purpose {
+            DriftReplayPurpose::Load(load) => {
+                drop(load);
+                RECORD_WORK.tail_records.begin()
+            },
+            DriftReplayPurpose::HistoryProbe => Admission::Skipped,
+        };
+        let (replay, end) = replay.extended_over(appended)?;
+        fold.applied(before, replay.record_count);
+        Ok(Some((replay, end)))
     }
 }
 
@@ -926,6 +950,7 @@ impl<'a> ReplayCheckpoint<'a> {
         let read = GateStep::JournalRead.enter();
         let start_offset = u64::from(start.end_offset);
         let start_record_count = start.record_count;
+        let tail = RECORD_WORK.tail_bytes.begin();
         journal_file
             .seek(SeekFrom::Start(start_offset))
             .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
@@ -933,12 +958,15 @@ impl<'a> ReplayCheckpoint<'a> {
         journal_file
             .read_to_end(&mut appended)
             .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
+        tail.read_bytes(appended.len());
 
         drop(read);
         let decode = GateStep::RecordDecode.enter();
+        let fold = RECORD_WORK.tail_records.begin();
         let (replay, complete_end) = start
             .replay_tail(&appended)
             .map_err(JournalError::at(journal_path))?;
+        fold.applied(start_record_count, replay.record_count);
         drop(decode);
         let growth = u64::from(replay.end_offset) - start_offset;
         let interval_reached = growth >= self.interval.bytes
@@ -1019,6 +1047,7 @@ impl<'a> ReplayCheckpoint<'a> {
         replay_start: &ReplayStart,
         appended: &[u8],
     ) -> DriftFirstLoad {
+        let _probe = RECORD_WORK.history_probe_us.start();
         let (Some(body), start) = self.open_parts(
             journal_file,
             JournalFileIdentity::from(metadata),
@@ -1041,7 +1070,7 @@ impl<'a> ReplayCheckpoint<'a> {
         }
         let Some((replay, _)) = body.defer(header.end_offset).and_then(|deferred| {
             deferred
-                .into_drift_replay(&BTreeSet::new(), appended)
+                .into_drift_replay(&BTreeSet::new(), appended, DriftReplayPurpose::HistoryProbe)
                 .ok()
                 .flatten()
         }) else {
@@ -1096,11 +1125,12 @@ impl<'a> ReplayCheckpoint<'a> {
         let Some(start) = self.small_start(journal_path)? else {
             return Ok(None);
         };
+        let load = RECORD_WORK.small_load_us.start();
         let Some(replay) = start.body.defer(start.end_offset) else {
             return Ok(None);
         };
         Ok(replay
-            .into_drift_replay(worktrees, &start.appended)
+            .into_drift_replay(worktrees, &start.appended, DriftReplayPurpose::Load(load))
             .map_err(JournalError::at(journal_path))?
             .map(|(replay, _)| (replay, start.source)))
     }
@@ -1149,10 +1179,12 @@ impl<'a> ReplayCheckpoint<'a> {
         let mut appended = Vec::new();
         let mut refresh = CheckpointRefresh::NotDue;
         if metadata.len() > u64::from(header.end_offset) {
+            let tail = RECORD_WORK.tail_bytes.begin();
             file.seek(SeekFrom::Start(u64::from(header.end_offset)))
                 .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
             file.read_to_end(&mut appended)
                 .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
+            tail.read_bytes(appended.len());
             if start
                 .should_refresh(&appended, self.interval)
                 .map_err(JournalError::at(journal_path))?
@@ -1240,6 +1272,7 @@ impl<'a> ReplayCheckpoint<'a> {
                 },
             );
         }
+        RECORD_WORK.checkpoint_size(metadata.len());
         reader.consume(header_length);
         let body = CheckpointBody {
             reader,

@@ -52,6 +52,7 @@ use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
 use crate::git::GitError;
 use crate::git::IntegrationProofRef;
+use crate::git::MergePurpose;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
@@ -107,6 +108,7 @@ use crate::output::ReleaseNextStep;
 use crate::output::ReleasePassNotices;
 use crate::output::ReleaseReservationState;
 use crate::pass_times::PassReason;
+use crate::pass_times::PassTimes;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
@@ -224,6 +226,7 @@ enum ReleaseLifecycleAdmission {
 
 /// Execute the release lifecycle operation and map every failure to the public envelope.
 pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
+    PassTimes::holder_groups(|groups| groups.select(vec![release_request.reservation_id]));
     let (first, first_notices) = release(release_request);
     #[cfg(debug_assertions)]
     signal_completed_pass();
@@ -1199,20 +1202,25 @@ fn claim_branch_work_notice(
     let ClaimHeadSnapshot::Branch { full_ref, .. } = reservation.head_snapshot() else {
         return None;
     };
-    let can_have_other_work = match reservation
-        .claim_branch_tip(context.repository.repository_root())
-    {
-        Ok(None) => false,
-        Ok(Some(branch_tip)) => {
-            branch_tip != *kept_tip
-                && target.is_none_or(|target| {
-                    !reservation
-                        .paths_after_saved_commit(context.repository, kept_tip, target, &branch_tip)
-                        .is_ok_and(|paths| paths.is_empty())
-                })
-        },
-        Err(_) => true,
-    };
+    let can_have_other_work =
+        match reservation.claim_branch_tip(context.repository.repository_root()) {
+            Ok(None) => false,
+            Ok(Some(branch_tip)) => {
+                branch_tip != *kept_tip
+                    && target.is_none_or(|target| {
+                        !reservation
+                            .paths_after_saved_commit(
+                                context.repository,
+                                kept_tip,
+                                target,
+                                &branch_tip,
+                                MergePurpose::PreviousClaim,
+                            )
+                            .is_ok_and(|paths| paths.is_empty())
+                    })
+            },
+            Err(_) => true,
+        };
     can_have_other_work.then(|| ReleaseNotice::ClaimBranchWork {
         reservation_id: reservation.id(),
         kept_tip:       kept_tip.clone(),

@@ -12,6 +12,7 @@ use super::evidence_operation;
 use super::git_diagnostic;
 use super::proven_release_operation;
 use super::require_absent_holder;
+use crate::git::MergePurpose;
 use crate::git::Reachability;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -178,21 +179,31 @@ fn later_work(
             .claim_branch_tip(release_repository_context.repository.repository_root())
             .map_err(|error| ReleaseDiagnostic::GitFailure(error.to_string()))?
     {
-        candidates.push((LaterWorkSource::Branch(full_ref.clone()), tip));
+        candidates.push((
+            LaterWorkSource::Branch(full_ref.clone()),
+            tip,
+            MergePurpose::PreviousClaim,
+        ));
     }
     if let Some(key) = release_repository_context.merge_extent.last_observed_key() {
         let left_tip = key.left_branch.as_ref().map(|left_branch| &left_branch.tip);
-        for commit in iter::once(&key.head).chain(left_tip) {
-            if candidates.iter().all(|(_, tip)| tip != commit) {
-                candidates.push((LaterWorkSource::Commit(commit.clone()), commit.clone()));
+        for (commit, purpose) in iter::once((&key.head, MergePurpose::HolderFiles))
+            .chain(left_tip.map(|tip| (tip, MergePurpose::PreviousClaim)))
+        {
+            if candidates.iter().all(|(_, tip, _)| tip != commit) {
+                candidates.push((
+                    LaterWorkSource::Commit(commit.clone()),
+                    commit.clone(),
+                    purpose,
+                ));
             }
         }
     }
     let repository = release_repository_context.repository;
     let saved = protected_tip.as_ref();
-    for (source, tip) in candidates {
+    for (source, tip, purpose) in candidates {
         let paths = reservation
-            .paths_after_saved_commit(repository, saved, current_trunk, &tip)
+            .paths_after_saved_commit(repository, saved, current_trunk, &tip, purpose)
             .map_err(|error| {
                 git_diagnostic(
                     &repository.object_reader(),

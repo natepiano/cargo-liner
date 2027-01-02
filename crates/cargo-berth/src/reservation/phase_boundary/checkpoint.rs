@@ -22,6 +22,7 @@ use crate::git::ForeignCheckpointWork;
 use crate::git::GitError;
 use crate::git::HistoricalIntegrationCandidateDiscovery;
 use crate::git::LocalTargetUpstream;
+use crate::git::MergePurpose;
 use crate::git::OpenCheckpointOwner;
 use crate::git::PathDifferences;
 use crate::git::PhaseStartTargetFirstParentHistories;
@@ -451,17 +452,21 @@ pub(super) fn prove_ended_work(
     let Some(saved) = saved else {
         return Ok(());
     };
-    [checkpoint, last_head, left_tip]
-        .into_iter()
-        .flatten()
-        .filter(|commit| *commit != saved)
-        .try_for_each(|commit| {
-            match reservation.paths_after_saved_commit(repository, saved, target, commit) {
-                Ok(paths) if paths.is_empty() => Ok(()),
-                Ok(_) => Err(UnprovedEndedWork::NotOnTarget),
-                Err(diagnostic) => Err(unread_ended_work(repository, &[commit, saved], diagnostic)),
-            }
-        })
+    [
+        (checkpoint, MergePurpose::KeptCommitProof),
+        (last_head, MergePurpose::KeptCommitProof),
+        (left_tip, MergePurpose::PreviousClaim),
+    ]
+    .into_iter()
+    .filter_map(|(commit, purpose)| commit.map(|commit| (commit, purpose)))
+    .filter(|(commit, _)| *commit != saved)
+    .try_for_each(|(commit, purpose)| {
+        match reservation.paths_after_saved_commit(repository, saved, target, commit, purpose) {
+            Ok(paths) if paths.is_empty() => Ok(()),
+            Ok(_) => Err(UnprovedEndedWork::NotOnTarget),
+            Err(diagnostic) => Err(unread_ended_work(repository, &[commit, saved], diagnostic)),
+        }
+    })
 }
 
 /// Prove that `target` reaches `landing`, the commit that recorded the landing of a claim.
@@ -2197,7 +2202,12 @@ pub(crate) fn commit_proof_on(
     let repository_root = repository.repository_root();
     let unmerged_files = || {
         repository
-            .unmerged_branch_paths(repository_root, target, commit)
+            .unmerged_branch_paths(
+                repository_root,
+                target,
+                commit,
+                MergePurpose::KeptCommitProof,
+            )
             .map(|(files, _)| file_scopes(files))
     };
     let changed = match git::files_changed_since(repository_root, target, commit) {

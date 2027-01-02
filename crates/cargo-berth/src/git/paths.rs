@@ -75,10 +75,12 @@ use super::saved_log::SavedReply;
 use super::snapshot::RepositorySnapshot;
 use super::timing;
 use super::timing::LogContext;
+use super::timing::LogExtent;
 use super::timing::LogKind;
 use super::timing::LogLookup;
 use super::timing::LogReason;
 use super::timing::LogSave;
+use super::timing::MergePurpose;
 use super::timing::PathLogHistory;
 use super::timing::SlowLog;
 use crate::constants::SLOW_LOG_LIMIT;
@@ -713,7 +715,7 @@ fn record_merge_paths(
         )
     })?;
     let expected = process
-        .merge(&first_commit, &second_commit)
+        .merge(&first_commit, &second_commit, MergePurpose::Checkpoint)
         .map_err(|error| {
             step.refusal(
                 format_args!("{commit} with parents {first_commit} and {second_commit}"),
@@ -738,7 +740,11 @@ fn record_merge_paths(
         return Ok(expected.tree);
     }
     let inherited = process
-        .merge(&inherited_first, &inherited_second)
+        .merge(
+            &inherited_first,
+            &inherited_second,
+            MergePurpose::Checkpoint,
+        )
         .map_err(|error| {
             step.refusal(
                 format_args!(
@@ -1497,7 +1503,7 @@ fn query_log(
     paths: usize,
     context: LogContext,
     head: Option<&GitObjectId>,
-    commits: Option<usize>,
+    extent: LogExtent,
     limit: Duration,
 ) -> Result<GitReply, GitError> {
     let saved = SavedLog::prepare(root, arguments);
@@ -1533,8 +1539,11 @@ fn query_log(
             save,
             elapsed,
             paths,
-            commits: commits
-                .filter(|_| matches!(&result, Ok(reply) if reply.output.status.success())),
+            extent: if matches!(&result, Ok(reply) if reply.output.status.success()) {
+                extent
+            } else {
+                extent.failed()
+            },
             checkout: mark(root),
             question: question(head, arguments),
         });
@@ -1546,8 +1555,7 @@ fn query_log(
 /// `IncursionAnchorAttribution::range_commits` then selects the commits of each anchor.
 ///
 /// Each record gives the commit, its committer time in whole seconds, its subject and the selected
-/// paths it changed. [`super::PhaseStartTargetFirstParentHistories::path_log_range`] supplies
-/// `range` to limit the walk.
+/// paths it changed. The range limits the walk.
 ///
 /// With `PathLogHistory::Simplified`, Git can omit a merge side that has no effect on the selected
 /// paths in the merge result, also when that side changed them. A log with more paths can name more
@@ -1561,7 +1569,7 @@ pub(crate) fn incursion_path_log(
     kind: LogKind,
     reason: LogReason,
 ) -> Result<GitReply, GitError> {
-    let args = path_log_arguments(target, &range.excluded, paths, history);
+    let args = path_log_arguments(target, range.excluded(), paths, history);
     query_log(
         root,
         &args,
@@ -1572,7 +1580,7 @@ pub(crate) fn incursion_path_log(
             history,
         },
         Some(target),
-        range.commits,
+        range.extent(),
         slow_log_limit(),
     )
 }
@@ -1715,7 +1723,7 @@ fn touched_file_log(
                 files.len(),
                 context,
                 head,
-                None,
+                LogExtent::default(),
                 slow_log_limit(),
             )
         },
@@ -1764,6 +1772,7 @@ mod tests {
     use super::timing;
     use super::timing::GitWork;
     use super::timing::LogContext;
+    use super::timing::LogExtent;
     use super::timing::LogKind;
     use super::timing::LogLookup;
     use super::timing::LogReason;
@@ -1772,6 +1781,7 @@ mod tests {
     use super::timing::SlowLog;
     use super::unlanded_commit_paths_fit;
     use crate::git;
+    use crate::git::MergePurpose;
     use crate::git::RepositorySnapshot;
     use crate::git::ScopedPatchComparison;
     use crate::git::constants::HISTORY_LOG_DIRECTORY;
@@ -1781,12 +1791,15 @@ mod tests {
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
+    use crate::git::reachability::CompleteHistory;
     use crate::git::reachability::MergeTreeMessage;
     use crate::git::reachability::MergeTreeReply;
     use crate::git::reachability::MergeTreeStatus;
+    use crate::git::reachability::PathLogRange;
     use crate::git::refs;
     use crate::git::saved_log::SavedLog;
     use crate::git::slow_log_fixture;
+    use crate::git::timing::LogStarts;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
@@ -1799,8 +1812,16 @@ mod tests {
         };
         let read = || -> FixtureResult<String> {
             timing::LAST_EXIT.set((Duration::MAX, GitWork::Lifetime));
-            let reply = super::query_log(root, arguments, 1, context, None, None, Duration::ZERO)?
-                .success()?;
+            let reply = super::query_log(
+                root,
+                arguments,
+                1,
+                context,
+                None,
+                LogExtent::default(),
+                Duration::ZERO,
+            )?
+            .success()?;
             Ok(String::from_utf8(reply.output.stdout)?)
         };
         let first = read()?;
@@ -1852,8 +1873,21 @@ mod tests {
                 reason:  LogReason::Requested,
                 history: PathLogHistory::Simplified,
             };
+            let range = PathLogRange::Complete(CompleteHistory::TooManyEdges(LogStarts::Known {
+                starts_in_head:     1,
+                starts_beside_head: 2,
+            }));
             let query = || -> FixtureResult {
-                super::query_log(root, &args, 1, context, None, None, Duration::ZERO)?.success()?;
+                super::query_log(
+                    root,
+                    &args,
+                    1,
+                    context,
+                    None,
+                    range.extent(),
+                    Duration::ZERO,
+                )?
+                .success()?;
                 Ok(())
             };
             query()?;
@@ -1884,6 +1918,12 @@ mod tests {
             );
             let logs = record["git_logs"].as_array().ok_or("no slow logs")?;
             assert_eq!(logs.len(), 4);
+            for log in logs {
+                assert_eq!(log["complete_reason"], "TooManyEdges");
+                assert_eq!(log["starts_in_head"], 1);
+                assert_eq!(log["starts_beside_head"], 2);
+                assert!(log["commits"].is_null());
+            }
             for (lookup, save) in [
                 ("Missing", "Saved"),
                 ("FailedRead", "Saved"),
@@ -1897,6 +1937,53 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn merge_times_count_two_answers_and_skip_a_saved_reply() -> FixtureResult {
+        slow_log_fixture::with_slow_logs(
+            "merge_times_count_two_answers_and_skip_a_saved_reply",
+            || {
+                let checkout = tempfile::tempdir()?;
+                let root = checkout.path();
+                let ids = fixture::import_commits(
+                    root,
+                    &[
+                        (&[], &[]),
+                        (&[1], &[("a", "one")]),
+                        (&[1], &[("b", "two")]),
+                        (&[3], &[("c", "three")]),
+                    ],
+                )?;
+                fs::create_dir_all(root.join(".git/cargo-berth"))?;
+                let before = serde_json::to_value(timing::FinishedGit::snapshot())?;
+                assert!(before.get("merge_tree_requests").is_none());
+                assert!(before.get("merge_tree_ms").is_none());
+                let repository = RepositorySnapshot::discover(root)?;
+                for (head, processes) in [(&ids[2], 1), (&ids[3], 0)] {
+                    assert_eq!(
+                        repository
+                            .unmerged_branch_paths(root, &ids[1], head, MergePurpose::HolderFiles)?
+                            .1,
+                        processes
+                    );
+                }
+                drop(repository);
+                let live = serde_json::to_value(timing::FinishedGit::snapshot())?;
+                assert_eq!(live["merge_tree_requests"], 2);
+                assert!(live["merge_tree_ms"].is_u64());
+                let next = RepositorySnapshot::discover(root)?;
+                assert_eq!(
+                    next.unmerged_branch_paths(root, &ids[1], &ids[2], MergePurpose::HolderFiles)?
+                        .1,
+                    0
+                );
+                let saved = serde_json::to_value(timing::FinishedGit::snapshot())?;
+                assert_eq!(saved["merge_tree_requests"], 2);
+                assert_eq!(saved["merge_tree_ms"], live["merge_tree_ms"]);
+                Ok(())
+            },
+        )
     }
 
     #[test]
@@ -1992,11 +2079,21 @@ mod tests {
             reason:  LogReason::Requested,
             history: PathLogHistory::Simplified,
         };
-        super::query_log(&directory, &args, 1, context, None, None, Duration::ZERO)?.success()?;
+        super::query_log(
+            &directory,
+            &args,
+            1,
+            context,
+            None,
+            LogExtent::default(),
+            Duration::ZERO,
+        )?
+        .success()?;
         let (paths, starts) = RepositorySnapshot::discover(root)?.unmerged_branch_paths(
             &directory,
             &fixture.phase_start_head,
             &head,
+            MergePurpose::HolderFiles,
         )?;
         assert_eq!(paths, vec![PRIMARY_PATH.parse::<ReservationScopePath>()?]);
         assert_eq!(starts, 1);
@@ -2047,7 +2144,10 @@ mod tests {
                     paths.len(),
                     context,
                     Some(target),
-                    None,
+                    LogExtent {
+                        commits: Some(1),
+                        ..LogExtent::default()
+                    },
                     limit,
                 )
             };
@@ -2081,6 +2181,10 @@ mod tests {
             arguments.insert(1, "--diff-merges=invalid".to_owned());
             assert!(SavedLog::prepare(root, &arguments).is_some());
             assert!(!read(&arguments, Duration::ZERO)?.output.status.success());
+            let record = serde_json::to_value(timing::FinishedGit::snapshot())?;
+            let failed = &record["git_logs"][0];
+            assert_eq!(failed["complete_reason"], "GitFailed");
+            assert_eq!(failed.get("commits"), Some(&serde_json::Value::Null));
             assert!(!directory.try_exists()?);
             Ok(())
         })
@@ -2137,7 +2241,7 @@ mod tests {
                 },
                 elapsed,
                 paths: 1,
-                commits: Some(1),
+                extent: LogExtent::default(),
                 checkout: String::new(),
                 question: String::new(),
             });

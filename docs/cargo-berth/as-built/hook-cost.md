@@ -165,7 +165,7 @@ Reconciliation can first record a holder's work on a file that no holder protect
 This can start a history read during full drift after a commit.
 It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
 For new holders alone, drift skips the attribution read when each phase is linear and starts at the local target without an upstream or cover.
-With a usable phase start, drift reads the commit ranges and path logs in parallel.
+With a usable phase start, drift reads the holder ranges and holder logs in parallel.
 It requests one simplified log for files with known holders.
 For new holders, it requests the full history to retain commits that a merge rejected.
 Without a usable saved reply, Git runs `git log` or `git log --full-history` for the corresponding request.
@@ -184,6 +184,50 @@ The claim time check uses this history without another Git call.
 Before full drift widens a reservation to a committed file, it checks if `HEAD` came by a fast-forward to the claim branch of a holder.
 This check reads the reflog and the file of each claim branch in process.
 It starts no Git process, except one `git rev-list --first-parent` for each interval that needs Git.
+
+### Unit writes
+
+A linear phase with no new integration history needs no unit log.
+Other phases with no new integration history use the first-parent intervals from the HEAD graph.
+Neither path reads another graph.
+
+For other unit writes, drift reads one graph of HEAD, the integration tips and all readable starts.
+It uses that graph for membership and for the log boundary.
+The log excludes only history common to the first parent of HEAD and every readable start.
+Integration tips affect membership only. A start beside HEAD can share a boundary with HEAD.
+Drift keeps all requested paths and uses the original HEAD graph for merge attribution.
+An unknown start stays unknown. It supplies no evidence of integration.
+If the unit graph lacks a previously resolved start or integration tip, drift returns a missing object error.
+The graph walk can still detect a damaged commit before the boundary.
+A complete log can fail on a damaged older tree or invalid UTF-8 in an old file name or commit subject.
+A limited log can skip these errors.
+
+Drift reads the graph before it requests the log. A graph error stops selection.
+The graph reader checks history settings on the repository it already has open.
+`walk_parents` delegates to Git when parent links can differ, including for branch comparisons.
+For a log boundary, Git supplies the graph with one `git rev-list` call.
+This covers grafts, replacements and shallow history.
+The gix reference iterator skips symbolic links under `refs/replace/`.
+The reader can therefore miss a replacement that Git uses.
+Git also supplies the graph when the reader must delegate, for example with `GIT_CONFIG_PARAMETERS` or SHA-256.
+Drift uses the same parents for the boundary and the ranges.
+Neither `diff.orderFile` nor an object directory override alone removes a boundary.
+The holder and first-parent logs use the earlier HEAD graph.
+The settings, grafts and refs must stay stable from the graph read through the log read.
+
+The table counts calls to `read::open` and graph requests for one log, starting after the HEAD graph read.
+It excludes other drift work. An open request can return `GitRequired` before gix opens a repository.
+
+| Work | Opens at `9054910dd` | Opens now | Graph requests before and now |
+| --- | ---: | ---: | ---: |
+| Unit graph for membership and boundary | 1 | 1 | 1 |
+| Reuse the HEAD graph for a holder or first-parent log | 0 | 0 | 0 |
+| Check the boundary in `incursion_path_log` | 1 | 0 | 0 |
+| Check for a saved reply | 1 | 1 | 0 |
+| Check again before saving a successful slow reply with an initial cache key | 1 | 1 | 0 |
+
+Add the applicable rows. A saved reply skips the last row and starts no log process.
+A live query starts one `git log`. The time difference per call is not measured.
 
 ### Saved path logs
 
@@ -1114,7 +1158,7 @@ Remove the recorder when the cause is clear.
 The recorder never deletes the file. The change that removes the recorder must also remove `slow-calls.jsonl`.
 Versions without the recorder ignore the file.
 
-A release build tries to append one JSON line after the answer for calls above two seconds.
+A release build tries to append one JSON line after the answer for calls above one second.
 This includes a Bash hook that uses a saved quiet answer.
 A debug build writes only when you set `CARGO_BERTH_SLOW_CALL_MS`.
 The value can shorten the limit in milliseconds. Release builds ignore the variable.
@@ -1167,13 +1211,63 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   It excludes options, paths and revisions. It is `null` if no Git process finished.
   The line does not show whether a Git process still ran when the recorder took the measurement.
   After a gate timeout, the line can omit the slowest process.
+- `merge_tree_requests` counts clean and conflicted `git merge-tree` replies across the call.
+  `MergeTreeProcess::merge` counts each reply from a persistent process.
+  `BranchMergeSession::paths` in `git/reachability.rs` starts this process for branch comparisons.
+  `open_checkpoint_merge` in `git/paths.rs` starts it for checkpoint comparisons.
+  Both the original and inherited checkpoint comparisons count.
+  `scoped_merge_tree` in `git/patch.rs` counts each single replay process that returns a reply.
+  The test in `git/saved_merge.rs` runs Git directly to simulate an old reader. That fixture runs outside the recorder.
+  A saved reply adds nothing. `merge_tree_ms` sums request times in milliseconds.
+  Parallel requests each contribute their full time.
+  The recorder omits both fields when Git answers no request.
+- `merge_tree_by_purpose` gives the same request count and milliseconds for each purpose with a live reply.
+  Each reply counts once for the caller that started the merge.
+  A caller that reuses the answer adds nothing.
+  The recorder rounds each sum down to whole milliseconds.
+  The sum of parallel merge times does not show how much time a change can save.
+  - `holder_files` compares a holder or orphan tip with its target or baseline.
+  - `containment` compares the acting HEAD or target with a holder.
+  - `previous_claim` checks work on a previous claim branch.
+  - `scoped_patch` checks a patch in the reserved files.
+  - `checkpoint` replays the original or inherited parents for a checkpoint.
+  - `kept_commit_proof` checks whether the target contains a kept commit.
+  - `manual_merge` checks a merge commit for manual changes.
+  - `uncovered_work` checks branches for work that needs protection.
+- `holder_groups` counts groups that need a new comparison after the complete working tree check.
+  A group has one holder worktree and one target.
+  A saved merge reply or an ancestry check can still avoid a live merge.
+  The recorder omits this object when no group needs a new comparison.
+  The recorder writes `null` if any comparison has started but has not finished.
+  - `target_only` counts groups where every reservation has a successful key and only the target commit differs.
+    Each reservation must have the same previous claim branch tip and protected paths as before, or no evidence in either key.
+    A later failed HEAD check can leave a group in `target_only`.
+  - `other` counts all remaining groups, including missing keys and uncertain previous claim evidence.
+  - `outside_request` counts groups in either category that contain none of the requested reservations.
+    Only drift, the Bash hook and release supply this count.
+    Release uses its requested reservation.
+    Drift and the Bash hook use the reservation IDs in the final drift report.
+    The recorder discards the waiting IDs and omits the count if selection fails or gives no IDs.
+    It writes no IDs.
+  All merge and group counts include each pass and retry. The same group can count again.
 - `git_logs` lists up to eight drift logs that took at least 500 ms, longest first.
   The recorder omits an empty list. Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
   - `kind` identifies `UnitWrites`, `HolderIncursions` or `ReservationRemoval`.
   - `history` is `AllParents` when Git uses `--full-history` and `Simplified` otherwise.
   - `ms` measures the process lifetime. `paths` counts pathspecs.
   - `commits` counts the commits that the boundary calculation visits before Git filters paths.
-    The recorder reports `null` for removal logs, unavailable boundaries and failed queries.
+    Separate roots give a complete walk with a known count. Other complete walks and failed queries report `null`.
+  - `starts_in_head` and `starts_beside_head` count readable starts inside and outside HEAD history.
+    The unit log counts all readable starts. A holder log counts only its usable ancestor starts.
+    The recorder omits both counts when drift has no graph or lacks a required object or parent record.
+    A shallow root has a record with no parents.
+  - `complete_reason` identifies a complete walk or a failed query. A successful limited walk omits it.
+    - `MissingObject` means the graph lacks HEAD or a required start or parent record.
+    - `TooManyEdges` means the boundary needs more than 500 distinct commits.
+    - `NoBoundary` means drift retained no graph, HEAD has no first parent, or the histories have no common base.
+    - `GitFailed` means the log query failed. This takes precedence over the boundary reason.
+  - `ReservationRemoval` reports `commits: null` and omits both start counts. Only a failed query adds `complete_reason`.
+    Older records can omit all new fields.
   - `reason` gives the reason for the history read.
     `Requested` means a full comparison. `StateUnavailable` covers missing or unreadable state.
     `StateUnavailable` also covers state that `cargo-berth` removed after a refusal, another blocking effect or a failed attempt to mark history as unchecked.
@@ -1208,6 +1302,63 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   A build with `cargo-style` can enable that feature.
   The Git and status totals can include overlapping intervals. Do not add them to the step times.
 
+- `record_work` reports totals for one call that loads the record. Other calls omit it.
+  - `validator_us` measures the decision, including the first scoped claim in an edit hook.
+    It includes `stale_scope_us` for checks of stale reservations.
+    Both timers exclude each active nested step and all the work inside it.
+    Gate calls use their own set of steps.
+    The active `Reconciliation` step includes the work of `HolderWorktrees` and `MergeEvidence`.
+    Thus `validator_us` excludes that work even when the gate reports no separate steps for it.
+    Gate reconciliation defers stale releases, so it does not start `stale_scope_us`.
+    Do not compare these times across gate calls and commands.
+  - `stale_comparisons` counts comparisons of stale reservations and sums their elapsed time in microseconds.
+    - `target_count` and `target_us` cover comparisons of the target commit with the holder commit.
+      Each pass shares one result per worktree root and commit pair.
+    - `protected_count` and `protected_us` cover the subset where every reservation has protected work in its scope.
+    Each pass starts again. The totals include a working tree status read when no saved result exists.
+    The protected time estimates possible savings. It does not prove a speed increase.
+    An unfinished pass gives `null` for the object. These totals have no comparison limit.
+  - `conclude_us` covers the transaction body, lock release, replay disposal and report construction.
+    For a scoped claim, `conclude_us` starts after lock acquisition and includes lock release.
+    `compaction_us` covers the compaction check and any compaction.
+    These transaction times exclude nested named steps.
+  - `small_load_us` measures the partial drift load before replay of the tail.
+    `complete_load_us` measures how long an edit check takes to complete a deferred load.
+    It includes the remaining checkpoint parts and the second replay of the tail.
+    It is zero if the check needs no completion.
+    `history_probe_us` measures the separate check for missing history.
+  - `checkpoint_loads` counts decode attempts, including failures and history probes.
+    `checkpoint_bytes` gives the largest verified checkpoint length.
+    If the call verifies no checkpoint, `checkpoint_bytes` is `null`.
+  - `tail_bytes` counts journal bytes, including incomplete final records.
+    `tail_records` counts each application of a complete record. The second replay counts the same records again.
+    Retries count each read again.
+    During an edit check, an incursion or its resolution in the tail stops deferred reservation replay.
+    The edit check then loads the complete state and reports `null` for `tail_records`.
+    If compaction reads a tail that names removed history, `tail_bytes` excludes that read.
+    A failed or unfinished read gives `null` for `tail_bytes`. A failed or unfinished replay gives `null` for `tail_records`.
+    Proposed appends and history probes add no records.
+  - Timers sum elapsed time in whole microseconds. Zero means a measured zero.
+    An incomplete measurement gives `null`, including after 16 intervals per timer or 64 updates per counter.
+
+- `holder_reads` lists passes that used at least one reader in `HolderWorktrees`.
+  A stopped pass has no entry.
+  The recorder omits an empty list. Each entry sums times across readers before conversion to whole milliseconds.
+  - `pass` gives the position in `passes`, starting at zero. `readers` counts the reader threads.
+  - `selected` counts requests for selected files. `complete` counts direct requests for all files.
+    `promoted` counts selected requests that also needed a complete read. These requests stay in `selected` and do not increase `complete`.
+  - `ms`, `processor_ms` and `queue_ms` give elapsed time, processor time and time in the queue for a processor.
+  - `setup` covers installation options. `open` covers the repository open. `other_lock` covers all other uses of the process lock by readers.
+    Each reports the acquisition count in `count`, the wait in `wait_ms` and the time under the lock in `held_ms`.
+    `setup` and `open` also report `held_processor_ms`. Only `open` reports `held_queue_ms`, which counts only queue time under the lock.
+    `wait_ms` and `queue_ms` can count the same time. Do not add them.
+    The recorder omits unavailable queue times. Only Linux supplies them.
+    Without scheduler accounting, Linux reports zero for queue times. natedev has scheduler accounting.
+  - `index` reports `count`, `ms` and `processor_ms` for index reads during status checks.
+    `index.count` can exceed `selected + complete + promoted`.
+    `shared_wait_ms` measures the wait for the files that the drift check judges.
+- `spawn_lock` reports `count`, `wait_ms` and `held_ms` for all uses of the process lock on other threads.
+
 ### Reasons for another pass
 
 | Reason | What starts the pass |
@@ -1222,15 +1373,36 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 | `ClaimCapacity` | A claim reached the reservation limit and checks for free places. |
 | `FileDecision` | The journal and session file stayed current, but the decision about a file changed. |
 
-### Cost at or below two seconds
+### Cost at or below one second
 
-The recorder starts no Git process, reads no file and writes nothing.
-It reads two clocks at the start and one at the end.
+The recorder starts no Git process and writes nothing.
+The seven record timers each read the clock twice per interval. They reuse step timestamps to exclude nested work.
+Four counters use existing lengths and record counts. The recorder adds no file read, no file scan and no lock.
+For stale reservations, the recorder reads the clock twice per target comparison.
+The recorder and the decision share one search of the planned operations per candidate.
+The recorder checks reserved scopes directly until one contains a protected scope.
+It stops these checks for a target key at the first unprotected reservation.
+Each holder reader opens `/proc/thread-self/schedstat` once on Linux.
+The reader reads the second number when it starts and finishes.
+The recorder takes raw scheduler samples before and after `gix::open_opts` under the process lock.
+The elapsed time under the lock ends when the operation returns.
+The recorder parses the samples, calculates durations and updates counters outside the lock.
+Each reader and each status index read add four clock reads.
+Each process lock adds three clock reads. Reader setup and repository opens add two processor clock reads each.
+Each wait for shared files adds two clock reads.
+The program usually prepares the pass without the mutation lock.
+Only repeated conflicts cause it to prepare the pass under the lock.
+Readers keep local totals. The caller combines them after the joins and takes the recorder mutex once.
+Other threads update three atomic counters for each process lock.
+The recorder reads two clocks at the start of the call and one at the end.
 Each step adds four clock reads and two updates to the timing map under a mutex.
 With a current engine and a held file, the usual edit hook enters three steps without a retry or lock wait.
 `EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
 A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
-Each Git process adds two clock reads. Each successful status read inside the program adds four.
+Each Git process adds two clock reads.
+Each merge request starts another timer.
+Each recorded reply reads that timer and takes the timing mutex once.
+Each successful status read inside the program adds four.
 A failed status read or a status read that requires Git adds two initial clock reads.
 A completed comparison of committed paths inside the program adds two clock reads.
 A comparison that requires Git adds three clock reads and one short lock for the record.
@@ -1248,15 +1420,44 @@ A qualifying log can allocate two marks and space in the list. The recorder copi
 When a Git process ends, the recorder updates the total and maximum times under one mutex.
 It copies the operation name only when the process sets a new maximum.
 
+### Compare daily counts
+
+The lower limit adds lines for shorter calls.
+To compare days, count calls of at least two seconds separately.
+Use each day's records as standard input.
+
+```sh
+jq -s '[.[] | select(.ms >= 2000)] | length'
+```
+
+Both times start at `Cli::run`.
+The recorder checks the exact elapsed time after dispatch and then reads the clock again for `ms`.
+It drops fractions of a millisecond.
+The count can include calls that did not exceed the old limit at the first reading.
+
+### Cost of writing the record
+
+The command writes the answer before dispatch returns.
+The recorder takes the call and step times before it calls `slow_call::append`.
+That function appends one line or cuts the full file and adds the line.
+Neither operation contributes to a recorded time. The process ends later by the time the operation takes.
+
+Two samples of a debug test build on natedev gave these values. The machine had a load of 51 on 32 processors.
+
+- One appended line took 33 to 45 µs of processor time and 30 to 43 µs of elapsed time.
+- One cut of a full file took 5.0 to 7.8 ms of processor time and 9.7 to 14.3 ms of elapsed time.
+
 ### Missing or incomplete records
 
 The interactive board, argument errors and calls that end before the program finds the ledger directory produce no line.
 The recorder creates no directory. A missing or unwritable directory prevents a record.
 A signal or a panic on the main thread can prevent a record.
-Unknown measurements use `null`. An unknown target change uses `Unknown`. The record excludes arguments, paths and file contents.
+The recorder omits unknown start counts.
+An unknown target change uses `Unknown`. Other unknown measurements use `null`.
+The record excludes arguments, paths and file contents.
 
-The recorder ignores write errors. It appends a line directly if the file stays within 1 MiB.
-Otherwise, it reads the file and keeps the newest complete lines that fit in 512 KiB.
+The recorder ignores write errors. It appends a line directly if the file stays within 8 MiB.
+Otherwise, it reads the file and keeps the newest complete lines that fit in 4 MiB.
 It skips any incomplete final line and adds the new line last.
 It writes a temporary file and renames it to replace the old file in one operation.
 It takes no file lock and requests no disk sync. Replacement can lose lines from parallel calls.
@@ -1265,4 +1466,4 @@ It keeps the published slow call file.
 
 - The write has no time limit and can start while the worker still holds the mutation lock after a gate timeout.
 - A partial write on a full disk leaves a broken line that can also contain the next record.
-- N simultaneous calls can exceed 1 MiB by N − 1 lines.
+- N simultaneous calls can exceed 8 MiB by N − 1 lines.

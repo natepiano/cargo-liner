@@ -102,6 +102,7 @@ use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::pass_times::DecisionTime;
+use crate::pass_times::PassTimes;
 use crate::reconcile;
 use crate::reconcile::ForeignHolderRead;
 use crate::reconcile::ObservedReservationsStatus;
@@ -702,6 +703,11 @@ fn drift_result(
     repository: &RepositorySnapshot,
     reconciliation_report: &ReconciliationReport,
 ) -> OutputEnvelope {
+    let ids = match &result {
+        Ok(Enrollment::Enrolled(report)) => report.reservation_ids(),
+        Ok(Enrollment::Unconfigured { .. }) | Err(_) => Vec::new(),
+    };
+    PassTimes::holder_groups(|groups| groups.select(ids));
     match result {
         Err(DriftExecutionError::Fingerprint(failure))
             if !reconciliation_report.unread_holders.is_empty() =>
@@ -971,6 +977,7 @@ fn failed_preflight(
     error: ReconcileError,
     foreign_held_files: &mut ForeignHeldFiles,
 ) -> OutputEnvelope {
+    PassTimes::holder_groups(|groups| groups.select(Vec::new()));
     if let ReconcileError::Ledger(LedgerError::NotInitialized(directory)) = &error
         && directory
             .symlink_metadata()

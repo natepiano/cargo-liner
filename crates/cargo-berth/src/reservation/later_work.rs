@@ -6,6 +6,7 @@ use super::ProtectedReservationTip;
 use super::Reservation;
 use super::integration_status;
 use crate::git;
+use crate::git::MergePurpose;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
@@ -24,6 +25,7 @@ impl Reservation {
         saved: &GitObjectId,
         target: &GitObjectId,
         tip: &GitObjectId,
+        purpose: MergePurpose,
     ) -> Result<Vec<ReservationScopePath>, String> {
         let repository_root = repository.repository_root();
         match git::reachability(repository_root, tip, saved).map_err(|error| error.to_string())? {
@@ -34,7 +36,7 @@ impl Reservation {
             },
         }
         let (unmerged, _) = repository
-            .unmerged_branch_paths(repository_root, target, tip)
+            .unmerged_branch_paths(repository_root, target, tip, purpose)
             .map_err(|error| error.to_string())?;
         let path_case = PathCase::read(repository.context().common_git_directory())
             .map_err(|error| error.to_string())?;

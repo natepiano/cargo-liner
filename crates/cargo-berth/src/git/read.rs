@@ -127,6 +127,9 @@ use super::snapshot::EditedPathStatus;
 use super::snapshot::HolderFilesRequest;
 use super::timing::ScopeFallback;
 use super::work;
+use crate::holder_times;
+use crate::holder_times::LockSite;
+use crate::holder_times::StatusRead;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 #[cfg(test)]
@@ -366,7 +369,8 @@ fn open_with_allowed_system_config(
     // Preserve phase 24's spawn boundary even though installation discovery now has
     // an explicit, bounded command and gix receives the discovered file directly.
     work::record_repository_open();
-    match command::with_spawn_lock(|| gix::open_opts(root, options))
+    match LockSite::Open
+        .run(|| gix::open_opts(root, options))
         .map_err(|error| GitError::file_io(OPEN_GIT_REPOSITORY, root, error))?
     {
         Ok(repository) => match repository_format(repository.config_snapshot().plumbing()) {
@@ -508,8 +512,7 @@ fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitE
     {
         return Ok(RepositoryRead::GitRequired(reason));
     }
-    let index = repository
-        .index_or_empty()
+    let index = holder_times::index(|| repository.index_or_empty())
         .map_err(|error| failure(root, "read index", error))?;
     if index.entries().iter().any(|entry| entry.stage_raw() != 0) {
         return Ok(RepositoryRead::GitRequired(
@@ -690,6 +693,21 @@ fn status_platform<'repository>(
 
 /// Read the no-renames porcelain columns that drift uses.
 pub(super) fn status_for_pathspecs(
+    root: &Path,
+    pathspecs: &[String],
+) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    if pathspecs.is_empty() {
+        StatusRead::Complete.record();
+    }
+    read_pathspecs(root, pathspecs)
+}
+
+fn promote_status(root: &Path) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    StatusRead::Promoted.record();
+    read_pathspecs(root, &[])
+}
+
+fn read_pathspecs(
     root: &Path,
     pathspecs: &[String],
 ) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
@@ -881,6 +899,7 @@ pub(super) fn status_for_files(
     root: &Path,
     files: &[ReservationScopePath],
 ) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    StatusRead::Selected.record();
     let (mut repository, index) = match status_index(root)? {
         RepositoryRead::InProcess(read) => read,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
@@ -896,7 +915,7 @@ pub(super) fn status_for_files(
         .tree()
         .is_some_and(|tree| tree.num_entries.is_some() && tree.id == head.id);
     if !nothing_staged && files.len() > MAXIMUM_HEAD_LOOKUPS {
-        return status_for_pathspecs(root, &[]);
+        return promote_status(root);
     }
     let mut columns = StatusColumns::default();
     let mut metadata = IndexedMetadata::new(root, &repository, &index)?;
@@ -936,7 +955,7 @@ pub(super) fn status_for_files(
         return Ok(RepositoryRead::InProcess(columns.into_status(root)));
     }
     if unproven.len() > MAXIMUM_STATUS_PATHSPECS {
-        return status_for_pathspecs(root, &[]);
+        return promote_status(root);
     }
     let pathspecs: Vec<_> = unproven
         .into_iter()
@@ -1947,6 +1966,7 @@ mod tests {
     use crate::fixtures::FixtureCommand;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
+    use crate::git::MergePurpose;
     use crate::git::SpawnContention;
     use crate::git::child::ChildProcess;
     use crate::git::command;
@@ -2474,7 +2494,12 @@ mod tests {
             let shortcut = RepositorySnapshot::discover(fixture.root())?;
             let (dirty, _) = shortcut.dirty_file_remainders(acting, holder, &[&path])?;
             let full = RepositorySnapshot::discover(fixture.root())?;
-            let (merged, _) = full.unmerged_branch_paths(fixture.root(), acting, holder)?;
+            let (merged, _) = full.unmerged_branch_paths(
+                fixture.root(),
+                acting,
+                holder,
+                MergePurpose::Containment,
+            )?;
             assert_eq!(
                 dirty.contains(&path),
                 merged.contains(&path),
