@@ -221,6 +221,11 @@ fn reader_script_result(scenario: &str, deadline: ScenarioDeadline) -> ReaderSce
     let mut command = Command::new("python3");
     python_cache::cache_python_modules(&mut command)
         .expect("select the Python cache in the build folder");
+    let shim = if scenario.starts_with("--ownership-") {
+        String::new()
+    } else {
+        hook::shim_source_for(&hook::fixture_runner())
+    };
     command
         .arg("-S")
         .arg(READER_SCENARIO_SCRIPT)
@@ -229,10 +234,7 @@ fn reader_script_result(scenario: &str, deadline: ScenarioDeadline) -> ReaderSce
         .arg(scenario)
         .arg(cpu_observation_window(cadence).as_secs_f64().to_string())
         .arg(cadence.smoothing.as_secs_f64().to_string())
-        .env(
-            "CARGO_TILE_SCENARIO_SHIM",
-            hook::shim_source_for(&hook::fixture_runner()),
-        )
+        .env("CARGO_TILE_SCENARIO_SHIM", shim)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
