@@ -583,6 +583,7 @@ pub(super) enum CommittedForeignPathHistory {
 }
 
 /// Authorship of one path inside the reservation's committed range.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum PathCommitAuthorship {
     NoEnteringCommits,
     Entering(EnteringCommitSet),
@@ -1384,17 +1385,21 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::io::Write as _;
+    use std::path::Path;
 
     use serde_json::Value;
     use serde_json::json;
 
     use super::CommittedForeignPathHistory;
+    use super::CoveredIntegrationAnchors;
     use super::FirstParentChain;
     use super::FullPhaseHistoryObservation;
-    use super::HolderLogRequest;
+    use super::HolderAuthorship;
+    use super::HolderLogs;
     use super::IncursionAnchorAttribution;
     use super::IncursionAttributionAnchorState;
     use super::IncursionAttributionSubjectAnchor;
+    use super::IncursionAttributionSubjects;
     use super::ObservedDriftChanges;
     use super::PathCommitAuthorship;
     use super::PreLockForeignPathClassification;
@@ -1403,6 +1408,7 @@ mod tests {
     use crate::drift::observation;
     use crate::drift::selection::DriftComparisonChoice;
     use crate::drift::test_support;
+    use crate::drift::writes;
     use crate::edge::CrossTargetPredecessorEvidence;
     use crate::edge::RepositoryReservationEvidence;
     use crate::edge::RepositoryReservationSnapshot;
@@ -1420,6 +1426,7 @@ mod tests {
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
+    use crate::ids::ReservationScopePath;
     use crate::ids::WorktreeId;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalEvent;
@@ -1594,6 +1601,41 @@ mod tests {
         Ok(())
     }
 
+    fn holder_claims(
+        at: &'static str,
+        first: &GitObjectId,
+        base: &GitObjectId,
+    ) -> Result<(WorktreeJournal, ReservationId, ReservationId), serde_json::Error> {
+        let mut journal = WorktreeJournal {
+            at,
+            worktree: WorktreeId::new(),
+            events: Vec::new(),
+        };
+        let holder = journal.claim("x", first)?;
+        journal.worktree = WorktreeId::new();
+        let subject = journal.claim("y", base)?;
+        Ok((journal, holder, subject))
+    }
+
+    fn holder_subjects(
+        base: &GitObjectId,
+        head: &GitObjectId,
+        path: &ReservationScopePath,
+    ) -> IncursionAttributionSubjects {
+        let mut subjects = IncursionAttributionSubjects {
+            reason:  LogReason::Requested,
+            target:  head.clone(),
+            anchors: vec![IncursionAttributionSubjectAnchor {
+                object_id: base.clone(),
+                state:     IncursionAttributionAnchorState::UsableAncestor,
+            }],
+            logs:    HolderLogs::default(),
+            covers:  CoveredIntegrationAnchors::default(),
+        };
+        subjects.logs.known.add(path, base);
+        subjects
+    }
+
     #[test]
     fn git_config_parameters_keep_log_limits() -> Result<(), Box<dyn Error>> {
         slow_log_fixture::with_config_parameters("git_config_parameters_keep_log_limits", || {
@@ -1602,24 +1644,56 @@ mod tests {
             let ids =
                 git::import_commits(root, &[(&[], &[("x", "base")]), (&[1], &[("x", "unit")])])?;
             let starts = &ids[..1];
-            let head = &ids[1];
+            let (base, head) = (&ids[0], &ids[1]);
             let repository = GitRepositorySnapshot::discover(root)?;
             let ancestry = git::head_commit_reachability(&repository, starts)?.target_histories;
             let history = git::unit_write_history(root, head, starts, starts)?;
             let unit = test_support::read_log(&repository, head, &history.boundary)?;
-            let holder = HolderLogRequest {
-                paths:    vec!["x".parse()?, "y".parse()?],
-                starts:   starts.to_vec(),
-                boundary: ancestry.path_log_range(starts),
-            }
-            .read(root, head, PathLogHistory::Simplified, LogReason::Requested)?;
             let complete = test_support::read_log(&repository, head, &PathLogRange::default())?;
             assert_eq!(complete.len(), 2);
             assert_eq!(&complete[0].commit, head);
-            for log in [unit, holder.commits] {
-                assert_eq!(log.len(), 1);
+            assert_eq!(unit.len(), 1);
+            assert_eq!(unit[0].commit, complete[0].commit);
+            assert_eq!(unit[0].paths, complete[0].paths);
+            let select = |commits: &[_]| {
+                writes::selected_writes(
+                    &repository,
+                    &ancestry,
+                    starts,
+                    &history.ranges,
+                    commits,
+                    head,
+                )
+            };
+            let selected = select(&unit)?;
+            assert_eq!(selected, select(&complete)?);
+            let path: ReservationScopePath = "x".parse()?;
+            assert_eq!(selected.0[base], std::slice::from_ref(&path));
+            assert_eq!(selected.1, std::slice::from_ref(&path));
+
+            let (journal, holder, subject) = holder_claims("2023-11-14T22:13:21.000Z", base, base)?;
+            let reservations = RetainedReservationSet::replay(&journal.events)?;
+            let mut subjects = holder_subjects(base, head, &path);
+            subjects.logs.known.add(&"y".parse()?, base);
+            subjects.logs.known.prepare(&ancestry, &subjects.anchors);
+            for count in [1, 2] {
+                let batch = super::attribution_batch(root, &subjects)?;
+                let log = &batch.logs.known.commits;
+                assert_eq!(log.len(), count);
                 assert_eq!(log[0].commit, complete[0].commit);
                 assert_eq!(log[0].paths, complete[0].paths);
+                let history = CommittedForeignPathHistory::Read(Box::new(batch));
+                let decision = super::path_commit_authorship(
+                    &history,
+                    subject,
+                    base,
+                    &path,
+                    &reservations,
+                    holder,
+                );
+                assert!(matches!(decision, PathCommitAuthorship::Entering(commits)
+                    if commits.as_slice() == std::slice::from_ref(head)));
+                subjects.logs.known.boundary = PathLogRange::default();
             }
             Ok(())
         })
@@ -1629,12 +1703,7 @@ mod tests {
     fn limited_log_keeps_the_rejected_holder_change() -> Result<(), Box<dyn Error>> {
         slow_log_fixture::with_slow_logs("limited_log_keeps_the_rejected_holder_change", || {
             check_holder_merge(&[])?;
-            #[cfg(debug_assertions)]
-            assert_holder_logs(1)?;
-            check_holder_merge(&[("x", "holder")])?;
-            #[cfg(debug_assertions)]
-            assert_holder_logs(2)?;
-            Ok(())
+            check_holder_merge(&[("x", "holder")])
         })
     }
 
@@ -1654,9 +1723,10 @@ mod tests {
         Ok(())
     }
 
-    fn check_holder_merge(merge: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
-        let checkout = tempfile::tempdir()?;
-        let root = checkout.path();
+    fn import_holder_merge(
+        root: &Path,
+        merge: &[(&str, &str)],
+    ) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
         let ids = git::import_commits(
             root,
             &[
@@ -1668,19 +1738,19 @@ mod tests {
                 (&[4, 5], merge),
             ],
         )?;
-        let (base, first, tip, head) = (&ids[0], &ids[3], &ids[4], &ids[5]);
-        fs::write(root.join(".git/HEAD"), format!("{head}\n"))?;
-        fs::write(root.join(".git/refs/heads/main"), format!("{tip}\n"))?;
+        fs::write(root.join(".git/HEAD"), format!("{}\n", ids[5]))?;
+        fs::write(root.join(".git/refs/heads/main"), format!("{}\n", ids[4]))?;
         git::run_git(root, &["restore", "--staged", "--worktree", "--", "."])?;
-        let mut journal = WorktreeJournal {
-            // Commit 4 precedes the holder change.
-            at:       "2023-11-14T22:13:24.000Z",
-            worktree: WorktreeId::new(),
-            events:   Vec::new(),
-        };
-        let holder = journal.claim("x", first)?;
-        journal.worktree = WorktreeId::new();
-        let subject = journal.claim("y", base)?;
+        Ok(ids)
+    }
+
+    fn check_holder_merge(merge: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path();
+        let ids = import_holder_merge(root, merge)?;
+        let (base, first, tip, head) = (&ids[0], &ids[3], &ids[4], &ids[5]);
+        // Commit 4 precedes the holder change.
+        let (journal, holder, subject) = holder_claims("2023-11-14T22:13:24.000Z", first, base)?;
         let reservations = RetainedReservationSet::replay(&journal.events)?;
         let snapshot = test_support::integration_snapshot(
             root,
@@ -1708,7 +1778,6 @@ mod tests {
         let FullPhaseHistoryObservation::Anchored { ancestry, .. } = full.phase_history() else {
             return Err("expected phase starts".into());
         };
-        test_support::compare_merge_writes(&repository, ancestry, base, base, &ids[2], head)?;
         let classification = PreLockForeignPathClassification::build(
             &reservations,
             &reservations,
@@ -1719,38 +1788,57 @@ mod tests {
         let identity = DriftActingIdentity::Unidentified {
             worktree: journal.worktree,
         };
-        let check = || -> Result<(), Box<dyn Error>> {
-            let history = super::read_committed_foreign_paths(
+        let path = "x".parse()?;
+        let read = || {
+            super::read_committed_foreign_paths(
                 &repository,
                 &reservations,
                 &changes,
                 identity,
                 &snapshot,
                 &classification,
-            )?;
-            assert!(matches!(history, CommittedForeignPathHistory::Read(_)));
-            let decision = super::path_commit_authorship(
-                &history,
-                subject,
-                base,
-                &"x".parse()?,
-                &reservations,
-                holder,
-            );
-            assert!(matches!(
-                (merge.is_empty(), decision),
-                (true, PathCommitAuthorship::Entering(_))
-                    | (false, PathCommitAuthorship::NoEnteringCommits)
-            ));
-            Ok(())
+            )
         };
-        check()?;
+        let decision = |history: &CommittedForeignPathHistory| {
+            super::path_commit_authorship(history, subject, base, &path, &reservations, holder)
+        };
+        let limited = decision(&read()?);
+        assert!(matches!(
+            (merge.is_empty(), &limited),
+            (true, PathCommitAuthorship::Entering(_))
+                | (false, PathCommitAuthorship::NoEnteringCommits)
+        ));
         fs::write(root.join(".git/order"), "")?;
         fs::OpenOptions::new()
             .append(true)
             .open(root.join(".git/config"))?
             .write_all(b"\n[diff]\n orderFile = .git/order\n")?;
-        check()
+        let mut history = read()?;
+        assert_eq!(decision(&history), limited);
+        // Check before the extra reads can displace a holder log from the eight longest.
+        #[cfg(debug_assertions)]
+        assert_holder_logs(if merge.is_empty() { 1 } else { 2 })?;
+        test_support::compare_merge_writes(&repository, ancestry, base, base, &ids[2], head)?;
+
+        let CommittedForeignPathHistory::Read(batch) = &mut history else {
+            return Err("expected holder history".into());
+        };
+        let mut subjects = holder_subjects(base, head, &path);
+        let request = &mut subjects.logs.known;
+        request.boundary = PathLogRange::default();
+        batch.logs.known = request.read(root, head, PathLogHistory::Simplified, subjects.reason)?;
+        let resolution = batch.prepare_logs(&repository, ancestry, &subjects);
+        batch.authorship = HolderAuthorship::observe(
+            root,
+            &reservations,
+            &snapshot,
+            &classification,
+            ancestry,
+            batch,
+            &resolution,
+        );
+        assert_eq!(decision(&history), limited);
+        Ok(())
     }
 
     /// Two phases start on the two sides of a merge. The octopus merge 11 joins an old branch and

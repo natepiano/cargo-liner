@@ -199,12 +199,16 @@ Drift keeps all requested paths and uses the original HEAD graph for merge attri
 An unknown start stays unknown. It supplies no evidence of integration.
 If the unit graph lacks a previously resolved start or integration tip, drift returns a missing object error.
 The graph walk can still detect a damaged commit before the boundary.
-A limited log can skip an error in an older tree or a subject with invalid UTF-8.
+A complete log can fail on a damaged older tree or invalid UTF-8 in an old file name or commit subject.
+A limited log can skip these errors.
 
 Drift reads the graph before it requests the log. A graph error stops selection.
 The graph reader checks history settings on the repository it already has open.
-If parent links can differ, Git supplies the graph with one `git rev-list` call.
+Each in-process history walk delegates to Git when parent links can differ, including walks for branch comparisons.
+For a log boundary, Git supplies the graph with one `git rev-list` call.
 This covers grafts, replacements and shallow history.
+The gix reference iterator skips symbolic links under `refs/replace/`.
+The reader can therefore miss a replacement that Git uses.
 Git also supplies the graph when the reader must delegate, for example with `GIT_CONFIG_PARAMETERS` or SHA-256.
 Drift uses the same parents for the boundary and the ranges.
 Neither `diff.orderFile` nor an object directory override alone removes a boundary.

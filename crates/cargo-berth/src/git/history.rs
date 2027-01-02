@@ -357,17 +357,10 @@ pub(crate) fn kept_holder_paths(
     kept
 }
 
-fn walk_parents(
-    reader: &CommitRepositoryReader<'_>,
-    object_ids: Vec<ObjectId>,
-) -> Result<RepositoryRead<ParentLinks>, GitError> {
-    let repository = match history_repository(reader)? {
-        RepositoryRead::InProcess(repository) => repository,
-        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
-    };
+fn parents_can_differ_from_git(repository: &Repository) -> bool {
     // history_repository checks shallow roots and local grafts. Delegate other parent
     // overrides to Git before the walk. Diff order and object directories alone are safe.
-    if read::check_history_settings(repository).is_err()
+    read::check_history_settings(repository).is_err()
         && (repository
             .objects
             .store_ref()
@@ -381,7 +374,17 @@ fn walk_parents(
             || !repository
                 .shallow_file()
                 .is_ok_and(|path| path == repository.common_dir().join("shallow")))
-    {
+}
+
+fn walk_parents(
+    reader: &CommitRepositoryReader<'_>,
+    object_ids: Vec<ObjectId>,
+) -> Result<RepositoryRead<ParentLinks>, GitError> {
+    let repository = match history_repository(reader)? {
+        RepositoryRead::InProcess(repository) => repository,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    if parents_can_differ_from_git(repository) {
         return Ok(RepositoryRead::GitRequired(
             GitReadRequirement::HistoryOverrides,
         ));
