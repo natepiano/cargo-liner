@@ -25,7 +25,7 @@ use super::nodes::ProjectInfo;
 use super::nodes::Submodule;
 use super::non_rust::NonRustProject;
 use super::paths::AbsolutePath;
-use super::status::Visibility;
+use super::visibility::Visibility;
 use super::worktree_group::LiveWorktreeSelection;
 use super::worktree_group::WorktreeGroup;
 use crate::lint::LintRuns;

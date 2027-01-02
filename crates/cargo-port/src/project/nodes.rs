@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::constants::NOT_GIT;
+use super::disk_measurement::DiskMeasurement;
 use super::git;
 use super::git::CheckoutDetection;
 use super::git::GIT_HEAD;
@@ -24,10 +25,9 @@ use super::paths;
 use super::paths::AbsolutePath;
 use super::paths::DisplayPath;
 use super::paths::RootDirectoryName;
-use super::status::DiskMeasurement;
 use super::status::LanguageStats;
-use super::status::ProjectTestCountScan;
-use super::status::Visibility;
+use super::test_count_scan::ProjectTestCountScan;
+use super::visibility::Visibility;
 
 #[derive(Clone, Default)]
 pub(crate) enum ProjectLanguageScan {

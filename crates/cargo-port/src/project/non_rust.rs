@@ -13,7 +13,7 @@ use super::paths;
 use super::paths::AbsolutePath;
 use super::paths::DisplayPath;
 use super::paths::RootDirectoryName;
-use super::status::Visibility;
+use super::visibility::Visibility;
 
 /// A non-Rust project (git repo without `Cargo.toml`).
 /// Derefs to `ProjectInfo` for uniform metadata access.
