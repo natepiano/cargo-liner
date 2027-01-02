@@ -454,7 +454,7 @@ pub(super) fn prove_ended_work(
     };
     [
         (checkpoint, MergePurpose::KeptCommitProof),
-        (last_head, MergePurpose::HolderFiles),
+        (last_head, MergePurpose::KeptCommitProof),
         (left_tip, MergePurpose::PreviousClaim),
     ]
     .into_iter()

@@ -353,7 +353,7 @@ enum GroupSelection {
 impl HolderGroups {
     pub(crate) const fn is_empty(&self) -> bool { self.started == 0 }
 
-    pub(crate) fn start(&mut self) { self.started += 1; }
+    pub(crate) const fn start(&mut self) { self.started += 1; }
 
     pub(crate) fn await_drift(&mut self) {
         self.selection = GroupSelection::AwaitingDrift(Vec::new());
@@ -629,6 +629,9 @@ mod tests {
             tip:    "3333333333333333333333333333333333333333".parse()?,
             scopes: scopes.clone(),
         };
+        let empty = MergeExtent::Empty {
+            key: target.clone(),
+        };
         target.left_branch = Some(left.clone());
         let protected = MergeExtent::Protected {
             key:    target,
@@ -642,6 +645,7 @@ mod tests {
         let mut release = HolderGroups::default();
         release.select(vec![requested]);
         for (extent, fresh, expected, ids) in [
+            (empty, None, ComparisonReason::TargetOnly, vec![requested]),
             (
                 protected,
                 Some(&left),
@@ -681,7 +685,7 @@ mod tests {
             json!({"target_only": 1, "other": 0})
         );
         groups.select(vec![requested]);
-        let expected = json!({"target_only": 1, "other": 3, "outside_request": 1});
+        let expected = json!({"target_only": 2, "other": 3, "outside_request": 1});
         assert_eq!(serde_json::to_value(groups)?, expected);
         assert_eq!(serde_json::to_value(release)?, expected);
         Ok(())
