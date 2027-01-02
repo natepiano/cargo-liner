@@ -1,13 +1,27 @@
 from __future__ import annotations
 
-import json
 import os
+import socket
+import sys
+
+def register_owned_group() -> None:
+    """Register a future group while its process remains in a protected group."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.connect(os.environ['CARGO_TILE_SCENARIO_OWNER'])
+        connection.sendall(str(os.getpid()).encode() + b'\n')
+        if connection.recv(1) != b'R':
+            raise RuntimeError('The scenario owner ended before group registration')
+
+# The launcher replaces this process before it needs the scenario imports.
+if sys.argv[1:2] == ['--owned-exec']:
+    register_owned_group()
+    os.setsid()
+    os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
+
+import json
 import select
 import signal
-import socket
 import subprocess
-import sys
-import tempfile
 
 GROUP_REGISTRATION_TIMEOUT_SECONDS = 0.1
 
@@ -39,14 +53,6 @@ class ChildEvents:
         _ = signal.signal(signal.SIGCHLD, self.previous_handler)
         os.close(self.read_descriptor)
         os.close(self.write_descriptor)
-
-def register_owned_group() -> None:
-    """Register a future group while its process remains in a protected group."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.connect(os.environ['CARGO_TILE_SCENARIO_OWNER'])
-        connection.sendall(str(os.getpid()).encode() + b'\n')
-        if connection.recv(1) != b'R':
-            raise RuntimeError('The scenario owner ended before group registration')
 
 def start_owned_group(arguments: list[str], *, stdin: int, stdout: int | IO[bytes],
                       stderr: int | IO[bytes], env: dict[str, str] | None = None,
@@ -167,6 +173,7 @@ def end_owned_groups(groups: set[int], events: ChildEvents) -> None:
 
 def run_owned_scenario() -> int:
     """Own the folder and groups independently of the Rust test and scenario."""
+    import tempfile
     from pathlib import Path
     events = ChildEvents()
     try:
@@ -234,11 +241,6 @@ if sys.argv[1:2] == ['--ownership-caller']:
         with caller_owner.stdin:
             signal.pause()
     sys.exit(0)
-
-if sys.argv[1:2] == ['--owned-exec']:
-    register_owned_group()
-    os.setsid()
-    os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
 
 def guard_writer_group() -> int:
     """Keep the writer group inside the scenario's lifetime."""
