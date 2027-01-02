@@ -25,6 +25,7 @@ use crate::ledger_read::FindingLookup;
 use crate::ledger_read::HeldSite;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
+use crate::rename_classifiers::FileRenamePlan;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
@@ -154,6 +155,7 @@ impl TicketFollow {
             });
             let mut rows = vec![Value::Null; self.ids.len()];
             let mut changes = Vec::new();
+            let mut synced = None;
             for (index, held) in grouped {
                 let id = &self.ids[index];
                 let item = if self.revalidate {
@@ -166,6 +168,21 @@ impl TicketFollow {
                     anchor: &item.anchor,
                     answer: &item.answer,
                 })?;
+                // A saved answer can apply to a later tip. Check its files at this tip.
+                if matches!(item.answer.declaration, DeclarationOutcome::NotRead) {
+                    let files = match &synced {
+                        Some(files) => files,
+                        None => synced.insert(source.tip(&tip)?),
+                    };
+                    let finding = &held.finding;
+                    let sources = FileRenamePlan::source_presence(
+                        &finding.anchor.path,
+                        &finding.follow,
+                        &finding.edit,
+                        |path| files.blob(path).is_some(),
+                    );
+                    row["sources_exist"] = Value::Bool(sources.into());
+                }
                 if let FollowOutsideRefusal::Refused { proof } = &item.outside_refusal {
                     row["outside_rename"] = if self.outcomes_only {
                         serde_json::to_value(proof.evidence_line())?

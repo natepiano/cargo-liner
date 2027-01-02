@@ -1,7 +1,6 @@
 //! Read a finding's declaration at the synced tip.
 
 use std::cell::OnceCell;
-use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -23,8 +22,6 @@ use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::BuiltRow;
-use crate::ledger_read::FindingFollow;
-use crate::ledger_read::FindingKind;
 use crate::ledger_read::HeldSite;
 use crate::original_site::OriginalSite;
 use crate::original_site::SourceCoordinate;
@@ -120,23 +117,19 @@ impl DeclarationReader {
     ) -> Result<Option<String>, FindingSourceFailure> {
         let finding = &held.finding;
         let relocation = &held.relocation;
-        if !matches!(finding.edit.kind, FindingKind::Rename)
-            || matches!(relocation.finding, RelocationFindingState::Closed)
+        if !bool::from(FileRenamePlan::source_check(
+            &finding.anchor.path,
+            &finding.edit,
+        )) || matches!(relocation.finding, RelocationFindingState::Closed)
             || matches!(relocation.finding, RelocationFindingState::Unfiled)
                 && matches!(relocation.judging, JudgingState::AssignedOrCheckpointed)
-            || Path::new(&finding.anchor.path)
-                .extension()
-                .is_none_or(|extension| extension != "rs")
         {
             return Ok(None);
         }
-        let judged_path = match &finding.follow {
-            FindingFollow::Followed { from_path, .. } if !from_path.is_empty() => from_path,
-            FindingFollow::Followed { .. } | FindingFollow::NotFollowed {} => &finding.anchor.path,
-        };
         let tip = source.tip(tip)?;
         Ok(FileRenamePlan::missing_source(
-            judged_path,
+            &finding.anchor.path,
+            &finding.follow,
             &finding.edit,
             |path| tip.blob(path).is_some(),
         ))

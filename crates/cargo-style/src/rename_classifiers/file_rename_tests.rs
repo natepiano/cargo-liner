@@ -2,7 +2,9 @@
 
 use super::FileMoveParse;
 use super::FileRenamePlan;
+use super::SourcePresence;
 use crate::ledger_read::FindingEdit;
+use crate::ledger_read::FindingFollow;
 use crate::ledger_read::FindingKind;
 use crate::rename_classifiers::RenameIntent;
 use crate::rename_classifiers::single_file;
@@ -70,6 +72,62 @@ fn instruction(before: &str, after: &str) -> FindingEdit {
         kind:   FindingKind::Rename,
         before: before.to_owned(),
         after:  after.to_owned(),
+    }
+}
+
+#[test]
+fn follow_sources_at_the_synced_tip() {
+    let moves = "Rename a.rs to b.rs and c.rs to d.rs.";
+    let both = &["src/a.rs", "src/c.rs"][..];
+    let one = &["src/a.rs"][..];
+    let followed = &["parent.rs", "c.rs"][..];
+    for (path, from, before, after, files, expected) in [
+        ("parent.rs", "./a.rs", "c.rs", "d.rs", followed, true),
+        ("./src//a.rs", "", "module", moves, both, true),
+        ("parent.rs", "src/../a.rs", "c.rs", "d.rs", followed, false),
+        (
+            "src/parent.rs",
+            "src/a.rs",
+            "module",
+            moves,
+            &["src/parent.rs", "src/c.rs"][..],
+            false,
+        ),
+        ("src/a.rs", "", "module", moves, both, true),
+        (
+            "src/a.rs",
+            "",
+            "module",
+            "Rename a.rs to b.rs and c.rs to b.rs.",
+            one,
+            false,
+        ),
+        ("src/a.rs", "", "c.rs", "d.rs", one, false),
+        (
+            "src/a.RS",
+            "",
+            "module",
+            "Rename a.RS to b.rs and c.rs to d.rs.",
+            &["src/a.RS"][..],
+            true,
+        ),
+    ] {
+        let follow = if from.is_empty() {
+            FindingFollow::NotFollowed {}
+        } else {
+            FindingFollow::Followed {
+                from_path: from.to_owned(),
+                from_line: 1,
+                commit:    "tip".to_owned(),
+            }
+        };
+        let edit = instruction(before, after);
+        let sources = FileRenamePlan::source_presence(path, &follow, &edit, |p| files.contains(&p));
+        assert_eq!(
+            matches!(sources, SourcePresence::AllPresent),
+            expected,
+            "{path}: {after}"
+        );
     }
 }
 

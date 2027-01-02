@@ -1,8 +1,11 @@
 //! Read a finding's complete file rename instruction.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::path::Component;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use fancy_regex::Captures;
@@ -25,12 +28,43 @@ use super::constants::RUST_FILE;
 use super::constants::SENTENCE_SEPARATOR;
 use crate::binding;
 use crate::ledger_read::FindingEdit;
+use crate::ledger_read::FindingFollow;
 use crate::ledger_read::FindingKind;
 use crate::tokenizer;
 
 #[cfg(test)]
 #[path = "file_rename_tests.rs"]
 mod tests;
+
+pub(crate) enum SourcePresence {
+    AllPresent,
+    Missing,
+}
+
+impl From<SourcePresence> for bool {
+    fn from(value: SourcePresence) -> Self { matches!(value, SourcePresence::AllPresent) }
+}
+
+pub(crate) enum SourceCheck {
+    CurrentFileOnly,
+    IncludeRenameSources,
+}
+
+impl From<SourceCheck> for bool {
+    fn from(value: SourceCheck) -> Self { matches!(value, SourceCheck::IncludeRenameSources) }
+}
+
+// Match PurePosixPath for repository paths. Keep each parent component.
+fn source_path(path: &str) -> Cow<'_, str> {
+    if !path.contains("//") && !path.contains("./") && !path.ends_with("/.") {
+        return Cow::Borrowed(path);
+    }
+    let result: PathBuf = Path::new(path)
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .collect();
+    Cow::Owned(result.to_string_lossy().into_owned())
+}
 
 /// The complete list of moves in instruction order.
 pub(crate) struct FileRenamePlan {
@@ -43,11 +77,49 @@ impl FileRenamePlan {
         read_instruction(path, edit).unwrap_or(FileMoveParse::Invalid)
     }
 
+    pub(crate) fn source_check(path: &str, edit: &FindingEdit) -> SourceCheck {
+        if matches!(edit.kind, FindingKind::Rename)
+            && Path::new(path).extension().is_some_and(|ext| ext == "rs")
+        {
+            SourceCheck::IncludeRenameSources
+        } else {
+            SourceCheck::CurrentFileOnly
+        }
+    }
+
+    pub(crate) fn source_presence(
+        path: &str,
+        follow: &FindingFollow,
+        edit: &FindingEdit,
+        mut exists: impl FnMut(&str) -> bool,
+    ) -> SourcePresence {
+        let path = source_path(path);
+        if !exists(&path)
+            || matches!(
+                Self::source_check(&path, edit),
+                SourceCheck::IncludeRenameSources
+            ) && Self::missing_source(&path, follow, edit, exists).is_some()
+        {
+            SourcePresence::Missing
+        } else {
+            SourcePresence::AllPresent
+        }
+    }
+
     pub(crate) fn missing_source(
         path: &str,
+        follow: &FindingFollow,
         edit: &FindingEdit,
         mut exists: impl FnMut(&str) -> bool,
     ) -> Option<String> {
+        let path = match follow {
+            FindingFollow::Followed { from_path, .. } if !from_path.is_empty() => {
+                from_path.as_str()
+            },
+            FindingFollow::Followed { .. } | FindingFollow::NotFollowed {} => path,
+        };
+        let anchor = source_path(path);
+        let path = anchor.as_ref();
         let parsed = match read_instruction(path, edit) {
             Ok(parsed) => parsed,
             Err(InstructionFailure::Compile) => return None,
