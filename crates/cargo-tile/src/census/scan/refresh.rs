@@ -394,9 +394,11 @@ impl ScanWorker {
         let mut observations = self.history.observations(&discovery);
         let mut census = Census::take(observations.records.values());
         census.restrict_to(self.scope);
+        let mut detailed = census.detailed();
         #[cfg(target_os = "macos")]
         {
-            let invocation_lifetime_reads = InvocationLifetimeReads::for_census(&census, &capture);
+            let invocation_lifetime_reads =
+                InvocationLifetimeReads::for_census(&census, &capture, &detailed);
             invocation_lifetime_reads.apply(
                 &mut census,
                 &mut observations,
@@ -409,7 +411,6 @@ impl ScanWorker {
         census.identities = self.smoothing.identities.observe(&census.lifetimes);
 
         // Registration pids receive fresh argv even when they exec between refreshes.
-        let mut detailed = census.detailed();
         for pid in capture.registered_pids().into_iter().map(Pid::from_u32) {
             for candidate in
                 std::iter::once(pid).chain(census.ancestor_pids(pid).as_slice().iter().copied())

@@ -170,7 +170,7 @@ pub(super) struct InvocationLifetimeReads {
 
 #[cfg(target_os = "macos")]
 impl InvocationLifetimeReads {
-    pub(super) fn for_census(census: &Census, capture: &Capture) -> Self {
+    pub(super) fn for_census(census: &Census, capture: &Capture, detailed: &[Pid]) -> Self {
         let mut roots: HashSet<_> = census
             .live_cargo()
             .chain(capture.registered_pids().into_iter().map(Pid::from_u32))
@@ -180,7 +180,7 @@ impl InvocationLifetimeReads {
         }
         // Detached compiler descendants can supply work even without a cargo ancestor.
         roots.extend(census.compilers.iter().map(|&(pid, _)| pid));
-        let mut pids: HashSet<_> = census.detailed().into_iter().collect();
+        let mut pids: HashSet<_> = detailed.iter().copied().collect();
         for &root in &roots {
             pids.extend(census.cpu_ancestry(root));
         }

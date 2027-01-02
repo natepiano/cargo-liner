@@ -102,20 +102,19 @@ impl RowProvenance {
 /// The account an uncaptured invocation's process runs as, named on the scan worker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ProcessOwner {
-    /// The process table reported this uid; the account table that named this
-    /// scan's roots named it too, so a root of the same uid carries the same label.
+    /// The worker uses the same name for a process and a root with the same UID.
     Observed(Account),
     /// An unreadable owner qualifies nothing, so the heading names no account.
     Unavailable,
 }
 
 impl ProcessOwner {
-    /// Name an observed uid from this scan's account table; rendering performs no lookup.
-    pub(super) fn observe(uid: ProcessField<u32>, capture: &Capture) -> Self {
+    /// Use the account names that the worker keeps between scans.
+    pub(super) fn observe(uid: ProcessField<u32>) -> Self {
         match uid {
             ProcessField::Observed(uid) => Self::Observed(Account {
                 uid,
-                name: capture.account_name(uid),
+                name: Capture::account_name(uid),
             }),
             ProcessField::Unavailable => Self::Unavailable,
         }

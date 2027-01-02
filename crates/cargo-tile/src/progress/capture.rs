@@ -1,5 +1,7 @@
 //! Identity-keyed capture assembly, selection, and ended-pair cleanup.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -50,6 +52,12 @@ thread_local! {
     /// The process scanner constructs a fresh `Capture` each pass, so root
     /// identity history belongs to its worker thread rather than that snapshot.
     static ROOT_HISTORY: RefCell<RootHistory> = RefCell::default();
+
+    // ACCOUNT_NAMES keeps the display name of each UID, or AccountName::Unavailable, between scans.
+    // Restart cargo-tile to see a changed name for an existing account.
+    static ACCOUNT_NAMES: RefCell<BTreeMap<u32, AccountName>> = const { RefCell::new(BTreeMap::new()) };
+    #[cfg(test)]
+    static ACCOUNT_TABLE_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Stable position in the scanner's root table; it grants no filesystem authority.
@@ -112,8 +120,6 @@ pub(crate) struct Capture {
     /// One observation per effective root, including missing and invalid paths.
     pub(crate) root_status:      Vec<AccountCaptureDirectory>,
     pub(crate) shared_directory: SharedCaptureDirectory,
-    /// The account table read once per scan; roots and process owners share it.
-    users:                       Users,
 }
 
 impl Capture {
@@ -168,8 +174,7 @@ impl Capture {
             ..Self::default()
         };
         let mut budget = SweepBudget::default();
-        let users = Users::new_with_refreshed_list();
-        for (index, mut status) in roots.discover(&users).into_iter().enumerate() {
+        for (index, mut status) in roots.discover(display_name).into_iter().enumerate() {
             if matches!(status.state, RootReadStatus::ForeignOwned { .. }) {
                 capture.root_status.push(status);
                 continue;
@@ -189,7 +194,7 @@ impl Capture {
                     // The descriptor must still belong to the account checked at discovery.
                     if status.owner != RootOwner::Uid(status.root.uid) {
                         status.state = RootReadStatus::ForeignOwned {
-                            owner: AccountName::resolve(status.owner, &users),
+                            owner: display_name(status.owner),
                         };
                         capture.root_status.push(status);
                         continue;
@@ -211,7 +216,6 @@ impl Capture {
             }
             capture.root_status.push(status);
         }
-        capture.users = users;
         capture
     }
 
@@ -303,11 +307,8 @@ impl Capture {
         }
     }
 
-    /// Name a process owner from the table that named this scan's roots, so a root
-    /// and a process of one uid always carry the same label.
-    pub(crate) fn account_name(&self, uid: u32) -> AccountName {
-        AccountName::resolve(RootOwner::Uid(uid), &self.users)
-    }
+    /// Use the same label for a root and its process owner.
+    pub(crate) fn account_name(uid: u32) -> AccountName { display_name(RootOwner::Uid(uid)) }
 
     /// Membership survives empty or unreadable output without claiming current progress.
     pub(crate) fn read(&self, key: &CaptureKey) -> CaptureLookup {
@@ -412,6 +413,23 @@ impl Capture {
 
     /// Consumers receive proofs that only the registration verifier can construct.
     pub(crate) fn confirmed(&self) -> &[ConfirmedCapture] { &self.confirmed }
+}
+
+/// Read the account table only for a UID that `ACCOUNT_NAMES` does not have.
+fn display_name(owner: RootOwner) -> AccountName {
+    let RootOwner::Uid(uid) = owner else {
+        return AccountName::Unavailable;
+    };
+    ACCOUNT_NAMES.with_borrow_mut(|names| {
+        names
+            .entry(uid)
+            .or_insert_with(|| {
+                #[cfg(test)]
+                ACCOUNT_TABLE_READS.with(|count| count.set(count.get() + 1));
+                AccountName::resolve(owner, &Users::new_with_refreshed_list())
+            })
+            .clone()
+    })
 }
 
 /// Reread an ended registration and its kernel evidence before paired removal.
@@ -568,6 +586,26 @@ mod tests {
     use crate::progress::capture_roots::AccountName;
     use crate::render::CounterState;
     use crate::root_scan::EffectiveUser;
+
+    #[test]
+    fn scans_read_accounts_once_and_retry_only_for_a_new_unknown_id() {
+        ACCOUNT_NAMES.with_borrow_mut(BTreeMap::clear);
+        ACCOUNT_TABLE_READS.set(0);
+        let root = capture_root();
+        for _ in 0..2 {
+            let capture = Capture::take_with_observations(root.path(), |_| Observation::Ended);
+            assert!(matches!(
+                capture.root_status[0].account,
+                AccountName::Resolved(_)
+            ));
+            assert_eq!(ACCOUNT_TABLE_READS.get(), 1);
+        }
+        for _ in 0..2 {
+            Capture::take_with_observations(root.path(), |_| Observation::Ended);
+            assert_eq!(Capture::account_name(u32::MAX), AccountName::Unavailable);
+            assert_eq!(ACCOUNT_TABLE_READS.get(), 2);
+        }
+    }
 
     #[test]
     fn row_source_requires_the_selected_proof_and_survives_timestamp_or_log_failure() {
