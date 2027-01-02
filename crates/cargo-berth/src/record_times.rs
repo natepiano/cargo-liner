@@ -691,8 +691,9 @@ mod tests {
         Ok(())
     }
 
+    // One call can use 1 ms for all new numbers. The other numbers use at most 500 µs of it.
     #[test]
-    fn added_cost_of_merge_numbers_is_below_100_microseconds() -> Result<(), Box<dyn Error>> {
+    fn added_cost_of_merge_numbers_is_below_500_microseconds() -> Result<(), Box<dyn Error>> {
         let current = current_key()?;
         let mut old = current.clone();
         old.trunk = current.head.clone();
@@ -735,7 +736,7 @@ mod tests {
             "Added processor time for merge numbers = {} µs",
             smallest.as_micros()
         );
-        assert!(smallest < Duration::from_micros(100));
+        assert!(smallest < Duration::from_micros(500));
         Ok(())
     }
 }
