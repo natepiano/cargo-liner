@@ -3010,6 +3010,7 @@ mod slow_calls {
         assert!(tail.ends_with('\n'));
         let work = &board["record_work"];
         assert_eq!(work["checkpoint_loads"], 1);
+        assert_eq!(work["complete_load_us"], 0);
         assert_eq!(work["checkpoint_bytes"], checkpoint.len());
         assert_eq!(work["tail_records"], tail.lines().count());
         assert_eq!(work["tail_bytes"], tail.len());
@@ -3029,6 +3030,7 @@ mod slow_calls {
         for field in [
             "validator_us",
             "small_load_us",
+            "complete_load_us",
             "history_probe_us",
             "stale_scope_us",
             "conclude_us",
