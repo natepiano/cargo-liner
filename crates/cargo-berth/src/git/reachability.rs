@@ -85,6 +85,7 @@ use super::timing;
 use super::timing::CompleteLogReason;
 use super::timing::LogExtent;
 use super::timing::LogStarts;
+use super::timing::MergePurpose;
 use super::work;
 use crate::ids::GitObjectId;
 use crate::ids::RecordedAt;
@@ -1212,7 +1213,11 @@ impl<'root> EnrollmentMerges<'root> {
         }
         Ok(self
             .session
-            .paths(self.root, &MergeComparison::into_trunk(trunk, head))?
+            .paths(
+                self.root,
+                &MergeComparison::into_trunk(trunk, head),
+                MergePurpose::UncoveredWork,
+            )?
             .paths)
     }
 }
@@ -1237,7 +1242,11 @@ fn observe_unmerged_branch_paths(
             git_queries: 0,
         });
     }
-    BranchMergeSession::default().paths(root, &MergeComparison::into_trunk(trunk, head))
+    BranchMergeSession::default().paths(
+        root,
+        &MergeComparison::into_trunk(trunk, head),
+        MergePurpose::HolderFiles,
+    )
 }
 
 /// Supported ancestry for one resolved trunk; unsupported history keeps Git's merge semantics.
@@ -1335,9 +1344,10 @@ impl BranchMergeSession {
             ours,
             theirs,
         }: &MergeComparison,
+        purpose: MergePurpose,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let merge = |process: &mut MergeTreeProcess| {
-            let reply = process.merge(ours, theirs)?;
+            let reply = process.merge(ours, theirs, purpose)?;
             let source = GitOutputSource::Child(process.child.command());
             let paths = reply
                 .conflict_paths
@@ -1495,6 +1505,7 @@ impl MergeTreeProcess {
         &mut self,
         trunk: &GitObjectId,
         head: &GitObjectId,
+        purpose: MergePurpose,
     ) -> Result<MergeTreeReply, GitError> {
         let started = Instant::now();
         let response = self.child.request(
@@ -1548,7 +1559,7 @@ impl MergeTreeProcess {
         };
         let source = GitOutputSource::Child(self.child.command());
         let tree = source.object_id(&source.text(records.tree)?)?;
-        timing::record_merge(started.elapsed());
+        timing::record_merge(purpose, started.elapsed());
         Ok(MergeTreeReply {
             tree,
             status,
@@ -2583,6 +2594,7 @@ mod tests {
     use super::HeadCommitRecord;
     use super::LogStarts;
     use super::MAXIMUM_BOUNDARY_COMMITS;
+    use super::MergePurpose;
     use super::MergeTreeMessages;
     use super::MergeTreeProcess;
     use super::PathLogRange;
@@ -2653,7 +2665,7 @@ mod tests {
         let mut process = MergeTreeProcess::start(child, MergeTreeMessages::Omit)?;
         let object = UNAVAILABLE_OBJECT_ID.parse()?;
         let error = process
-            .merge(&object, &object)
+            .merge(&object, &object, MergePurpose::HolderFiles)
             .err()
             .ok_or("expected invalid batch status")?;
         assert_eq!(
@@ -2677,7 +2689,7 @@ mod tests {
         let mut process = MergeTreeProcess::start(child, MergeTreeMessages::Include)?;
         let object = UNAVAILABLE_OBJECT_ID.parse()?;
         let error = process
-            .merge(&object, &object)
+            .merge(&object, &object, MergePurpose::HolderFiles)
             .err()
             .ok_or("expected a partial reply")?;
         let status = ExitStatus::from_raw(23 << 8);
@@ -2697,7 +2709,8 @@ mod tests {
             )?;
             let description = child.command().to_owned();
             let mut process = MergeTreeProcess::start(child, messages)?;
-            let Err(error @ GitError::CommandFailed { .. }) = process.merge(&object, &object)
+            let Err(error @ GitError::CommandFailed { .. }) =
+                process.merge(&object, &object, MergePurpose::HolderFiles)
             else {
                 return Err("expected a merge-tree command failure".into());
             };
@@ -2724,7 +2737,9 @@ mod tests {
         let mut process = MergeTreeProcess::start(child, MergeTreeMessages::Omit)?;
         let object = UNAVAILABLE_OBJECT_ID.parse()?;
 
-        let Err(GitError::CommandFailed { stderr, .. }) = process.merge(&object, &object) else {
+        let Err(GitError::CommandFailed { stderr, .. }) =
+            process.merge(&object, &object, MergePurpose::HolderFiles)
+        else {
             return Err("the merge must report the failed command".into());
         };
 

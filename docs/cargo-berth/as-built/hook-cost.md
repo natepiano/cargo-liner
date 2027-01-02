@@ -1221,6 +1221,31 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   A saved reply adds nothing. `merge_tree_ms` sums request times in milliseconds.
   Parallel requests each contribute their full time.
   The recorder omits both fields when Git answers no request.
+- `merge_tree_by_purpose` gives the same request count and milliseconds for each purpose with a live reply.
+  Each reply counts once for the caller that started the merge.
+  A caller that reuses the answer adds nothing.
+  The recorder rounds each sum down to whole milliseconds.
+  The sum of parallel merge times does not show how much time a change can save.
+  - `holder_files` compares a holder or orphan tip with its target or baseline.
+  - `containment` compares the acting HEAD or target with a holder.
+  - `previous_claim` checks work on a previous claim branch.
+  - `scoped_patch` checks a patch in the reserved files.
+  - `checkpoint` replays the original or inherited parents for a checkpoint.
+  - `manual_merge` checks a merge commit for manual changes.
+  - `uncovered_work` checks branches for work that needs protection.
+- `holder_groups` counts groups that need a new comparison after the complete working tree check.
+  A group has one holder worktree and one target.
+  A saved merge reply or an ancestry check can still avoid a live merge.
+  The recorder omits this object when no group needs a new comparison.
+  - `target_only` counts groups where every reservation has a successful key and only the target commit differs.
+    The previous claim branch check must confirm that no work remains there.
+  - `other` counts all remaining groups, including missing keys and uncertain previous claim evidence.
+  - `outside_request` counts groups in either category that contain none of the requested reservations.
+    Release uses its reservation. Drift and the Bash hook use the reporting reservations from the final preflight observation.
+    The first pass can compare groups before drift selects these reservations.
+    The recorder keeps group IDs in memory until it can match them. It writes no IDs.
+    The recorder omits this count for path requests, the whole board and calls without a known reporting reservation.
+  All merge and group counts include each pass and retry. The same group can count again.
 - `git_logs` lists up to eight drift logs that took at least 500 ms, longest first.
   The recorder omits an empty list. Debug builds accept a shorter limit in `CARGO_BERTH_SLOW_LOG_MS`.
   - `kind` identifies `UnitWrites`, `HolderIncursions` or `ReservationRemoval`.

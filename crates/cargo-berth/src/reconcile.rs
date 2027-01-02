@@ -74,6 +74,7 @@ use crate::git::GitError;
 use crate::git::HeldCommits;
 use crate::git::HistoricalIntegrationCandidateDiscovery;
 use crate::git::IntegrationProofRef;
+use crate::git::MergePurpose;
 use crate::git::OperationObjectReader;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::PreparedRetentionRefTransaction;
@@ -453,6 +454,17 @@ struct MergeExtentGitCost {
     /// that ends a clean run whose head trunk contains. In-process reads and cache hits
     /// contribute no subprocess queries.
     path_queries:            u64,
+    comparison:              HolderComparison,
+}
+
+#[derive(Default)]
+enum HolderComparison {
+    #[default]
+    Reused,
+    New {
+        target_only: bool,
+        ids:         Vec<ReservationId>,
+    },
 }
 
 /// The records that a reconciled replay holds for coordination readers.
@@ -2443,16 +2455,16 @@ fn holder_commit_protection_is_disjoint(
     else {
         return false;
     };
-    let is_disjoint = |tip: &GitObjectId| {
+    let is_disjoint = |tip: &GitObjectId, purpose| {
         repository
-            .unmerged_branch_paths(reservation.worktree_root().as_ref(), trunk, tip)
+            .compare_branch(reservation.worktree_root().as_ref(), trunk, tip, purpose)
             .is_ok_and(|(paths, _)| {
                 paths
                     .into_iter()
                     .all(|path| !edit_scope.overlaps(&ReservationScope::file(path), path_case))
             })
     };
-    if !is_disjoint(&head) {
+    if !is_disjoint(&head, MergePurpose::HolderFiles) {
         return false;
     }
     // Only the reservation's own paths on its claim branch have protection after the holder leaves
@@ -2474,7 +2486,7 @@ fn holder_commit_protection_is_disjoint(
         return true;
     }
     match reservation.claim_branch_tip(repository.repository_root()) {
-        Ok(Some(tip)) => tip == head || is_disjoint(&tip),
+        Ok(Some(tip)) => tip == head || is_disjoint(&tip, MergePurpose::PreviousClaim),
         Ok(None) => true,
         Err(_) => false,
     }
@@ -4506,7 +4518,7 @@ fn derive_merge_extents(
         planned,
         git_cost,
         |reservation, reservations, snapshot, planned, cost| {
-            let extent = observe_merge_extent(
+            let result = observe_merge_extent(
                 repository,
                 reservation,
                 reservations,
@@ -4514,15 +4526,25 @@ fn derive_merge_extents(
                 planned,
                 holder_status_read,
                 cost,
-            )?;
-            let left_work = observe_left_work(
-                repository,
-                &holder_group(reservation, reservations, snapshot),
-                &extent,
-                cost,
             )
-            .map_err(HolderReadFailure::NotRead)?;
-            Ok(HolderMergeProtection { extent, left_work })
+            .and_then(|extent| {
+                let left_work = observe_left_work(
+                    repository,
+                    &holder_group(reservation, reservations, snapshot),
+                    &extent,
+                    cost,
+                )
+                .map_err(HolderReadFailure::NotRead)?;
+                Ok(HolderMergeProtection { extent, left_work })
+            });
+            // A failed read cannot exclude work on a previous claim branch.
+            if let HolderComparison::New { target_only, ids } = take(&mut cost.comparison) {
+                let unchanged = result
+                    .as_ref()
+                    .is_ok_and(|holder| holder.left_work.is_empty());
+                git::record_holder_group(target_only && unchanged, ids);
+            }
+            result
         },
         |observations| reject_moved_holders(repository, reservations, planned, observations),
     )
@@ -5112,6 +5134,17 @@ fn observe_merge_extent(
         // complete surface again under the current declarations.
         return Ok(inputs.combined_extent(key));
     }
+    git_cost.comparison = HolderComparison::New {
+        target_only: inputs
+            .reservations
+            .iter()
+            .all(|holder| holder.merge_extent().only_target_changed(&key)),
+        ids:         inputs
+            .reservations
+            .iter()
+            .map(|holder| holder.id())
+            .collect(),
+    };
     let (committed_paths, path_queries) = repository
         .unmerged_branch_paths(root.as_ref(), trunk, head)
         .map_err(|error| {
@@ -5154,7 +5187,7 @@ fn observe_left_work(
             continue;
         };
         let (paths, path_queries) = repository
-            .unmerged_branch_paths(root, &key.trunk, &tip)
+            .compare_branch(root, &key.trunk, &tip, MergePurpose::PreviousClaim)
             .map_err(|error| FailedGitRead::from(&error))?;
         git_cost.path_queries += path_queries;
         let landing_scopes = holder.landing_scopes();
@@ -5168,7 +5201,7 @@ fn observe_left_work(
             continue;
         }
         let (missing, path_queries) = repository
-            .unmerged_branch_paths(root, &key.head, &tip)
+            .compare_branch(root, &key.head, &tip, MergePurpose::PreviousClaim)
             .map_err(|error| FailedGitRead::from(&error))?;
         git_cost.path_queries += path_queries;
         scopes.retain(|scope| missing.contains(&scope.path));

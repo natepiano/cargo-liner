@@ -224,6 +224,7 @@ enum ReleaseLifecycleAdmission {
 
 /// Execute the release lifecycle operation and map every failure to the public envelope.
 pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
+    git::requested_reservations(&[release_request.reservation_id]);
     let (first, first_notices) = release(release_request);
     #[cfg(debug_assertions)]
     signal_completed_pass();

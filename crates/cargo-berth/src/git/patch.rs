@@ -70,6 +70,7 @@ use super::reachability::PhaseStartTargetFirstParentHistories;
 use super::target_introductions;
 use super::target_introductions::TargetIntroductions;
 use super::timing;
+use super::timing::MergePurpose;
 use crate::ids::GitObjectId;
 use crate::ledger::ReservationScopeSet;
 
@@ -1763,7 +1764,7 @@ fn scoped_merge_reply(
                 ScopedMergeConflictCoverage::OutsideReservationScopes => {},
                 ScopedMergeConflictCoverage::CoveredByReservation
                 | ScopedMergeConflictCoverage::DisplacedReservedFile => {
-                    timing::record_merge(elapsed);
+                    timing::record_merge(MergePurpose::ScopedPatch, elapsed);
                     return Ok(ScopedMergeTree::Conflict);
                 },
                 ScopedMergeConflictCoverage::Unreadable => {
@@ -1786,7 +1787,7 @@ fn scoped_merge_reply(
     let Ok(replayed_tree) = replayed_tree.parse::<GitObjectId>() else {
         return Ok(ScopedMergeTree::Unavailable);
     };
-    timing::record_merge(elapsed);
+    timing::record_merge(MergePurpose::ScopedPatch, elapsed);
     Ok(ScopedMergeTree::Merged(replayed_tree))
 }
 
@@ -2448,6 +2449,7 @@ mod tests {
     use crate::gate::rewrite_map::RewriteMapPair;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
+    use crate::git::RepositorySnapshot;
     use crate::git::command;
     use crate::git::command::GitCommandOutputAvailability;
     use crate::git::error::GitError;
@@ -2491,6 +2493,53 @@ mod tests {
         GIT_MERGE_TREE_COMMAND, // Replay from one scoped phase commit.
         GIT_DIFF_COMMAND,
     ];
+
+    #[test]
+    fn live_merges_count_their_purpose_once() -> FixtureResult {
+        slow_log_fixture::with_slow_logs("live_merges_count_their_purpose_once", || {
+            let checkout = tempdir()?;
+            let root = checkout.path();
+            let ids = fixture::import_commits(
+                root,
+                &[(&[], &[]), (&[1], &[("a", "one")]), (&[1], &[("b", "two")])],
+            )?;
+            fs::create_dir_all(root.join(".git/cargo-berth"))?;
+            let repository = RepositorySnapshot::discover(root)?;
+            repository.unmerged_branch_paths(root, &ids[1], &ids[2])?;
+            drop(repository);
+            assert!(matches!(
+                super::replay_protected_change(
+                    root,
+                    ScopedReplayBase::RealMergeBase,
+                    &ids[2],
+                    &ids[1],
+                    &fixture::file_scopes(&["b"])?,
+                    ScopedReplayRenameDetection::RequiredForProtectedRename,
+                    ScopedReplayConflicts::Reported,
+                ),
+                Ok(ProtectedChangeReplay::Missing)
+            ));
+            let live = serde_json::to_value(FinishedGit::snapshot())?;
+            let purposes = live["merge_tree_by_purpose"]
+                .as_object()
+                .ok_or("purposes")?;
+            assert_eq!(purposes.len(), 2);
+            for purpose in ["holder_files", "scoped_patch"] {
+                assert_eq!(purposes[purpose]["merge_tree_requests"], 1);
+                assert!(purposes[purpose]["merge_tree_ms"].is_u64());
+            }
+            assert_eq!(live["merge_tree_requests"], 2);
+            let next = RepositorySnapshot::discover(root)?;
+            assert_eq!(next.unmerged_branch_paths(root, &ids[1], &ids[2])?.1, 0);
+            let saved = serde_json::to_value(FinishedGit::snapshot())?;
+            assert_eq!(
+                saved["merge_tree_by_purpose"],
+                live["merge_tree_by_purpose"]
+            );
+            assert_eq!(saved["merge_tree_requests"], live["merge_tree_requests"]);
+            Ok(())
+        })
+    }
 
     #[test]
     fn only_valid_merge_replies_add_their_durations() -> FixtureResult {

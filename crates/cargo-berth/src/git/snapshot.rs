@@ -61,6 +61,7 @@ use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::saved_merge::SavedMerges;
 use super::timing;
+use super::timing::MergePurpose;
 use super::worktree;
 use super::worktree::ObservedWorktreeHead;
 use super::worktree::WorktreeHeadComparison;
@@ -635,9 +636,19 @@ impl RepositorySnapshot {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
+        self.compare_branch(checkout, trunk, head, MergePurpose::HolderFiles)
+    }
+
+    pub(crate) fn compare_branch(
+        &self,
+        checkout: &Path,
+        trunk: &GitObjectId,
+        head: &GitObjectId,
+        purpose: MergePurpose,
+    ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
         self.branch_paths(checkout, trunk, head, || {
             Self::history_or_merge(self.trunk_history_has(checkout, trunk, head)?, || {
-                self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head))
+                self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head), purpose)
             })
         })
     }
@@ -654,7 +665,7 @@ impl RepositorySnapshot {
             let merge_comparison = MergeComparison::into_trunk(target, head);
             self.saved_merges.paths(root, &merge_comparison, || {
                 Self::history_or_merge(self.trunk_history_has(root, target, head)?, || {
-                    self.run_merge(root, &merge_comparison)
+                    self.run_merge(root, &merge_comparison, MergePurpose::HolderFiles)
                 })
             })
         })
@@ -742,6 +753,7 @@ impl RepositorySnapshot {
             self.merge_paths(
                 self.repository_root(),
                 &MergeComparison::of_merge_commit(commit, parents),
+                MergePurpose::ManualMerge,
             )
             .map(|observation| observation.paths)
         })
@@ -803,7 +815,7 @@ impl RepositorySnapshot {
             .paths(&root, &merge_comparison, || {
                 // Without a stable key, a history walk would repeat on every check.
                 Self::history_or_merge(settings.is_ok() && contains_target(), || {
-                    self.run_merge(&root, &merge_comparison)
+                    self.run_merge(&root, &merge_comparison, MergePurpose::UncoveredWork)
                 })
             })
             .map(|answer| answer.paths)
@@ -821,10 +833,11 @@ impl RepositorySnapshot {
         &self,
         checkout: &Path,
         merge_comparison: &MergeComparison,
+        purpose: MergePurpose,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let checkout = canonical_checkout(checkout)?;
         self.saved_merges.paths(&checkout, merge_comparison, || {
-            self.run_merge(&checkout, merge_comparison)
+            self.run_merge(&checkout, merge_comparison, purpose)
         })
     }
 
@@ -832,11 +845,12 @@ impl RepositorySnapshot {
         &self,
         checkout: &Path,
         merge_comparison: &MergeComparison,
+        purpose: MergePurpose,
     ) -> Result<UnmergedBranchPaths, GitError> {
         self.merge_session(checkout.to_owned())
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paths(checkout, merge_comparison)
+            .paths(checkout, merge_comparison, purpose)
     }
 
     fn merge_session(&self, checkout: PathBuf) -> Arc<Mutex<BranchMergeSession>> {
@@ -879,8 +893,12 @@ impl RepositorySnapshot {
         if let Ok(paths) = self.dirty_files_to_protect(acting, holder, requested) {
             return Ok((paths, 0));
         }
-        let (mut paths, queries) =
-            self.unmerged_branch_paths(self.repository_root(), acting, holder)?;
+        let (mut paths, queries) = self.compare_branch(
+            self.repository_root(),
+            acting,
+            holder,
+            MergePurpose::Containment,
+        )?;
         paths.retain(|path| requested.contains(&path));
         Ok((paths, queries))
     }

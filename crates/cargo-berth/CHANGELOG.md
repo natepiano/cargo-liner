@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Slow calls report live merges by purpose and why holder groups need new comparisons (List 7534).
 - Slow calls report checkpoint loads, journal reads, transaction times and target comparisons for stale reservations (List 7534).
   They show how many comparisons cover only reservations with protected work.
 

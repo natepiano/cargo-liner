@@ -20,6 +20,7 @@ use super::record::Reservation;
 use super::retention::ReservationFacts;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
+use crate::git::MergePurpose;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -446,9 +447,12 @@ impl ActingHeadContainment {
         } in comparisons
         {
             let compare = |base, requested: &[&ReservationScopePath]| match &paths {
-                ContainmentPaths::All => {
-                    repository.unmerged_branch_paths(context.repository_root(), base, head)
-                },
+                ContainmentPaths::All => repository.compare_branch(
+                    context.repository_root(),
+                    base,
+                    head,
+                    MergePurpose::Containment,
+                ),
                 ContainmentPaths::Dirty(_) => {
                     repository.dirty_file_remainders(base, head, requested)
                 },

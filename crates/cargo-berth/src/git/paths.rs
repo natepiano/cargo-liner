@@ -80,6 +80,7 @@ use super::timing::LogKind;
 use super::timing::LogLookup;
 use super::timing::LogReason;
 use super::timing::LogSave;
+use super::timing::MergePurpose;
 use super::timing::PathLogHistory;
 use super::timing::SlowLog;
 use crate::constants::SLOW_LOG_LIMIT;
@@ -714,7 +715,7 @@ fn record_merge_paths(
         )
     })?;
     let expected = process
-        .merge(&first_commit, &second_commit)
+        .merge(&first_commit, &second_commit, MergePurpose::Checkpoint)
         .map_err(|error| {
             step.refusal(
                 format_args!("{commit} with parents {first_commit} and {second_commit}"),
@@ -739,7 +740,11 @@ fn record_merge_paths(
         return Ok(expected.tree);
     }
     let inherited = process
-        .merge(&inherited_first, &inherited_second)
+        .merge(
+            &inherited_first,
+            &inherited_second,
+            MergePurpose::Checkpoint,
+        )
         .map_err(|error| {
             step.refusal(
                 format_args!(

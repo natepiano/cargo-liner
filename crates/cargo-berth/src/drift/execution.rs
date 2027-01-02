@@ -588,6 +588,7 @@ pub(crate) fn execute(
     let mut dirty_files = BashObservation::default();
     // Until selection finishes, a failed full comparison can hide a commit.
     let mut failure_fingerprint = FailureFingerprint::before_observation(request.comparison);
+    git::await_drift_selection();
     let reconciled_drift_preflight = match reconcile::reconcile_for_drift(
         &invocation_directory,
         |repository, _, reservations| {
@@ -1477,6 +1478,7 @@ fn execute_inner(
         },
         PreparedDriftExecution::Observed(observed) => *observed,
     };
+    git::requested_reservations(observed.initial_subjects.reporting.as_slice());
     observed.observation.changes.select_unit_writes(
         repository,
         &reconciliation_report.repository_snapshot,
