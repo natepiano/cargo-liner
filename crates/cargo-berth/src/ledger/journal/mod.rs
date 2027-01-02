@@ -97,6 +97,8 @@ use crate::ids::SchemaVersion;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorkPlanPhase;
 use crate::ids::WorktreeId;
+use crate::record_times::RECORD_WORK;
+use crate::record_times::StreamStart;
 use crate::reservation::EditBlockingStatus;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationProofSubjectRevision;
@@ -2863,10 +2865,14 @@ impl Journal {
 
     /// Replay every complete record and repair one incomplete final record.
     pub(super) fn replay_repairing_tail(&self) -> Result<JournalReplay, JournalError> {
+        let read = RECORD_WORK.tail_bytes.begin();
         let bytes =
             fs::read(&self.path).map_err(FileOperationError::at(READ_JOURNAL, &self.path))?;
+        read.read_bytes(bytes.len());
+        let fold = RECORD_WORK.tail_records.begin();
         let (replay, complete_end) =
             replay_complete_records(&bytes).map_err(JournalError::at(&self.path))?;
+        fold.applied(0, replay.record_count);
 
         if complete_end != bytes.len() {
             self.truncate_to(replay.end_offset)?;
@@ -2897,6 +2903,7 @@ impl Journal {
             *replay = self.replay_repairing_tail()?;
             return Ok(());
         }
+        let read = RECORD_WORK.tail_bytes.begin();
         journal_file
             .seek(SeekFrom::Start(replayed_length))
             .map_err(FileOperationError::at(SEEK_JOURNAL, &self.path))?;
@@ -2905,9 +2912,13 @@ impl Journal {
             .read_to_end(&mut appended)
             .map_err(FileOperationError::at(READ_JOURNAL, &self.path))?;
 
+        read.read_bytes(appended.len());
+        let fold = RECORD_WORK.tail_records.begin();
+        let before = replay.record_count;
         let complete_end = replay
             .advance_over(&appended)
             .map_err(JournalError::at(&self.path))?;
+        fold.applied(before, replay.record_count);
         if complete_end != appended.len() {
             self.truncate_to(replay.end_offset)?;
         }
@@ -2934,6 +2945,7 @@ impl Journal {
         {
             return Ok(JournalReplaySourceStatus::ReplacedOrShortened);
         }
+        let read = RECORD_WORK.tail_bytes.begin();
         journal_file
             .seek(SeekFrom::Start(replayed_length))
             .map_err(FileOperationError::at(SEEK_JOURNAL, path))?;
@@ -2941,9 +2953,13 @@ impl Journal {
         journal_file
             .read_to_end(&mut appended)
             .map_err(FileOperationError::at(READ_JOURNAL, path))?;
+        read.read_bytes(appended.len());
+        let fold = RECORD_WORK.tail_records.begin();
+        let before = replay.record_count;
         replay
             .advance_over(&appended)
             .map_err(JournalError::at(path))?;
+        fold.applied(before, replay.record_count);
         Ok(JournalReplaySourceStatus::Current)
     }
 
@@ -2979,10 +2995,14 @@ impl Journal {
         let metadata = file
             .metadata()
             .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?;
+        let read = RECORD_WORK.tail_bytes.begin();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(FileOperationError::at(READ_JOURNAL, path))?;
+        read.read_bytes(bytes.len());
+        let fold = RECORD_WORK.tail_records.begin();
         let (replay, _) = replay_complete_records(&bytes).map_err(JournalError::at(path))?;
+        fold.applied(0, replay.record_count);
         let source = JournalReplaySource::new(file, JournalFileIdentity::from(&metadata));
         Ok((replay, source, metadata.len()))
     }
@@ -3225,16 +3245,17 @@ impl JournalReplay {
         path: &Path,
         mut visit: impl FnMut(&JournalEvent, u64),
     ) -> Result<(Self, JournalEnding), JournalError> {
+        let stream = StreamStart::new(self.end_offset, self.record_count);
         let mut record = Vec::new();
-        loop {
+        let ending = loop {
             record.clear();
             journal
                 .read_until(b'\n', &mut record)
                 .map_err(FileOperationError::at(READ_JOURNAL, path))?;
             let content = match record.split_last() {
-                None => return Ok((self, JournalEnding::CompleteRecord)),
+                None => break JournalEnding::CompleteRecord,
                 Some((b'\n', content)) => content,
-                Some(_) => return Ok((self, JournalEnding::IncompleteRecord)),
+                Some(_) => break JournalEnding::IncompleteRecord,
             };
             let replayed_lines =
                 usize::try_from(self.record_count).map_err(JournalError::too_large)?;
@@ -3243,7 +3264,9 @@ impl JournalReplay {
             visit(&event, record_bytes);
             self.apply_record(event, record_bytes);
             self.cover(&record)?;
-        }
+        };
+        stream.finish(self.end_offset, self.record_count, record.len());
+        Ok((self, ending))
     }
 }
 

@@ -101,6 +101,7 @@ use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::output::EngineAnswerOccasion;
 use crate::pass_times::PassReason;
+use crate::record_times::RECORD_WORK;
 use crate::reservation::LiveReservationFacts;
 use crate::reservation::RecordedTarget;
 use crate::reservation::Reservation;
@@ -2167,6 +2168,7 @@ impl Ledger {
         finish: impl FnOnce(Concluded, ReplayedLedgerState<'_>) -> Output,
     ) -> Output {
         let _validation = GateStep::Validation.enter();
+        let conclusion = RECORD_WORK.conclude_us.start();
         let concluded = body(&mut transaction);
         let LedgerTransaction {
             _lock: lock,
@@ -2182,6 +2184,8 @@ impl Ledger {
             concluded,
             ReplayedLedgerState::new(&replay, &OnceCell::new()),
         );
+        drop(conclusion);
+        let compaction = RECORD_WORK.compaction_us.start();
         if matches!(
             self.automatic_compaction,
             AutomaticCompaction::AfterTransaction
@@ -2192,6 +2196,7 @@ impl Ledger {
             self.compact_due(due_compaction);
             return output;
         }
+        drop(compaction);
         self.retain_preparation(RetainedPreparation::Complete(JournalPreparation {
             replay,
             source: journal_source,
@@ -2258,6 +2263,7 @@ impl Ledger {
                     // or if `decision_still_current` returns false.
                     let decision = {
                         let _reason = reason.get().enter();
+                        let _validator = RECORD_WORK.validator_us.start();
                         validate(&preparation.replay, repo_instance_id)
                     };
                     if preparation.replay.history_request() == HistoryRequest::Satisfied {

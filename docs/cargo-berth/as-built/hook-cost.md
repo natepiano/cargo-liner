@@ -1114,7 +1114,7 @@ Remove the recorder when the cause is clear.
 The recorder never deletes the file. The change that removes the recorder must also remove `slow-calls.jsonl`.
 Versions without the recorder ignore the file.
 
-A release build tries to append one JSON line after the answer for calls above two seconds.
+A release build tries to append one JSON line after the answer for calls above one second.
 This includes a Bash hook that uses a saved quiet answer.
 A debug build writes only when you set `CARGO_BERTH_SLOW_CALL_MS`.
 The value can shorten the limit in milliseconds. Release builds ignore the variable.
@@ -1208,6 +1208,49 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   A build with `cargo-style` can enable that feature.
   The Git and status totals can include overlapping intervals. Do not add them to the step times.
 
+- `record_work` reports totals for one call that loads the record. Other calls omit it.
+  - `validator_us` measures the decision. It includes `stale_scope_us` for checks of stale reservations.
+  - `stale_comparisons` counts comparisons of stale reservations and sums their elapsed time in microseconds.
+    - `target_count` and `target_us` cover comparisons of the target commit with the holder commit.
+      Each pass shares one result per worktree root and commit pair.
+    - `protected_count` and `protected_us` cover the subset where every reservation has protected work in its scope.
+    Each pass starts again. The totals include a working tree status read when no saved result exists.
+    The protected time estimates possible savings. It does not prove a speed increase.
+    An unfinished pass gives `null` for the object. These totals have no comparison limit.
+  - `conclude_us` covers the transaction body, lock release, replay disposal and report construction.
+    `compaction_us` covers the compaction check and any compaction.
+    These transaction times exclude nested named steps.
+  - `small_load_us` measures the partial drift load before replay of the tail.
+    `history_probe_us` measures the separate check for missing history.
+  - `checkpoint_loads` counts decode attempts, including failures and history probes.
+    `checkpoint_bytes` gives the largest verified checkpoint length.
+    If the call verifies no checkpoint, `checkpoint_bytes` is `null`.
+  - `tail_bytes` counts journal bytes, including incomplete final records.
+    `tail_records` counts complete records that replay applies. Retries count each read again.
+    If compaction reads a tail that names removed history, `tail_bytes` excludes that read.
+    A failed or unfinished read gives `null` for `tail_bytes`. A failed or unfinished replay gives `null` for `tail_records`.
+    Proposed appends and history probes add no records.
+  - Timers sum elapsed time in whole microseconds. Zero means a measured zero.
+    An incomplete measurement gives `null`, including after 16 intervals per timer or 64 updates per counter.
+
+- `holder_reads` lists passes that used at least one reader in `HolderWorktrees`.
+  A stopped pass has no entry.
+  The recorder omits an empty list. Each entry sums times across readers before conversion to whole milliseconds.
+  - `pass` gives the position in `passes`, starting at zero. `readers` counts the reader threads.
+  - `selected` counts requests for selected files. `complete` counts direct requests for all files.
+    `promoted` counts selected requests that also needed a complete read. These requests stay in `selected` and do not increase `complete`.
+  - `ms`, `processor_ms` and `queue_ms` give elapsed time, processor time and time in the queue for a processor.
+  - `setup` covers installation options. `open` covers the repository open. `other_lock` covers all other uses of the process lock by readers.
+    Each reports the acquisition count in `count`, the wait in `wait_ms` and the time under the lock in `held_ms`.
+    `setup` and `open` also report `held_processor_ms`. Only `open` reports `held_queue_ms`, which counts only queue time under the lock.
+    `wait_ms` and `queue_ms` can count the same time. Do not add them.
+    The recorder omits unavailable queue times. Only Linux supplies them.
+    Without scheduler accounting, Linux reports zero for queue times. natedev has scheduler accounting.
+  - `index` reports `count`, `ms` and `processor_ms` for index reads during status checks.
+    `index.count` can exceed `selected + complete + promoted`.
+    `shared_wait_ms` measures the wait for the files that the drift check judges.
+- `spawn_lock` reports `count`, `wait_ms` and `held_ms` for all uses of the process lock on other threads.
+
 ### Reasons for another pass
 
 | Reason | What starts the pass |
@@ -1222,10 +1265,28 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 | `ClaimCapacity` | A claim reached the reservation limit and checks for free places. |
 | `FileDecision` | The journal and session file stayed current, but the decision about a file changed. |
 
-### Cost at or below two seconds
+### Cost at or below one second
 
-The recorder starts no Git process, reads no file and writes nothing.
-It reads two clocks at the start and one at the end.
+The recorder starts no Git process and writes nothing.
+The six record timers each read the clock twice per interval. They reuse step timestamps to exclude nested work.
+Four counters use existing lengths and record counts. The recorder adds no file read, no file scan and no lock.
+For stale reservations, the recorder reads the clock twice per target comparison.
+For each target key, the recorder searches the planned operations for each candidate.
+It compares the first protected scope with the reserved scopes.
+It runs the full containment search only if no reserved scope matches that scope exactly.
+It stops these searches for that key at the first unprotected reservation.
+Each holder reader opens `/proc/thread-self/schedstat` once on Linux.
+The reader reads the second number when it starts and finishes.
+The recorder takes raw scheduler samples before and after `gix::open_opts` under the process lock.
+The elapsed time under the lock ends when the operation returns.
+The recorder parses the samples, calculates durations and updates counters outside the lock.
+Each reader and each status index read add four clock reads.
+Each process lock adds three clock reads. Reader setup and repository opens add two processor clock reads each.
+Each wait for shared files adds two clock reads.
+The pass runs inside the journal transaction, so the mutation lock covers the added time.
+Readers keep local totals. The caller combines them after the joins and takes the recorder mutex once.
+Other threads update three atomic counters for each process lock.
+The recorder reads two clocks at the start of the call and one at the end.
 Each step adds four clock reads and two updates to the timing map under a mutex.
 With a current engine and a held file, the usual edit hook enters three steps without a retry or lock wait.
 `EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
@@ -1248,6 +1309,33 @@ A qualifying log can allocate two marks and space in the list. The recorder copi
 When a Git process ends, the recorder updates the total and maximum times under one mutex.
 It copies the operation name only when the process sets a new maximum.
 
+### Compare daily counts
+
+The lower limit adds lines for shorter calls.
+To compare days, count calls of at least two seconds separately.
+Use each day's records as standard input.
+
+```sh
+jq -s '[.[] | select(.ms >= 2000)] | length'
+```
+
+Both times start at `Cli::run`.
+The recorder checks the exact elapsed time after dispatch and then reads the clock again for `ms`.
+It drops fractions of a millisecond.
+The count can include calls that did not exceed the old limit at the first reading.
+
+### Cost of writing the record
+
+The command writes the answer before dispatch returns.
+The recorder takes the call and step times before it calls `slow_call::append`.
+That function appends one line or cuts the full file and adds the line.
+Neither operation contributes to a recorded time. The process ends later by the time the operation takes.
+
+Two samples of a debug test build on natedev gave these values. The machine had a load of 51 on 32 processors.
+
+- One appended line took 33 to 45 µs of processor time and 30 to 43 µs of elapsed time.
+- One cut of a full file took 5.0 to 7.8 ms of processor time and 9.7 to 14.3 ms of elapsed time.
+
 ### Missing or incomplete records
 
 The interactive board, argument errors and calls that end before the program finds the ledger directory produce no line.
@@ -1255,8 +1343,8 @@ The recorder creates no directory. A missing or unwritable directory prevents a 
 A signal or a panic on the main thread can prevent a record.
 Unknown measurements use `null`. An unknown target change uses `Unknown`. The record excludes arguments, paths and file contents.
 
-The recorder ignores write errors. It appends a line directly if the file stays within 1 MiB.
-Otherwise, it reads the file and keeps the newest complete lines that fit in 512 KiB.
+The recorder ignores write errors. It appends a line directly if the file stays within 8 MiB.
+Otherwise, it reads the file and keeps the newest complete lines that fit in 4 MiB.
 It skips any incomplete final line and adds the new line last.
 It writes a temporary file and renames it to replace the old file in one operation.
 It takes no file lock and requests no disk sync. Replacement can lose lines from parallel calls.
@@ -1265,4 +1353,4 @@ It keeps the published slow call file.
 
 - The write has no time limit and can start while the worker still holds the mutation lock after a gate timeout.
 - A partial write on a full disk leaves a broken line that can also contain the next record.
-- N simultaneous calls can exceed 1 MiB by N − 1 lines.
+- N simultaneous calls can exceed 8 MiB by N − 1 lines.
