@@ -1229,7 +1229,9 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   - `holder_files` compares a holder or orphan tip with its target or baseline.
   - `containment` compares the acting HEAD or target with a holder.
   - `previous_claim` checks work on a previous claim branch.
+    It also checks the current claim branch of a removed holder.
   - `scoped_patch` checks a patch in the reserved files.
+    It includes replays that other checks start, such as a proof for a kept commit.
   - `checkpoint` replays the original or inherited parents for a checkpoint.
   - `kept_commit_proof` checks whether the target contains a kept commit.
   - `manual_merge` checks a merge commit for manual changes.
@@ -1238,16 +1240,22 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   A group has one holder worktree and one target.
   A saved merge reply or an ancestry check can still avoid a live merge.
   The recorder omits this object when no group needs a new comparison.
-  The recorder writes `null` if any comparison has started but has not finished.
-  - `target_only` counts groups where every reservation has a successful key and only the target commit differs.
-    Each reservation must have the same previous claim branch tip and protected paths as before, or no evidence in either key.
-    A later failed HEAD check can leave a group in `target_only`.
-  - `other` counts all remaining groups, including missing keys and uncertain previous claim evidence.
-  - `outside_request` counts groups in either category that contain none of the requested reservations.
+  The recorder writes `null` if the three reason counts do not sum to the number of comparisons that started.
+  - `unchanged` means all recorded keys match the current key, including each reservation's evidence for a previous claim branch.
+    A holder can still have work on a claim branch it left.
+    The initial key omits that branch, so the pass compares the group again.
+  - `target_only` means at least one target commit changed and all other key fields match for every reservation.
+    A later HEAD check can fail without changing this count.
+  - `other` counts all remaining groups.
+    These include missing keys, uncertain claim evidence and targets without a proof target (`Unavailable`).
+    During an unfinished merge in a holder checkout, a new target commit can also change the working tree part of the key.
+    The group then counts as `other`.
+  - `outside_request` counts groups that contain none of the requested reservations across all three reasons.
     Only drift, the Bash hook and release supply this count.
     Release uses its requested reservation.
     Drift and the Bash hook use the reservation IDs in the final drift report.
-    The recorder discards the waiting IDs and omits the count if selection fails or gives no IDs.
+    A successful report without IDs counts every group as outside the request.
+    The recorder omits the count if selection or preflight fails or the repository has no configuration.
     It writes no IDs.
   All merge and group counts include each pass and retry. The same group can count again.
 - `git_logs` lists up to eight drift logs that took at least 500 ms, longest first.
@@ -1377,7 +1385,10 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 
 The recorder starts no Git process and writes nothing.
 The seven record timers each read the clock twice per interval. They reuse step timestamps to exclude nested work.
-Four counters use existing lengths and record counts. The recorder adds no file read, no file scan and no lock.
+Four counters use existing lengths and record counts. These counters add no file read, file scan or lock.
+For each new group comparison, the recorder takes its mutex twice and builds a list of reservation IDs.
+It compares the recorded key of each reservation with the current key until it finds a reason for `other`.
+Drift takes the recorder mutex two more times. Release takes it one more time.
 For stale reservations, the recorder reads the clock twice per target comparison.
 The recorder and the decision share one search of the planned operations per candidate.
 The recorder checks reserved scopes directly until one contains a protected scope.
@@ -1402,6 +1413,7 @@ A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and
 Each Git process adds two clock reads.
 Each merge request starts another timer.
 Each recorded reply reads that timer and takes the timing mutex once.
+The recorder updates one map entry for the purpose of the merge under that mutex.
 Each successful status read inside the program adds four.
 A failed status read or a status read that requires Git adds two initial clock reads.
 A completed comparison of committed paths inside the program adds two clock reads.
@@ -1414,7 +1426,7 @@ A remote result adds one mutex acquisition and no clock read.
 Each comparison with matching proof refs takes the mutex again, even for a repeat comparison.
 The recorder searches cached maps, copies proof names and shares commit IDs.
 The branch map uses larger entries. The next pass copies its keys. Release and claim also copy the map.
-The lists allocate space as they grow. Only a slow call locks and copies both lists for JSON output.
+The lists allocate space as they grow. Only a slow call takes the mutex to copy both lists and the group counts for JSON output.
 Drift logs reuse the process time. A short log adds no clock read, hash or path list.
 A qualifying log can allocate two marks and space in the list. The recorder copies the list only for a slow call.
 When a Git process ends, the recorder updates the total and maximum times under one mutex.

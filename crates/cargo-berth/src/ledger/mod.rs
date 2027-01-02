@@ -27,7 +27,7 @@ mod target;
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
-mod test_support;
+pub(crate) mod test_support;
 mod worktree_context;
 
 pub(crate) use authorization::EditAuthorization;

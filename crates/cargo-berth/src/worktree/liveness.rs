@@ -1062,7 +1062,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
-    use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
     use serde_json::json;
@@ -1091,6 +1090,7 @@ mod tests {
     use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
     use crate::ledger::checkout_names::COORDINATION_RUN_MARKER_FILE_NAME;
+    use crate::ledger::test_support::REGISTRATION_TIME;
     use crate::reservation::RetainedReservationSet;
 
     #[test]
@@ -1156,9 +1156,6 @@ mod tests {
         }
         Ok(())
     }
-
-    // macOS moves the birth time back to an earlier modification time. Use 2100.
-    const REGISTRATION_TIME: Duration = Duration::from_hours(1_139_568);
 
     const HOLDER_HEAD: &str = "2222222222222222222222222222222222222222";
     const HOLDER_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";

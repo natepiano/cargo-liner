@@ -8844,6 +8844,45 @@ mod merge_extent {
         );
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn release_counts_work_on_the_claim_branch_after_the_target_moves() {
+        let fixture = Repository::with_trunk_requester();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        commit(&fixture.holder, "branch.rs", "holder work\n");
+        board(fixture.trunk());
+        commit(fixture.trunk(), "target.rs", "target work\n");
+        // The holder leaves its work on the claim branch. Its new HEAD equals the target.
+        GIT.run(&fixture.holder, ["switch", "--detach", "main"]);
+        succeed(&measured_call(
+            &fixture.holder,
+            &[
+                "release",
+                &id,
+                "--abandon",
+                "--why",
+                "discard draft",
+                "--json",
+            ],
+            FIRST_RUN,
+        ));
+
+        let record = super::slow_record(fixture.trunk());
+        assert_eq!(
+            record["holder_groups"],
+            serde_json::json!({"target_only": 0, "unchanged": 0, "other": 1, "outside_request": 0})
+        );
+        let purposes = &record["merge_tree_by_purpose"];
+        assert!(
+            purposes
+                .as_object()
+                .is_some_and(|entries| entries.len() == 1)
+        );
+        let requests = &purposes["previous_claim"]["merge_tree_requests"];
+        assert_eq!(*requests, 1);
+        assert_eq!(requests, &record["merge_tree_requests"]);
+    }
+
     #[test]
     fn release_abandon_records_discarded_work() {
         let fixture = Repository::new();

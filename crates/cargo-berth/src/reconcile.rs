@@ -4535,6 +4535,10 @@ fn derive_merge_extents(
                 let left_work = observe_left_work(repository, &holders, &extent, cost)
                     .map_err(HolderReadFailure::NotRead)?;
                 if matches!(cost.comparison, HolderComparison::New(_))
+                    && matches!(
+                        snapshot.holder_extent_target(reservation.id()),
+                        TargetObservation::Resolved(_)
+                    )
                     && let Some(key) = extent.last_observed_key()
                 {
                     reason = ComparisonReason::for_group(

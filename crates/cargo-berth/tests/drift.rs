@@ -8582,6 +8582,46 @@ mod slow_logs {
     ];
 
     #[test]
+    fn drift_counts_both_holders_after_the_target_moves() -> Result<(), Box<dyn Error>> {
+        let fixture = HolderMerge::new();
+        let drift = || {
+            berth_command(BERTH_EXECUTABLE)
+                .current_dir(&fixture.lane)
+                .args([
+                    "drift",
+                    "--full",
+                    "--reservation",
+                    &fixture.lane_id,
+                    "--json",
+                ])
+                .env_remove(BYPASS_ENVIRONMENT)
+                .env_remove(RUN_ENVIRONMENT)
+                .env(SLOW_CALL_LIMIT_ENVIRONMENT, "0")
+                .output()
+        };
+        assert_success(&drift()?);
+        commit_path_without_hooks(fixture.repository.path(), "target.txt", "target work\n");
+        assert_success(&drift()?);
+
+        let record = last_call(&fixture.lane)?;
+        assert_eq!(
+            record["holder_groups"],
+            serde_json::json!({"target_only": 2, "unchanged": 0, "other": 0, "outside_request": 1})
+        );
+        // The target already contains the other holder's HEAD.
+        let purposes = &record["merge_tree_by_purpose"];
+        assert!(
+            purposes
+                .as_object()
+                .is_some_and(|entries| entries.len() == 1)
+        );
+        let requests = &purposes["holder_files"]["merge_tree_requests"];
+        assert_eq!(*requests, 1);
+        assert_eq!(requests, &record["merge_tree_requests"]);
+        Ok(())
+    }
+
+    #[test]
     fn an_open_incursion_keeps_its_report_without_a_second_log() -> Result<(), Box<dyn Error>> {
         // This test crate cannot import the binary's Git constants. Start the entire fixture
         // without inherited Git settings. Keep the test runner's discovery ceiling.

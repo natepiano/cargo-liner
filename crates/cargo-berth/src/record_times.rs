@@ -314,8 +314,10 @@ impl ComparisonSum {
     fn micros(&self) -> u64 { self.nanos.load(Ordering::Acquire) / 1000 }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The greatest difference in a group determines its reason.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum ComparisonReason {
+    Unchanged,
     TargetOnly,
     Other,
 }
@@ -325,14 +327,23 @@ impl ComparisonReason {
         current: &MergeExtentKey,
         shares: impl IntoIterator<Item = (&'a MergeExtent, Option<&'a LeftClaimBranch>)>,
     ) -> Self {
-        if shares
-            .into_iter()
-            .all(|(extent, left)| extent.only_target_changed(current, left))
-        {
-            Self::TargetOnly
-        } else {
-            Self::Other
+        let mut reason = Self::Unchanged;
+        for (extent, left) in shares {
+            let (MergeExtent::Empty { key } | MergeExtent::Protected { key, .. }) = extent else {
+                return Self::Other;
+            };
+            if key.head != current.head
+                || key.working_tree != current.working_tree
+                || key.reservation_group != current.reservation_group
+                || key.left_branch.as_ref() != left
+            {
+                return Self::Other;
+            }
+            if key.trunk != current.trunk {
+                reason = reason.max(Self::TargetOnly);
+            }
         }
+        reason
     }
 }
 
@@ -340,6 +351,7 @@ impl ComparisonReason {
 pub(crate) struct HolderGroups {
     started:     u64,
     target_only: u64,
+    unchanged:   u64,
     other:       u64,
     selection:   GroupSelection,
 }
@@ -367,6 +379,7 @@ impl HolderGroups {
     pub(crate) fn finish(&mut self, reason: ComparisonReason, group: Vec<ReservationId>) {
         match reason {
             ComparisonReason::TargetOnly => self.target_only += 1,
+            ComparisonReason::Unchanged => self.unchanged += 1,
             ComparisonReason::Other => self.other += 1,
         }
         match &mut self.selection {
@@ -383,11 +396,9 @@ impl HolderGroups {
         }
     }
 
+    pub(crate) fn discard_selection(&mut self) { self.selection = GroupSelection::Unspecified; }
+
     pub(crate) fn select(&mut self, ids: Vec<ReservationId>) {
-        if ids.is_empty() {
-            self.selection = GroupSelection::Unspecified;
-            return;
-        }
         let mut outside_request = 0;
         if let GroupSelection::AwaitingDrift(groups) = &self.selection {
             for group in groups {
@@ -406,12 +417,13 @@ impl HolderGroups {
 impl Serialize for HolderGroups {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // Each completed comparison contributes to exactly one count.
-        if self.started != self.target_only + self.other {
+        if self.started != self.target_only + self.unchanged + self.other {
             return serializer.serialize_none();
         }
         let selected = matches!(self.selection, GroupSelection::Requested { .. });
-        let mut totals = serializer.serialize_struct("HolderGroups", 2 + usize::from(selected))?;
+        let mut totals = serializer.serialize_struct("HolderGroups", 3 + usize::from(selected))?;
         totals.serialize_field("target_only", &self.target_only)?;
+        totals.serialize_field("unchanged", &self.unchanged)?;
         totals.serialize_field("other", &self.other)?;
         if let GroupSelection::Requested {
             outside_request, ..
@@ -731,6 +743,16 @@ mod tests {
             key:    target,
             scopes: scopes.clone(),
         };
+        let mut same = current.clone();
+        same.left_branch = Some(left.clone());
+        let unchanged = MergeExtent::Protected {
+            key:    same,
+            scopes: scopes.clone(),
+        };
+        assert_eq!(
+            ComparisonReason::for_group(&current, [(&empty, None), (&unchanged, Some(&left))]),
+            ComparisonReason::TargetOnly
+        );
         let missing = MergeExtent::NotDerived { protection: scopes };
         let requested = ReservationId::new();
         let other = ReservationId::new();
@@ -740,6 +762,12 @@ mod tests {
         release.select(vec![requested]);
         for (extent, fresh, expected, ids) in [
             (empty, None, ComparisonReason::TargetOnly, vec![requested]),
+            (
+                unchanged,
+                Some(&left),
+                ComparisonReason::Unchanged,
+                vec![requested],
+            ),
             (
                 protected,
                 Some(&left),
@@ -776,10 +804,17 @@ mod tests {
         board.finish(ComparisonReason::TargetOnly, vec![other]);
         assert_eq!(
             serde_json::to_value(board)?,
-            json!({"target_only": 1, "other": 0})
+            json!({"target_only": 1, "unchanged": 0, "other": 0})
         );
+        let mut failed = groups.clone();
+        failed.discard_selection();
+        let failed = serde_json::to_value(failed)?;
+        assert!(failed.get("outside_request").is_none());
+        let mut unreserved = groups.clone();
+        unreserved.select(Vec::new());
+        assert_eq!(serde_json::to_value(unreserved)?["outside_request"], 6);
         groups.select(vec![requested]);
-        let expected = json!({"target_only": 2, "other": 3, "outside_request": 1});
+        let expected = json!({"target_only": 2, "unchanged": 1, "other": 3, "outside_request": 1});
         assert_eq!(serde_json::to_value(groups)?, expected);
         assert_eq!(serde_json::to_value(release)?, expected);
         Ok(())

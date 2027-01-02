@@ -230,21 +230,6 @@ impl MergeExtent {
         }
     }
 
-    pub(crate) fn only_target_changed(
-        &self,
-        current: &MergeExtentKey,
-        left_branch: Option<&LeftClaimBranch>,
-    ) -> bool {
-        let (Self::Empty { key } | Self::Protected { key, .. }) = self else {
-            return false;
-        };
-        key.trunk != current.trunk
-            && key.head == current.head
-            && key.working_tree == current.working_tree
-            && key.reservation_group == current.reservation_group
-            && key.left_branch.as_ref() == left_branch
-    }
-
     /// Only an observation of all three unchanged inputs may reuse a successful answer.
     pub(crate) fn matches_key(&self, expected_merge_extent_key: &MergeExtentKey) -> bool {
         match self {
