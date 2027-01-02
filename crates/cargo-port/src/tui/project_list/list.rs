@@ -567,7 +567,7 @@ impl ProjectList {
     pub(in crate::tui) fn git_directories(&self) -> Vec<AbsolutePath> {
         self.roots
             .values()
-            .filter_map(|entry| entry.root_item.git_directory())
+            .filter_map(|entry| entry.root_item.git_directory().into_option())
             .collect()
     }
 
@@ -1998,7 +1998,8 @@ impl ProjectList {
             } => self
                 .get(node_index)?
                 .root_item
-                .member_path_ref(group_index, member_index),
+                .member_path_ref(group_index, member_index)
+                .into_option(),
             VisibleRow::MemberVendored {
                 node_index,
                 group_index,
@@ -2008,6 +2009,7 @@ impl ProjectList {
                 .get(node_index)?
                 .root_item
                 .resolve_member_vendored(group_index, member_index, vendored_index)
+                .into_option()
                 .map(|vendored| vendored.path().as_path()),
             VisibleRow::Vendored {
                 node_index,
@@ -2015,7 +2017,8 @@ impl ProjectList {
             } => self
                 .get(node_index)?
                 .root_item
-                .vendored_path_ref(vendored_index),
+                .vendored_path_ref(vendored_index)
+                .into_option(),
             VisibleRow::WorktreeEntry {
                 node_index,
                 worktree_index,
@@ -2091,8 +2094,8 @@ impl ProjectList {
                     member_index,
                 } => self
                     .get(node_index)?
-                    .root_item
                     .resolve_member(group_index, member_index)
+                    .into_option()
                     .map(ProjectFields::display_path),
                 VisibleRow::MemberVendored {
                     node_index,
@@ -2101,16 +2104,16 @@ impl ProjectList {
                     vendored_index,
                 } => self
                     .get(node_index)?
-                    .root_item
                     .resolve_member_vendored(group_index, member_index, vendored_index)
+                    .into_option()
                     .map(ProjectFields::display_path),
                 VisibleRow::Vendored {
                     node_index,
                     vendored_index,
                 } => self
                     .get(node_index)?
-                    .root_item
                     .resolve_vendored(vendored_index)
+                    .into_option()
                     .map(ProjectFields::display_path),
                 VisibleRow::WorktreeEntry {
                     node_index,
@@ -2194,6 +2197,7 @@ impl ProjectList {
                 .get(node_index)?
                 .root_item
                 .resolve_member(group_index, member_index)
+                .into_option()
                 .map(|p| p.path().clone()),
             VisibleRow::MemberVendored {
                 node_index,
@@ -2204,6 +2208,7 @@ impl ProjectList {
                 .get(node_index)?
                 .root_item
                 .resolve_member_vendored(group_index, member_index, vendored_index)
+                .into_option()
                 .map(|p| p.path().clone()),
             VisibleRow::Vendored {
                 node_index,
@@ -2212,6 +2217,7 @@ impl ProjectList {
                 .get(node_index)?
                 .root_item
                 .resolve_vendored(vendored_index)
+                .into_option()
                 .map(|p| p.path().clone()),
             VisibleRow::WorktreeEntry {
                 node_index,
@@ -2291,7 +2297,8 @@ impl ProjectList {
                 let member = self
                     .get(node_index)?
                     .root_item
-                    .resolve_member(group_index, member_index)?;
+                    .resolve_member(group_index, member_index)
+                    .into_option()?;
                 (!member.vendored().is_empty()).then_some(ExpandKey::Member(
                     node_index,
                     group_index,

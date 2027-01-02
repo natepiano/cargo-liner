@@ -7,6 +7,7 @@ mod git_repo;
 mod nodes;
 mod non_rust;
 mod paths;
+mod pull_request_gone_reason;
 mod pull_requests;
 mod root_item;
 mod status;
@@ -149,11 +150,13 @@ pub(crate) use paths::DisplayPath;
 pub(crate) use paths::home_relative_path;
 #[cfg(test)]
 pub(crate) use paths::normalize_test_path;
+pub(crate) use pull_request_gone_reason::PullRequestGoneReason;
+pub(crate) use pull_requests::PriorPullRequestData;
 pub(crate) use pull_requests::ProjectPrData;
 pub(crate) use pull_requests::ProjectPrInfo;
 pub(crate) use pull_requests::ProjectPrUnavailable;
 pub(crate) use pull_requests::PullRequestCompleteness;
-pub(crate) use pull_requests::PullRequestGoneReason;
+pub(crate) use pull_requests::PullRequestHeadRepository;
 pub(crate) use pull_requests::PullRequestInfo;
 pub(crate) use pull_requests::PullRequestInfoAccess;
 pub(crate) use pull_requests::PullRequestObservationTime;
@@ -162,7 +165,15 @@ pub(crate) use pull_requests::PullRequestUnavailableReason;
 pub(crate) use root_item::RootCiDisplayStatus;
 pub(crate) use root_item::RootCiPathStatus;
 pub(crate) use root_item::RootItem;
+#[cfg(test)]
+pub(crate) use root_item::RootLintOwnerLookup;
+pub(crate) use root_item::RootMemberSelection;
 pub(crate) use root_item::RootProjectName;
+#[cfg(test)]
+pub(crate) use root_item::RootRustInfoLookup;
+#[cfg(test)]
+pub(crate) use root_item::RootVendoredPathLookup;
+pub(crate) use root_item::RootVendoredSelection;
 pub(crate) use root_item::WorktreeBadgeSuffix;
 pub(crate) use root_item::strip_worktree_badge_suffix;
 pub(crate) use status::DiskMeasurement;

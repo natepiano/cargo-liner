@@ -7,6 +7,7 @@ use crate::http::HttpClient;
 use crate::http::ServiceSignal;
 use crate::project;
 use crate::project::OwnerRepo;
+use crate::project::PriorPullRequestData;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestGoneReason;
@@ -186,9 +187,10 @@ fn preserve_live_pr_snapshot_while_loading(
     prior: &PriorPullRequestSnapshot,
 ) -> ProjectPrData {
     match (data, prior) {
-        (ProjectPrData::Loading(None), PriorPullRequestSnapshot::Known(prior)) => {
-            ProjectPrData::Loading(Some(prior.clone()))
-        },
+        (
+            ProjectPrData::Loading(PriorPullRequestData::NoPriorResult),
+            PriorPullRequestSnapshot::Known(prior),
+        ) => ProjectPrData::Loading(PriorPullRequestData::LastKnown(prior.clone())),
         _ => data.clone(),
     }
 }
