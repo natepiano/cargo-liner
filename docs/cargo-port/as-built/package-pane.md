@@ -16,7 +16,7 @@ Cargo and GitHub producers contribute to that state.
 No description appears only after the relevant sources resolve empty.
 A pending or failed fetch does not manufacture known-empty text.
 
-`DiskMeasurement` in `project/status.rs` has `NotMeasured`, `TotalOnly(u64)`, and `Measured { total, target, other }`.
+`DiskMeasurement` in `project/disk_measurement.rs` has `NotMeasured`, `TotalOnly(u64)`, and `Measured { total, target, other }`.
 Zero is a valid measurement.
 Unmeasured disk rows draw `…`.
 An incomplete Projects sum draws `Σ …`.

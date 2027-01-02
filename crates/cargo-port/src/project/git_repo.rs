@@ -64,6 +64,7 @@ impl GitHubMetadata {
 }
 
 /// Store the repository probe and shared metadata on the containing entry.
+/// This keeps repository data separate from `ProjectInfo` for each `ProjectEntry` or `Submodule`.
 #[derive(Clone, Default)]
 pub(crate) struct GitRepo {
     pub repo_info:   RepositoryProbe,

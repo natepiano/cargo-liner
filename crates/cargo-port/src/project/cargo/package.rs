@@ -17,7 +17,7 @@ use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
 use crate::project::paths::PackageLabel;
 use crate::project::paths::RootDirectoryName;
-use crate::project::status::Visibility;
+use crate::project::visibility::Visibility;
 
 /// An empty `[package] name` is `Named("")`, not `Unspecified`.
 #[derive(Clone, Default, PartialEq, Eq)]

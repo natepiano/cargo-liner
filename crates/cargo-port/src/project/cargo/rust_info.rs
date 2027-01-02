@@ -16,7 +16,7 @@ use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
 use crate::project::paths::PackageLabel;
 use crate::project::paths::RootDirectoryName;
-use crate::project::status::Visibility;
+use crate::project::visibility::Visibility;
 
 /// Rust-specific project data shared by both `Workspace` and `Package`.
 /// Derefs to `ProjectInfo` for uniform metadata access.

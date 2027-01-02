@@ -15,7 +15,7 @@ use crate::project::git::WorktreeStatus;
 use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
 use crate::project::paths::RootDirectoryName;
-use crate::project::status::Visibility;
+use crate::project::visibility::Visibility;
 
 /// A Rust project — either a workspace or a standalone package.
 ///
