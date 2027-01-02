@@ -2792,6 +2792,7 @@ mod slow_calls {
 
     use super::BERTH_EXECUTABLE;
     use super::HOOK_WORKTREE;
+    use super::JOURNAL_PATH;
     use super::LIVE_FOREIGN_HOLDER;
     use super::PROJECTION_HISTORY;
     use super::RUN_ENVIRONMENT;
@@ -2945,7 +2946,7 @@ mod slow_calls {
             let lines = records(root);
             assert_eq!(lines.len(), count);
             let line = lines.last().expect("a measurement");
-            assert_eq!(line.as_object().expect("object").len(), 19);
+            assert_eq!(line.as_object().expect("object").len(), 20);
             crate::support::assert_passes(line, &["First"]);
             assert!(line.get("remote_reads").is_none());
             assert_eq!(line["call"], "board");
@@ -2998,6 +2999,46 @@ mod slow_calls {
         }
     }
 
+    fn assert_record_work(root: &Path, board: &Value) {
+        let checkpoint = fs::read_to_string(root.join(".git/cargo-berth/replay-checkpoint.json"))
+            .expect("read the saved state");
+        let header: Value = from_str(checkpoint.lines().next().expect("header")).expect("JSON");
+        let offset = usize::try_from(header["end_offset"].as_u64().expect("journal offset"))
+            .expect("offset fits in memory");
+        let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the journal");
+        let tail = &journal[offset..];
+        assert!(tail.ends_with('\n'));
+        let work = &board["record_work"];
+        assert_eq!(work["checkpoint_loads"], 1);
+        assert_eq!(work["checkpoint_bytes"], checkpoint.len());
+        assert_eq!(work["tail_records"], tail.lines().count());
+        assert_eq!(work["tail_bytes"], tail.len());
+        let comparisons = work["stale_comparisons"]
+            .as_object()
+            .expect("stale comparisons");
+        assert_eq!(comparisons.len(), 4);
+        for field in [
+            "target_count",
+            "target_us",
+            "protected_count",
+            "protected_us",
+        ] {
+            assert_eq!(comparisons[field], 0, "{field} in {board}");
+        }
+        let milliseconds = board["ms"].as_u64().expect("call time");
+        for field in [
+            "validator_us",
+            "small_load_us",
+            "history_probe_us",
+            "stale_scope_us",
+            "conclude_us",
+            "compaction_us",
+        ] {
+            let micros = work[field].as_u64().expect("timer");
+            assert!(micros / 1000 <= milliseconds, "{field} in {board}");
+        }
+    }
+
     #[test]
     fn full_drift_counts_status_reads_and_board_measures_foreign_holder_reads() {
         let repository = PROJECTION_HISTORY.instantiate();
@@ -3014,12 +3055,16 @@ mod slow_calls {
         let linked = LIVE_FOREIGN_HOLDER.instantiate();
         let main = linked.path();
         let arguments = ["board", "--json"];
-        // Record the change to `foreign.rs` before comparing the two board answers.
+        // The engine refresh saves a checkpoint before the board records the change to
+        // `foreign.rs`.
+        fs::write(main.join(".git/cargo-berth/engine-version"), "previous")
+            .expect("request an engine refresh");
         assert_success(&run_berth(main, arguments));
         let expected = run_berth(main, arguments);
         assert_success(&expected);
         assert_eq!(measured(main, &arguments, b""), expected);
         let board = assert_call(main, 1, "board");
+        assert_record_work(main, &board);
         crate::support::assert_passes(&board, &["First"]);
         let passes = board["holder_reads"]
             .as_array()

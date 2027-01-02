@@ -145,10 +145,14 @@ use crate::pass_times::BeforeRead;
 use crate::pass_times::DecisionTime;
 use crate::pass_times::PassReason;
 use crate::pass_times::PassTimes;
+use crate::record_times::ComparisonPass;
+use crate::record_times::RECORD_WORK;
+use crate::record_times::TargetUse;
 use crate::reservation;
 use crate::reservation::DurableScopedPatchComparison;
 use crate::reservation::EditBlockingStatus;
 use crate::reservation::HolderMergeExtentCoverage;
+use crate::reservation::HolderScopeChanges;
 use crate::reservation::IntegrationEvidenceObservation;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationProof;
@@ -170,6 +174,7 @@ use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationFreshness;
 use crate::reservation::ReservationIntegrationJudgment;
 use crate::reservation::ReservationLifecycle;
+use crate::reservation::ReservationProtection;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
@@ -5375,6 +5380,7 @@ fn complete_reconciliation_plan(
     };
     append_orphan_retirements(context, reservations, plan, &mut uncovered);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
+        let _stale = RECORD_WORK.stale_scope_us.start();
         append_stale_unchanged_releases(
             context.repository,
             reservations,
@@ -8601,7 +8607,12 @@ fn append_stale_unchanged_releases(
         return Ok(());
     };
     let now = RecordedAt::now();
-    let mut observations = HashMap::new();
+    let mut checks = StaleScopeChecks {
+        repository,
+        path_case,
+        comparisons: RECORD_WORK.comparisons(),
+        observations: HashMap::new(),
+    };
     for reservation in reservations.iter() {
         if !stale_release_candidate(reservation, &now, plan) {
             continue;
@@ -8624,22 +8635,13 @@ fn append_stale_unchanged_releases(
         else {
             continue;
         };
-        let root = current_worktree_root(reservation, &plan.operations);
-        let observation = observations
-            .entry((root.as_ref().to_path_buf(), target.clone(), head.clone()))
-            .or_insert_with(|| {
-                reservation::HolderScopeChanges::observe(repository, root.as_ref(), target, head)
-            });
-        let Ok(observation) = observation else {
-            continue;
-        };
-        let ScopeChangeEvidence::Unchanged(evidence) =
-            observation.for_scopes(reservation.scopes(), path_case)
+        let root = current_worktree_root(reservation, &plan.operations).as_ref();
+        let Ok(ScopeChangeEvidence::Unchanged(evidence)) =
+            checks.target_changes(reservation, &plan.operations, root, target, head)
         else {
             continue;
         };
-        let share = planned_merge_extent(id, &plan.operations)
-            .unwrap_or_else(|| reservation.merge_extent());
+        let share = stale_reservation_share(reservation, &plan.operations);
         if share.protects_any(reservation.scopes()) {
             continue;
         }
@@ -8660,7 +8662,7 @@ fn append_stale_unchanged_releases(
         if uncovered.keeps_open(covers, objects, snapshot, target, reservation) {
             continue;
         }
-        if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
+        if (checks.committed_in_scopes(reservation, root, head)
             || !target_holds_claimed_work(repository, reservation))
             && matches!(plan.action.confirm_merge(id), MergeConfirmation::Withheld)
         {
@@ -8688,6 +8690,7 @@ fn append_stale_unchanged_releases(
         record_settlement(plan, id, ReleaseDisposition::UnchangedScopes(evidence));
     }
     rebuild_settlement_retention(reservations, ordering_graph, plan)
+        .inspect(|()| checks.comparisons.finish())
 }
 
 /// Whether the target already held the commits of the holder when it made the claim.
@@ -8711,25 +8714,76 @@ fn target_holds_claimed_work(
         )
 }
 
-/// Whether the holder's commits since the phase start change the reserved paths.
-/// An unreadable history counts as a change.
-fn committed_in_scopes(
-    repository: &git::RepositorySnapshot,
-    reservation: &Reservation,
-    root: &Path,
-    head: &GitObjectId,
-    path_case: PathCase,
-) -> bool {
-    let phase_start = reservation.phase_start_head().as_ref();
-    phase_start != head
-        && !reservation::HolderScopeChanges::observe(repository, root, phase_start, head).is_ok_and(
-            |changes| {
-                matches!(
-                    changes.for_scopes(reservation.scopes(), path_case),
-                    ScopeChangeEvidence::Unchanged(_)
-                )
-            },
-        )
+fn stale_reservation_share<'a>(
+    reservation: &'a Reservation,
+    operations: &'a [JournalOperation],
+) -> &'a MergeExtent {
+    planned_merge_extent(reservation.id(), operations).unwrap_or_else(|| reservation.merge_extent())
+}
+
+/// Check the first protected scope before building an index for the measurement.
+pub(super) fn measured_protection(share: &MergeExtent, scopes: &ReservationScopeSet) -> bool {
+    let ReservationProtection::Protected(protected) = share.protection() else {
+        return false;
+    };
+    scopes.as_slice().contains(protected.first_and_rest().0) || share.protects_any(scopes)
+}
+
+type TargetChanges = (Result<HolderScopeChanges, String>, TargetUse);
+
+struct StaleScopeChecks<'a> {
+    repository:   &'a git::RepositorySnapshot,
+    path_case:    PathCase,
+    comparisons:  ComparisonPass<'a>,
+    observations: HashMap<(PathBuf, GitObjectId, GitObjectId), TargetChanges>,
+}
+
+impl StaleScopeChecks<'_> {
+    fn target_changes(
+        &mut self,
+        reservation: &Reservation,
+        operations: &[JournalOperation],
+        root: &Path,
+        target: &GitObjectId,
+        head: &GitObjectId,
+    ) -> Result<ScopeChangeEvidence, &str> {
+        let (observation, usage) = self
+            .observations
+            .entry((root.to_path_buf(), target.clone(), head.clone()))
+            .or_insert_with(|| {
+                self.comparisons
+                    .target(|| HolderScopeChanges::observe(self.repository, root, target, head))
+            });
+        self.comparisons.candidate(usage, || {
+            measured_protection(
+                stale_reservation_share(reservation, operations),
+                reservation.scopes(),
+            )
+        });
+        observation
+            .as_ref()
+            .map(|changes| changes.for_scopes(reservation.scopes(), self.path_case))
+            .map_err(String::as_str)
+    }
+
+    /// An unreadable history counts as a change since the phase start.
+    fn committed_in_scopes(
+        &self,
+        reservation: &Reservation,
+        root: &Path,
+        head: &GitObjectId,
+    ) -> bool {
+        let phase_start = reservation.phase_start_head().as_ref();
+        phase_start != head
+            && !HolderScopeChanges::observe(self.repository, root, phase_start, head).is_ok_and(
+                |changes| {
+                    matches!(
+                        changes.for_scopes(reservation.scopes(), self.path_case),
+                        ScopeChangeEvidence::Unchanged(_)
+                    )
+                },
+            )
+    }
 }
 
 /// The merge extent this plan already records for a reservation, if it observes one.
@@ -9826,13 +9880,20 @@ mod tests {
     use super::ForeignHolderRead;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::HistoricalIntegrationCandidateDiscovery as Discovery;
+    use super::HolderStatusRead;
+    use super::MergedRunEndings;
     use super::PassReason;
     use super::ReconcileError;
+    use super::ReconciliationEvidenceContext;
     use super::ReconciliationScopedPatchEvaluationBudget;
+    use super::ReconciliationSuccessorScopedPatchEvaluationBudget;
+    use super::RepositoryObservationScope;
+    use super::ReservationEvidenceRead;
     use super::RewriteTargetJudgment;
     use super::ScopedPatchComparisonDestination;
     use super::ScopedPatchEvaluationKey;
     use super::SettlementSelection;
+    use super::StaleScopeReleases;
     use super::UncoveredPaths;
     use super::holder_read_in_worktree;
     use super::later_claim_allows_settlement;
@@ -9865,6 +9926,7 @@ mod tests {
     use crate::ids::WorktreeId;
     use crate::ledger;
     use crate::ledger::CheckoutRepairs;
+    use crate::ledger::CoordinationEvents;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalActor;
     use crate::ledger::JournalEvent;
@@ -9874,12 +9936,16 @@ mod tests {
     use crate::ledger::MarkerRestore;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationJudgingBranch;
+    use crate::ledger::ReservationScope;
+    use crate::ledger::ReservationScopeSet;
     use crate::ledger::ScopeKind;
     use crate::ledger::TransactionValidation;
     use crate::ledger::WorktreeContext;
     use crate::ledger::publication::sync_tests;
     use crate::ledger::publication::sync_tests::MarkerStep;
     use crate::output::CommandVerb;
+    use crate::pass_times::PassTimes;
+    use crate::record_times::RECORD_WORK;
     use crate::reservation::HolderMergeExtentCoverage;
     use crate::reservation::IntegrationEvidenceObservation;
     use crate::reservation::IntegrationEvidenceStatus;
@@ -9897,6 +9963,7 @@ mod tests {
     use crate::reservation::ScopedPatchComparisonObservation;
     use crate::reservation::ScopedPatchIntegrationEvaluation;
     use crate::reservation::ScopedPatchIntegrationEvaluation as Evaluation;
+    use crate::target_upstreams::TargetUpstreams;
     use crate::test_work::WorkCounter;
     use crate::worktree::WorktreeHead;
     use crate::worktree::WorktreeLiveness;
@@ -10295,6 +10362,101 @@ mod tests {
         crate::ledger::Ledger::initialize(&root)?;
         crate::config::BerthConfig::exclude_from_git(&root.join(".git"))?;
         Ok((directory, start, head))
+    }
+
+    #[test]
+    fn stale_comparisons_count_only_fully_protected_targets() -> Result<(), Box<dyn Error>> {
+        let (directory, start, _) = shared_checkpoint_repository()?;
+        let root = directory.path().canonicalize()?;
+        fixture_git(&root, &["branch", "other", &start])?;
+        fs::write(root.join("first.rs"), "protected work")?;
+        fs::write(root.join("other.rs"), "other protected work")?;
+        let context = WorktreeContext::discover(&root)?;
+        let actor = JournalActor {
+            repository: Ledger::open(&root)?.repository_identity()?,
+            worktree:   ledger::worktree_identity(&context)?.id,
+            run:        CoordinationRunId::new(),
+        };
+        let [claim, _] = checkpoint_events_for(&start, &start)?;
+        let mut events = Vec::new();
+        for path in ["first.rs", "a.rs", "b.rs", "other.rs"] {
+            let mut event = serde_json::to_value(&claim)?;
+            event["actor"] = json!(actor);
+            event["at"] = json!("2020-01-01T00:00:00.000Z");
+            event["reservation_id"] = json!(ReservationId::new());
+            event["projection_generation"] = json!(events.len() + 1);
+            event["scopes"] = json!([{"kind":"file", "path":path}]);
+            event["worktree_root"] = json!(root);
+            event["head_snapshot"]["full_ref"] = json!("refs/heads/main");
+            if path == "other.rs" {
+                event["target"] = json!({
+                    "target": IntegrationTarget::from_branch_argument("other")?,
+                    "source": "claim_argument"
+                });
+            }
+            events.push(serde_json::from_value::<JournalEvent>(event)?);
+        }
+
+        let releases = |claims: &[JournalEvent]| -> Result<Vec<_>, Box<dyn Error>> {
+            let repository = git::RepositorySnapshot::discover(&root)?;
+            let reservations = RetainedReservationSet::replay(claims)?;
+            let mut evidence = ReconciliationEvidenceContext {
+                repository:                               &repository,
+                loaded_coordination_events:               CoordinationEvents::Loaded(claims),
+                merged_run_endings:                       MergedRunEndings::Defer,
+                stale_scope_releases:                     StaleScopeReleases::Observe,
+                target_upstreams:                         &TargetUpstreams::default(),
+                holder_status_read:                       HolderStatusRead::Complete,
+                berth_config:                             &BerthConfig::default(),
+                evidence_read:                            ReservationEvidenceRead::for_repository(
+                    &repository,
+                ),
+                scoped_patch_evaluation_budget:
+                    &mut ReconciliationScopedPatchEvaluationBudget::default(),
+                successor_scoped_patch_evaluation_budget:
+                    &mut ReconciliationSuccessorScopedPatchEvaluationBudget::default(),
+                rewritten_commits:                        &[],
+            };
+            let plan = super::build_plan(
+                &reservations,
+                &OrderingGraph::default(),
+                RepositoryObservationScope::CurrentOrderingGraph,
+                actor.repository,
+                repository.context(),
+                &mut evidence,
+            )
+            .map_err(|_| "could not plan stale releases")?;
+            Ok(plan
+                .action
+                .settlements
+                .into_iter()
+                .map(|release| (release.reservation_id, release.disposition))
+                .collect())
+        };
+
+        // The second pass visits a protected reservation first on the shared target.
+        let cases = [&events[1..], events.as_slice()];
+        let expected = [releases(cases[0])?, releases(cases[1])?];
+        PassTimes::enable();
+        for (index, claims) in cases.into_iter().enumerate() {
+            assert_eq!(releases(claims)?, expected[index]);
+            let totals = serde_json::to_value(&RECORD_WORK)?;
+            let comparisons = &totals["stale_comparisons"];
+            let passes = index + 1;
+            assert_eq!(comparisons["target_count"], 2 * passes);
+            assert_eq!(comparisons["protected_count"], passes);
+        }
+
+        let inside = ReservationScope::file("inside.rs".parse()?);
+        let outside = ReservationScope::file("outside.rs".parse()?);
+        let share = MergeExtent::NotDerived {
+            protection: ReservationScopeSet::try_from(vec![outside, inside.clone()])?,
+        };
+        assert!(super::measured_protection(
+            &share,
+            &ReservationScopeSet::from(inside)
+        ));
+        Ok(())
     }
 
     fn assert_shared_checkpoint_preserves_siblings(
@@ -10781,7 +10943,7 @@ mod tests {
                 reservations,
                 snapshot,
                 &[],
-                super::HolderStatusRead::Complete,
+                HolderStatusRead::Complete,
                 &mut serial_cost,
             );
             let extent = match observed {
@@ -11166,7 +11328,7 @@ mod tests {
                     reservations,
                     &snapshot,
                     &[],
-                    super::HolderStatusRead::JudgedFiles(&read),
+                    HolderStatusRead::JudgedFiles(&read),
                     &mut cost,
                 )
                 .map_err(|failure| failure.text())?;
@@ -11240,7 +11402,7 @@ mod tests {
                     reservations,
                     snapshot,
                     planned,
-                    super::HolderStatusRead::Complete,
+                    HolderStatusRead::Complete,
                     cost,
                 )
                 .map(|extent| super::HolderMergeProtection {
@@ -11298,7 +11460,7 @@ mod tests {
                     reservations,
                     snapshot,
                     planned,
-                    super::HolderStatusRead::Complete,
+                    HolderStatusRead::Complete,
                     cost,
                 )
                 .map(|extent| super::HolderMergeProtection {
@@ -11374,7 +11536,7 @@ mod tests {
                 &reservations,
                 &snapshot,
                 &[],
-                super::HolderStatusRead::Complete,
+                HolderStatusRead::Complete,
                 &mut super::MergeExtentGitCost::default(),
             ),
             Err(super::HolderReadFailure::NotRead(failure))
@@ -12251,7 +12413,7 @@ mod tests {
                 integration_status,
             },
         };
-        let scope = super::RepositoryObservationScope::RequestedOrderingEdge {
+        let scope = RepositoryObservationScope::RequestedOrderingEdge {
             before: predecessor_id,
             after:  SUCCESSOR_ID.parse()?,
         };

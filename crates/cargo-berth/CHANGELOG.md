@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Slow calls report checkpoint loads, journal reads, transaction times and target comparisons for stale reservations (List 7534).
+  They show how many comparisons cover only reservations with protected work.
+
 - Slow calls report how long holder readers wait for the process lock, a processor and shared file results (List 7534).
 
 - The ledger now stores each checkout's identity, run marker and Bash baseline together (List 7478).
@@ -30,14 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Claims, widening, edit checks and Bash hooks warn when a change can conflict with saved work on a branch without a confirmed cover (List 7315).
 - The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`. During an open merge, it lists matching target files separately in `from_target` so a later local edit gets a new check (List 6127).
 - `check --accept-held` can skip conflict checks for files that the selected active reservation declares. A local plan hold on a requested file requires the ordinary check.
-- Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
+- Release builds temporarily try to record calls above one second, including quiet Bash hooks.
   The common Git directory holds `cargo-berth/slow-calls.jsonl`.
   It gives step times, Git process times and status reads.
   It times checkout identity work separately and lists up to eight drift logs that took at least 500 ms each.
   When a comparison of committed paths requires Git, `scope_fallbacks` groups the calls by reason.
   Each entry gives the count, total search time, total Git time and longest combined time.
   `slowest_git` names the slowest finished Git operation and gives its time in milliseconds.
-  If the new line would increase the file above 1 MiB, the recorder keeps the newest complete lines that fit in 512 KiB.
+  If the new line would increase the file above 8 MiB, the recorder keeps the newest complete lines that fit in 4 MiB.
   It then adds the new line.
   The interactive board, argument errors and calls that end before ledger discovery produce no line.
   A missing directory, a failed write or an interrupted call can prevent a record.

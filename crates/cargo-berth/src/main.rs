@@ -46,6 +46,7 @@ mod output_contract;
 mod pass_times;
 mod presentation;
 mod reconcile;
+mod record_times;
 mod recovery;
 mod reservation;
 mod scope;

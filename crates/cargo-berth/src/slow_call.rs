@@ -1,4 +1,4 @@
-//! Temporary measurements for calls that take more than two seconds.
+//! Temporary measurements for calls that take more than one second.
 
 #[cfg(debug_assertions)]
 use std::env::var_os;
@@ -37,6 +37,8 @@ use crate::ids::RecordedAt;
 use crate::ledger;
 use crate::pass_times::PassSnapshot;
 use crate::pass_times::PassTimes;
+use crate::record_times::RECORD_WORK;
+use crate::record_times::RecordWork;
 
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 static RESERVATIONS: OnceLock<ReservationCounts> = OnceLock::new();
@@ -68,6 +70,8 @@ struct SlowCall {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     holder_reads:        Vec<HolderReads>,
     spawn_lock:          LockTimes,
+    #[serde(skip_serializing_if = "RecordWork::absent")]
+    record_work:         &'static RecordWork,
 }
 
 pub(crate) fn remember_directory(directory: &Path) {
@@ -134,6 +138,7 @@ fn record_if_slow(
         pass_times,
         holder_reads,
         spawn_lock: LockTimes::snapshot(),
+        record_work: &RECORD_WORK,
         scope_comparisons: SCOPE_COMPARISONS.load(Ordering::Relaxed),
         scope_comparison_ms: milliseconds(SCOPE_COMPARISON_MICROSECONDS.load(Ordering::Relaxed)),
         status_reads: STATUS_READS.load(Ordering::Relaxed),
@@ -203,7 +208,10 @@ mod tests {
     use std::fs;
     use std::sync::Barrier;
     use std::thread;
+    use std::time::Instant;
 
+    use rustix::time::ClockId;
+    use rustix::time::clock_gettime;
     use tempfile::tempdir;
 
     use super::*;
@@ -254,16 +262,29 @@ mod tests {
         let half = usize::try_from(RETAINED_SLOW_CALL_BYTES)?;
         let line = b"[2]\n";
         let next = b"[]\n";
+        let measure = |bytes: &[u8]| -> Result<_, Box<dyn Error>> {
+            let root = directory.path();
+            let processor = clock_gettime(ClockId::ThreadCPUTime);
+            let wall = Instant::now();
+            append(root, bytes);
+            let elapsed = wall.elapsed();
+            let used = Duration::try_from(clock_gettime(ClockId::ThreadCPUTime) - processor)?;
+            Ok((used.as_micros(), elapsed.as_micros()))
+        };
         for boundary in ["0\n", "123\n"] {
             let mut expected = b"0\n".repeat((half - 2) / 2);
             expected.extend_from_slice(boundary.as_bytes());
             let start = expected.len();
             expected.extend(b"1\n".repeat((maximum - start - line.len()) / 2));
             fs::write(&path, &expected)?;
-            append(directory.path(), line);
+            let (line_cpu, line_elapsed) = measure(line)?;
             expected.extend_from_slice(line);
             assert_file_bytes(&fs::read(&path)?, &expected);
-            append(directory.path(), next);
+            let (cut_cpu, cut_elapsed) = measure(next)?;
+            println!(
+                "One line = {line_cpu} µs processor, {line_elapsed} µs elapsed; \
+                 cut of a full file = {cut_cpu} µs processor, {cut_elapsed} µs elapsed"
+            );
             assert_file_bytes(&fs::read(&path)?, &[&expected[start..], next].concat());
         }
         assert_eq!(newest_lines(b"{}\n[1"), b"{}\n");
