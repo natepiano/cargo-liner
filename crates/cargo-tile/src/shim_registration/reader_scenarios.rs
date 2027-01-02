@@ -221,6 +221,7 @@ fn reader_script_result(scenario: &str, deadline: ScenarioDeadline) -> ReaderSce
     let mut command = Command::new("python3");
     python_cache::cache_python_modules(&mut command)
         .expect("select the Python cache in the build folder");
+    // Ownership scenarios pass the shim file to the victim but never execute the shim.
     let shim = if scenario.starts_with("--ownership-") {
         String::new()
     } else {

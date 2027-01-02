@@ -1044,7 +1044,9 @@ printf '%s\n%s\n' "$HOME" "$RUSTUP_HOME" > "$HOME/child-environment"
 '{binary}' "$@" > "$HOME/child-output" 2> "$HOME/child-error"
 child_status=$?
 cat "$HOME/child-output"
-cat "$HOME/child-error" >&2
+if [ -s "$HOME/child-error" ]; then
+    cat "$HOME/child-error" >&2
+fi
 exit "$child_status"
 "#
         ),

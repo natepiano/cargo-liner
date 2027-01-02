@@ -1630,22 +1630,29 @@ sys.exit(child.returncode)
 
     #[test]
     fn a_pty_helper_that_exits_before_cargo_runs_falls_back_without_artifacts() {
-        for startup_directory in [
-            "startup",
+        check_pty_fallback("startup");
+    }
+
+    #[test]
+    fn a_pty_helper_failure_leaves_no_artifacts_in_a_long_startup_directory() {
+        check_pty_fallback(
             "startup-in-a-long-temporary-directory-like-the-handler-gate-session-directory",
-        ] {
-            let fixture = InstalledToolchain::for_live_capture();
-            write_executable(
-                &fixture.bin.join("script"),
-                r#"#!/bin/sh
+        );
+    }
+
+    fn check_pty_fallback(startup_directory: &str) {
+        let fixture = InstalledToolchain::for_live_capture();
+        write_executable(
+            &fixture.bin.join("script"),
+            r#"#!/bin/sh
 printf helper > "$SHIM_TEST_OBSERVATIONS/helper"
 printf '%s' "$CARGO_TILE_PTY_START_SOCKET" > "$SHIM_TEST_OBSERVATIONS/startup-socket"
 exit 19
 "#,
-            );
-            write_executable(
-                &fixture.bin.join("cargo-tile-real"),
-                r#"#!/bin/sh
+        );
+        write_executable(
+            &fixture.bin.join("cargo-tile-real"),
+            r#"#!/bin/sh
 printf '%s\000' "$@" > "$SHIM_TEST_OBSERVATIONS/arguments"
 printf '%s\000' "${CARGOTILE_NESTED-unset}" "${CARGO_TERM_PROGRESS_WHEN-unset}" "${CARGO_TERM_PROGRESS_WIDTH-unset}" > "$SHIM_TEST_OBSERVATIONS/environment"
 printf '%s' "${@CAPTURE_FALLBACK_ENV@-}" > "$SHIM_TEST_OBSERVATIONS/capture-fallback"
@@ -1653,49 +1660,48 @@ printf 'original stdout\n'
 printf 'original stderr\n' >&2
 exit 43
 "#,
+        );
+        let arguments = PTY_FALLBACK_ARGUMENTS;
+        let temporary = fixture.directory.path().join(startup_directory);
+        fs::create_dir(&temporary).expect("create private socket directory");
+        let prepared = fixture.prepare(
+            CapturePath::NoTerminal,
+            HomeSelection::Present,
+            0o066,
+            arguments,
+        );
+        let output = pty_stream_relay(&prepared)
+            .env("TMPDIR", &temporary)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run with failed inner PTY helper");
+        assert_eq!(fixture.observed("helper"), b"helper");
+        assert_eq!(output.status.code(), Some(43), "{output:?}");
+        assert_eq!(output.stdout, b"original stdout\n");
+        assert_eq!(output.stderr, b"original stderr\n");
+        let expected: Vec<u8> = arguments
+            .iter()
+            .flat_map(|argument| argument.bytes().chain(std::iter::once(0)))
+            .collect();
+        assert_eq!(fixture.observed("arguments"), expected);
+        assert_eq!(fixture.observed("environment"), UNCAPTURED_ENVIRONMENT);
+        fixture.assert_cleaned_up();
+        assert_eq!(entries(&temporary).len(), 0, "startup socket is removed");
+        let socket_path = PathBuf::from(
+            String::from_utf8(fixture.observed("startup-socket")).expect("UTF-8 socket path"),
+        );
+        for path in [
+            socket_path.as_path(),
+            socket_path.parent().expect("private socket directory"),
+        ] {
+            assert_eq!(
+                fs::symlink_metadata(path)
+                    .expect_err("startup artifact is removed")
+                    .kind(),
+                std::io::ErrorKind::NotFound,
+                "{}",
+                path.display()
             );
-            let arguments = PTY_FALLBACK_ARGUMENTS;
-            let temporary = fixture.directory.path().join(startup_directory);
-            fs::create_dir(&temporary).expect("create private socket directory");
-            let prepared = fixture.prepare(
-                CapturePath::NoTerminal,
-                HomeSelection::Present,
-                0o066,
-                arguments,
-            );
-            let output = pty_stream_relay(&prepared)
-                .env("TMPDIR", &temporary)
-                .stdin(Stdio::null())
-                .output()
-                .expect("run with failed inner PTY helper");
-            assert_eq!(fixture.observed("helper"), b"helper");
-            assert_eq!(output.status.code(), Some(43), "{output:?}");
-            assert_eq!(output.stdout, b"original stdout\n");
-            assert_eq!(output.stderr, b"original stderr\n");
-            let expected: Vec<u8> = arguments
-                .iter()
-                .flat_map(|argument| argument.bytes().chain(std::iter::once(0)))
-                .collect();
-            assert_eq!(fixture.observed("arguments"), expected);
-            assert_eq!(fixture.observed("environment"), UNCAPTURED_ENVIRONMENT);
-            fixture.assert_cleaned_up();
-            assert_eq!(entries(&temporary).len(), 0, "startup socket is removed");
-            let socket_path = PathBuf::from(
-                String::from_utf8(fixture.observed("startup-socket")).expect("UTF-8 socket path"),
-            );
-            for path in [
-                socket_path.as_path(),
-                socket_path.parent().expect("private socket directory"),
-            ] {
-                assert_eq!(
-                    fs::symlink_metadata(path)
-                        .expect_err("startup artifact is removed")
-                        .kind(),
-                    std::io::ErrorKind::NotFound,
-                    "{}",
-                    path.display()
-                );
-            }
         }
     }
 
