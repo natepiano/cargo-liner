@@ -387,6 +387,17 @@ Run `cargo-berth board --json` and repair any `checkout_repair_failed` alert fir
 Install 27 can follow an old link and overwrite another checkout’s entry.
 Its reservations stay open.
 
+### Daily test run on the Mac
+
+Some faults occur only on macOS. An example is the birth time of a file.
+On each day on which a cargo-berth change comes on main, run all cargo-berth tests one time on the Mac.
+
+1. Wait for the last landing of the day.
+2. Start the run through the build queue. If the Mac is off, the run waits.
+3. If the run fails, tell the unit of the change, its showrunner and the producer at once.
+
+No landing waits for this run. Install no cargo-berth program while the run is missing or red.
+
 ### Install the new program
 
 Use Bash on Linux and macOS.
