@@ -25,6 +25,7 @@ thread_local! {
 pub(crate) struct RecordWork {
     pub(crate) validator_us:     Timer,
     pub(crate) small_load_us:    Timer,
+    pub(crate) complete_load_us: Timer,
     pub(crate) history_probe_us: Timer,
     pub(crate) stale_scope_us:   Timer,
     stale_comparisons:           StaleComparisons,
@@ -42,6 +43,7 @@ impl RecordWork {
         Self {
             validator_us:      Timer::new(),
             small_load_us:     Timer::new(),
+            complete_load_us:  Timer::new(),
             history_probe_us:  Timer::new(),
             stale_scope_us:    Timer::new(),
             stale_comparisons: StaleComparisons {
@@ -231,6 +233,9 @@ pub(crate) enum Interval<'a> {
 }
 
 impl Timer {
+    #[cfg(test)]
+    pub(crate) fn finished_intervals(&self) -> u64 { self.finished.load(Ordering::Acquire) }
+
     pub(crate) fn start(&self) -> Interval<'_> {
         if let Admission::Accepted(timer) = self.begin() {
             Interval::Running {
@@ -397,21 +402,49 @@ mod tests {
     use serde::Serialize;
     use serde_json::to_vec;
 
+    use super::ComparisonPass;
+    use super::Counter;
     use super::NamedStep;
     use super::RecordWork;
+    use super::TargetUse;
+    use super::Timer;
     use crate::constants::MAX_COUNTER_UPDATES;
     use crate::constants::MAX_TIMER_INTERVALS;
     use crate::ids::GitObjectId;
+    use crate::ids::ReservationId;
+    use crate::ledger::JournalOperation;
+    use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationScope;
     use crate::ledger::ReservationScopeSet;
+    use crate::ledger::ScopeKind;
     use crate::pass_times::PassTimes;
     use crate::reconcile;
     use crate::reservation::MergeExtent;
+    use crate::reservation::ReservationRunStatus;
 
     #[derive(Serialize)]
     struct MeasuredCall<'a> {
         #[serde(skip_serializing_if = "RecordWork::absent")]
         record_work: &'a RecordWork,
+    }
+
+    #[test]
+    fn incomplete_interval_and_excess_counter_update_give_null() -> Result<(), Box<dyn Error>> {
+        PassTimes::enable();
+        let timer = Timer::new();
+        let interval = timer.start();
+        assert!(serde_json::to_value(&timer)?.is_null());
+        drop(interval);
+        assert!(serde_json::to_value(&timer)?.is_u64());
+
+        let counter = Counter::new();
+        for _ in 0..MAX_COUNTER_UPDATES {
+            counter.begin().applied(0, 1);
+        }
+        assert_eq!(serde_json::to_value(&counter)?, MAX_COUNTER_UPDATES);
+        counter.begin().applied(0, 1);
+        assert!(serde_json::to_value(&counter)?.is_null());
+        Ok(())
     }
 
     #[test]
@@ -436,6 +469,72 @@ mod tests {
         let share = MergeExtent::NotDerived {
             protection: ReservationScopeSet::try_from(protected)?,
         };
+        measure_record_cost("", Duration::from_micros(300), |pass| {
+            for target in &targets {
+                let (_, mut usage) = pass.target(|| black_box(target));
+                pass.candidate(&mut usage, || {
+                    reconcile::measured_protection(&share, &scopes)
+                });
+            }
+        })
+    }
+
+    #[test]
+    fn added_cost_of_record_work_on_the_long_way_is_below_400_microseconds()
+    -> Result<(), Box<dyn Error>> {
+        PassTimes::enable();
+        let mut reserved = Vec::new();
+        let mut protected = Vec::new();
+        for index in 0..19 {
+            reserved.push(ReservationScope::file(
+                format!("src/file{index}.rs").parse()?,
+            ));
+        }
+        reserved.push(ReservationScope {
+            path: "src/lib".parse()?,
+            kind: ScopeKind::Tree,
+        });
+        for index in 0..20 {
+            let folder = if index < 10 { "src" } else { "src/lib" };
+            protected.push(ReservationScope::file(
+                format!("{folder}/other{index}.rs").parse()?,
+            ));
+        }
+        let scopes = ReservationScopeSet::try_from(reserved)?;
+        let share = MergeExtent::NotDerived {
+            protection: ReservationScopeSet::try_from(protected)?,
+        };
+        let mut targets = Vec::new();
+        let mut operations = Vec::new();
+        for _ in 0..80 {
+            let reservation_id = ReservationId::new();
+            targets.push(reservation_id);
+            let observed = ObservedReservation {
+                reservation_id,
+                run_status: ReservationRunStatus::Editing,
+            };
+            operations.push(JournalOperation::HolderMergeExtentObserved {
+                extent:       share.clone(),
+                reservations: observed.into(),
+            });
+        }
+        measure_record_cost(", long way", Duration::from_micros(400), |pass| {
+            for &target in &targets {
+                let (id, mut usage) = pass.target(|| black_box(target));
+                pass.candidate(&mut usage, || {
+                    reconcile::planned_merge_extent(id, &operations)
+                        .is_some_and(|extent| reconcile::measured_protection(extent, &scopes))
+                });
+                assert!(matches!(usage, TargetUse::ProtectedOnly(_)));
+            }
+        })
+    }
+
+    fn measure_record_cost(
+        case: &str,
+        limit: Duration,
+        candidates: impl Fn(&mut ComparisonPass<'_>),
+    ) -> Result<(), Box<dyn Error>> {
         let mut smallest = Duration::MAX;
         for _ in 0..8 {
             let start = clock_gettime(ClockId::ThreadCPUTime);
@@ -446,6 +545,7 @@ mod tests {
                 NamedStep::start(now).finish(now);
                 drop(validator);
                 drop(work.small_load_us.start());
+                drop(work.complete_load_us.start());
                 drop(work.history_probe_us.start());
                 drop(work.stale_scope_us.start());
                 drop(work.conclude_us.start());
@@ -458,22 +558,17 @@ mod tests {
                 work.tail_records.begin().applied(0, size);
             }
             let mut pass = work.comparisons();
-            for target in &targets {
-                let (_, mut usage) = pass.target(|| black_box(target));
-                pass.candidate(&mut usage, || {
-                    reconcile::measured_protection(&share, &scopes)
-                });
-            }
+            candidates(&mut pass);
             pass.finish();
             black_box(to_vec(&MeasuredCall { record_work: &work })?);
             let elapsed = Duration::try_from(clock_gettime(ClockId::ThreadCPUTime) - start)?;
             smallest = smallest.min(elapsed);
         }
         println!(
-            "Added processor time for the record numbers of one call = {} µs",
+            "Added processor time for the record numbers of one call{case} = {} µs",
             smallest.as_micros()
         );
-        assert!(smallest < Duration::from_micros(300));
+        assert!(smallest < limit);
         Ok(())
     }
 }

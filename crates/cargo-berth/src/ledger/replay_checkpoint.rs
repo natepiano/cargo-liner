@@ -700,10 +700,13 @@ impl DeferredReplay {
             history: ReplayHistory::Complete,
         };
         match self.appended {
-            Some(tail) => replay
-                .extended_over(&tail.bytes)
-                .ok()
-                .map(|(replay, _)| replay),
+            Some(tail) => {
+                let before = replay.record_count;
+                let fold = RECORD_WORK.tail_records.begin();
+                let (replay, _) = replay.extended_over(&tail.bytes).ok()?;
+                fold.applied(before, replay.record_count);
+                Some(replay)
+            },
             None => Some(replay),
         }
     }

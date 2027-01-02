@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn added_cost_of_one_pass_is_less_than_one_millisecond() -> io::Result<()> {
+    fn added_cost_of_one_pass_is_below_600_microseconds() -> io::Result<()> {
         PassTimes::enable();
         drop(DecisionTime::start());
         let mut smallest = Duration::MAX;
@@ -634,7 +634,7 @@ mod tests {
             smallest.as_micros(),
             largest.as_micros()
         );
-        assert!(smallest < Duration::from_millis(1));
+        assert!(smallest < Duration::from_micros(600));
         Ok(())
     }
 }

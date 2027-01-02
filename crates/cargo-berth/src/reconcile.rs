@@ -1,6 +1,7 @@
 //! Shared liveness, evidence, retention-ref, and marker reconciliation.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -2519,8 +2520,8 @@ pub(crate) fn reconcile_for_check(
 /// again when it read a reservation set without a fact that it needed.
 ///
 /// `observe` also names the files that decide how much status each other worktree must give. The
-/// reconciliation holds the mutation lock while it waits for this answer, so `observe` must not
-/// take that lock.
+/// reconciliation usually waits without the mutation lock. After repeated conflicts, it can
+/// wait with the lock. Do not acquire that lock in `observe`.
 pub(crate) fn reconcile_for_drift<ConcurrentObservation>(
     invocation_directory: &Path,
     mut observe: impl FnMut(
@@ -8636,12 +8637,13 @@ fn append_stale_unchanged_releases(
             continue;
         };
         let root = current_worktree_root(reservation, &plan.operations).as_ref();
+        let share = LazyCell::new(|| stale_reservation_share(reservation, &plan.operations));
         let Ok(ScopeChangeEvidence::Unchanged(evidence)) =
-            checks.target_changes(reservation, &plan.operations, root, target, head)
+            checks.target_changes(reservation, || *share, root, target, head)
         else {
             continue;
         };
-        let share = stale_reservation_share(reservation, &plan.operations);
+        let share = *share;
         if share.protects_any(reservation.scopes()) {
             continue;
         }
@@ -8721,12 +8723,25 @@ fn stale_reservation_share<'a>(
     planned_merge_extent(reservation.id(), operations).unwrap_or_else(|| reservation.merge_extent())
 }
 
-/// Check the first protected scope before building an index for the measurement.
+/// Check containment without a second `ScopeContainmentIndex`.
+///
+/// Only a tree contains other paths, so each other match is an equal scope.
 pub(super) fn measured_protection(share: &MergeExtent, scopes: &ReservationScopeSet) -> bool {
     let ReservationProtection::Protected(protected) = share.protection() else {
         return false;
     };
-    scopes.as_slice().contains(protected.first_and_rest().0) || share.protects_any(scopes)
+    let scopes = scopes.as_slice();
+    let mut trees = scopes.iter().filter(|scope| scope.kind == ScopeKind::Tree);
+    trees.any(|tree| {
+        // Reject a missing prefix before `ReservationScope::contains` compares path components.
+        protected.as_slice().iter().any(|candidate| {
+            candidate.path.as_str().starts_with(tree.path.as_str())
+                && tree.contains(candidate, PathCase::Sensitive)
+        })
+    }) || protected
+        .as_slice()
+        .iter()
+        .any(|candidate| scopes.contains(candidate))
 }
 
 type TargetChanges = (Result<HolderScopeChanges, String>, TargetUse);
@@ -8739,10 +8754,10 @@ struct StaleScopeChecks<'a> {
 }
 
 impl StaleScopeChecks<'_> {
-    fn target_changes(
+    fn target_changes<'share>(
         &mut self,
         reservation: &Reservation,
-        operations: &[JournalOperation],
+        share: impl FnOnce() -> &'share MergeExtent,
         root: &Path,
         target: &GitObjectId,
         head: &GitObjectId,
@@ -8754,12 +8769,8 @@ impl StaleScopeChecks<'_> {
                 self.comparisons
                     .target(|| HolderScopeChanges::observe(self.repository, root, target, head))
             });
-        self.comparisons.candidate(usage, || {
-            measured_protection(
-                stale_reservation_share(reservation, operations),
-                reservation.scopes(),
-            )
-        });
+        self.comparisons
+            .candidate(usage, || measured_protection(share(), reservation.scopes()));
         observation
             .as_ref()
             .map(|changes| changes.for_scopes(reservation.scopes(), self.path_case))
@@ -8787,7 +8798,7 @@ impl StaleScopeChecks<'_> {
 }
 
 /// The merge extent this plan already records for a reservation, if it observes one.
-fn planned_merge_extent(
+pub(super) fn planned_merge_extent(
     reservation_id: ReservationId,
     operations: &[JournalOperation],
 ) -> Option<&MergeExtent> {
@@ -10447,6 +10458,10 @@ mod tests {
             assert_eq!(comparisons["protected_count"], passes);
         }
 
+        assert_protection_matches_decision()
+    }
+
+    fn assert_protection_matches_decision() -> Result<(), Box<dyn Error>> {
         let inside = ReservationScope::file("inside.rs".parse()?);
         let outside = ReservationScope::file("outside.rs".parse()?);
         let share = MergeExtent::NotDerived {
@@ -10454,8 +10469,29 @@ mod tests {
         };
         assert!(super::measured_protection(
             &share,
-            &ReservationScopeSet::from(inside)
+            &ReservationScopeSet::from(inside.clone())
         ));
+        let folder = ReservationScope {
+            path: "src".parse()?,
+            kind: ScopeKind::Tree,
+        };
+        let file = ReservationScope::file("src/lib.rs".parse()?);
+        let child = MergeExtent::NotDerived {
+            protection: file.clone().into(),
+        };
+        let parent = MergeExtent::NotDerived {
+            protection: folder.clone().into(),
+        };
+        for (extent, reserved, expected) in [
+            (&child, folder, true),
+            (&parent, file.clone(), false),
+            (&share, inside, true),
+            (&share, file, false),
+        ] {
+            let scopes = ReservationScopeSet::from(reserved);
+            assert_eq!(extent.protects_any(&scopes), expected);
+            assert_eq!(super::measured_protection(extent, &scopes), expected);
+        }
         Ok(())
     }
 

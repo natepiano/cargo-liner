@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Slow calls report checkpoint loads, journal reads, transaction times and target comparisons for stale reservations (List 7534).
   They show how many comparisons cover only reservations with protected work.
+  Edit hooks report the time to complete a deferred load and count both replays of the journal tail.
 
 - Slow calls report how long holder readers wait for the process lock, a processor and shared file results (List 7534).
 

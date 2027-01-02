@@ -1266,7 +1266,10 @@ impl Ledger {
                 ))?,
                 deferred.reservation_replay().core.end_offset,
             ) == JournalReplaySourceStatus::Current
-            && let Some(replay) = deferred.complete()
+            && let Some(replay) = {
+                let _load = RECORD_WORK.complete_load_us.start();
+                deferred.complete()
+            }
         {
             return Ok(JournalPreparation {
                 replay,
@@ -1403,8 +1406,11 @@ impl Ledger {
             self.retain_preparation(RetainedPreparation::Deferred(preparation));
             return Ok(None);
         };
+        // Declare the timer first so early returns release the lock before the timer stops.
+        let _conclusion;
         let lock = MutationLock::acquire(&self.paths.lock, MUTATING_VERB_CONTENTION_TOLERANCE)
             .map_err(LedgerError::from)?;
+        _conclusion = RECORD_WORK.conclude_us.start();
         if !preparation.is_current(&self.paths, repository)?
             || plan.mappings != SessionMappingVersion::read(&self.paths.directory)?
         {
@@ -1460,12 +1466,10 @@ impl Ledger {
         let replay = preparation.deferred.reservation_replay();
         let position = ReplayPosition::from(&replay.core);
         let mappings = SessionMappingVersion::read(&self.paths.directory)?;
-        let Some((operation, action)) = replay
-            .reservations
-            .as_ref()
-            .ok()
-            .and_then(|facts| validate(facts, position))
-        else {
+        let Some((operation, action)) = replay.reservations.as_ref().ok().and_then(|facts| {
+            let _validator = RECORD_WORK.validator_us.start();
+            validate(facts, position)
+        }) else {
             return Ok(None);
         };
         let JournalOperation::Claim {
@@ -3174,7 +3178,9 @@ mod tests {
     use crate::ledger::worktree_context::WorktreeContext;
     use crate::output::CommandVerb;
     use crate::output::OutputEnvelope;
+    use crate::pass_times::PassTimes;
     use crate::reconcile::ReconcileError;
+    use crate::record_times::RECORD_WORK;
     use crate::reservation::HolderMergeExtentCoverage;
     use crate::reservation::KeptWork;
     use crate::reservation::KeptWorkRelease;
@@ -3759,6 +3765,40 @@ mod tests {
             },
         };
         assert_eq!(git::reference_lookup(root, &reference)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_checks_time_the_first_scoped_claim_and_count_both_tail_replays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let claim = ordering_claim(root, ReservationId::new(), TestClaimOrdering::Unordered);
+        Ledger::initialize(root)?;
+        let writer = Ledger::open(root)?;
+        sibling_style_validator::append_bypass(&writer)?;
+        writer.write_replay_checkpoint_for_test()?;
+        let context = WorktreeContext::discover(root)?;
+        let ledger = Ledger::for_edit_check(&context);
+        ledger.with_validated_reservation_facts(|_, _| ())?;
+        PassTimes::enable();
+        let result = ledger.try_append_scoped_claim(
+            WorktreeId::new(),
+            CoordinationRunId::new(),
+            |_, _| Some((claim, ())),
+            |(), _| (),
+        )?;
+        assert_eq!(result, Some(()));
+        assert_eq!(RECORD_WORK.validator_us.finished_intervals(), 1);
+        assert_eq!(RECORD_WORK.conclude_us.finished_intervals(), 1);
+
+        // The next edit check reads the claim as the only record after the checkpoint.
+        let next = Ledger::for_edit_check(&context);
+        next.with_validated_reservation_facts(|_, _| ())?;
+        assert_eq!(serde_json::to_value(&RECORD_WORK.tail_records)?, 1);
+        next.take_or_prepare_journal(next.repository_identity()?, CheckpointPolicy::BestEffort)?;
+        assert_eq!(RECORD_WORK.complete_load_us.finished_intervals(), 1);
+        assert_eq!(serde_json::to_value(&RECORD_WORK.tail_records)?, 2);
         Ok(())
     }
 

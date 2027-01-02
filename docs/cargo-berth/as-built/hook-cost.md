@@ -1209,7 +1209,14 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   The Git and status totals can include overlapping intervals. Do not add them to the step times.
 
 - `record_work` reports totals for one call that loads the record. Other calls omit it.
-  - `validator_us` measures the decision. It includes `stale_scope_us` for checks of stale reservations.
+  - `validator_us` measures the decision, including the first scoped claim in an edit hook.
+    It includes `stale_scope_us` for checks of stale reservations.
+    Both timers exclude each active nested step and all the work inside it.
+    Gate calls use their own set of steps.
+    The active `Reconciliation` step includes the work of `HolderWorktrees` and `MergeEvidence`.
+    Thus `validator_us` excludes that work even when the gate reports no separate steps for it.
+    Gate reconciliation defers stale releases, so it does not start `stale_scope_us`.
+    Do not compare these times across gate calls and commands.
   - `stale_comparisons` counts comparisons of stale reservations and sums their elapsed time in microseconds.
     - `target_count` and `target_us` cover comparisons of the target commit with the holder commit.
       Each pass shares one result per worktree root and commit pair.
@@ -1218,15 +1225,22 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
     The protected time estimates possible savings. It does not prove a speed increase.
     An unfinished pass gives `null` for the object. These totals have no comparison limit.
   - `conclude_us` covers the transaction body, lock release, replay disposal and report construction.
+    For a scoped claim, `conclude_us` starts after lock acquisition and includes lock release.
     `compaction_us` covers the compaction check and any compaction.
     These transaction times exclude nested named steps.
   - `small_load_us` measures the partial drift load before replay of the tail.
+    `complete_load_us` measures how long an edit check takes to complete a deferred load.
+    It includes the remaining checkpoint parts and the second replay of the tail.
+    It is zero if the check needs no completion.
     `history_probe_us` measures the separate check for missing history.
   - `checkpoint_loads` counts decode attempts, including failures and history probes.
     `checkpoint_bytes` gives the largest verified checkpoint length.
     If the call verifies no checkpoint, `checkpoint_bytes` is `null`.
   - `tail_bytes` counts journal bytes, including incomplete final records.
-    `tail_records` counts complete records that replay applies. Retries count each read again.
+    `tail_records` counts each application of a complete record. The second replay counts the same records again.
+    Retries count each read again.
+    During an edit check, an incursion or its resolution in the tail stops deferred reservation replay.
+    The edit check then loads the complete state and reports `null` for `tail_records`.
     If compaction reads a tail that names removed history, `tail_bytes` excludes that read.
     A failed or unfinished read gives `null` for `tail_bytes`. A failed or unfinished replay gives `null` for `tail_records`.
     Proposed appends and history probes add no records.
@@ -1268,13 +1282,12 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 ### Cost at or below one second
 
 The recorder starts no Git process and writes nothing.
-The six record timers each read the clock twice per interval. They reuse step timestamps to exclude nested work.
+The seven record timers each read the clock twice per interval. They reuse step timestamps to exclude nested work.
 Four counters use existing lengths and record counts. The recorder adds no file read, no file scan and no lock.
 For stale reservations, the recorder reads the clock twice per target comparison.
-For each target key, the recorder searches the planned operations for each candidate.
-It compares the first protected scope with the reserved scopes.
-It runs the full containment search only if no reserved scope matches that scope exactly.
-It stops these searches for that key at the first unprotected reservation.
+The recorder and the decision share one search of the planned operations per candidate.
+The recorder checks reserved scopes directly until one contains a protected scope.
+It stops these checks for a target key at the first unprotected reservation.
 Each holder reader opens `/proc/thread-self/schedstat` once on Linux.
 The reader reads the second number when it starts and finishes.
 The recorder takes raw scheduler samples before and after `gix::open_opts` under the process lock.
@@ -1283,7 +1296,8 @@ The recorder parses the samples, calculates durations and updates counters outsi
 Each reader and each status index read add four clock reads.
 Each process lock adds three clock reads. Reader setup and repository opens add two processor clock reads each.
 Each wait for shared files adds two clock reads.
-The pass runs inside the journal transaction, so the mutation lock covers the added time.
+The program usually prepares the pass without the mutation lock.
+Only repeated conflicts cause it to prepare the pass under the lock.
 Readers keep local totals. The caller combines them after the joins and takes the recorder mutex once.
 Other threads update three atomic counters for each process lock.
 The recorder reads two clocks at the start of the call and one at the end.
