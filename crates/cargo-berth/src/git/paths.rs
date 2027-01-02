@@ -1781,6 +1781,7 @@ mod tests {
     use super::timing::SlowLog;
     use super::unlanded_commit_paths_fit;
     use crate::git;
+    use crate::git::MergePurpose;
     use crate::git::RepositorySnapshot;
     use crate::git::ScopedPatchComparison;
     use crate::git::constants::HISTORY_LOG_DIRECTORY;
@@ -1961,7 +1962,9 @@ mod tests {
                 let repository = RepositorySnapshot::discover(root)?;
                 for (head, processes) in [(&ids[2], 1), (&ids[3], 0)] {
                     assert_eq!(
-                        repository.unmerged_branch_paths(root, &ids[1], head)?.1,
+                        repository
+                            .unmerged_branch_paths(root, &ids[1], head, MergePurpose::HolderFiles)?
+                            .1,
                         processes
                     );
                 }
@@ -1970,7 +1973,11 @@ mod tests {
                 assert_eq!(live["merge_tree_requests"], 2);
                 assert!(live["merge_tree_ms"].is_u64());
                 let next = RepositorySnapshot::discover(root)?;
-                assert_eq!(next.unmerged_branch_paths(root, &ids[1], &ids[2])?.1, 0);
+                assert_eq!(
+                    next.unmerged_branch_paths(root, &ids[1], &ids[2], MergePurpose::HolderFiles)?
+                        .1,
+                    0
+                );
                 let saved = serde_json::to_value(timing::FinishedGit::snapshot())?;
                 assert_eq!(saved["merge_tree_requests"], 2);
                 assert_eq!(saved["merge_tree_ms"], live["merge_tree_ms"]);
@@ -2086,6 +2093,7 @@ mod tests {
             &directory,
             &fixture.phase_start_head,
             &head,
+            MergePurpose::HolderFiles,
         )?;
         assert_eq!(paths, vec![PRIMARY_PATH.parse::<ReservationScopePath>()?]);
         assert_eq!(starts, 1);

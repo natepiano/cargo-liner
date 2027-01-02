@@ -17,18 +17,22 @@ use crate::holder_times::ReaderTime;
 use crate::ids::GitObjectId;
 use crate::ledger::FullRefName;
 use crate::ledger::IntegrationTarget;
+use crate::record_times::HolderGroups;
 
 static TIMES: OnceLock<Mutex<PassTimes>> = OnceLock::new();
 
 #[derive(Default)]
 pub(crate) struct PassTimes {
-    passes:       Vec<Pass>,
-    holder_reads: Vec<HolderReads>,
-    remote_reads: Vec<RemoteRead>,
+    holder_groups: HolderGroups,
+    passes:        Vec<Pass>,
+    holder_reads:  Vec<HolderReads>,
+    remote_reads:  Vec<RemoteRead>,
 }
 
 #[derive(Default, Serialize)]
 pub(crate) struct PassSnapshot {
+    #[serde(skip_serializing_if = "HolderGroups::is_empty")]
+    holder_groups:           HolderGroups,
     passes:                  Vec<RecordedPass>,
     #[serde(skip)]
     pub(crate) holder_reads: Vec<HolderReads>,
@@ -49,9 +53,10 @@ impl PassTimes {
         Self::lock().map_or_default(|times| {
             let now = Instant::now();
             PassSnapshot {
-                passes:       times.passes.iter().map(|pass| pass.record(now)).collect(),
-                remote_reads: times.remote_reads.clone(),
-                holder_reads: times
+                holder_groups: times.holder_groups.clone(),
+                passes:        times.passes.iter().map(|pass| pass.record(now)).collect(),
+                remote_reads:  times.remote_reads.clone(),
+                holder_reads:  times
                     .holder_reads
                     .iter()
                     .filter(|reads| {
@@ -61,6 +66,12 @@ impl PassTimes {
                     .collect(),
             }
         })
+    }
+
+    pub(crate) fn holder_groups(update: impl FnOnce(&mut HolderGroups)) {
+        if let Some(mut times) = Self::lock() {
+            update(&mut times.holder_groups);
+        }
     }
 
     pub(crate) fn record_holders(reads: ReaderTime) {

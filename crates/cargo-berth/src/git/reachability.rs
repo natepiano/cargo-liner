@@ -3539,7 +3539,12 @@ mod tests {
         );
         let snapshot = crate::git::RepositorySnapshot::discover(fixture.root())?;
         assert_eq!(
-            snapshot.unmerged_branch_paths(&missing_root, &head, &head)?,
+            snapshot.unmerged_branch_paths(
+                &missing_root,
+                &head,
+                &head,
+                MergePurpose::HolderFiles
+            )?,
             (Vec::new(), 0)
         );
         assert_eq!(

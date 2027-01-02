@@ -836,6 +836,7 @@ mod cost_tests {
     use crate::gate::ReferenceTransactionPhase;
     use crate::git::CommandDeadlineExt as _;
     use crate::git::FailedGitRead;
+    use crate::git::MergePurpose;
     use crate::git::RepositorySnapshot;
     use crate::git::TestProcessGroup;
     use crate::hook::pre_tool_use;
@@ -2544,10 +2545,20 @@ mod cost_tests {
             .bounded_status()?;
         assert!(status.success());
         let head = repository.fresh_observation().head_object_id()?.clone();
-        let (expected, queries) = repository.unmerged_branch_paths(root.path(), &trunk, &head)?;
+        let (expected, queries) = repository.unmerged_branch_paths(
+            root.path(),
+            &trunk,
+            &head,
+            MergePurpose::Containment,
+        )?;
         assert_eq!(queries, 1);
         let next_pass = check_repository_observation(&repository);
-        let (observed, queries) = next_pass.unmerged_branch_paths(root.path(), &trunk, &head)?;
+        let (observed, queries) = next_pass.unmerged_branch_paths(
+            root.path(),
+            &trunk,
+            &head,
+            MergePurpose::Containment,
+        )?;
         assert_eq!(observed, expected);
         assert_eq!(queries, 0, "one merge-tree per pair for the entire check");
         Ok(())

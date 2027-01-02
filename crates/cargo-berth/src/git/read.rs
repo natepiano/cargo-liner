@@ -1966,6 +1966,7 @@ mod tests {
     use crate::fixtures::FixtureCommand;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
+    use crate::git::MergePurpose;
     use crate::git::SpawnContention;
     use crate::git::child::ChildProcess;
     use crate::git::command;
@@ -2493,7 +2494,12 @@ mod tests {
             let shortcut = RepositorySnapshot::discover(fixture.root())?;
             let (dirty, _) = shortcut.dirty_file_remainders(acting, holder, &[&path])?;
             let full = RepositorySnapshot::discover(fixture.root())?;
-            let (merged, _) = full.unmerged_branch_paths(fixture.root(), acting, holder)?;
+            let (merged, _) = full.unmerged_branch_paths(
+                fixture.root(),
+                acting,
+                holder,
+                MergePurpose::Containment,
+            )?;
             assert_eq!(
                 dirty.contains(&path),
                 merged.contains(&path),

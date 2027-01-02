@@ -13,7 +13,11 @@ use serde::ser::SerializeStruct as _;
 use crate::constants::MAX_COUNTER_UPDATES;
 use crate::constants::MAX_TIMER_INTERVALS;
 use crate::ids::JournalByteOffset;
+use crate::ids::ReservationId;
 use crate::pass_times::PassTimes;
+use crate::reservation::LeftClaimBranch;
+use crate::reservation::MergeExtent;
+use crate::reservation::MergeExtentKey;
 
 pub(crate) static RECORD_WORK: RecordWork = RecordWork::new();
 
@@ -305,6 +309,115 @@ impl ComparisonSum {
     fn micros(&self) -> u64 { self.nanos.load(Ordering::Acquire) / 1000 }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComparisonReason {
+    TargetOnly,
+    Other,
+}
+
+impl ComparisonReason {
+    pub(crate) fn for_group<'a>(
+        current: &MergeExtentKey,
+        shares: impl IntoIterator<Item = (&'a MergeExtent, Option<&'a LeftClaimBranch>)>,
+    ) -> Self {
+        if shares
+            .into_iter()
+            .all(|(extent, left)| extent.only_target_changed(current, left))
+        {
+            Self::TargetOnly
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HolderGroups {
+    started:     u64,
+    target_only: u64,
+    other:       u64,
+    selection:   GroupSelection,
+}
+
+#[derive(Clone, Default)]
+enum GroupSelection {
+    #[default]
+    Unspecified,
+    AwaitingDrift(Vec<Vec<ReservationId>>),
+    Requested {
+        ids:             Vec<ReservationId>,
+        outside_request: u64,
+    },
+}
+
+impl HolderGroups {
+    pub(crate) const fn is_empty(&self) -> bool { self.started == 0 }
+
+    pub(crate) fn start(&mut self) { self.started += 1; }
+
+    pub(crate) fn await_drift(&mut self) {
+        self.selection = GroupSelection::AwaitingDrift(Vec::new());
+    }
+
+    pub(crate) fn finish(&mut self, reason: ComparisonReason, group: Vec<ReservationId>) {
+        match reason {
+            ComparisonReason::TargetOnly => self.target_only += 1,
+            ComparisonReason::Other => self.other += 1,
+        }
+        match &mut self.selection {
+            GroupSelection::Unspecified => {},
+            GroupSelection::AwaitingDrift(groups) => groups.push(group),
+            GroupSelection::Requested {
+                ids,
+                outside_request,
+            } => {
+                if group.iter().all(|id| !ids.contains(id)) {
+                    *outside_request += 1;
+                }
+            },
+        }
+    }
+
+    pub(crate) fn select(&mut self, ids: Vec<ReservationId>) {
+        if ids.is_empty() {
+            self.selection = GroupSelection::Unspecified;
+            return;
+        }
+        let mut outside_request = 0;
+        if let GroupSelection::AwaitingDrift(groups) = &self.selection {
+            for group in groups {
+                if group.iter().all(|id| !ids.contains(id)) {
+                    outside_request += 1;
+                }
+            }
+        }
+        self.selection = GroupSelection::Requested {
+            ids,
+            outside_request,
+        };
+    }
+}
+
+impl Serialize for HolderGroups {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Each completed comparison contributes to exactly one count.
+        if self.started != self.target_only + self.other {
+            return serializer.serialize_none();
+        }
+        let selected = matches!(self.selection, GroupSelection::Requested { .. });
+        let mut totals = serializer.serialize_struct("HolderGroups", 2 + usize::from(selected))?;
+        totals.serialize_field("target_only", &self.target_only)?;
+        totals.serialize_field("other", &self.other)?;
+        if let GroupSelection::Requested {
+            outside_request, ..
+        } = &self.selection
+        {
+            totals.serialize_field("outside_request", outside_request)?;
+        }
+        totals.end()
+    }
+}
+
 struct StaleComparisons {
     started:   AtomicU64,
     finished:  AtomicU64,
@@ -389,24 +502,36 @@ impl ComparisonPass<'_> {
 mod tests {
     use std::error::Error;
     use std::hint::black_box;
+    use std::sync::Mutex;
+    use std::sync::PoisonError;
     use std::time::Duration;
     use std::time::Instant;
 
     use rustix::time::ClockId;
     use rustix::time::clock_gettime;
     use serde::Serialize;
+    use serde_json::json;
     use serde_json::to_vec;
 
+    use super::ComparisonReason;
+    use super::HolderGroups;
     use super::NamedStep;
     use super::RecordWork;
     use crate::constants::MAX_COUNTER_UPDATES;
     use crate::constants::MAX_TIMER_INTERVALS;
+    use crate::drift::WorkingTreeFingerprint;
+    use crate::git::FinishedGit;
+    use crate::git::MergePurpose;
     use crate::ids::GitObjectId;
+    use crate::ids::ReservationId;
     use crate::ledger::ReservationScope;
     use crate::ledger::ReservationScopeSet;
     use crate::pass_times::PassTimes;
     use crate::reconcile;
+    use crate::reservation::HolderMergeExtentCoverage;
+    use crate::reservation::LeftClaimBranch;
     use crate::reservation::MergeExtent;
+    use crate::reservation::MergeExtentKey;
 
     #[derive(Serialize)]
     struct MeasuredCall<'a> {
@@ -474,6 +599,139 @@ mod tests {
             smallest.as_micros()
         );
         assert!(smallest < Duration::from_micros(300));
+        Ok(())
+    }
+
+    fn current_key() -> Result<MergeExtentKey, Box<dyn Error>> {
+        Ok(MergeExtentKey {
+            trunk:             "1111111111111111111111111111111111111111".parse()?,
+            head:              "2222222222222222222222222222222222222222".parse()?,
+            working_tree:      WorkingTreeFingerprint {
+                tracked_paths:   Vec::new(),
+                untracked_paths: Vec::new(),
+            },
+            reservation_group: HolderMergeExtentCoverage::FullHolder,
+            left_branch:       None,
+        })
+    }
+
+    #[test]
+    fn group_reasons_and_requested_reservations() -> Result<(), Box<dyn Error>> {
+        let current = current_key()?;
+        let mut target = current.clone();
+        target.trunk = current.head.clone();
+        let mut holder = current.clone();
+        holder.head = current.trunk.clone();
+        let mut both = target.clone();
+        both.head = holder.head.clone();
+        let scopes = ReservationScopeSet::try_from(vec![ReservationScope::file("file".parse()?)])?;
+        let left = LeftClaimBranch {
+            tip:    "3333333333333333333333333333333333333333".parse()?,
+            scopes: scopes.clone(),
+        };
+        target.left_branch = Some(left.clone());
+        let protected = MergeExtent::Protected {
+            key:    target,
+            scopes: scopes.clone(),
+        };
+        let missing = MergeExtent::NotDerived { protection: scopes };
+        let requested = ReservationId::new();
+        let other = ReservationId::new();
+        let mut groups = HolderGroups::default();
+        groups.await_drift();
+        let mut release = HolderGroups::default();
+        release.select(vec![requested]);
+        for (extent, fresh, expected, ids) in [
+            (
+                protected,
+                Some(&left),
+                ComparisonReason::TargetOnly,
+                vec![other, requested],
+            ),
+            (
+                MergeExtent::Empty { key: holder },
+                None,
+                ComparisonReason::Other,
+                vec![requested],
+            ),
+            (
+                MergeExtent::Empty { key: both },
+                None,
+                ComparisonReason::Other,
+                vec![requested],
+            ),
+            (missing, None, ComparisonReason::Other, vec![other]),
+        ] {
+            let reason = ComparisonReason::for_group(&current, [(&extent, fresh)]);
+            assert_eq!(reason, expected);
+            release.start();
+            release.finish(reason, ids.clone());
+            groups.start();
+            groups.finish(reason, ids);
+            if expected == ComparisonReason::TargetOnly {
+                assert_eq!(serde_json::to_value(&release)?["outside_request"], 0);
+            }
+        }
+        let mut board = HolderGroups::default();
+        board.start();
+        assert!(serde_json::to_value(&board)?.is_null());
+        board.finish(ComparisonReason::TargetOnly, vec![other]);
+        assert_eq!(
+            serde_json::to_value(board)?,
+            json!({"target_only": 1, "other": 0})
+        );
+        groups.select(vec![requested]);
+        let expected = json!({"target_only": 1, "other": 3, "outside_request": 1});
+        assert_eq!(serde_json::to_value(groups)?, expected);
+        assert_eq!(serde_json::to_value(release)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn added_cost_of_merge_numbers_is_below_100_microseconds() -> Result<(), Box<dyn Error>> {
+        let current = current_key()?;
+        let mut old = current.clone();
+        old.trunk = current.head.clone();
+        let extent = MergeExtent::Empty { key: old };
+        let ids = (0..90).map(|_| ReservationId::new()).collect::<Vec<_>>();
+        let mut smallest = Duration::MAX;
+        for _ in 0..8 {
+            let start = clock_gettime(ClockId::ThreadCPUTime);
+            let recorder = Mutex::new((FinishedGit::EMPTY, HolderGroups::default()));
+            let lock = || recorder.lock().unwrap_or_else(PoisonError::into_inner);
+            lock().1.await_drift();
+            for id in &ids {
+                lock().1.start();
+                let reason = ComparisonReason::for_group(black_box(&current), [(&extent, None)]);
+                let group = vec![*id];
+                lock().1.finish(reason, group);
+            }
+            lock().1.select(vec![ids[0]]);
+            let purposes = [
+                MergePurpose::HolderFiles,
+                MergePurpose::Containment,
+                MergePurpose::PreviousClaim,
+                MergePurpose::ScopedPatch,
+                MergePurpose::Checkpoint,
+                MergePurpose::KeptCommitProof,
+                MergePurpose::ManualMerge,
+                MergePurpose::UncoveredWork,
+            ];
+            for index in 0..200 {
+                lock()
+                    .0
+                    .add_merge(purposes[index % purposes.len()], Duration::from_millis(1));
+            }
+            let record = lock().clone();
+            black_box(serde_json::to_vec(&record)?);
+            let elapsed = Duration::try_from(clock_gettime(ClockId::ThreadCPUTime) - start)?;
+            smallest = smallest.min(elapsed);
+        }
+        println!(
+            "Added processor time for merge numbers = {} µs",
+            smallest.as_micros()
+        );
+        assert!(smallest < Duration::from_micros(100));
         Ok(())
     }
 }

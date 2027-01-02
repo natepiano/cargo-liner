@@ -147,6 +147,8 @@ use crate::pass_times::DecisionTime;
 use crate::pass_times::PassReason;
 use crate::pass_times::PassTimes;
 use crate::record_times::ComparisonPass;
+use crate::record_times::ComparisonReason;
+use crate::record_times::HolderGroups;
 use crate::record_times::RECORD_WORK;
 use crate::record_times::TargetUse;
 use crate::reservation;
@@ -461,10 +463,7 @@ struct MergeExtentGitCost {
 enum HolderComparison {
     #[default]
     Reused,
-    New {
-        target_only: bool,
-        ids:         Vec<ReservationId>,
-    },
+    New(Vec<ReservationId>),
 }
 
 /// The records that a reconciled replay holds for coordination readers.
@@ -2457,7 +2456,7 @@ fn holder_commit_protection_is_disjoint(
     };
     let is_disjoint = |tip: &GitObjectId, purpose| {
         repository
-            .compare_branch(reservation.worktree_root().as_ref(), trunk, tip, purpose)
+            .unmerged_branch_paths(reservation.worktree_root().as_ref(), trunk, tip, purpose)
             .is_ok_and(|(paths, _)| {
                 paths
                     .into_iter()
@@ -2556,6 +2555,7 @@ where
             let observation_reservations = Arc::clone(&observed.reservations);
             let repository = git::RepositorySnapshot::new(worktree_context.clone());
             let holder_read = OnceLock::new();
+            PassTimes::holder_groups(HolderGroups::await_drift);
             let (report, observation) = thread::scope(|scope| {
                 let observation_worker = scope.spawn(|| {
                     let _answer = ForeignHolderReadAnswer(&holder_read);
@@ -4518,6 +4518,8 @@ fn derive_merge_extents(
         planned,
         git_cost,
         |reservation, reservations, snapshot, planned, cost| {
+            // A failed read cannot confirm the evidence for a previous claim branch.
+            let mut reason = ComparisonReason::Other;
             let result = observe_merge_extent(
                 repository,
                 reservation,
@@ -4528,21 +4530,23 @@ fn derive_merge_extents(
                 cost,
             )
             .and_then(|extent| {
-                let left_work = observe_left_work(
-                    repository,
-                    &holder_group(reservation, reservations, snapshot),
-                    &extent,
-                    cost,
-                )
-                .map_err(HolderReadFailure::NotRead)?;
+                let holders = holder_group(reservation, reservations, snapshot);
+                let left_work = observe_left_work(repository, &holders, &extent, cost)
+                    .map_err(HolderReadFailure::NotRead)?;
+                if matches!(cost.comparison, HolderComparison::New(_))
+                    && let Some(key) = extent.last_observed_key()
+                {
+                    reason = ComparisonReason::for_group(
+                        key,
+                        holders
+                            .iter()
+                            .map(|holder| (holder.merge_extent(), left_work.get(&holder.id()))),
+                    );
+                }
                 Ok(HolderMergeProtection { extent, left_work })
             });
-            // A failed read cannot exclude work on a previous claim branch.
-            if let HolderComparison::New { target_only, ids } = take(&mut cost.comparison) {
-                let unchanged = result
-                    .as_ref()
-                    .is_ok_and(|holder| holder.left_work.is_empty());
-                git::record_holder_group(target_only && unchanged, ids);
+            if let HolderComparison::New(ids) = take(&mut cost.comparison) {
+                PassTimes::holder_groups(|groups| groups.finish(reason, ids));
             }
             result
         },
@@ -5134,19 +5138,18 @@ fn observe_merge_extent(
         // complete surface again under the current declarations.
         return Ok(inputs.combined_extent(key));
     }
-    git_cost.comparison = HolderComparison::New {
-        target_only: inputs
-            .reservations
-            .iter()
-            .all(|holder| holder.merge_extent().only_target_changed(&key)),
-        ids:         inputs
-            .reservations
-            .iter()
-            .map(|holder| holder.id())
-            .collect(),
-    };
+    if PassTimes::enabled() {
+        PassTimes::holder_groups(HolderGroups::start);
+        git_cost.comparison = HolderComparison::New(
+            inputs
+                .reservations
+                .iter()
+                .map(|holder| holder.id())
+                .collect(),
+        );
+    }
     let (committed_paths, path_queries) = repository
-        .unmerged_branch_paths(root.as_ref(), trunk, head)
+        .unmerged_branch_paths(root.as_ref(), trunk, head, MergePurpose::HolderFiles)
         .map_err(|error| {
             HolderReadFailure::NotRead(FailedGitRead::Diagnostic(format!(
                 "Cannot compare merge paths from {head} into {trunk}: {error}"
@@ -5187,7 +5190,7 @@ fn observe_left_work(
             continue;
         };
         let (paths, path_queries) = repository
-            .compare_branch(root, &key.trunk, &tip, MergePurpose::PreviousClaim)
+            .unmerged_branch_paths(root, &key.trunk, &tip, MergePurpose::PreviousClaim)
             .map_err(|error| FailedGitRead::from(&error))?;
         git_cost.path_queries += path_queries;
         let landing_scopes = holder.landing_scopes();
@@ -5201,7 +5204,7 @@ fn observe_left_work(
             continue;
         }
         let (missing, path_queries) = repository
-            .compare_branch(root, &key.head, &tip, MergePurpose::PreviousClaim)
+            .unmerged_branch_paths(root, &key.head, &tip, MergePurpose::PreviousClaim)
             .map_err(|error| FailedGitRead::from(&error))?;
         git_cost.path_queries += path_queries;
         scopes.retain(|scope| missing.contains(&scope.path));
@@ -8038,6 +8041,7 @@ fn plan_shrink_has_committed_work(
         repository.repository_root(),
         reservation.phase_start_head().as_ref(),
         &key.head,
+        MergePurpose::HolderFiles,
     ) else {
         return false;
     };

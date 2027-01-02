@@ -2449,6 +2449,7 @@ mod tests {
     use crate::gate::rewrite_map::RewriteMapPair;
     use crate::git;
     use crate::git::CommandDeadlineExt as _;
+    use crate::git::MergePurpose;
     use crate::git::RepositorySnapshot;
     use crate::git::command;
     use crate::git::command::GitCommandOutputAvailability;
@@ -2505,8 +2506,14 @@ mod tests {
             )?;
             fs::create_dir_all(root.join(".git/cargo-berth"))?;
             let repository = RepositorySnapshot::discover(root)?;
-            repository.unmerged_branch_paths(root, &ids[1], &ids[2])?;
+            repository.unmerged_branch_paths(root, &ids[1], &ids[2], MergePurpose::HolderFiles)?;
             drop(repository);
+            let first = serde_json::to_value(FinishedGit::snapshot())?;
+            assert_eq!(first["merge_tree_requests"], 1);
+            assert_eq!(
+                first["merge_tree_by_purpose"]["holder_files"]["merge_tree_requests"],
+                1
+            );
             assert!(matches!(
                 super::replay_protected_change(
                     root,
@@ -2530,7 +2537,11 @@ mod tests {
             }
             assert_eq!(live["merge_tree_requests"], 2);
             let next = RepositorySnapshot::discover(root)?;
-            assert_eq!(next.unmerged_branch_paths(root, &ids[1], &ids[2])?.1, 0);
+            assert_eq!(
+                next.unmerged_branch_paths(root, &ids[1], &ids[2], MergePurpose::HolderFiles)?
+                    .1,
+                0
+            );
             let saved = serde_json::to_value(FinishedGit::snapshot())?;
             assert_eq!(
                 saved["merge_tree_by_purpose"],
