@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::project::OwnerRepo;
+use crate::project::PullRequestHeadRepository;
 use crate::project::PullRequestInfo;
 use crate::project::PullRequestState;
 
@@ -35,16 +37,16 @@ pub(super) fn pull_request_info_from_node(node: GqlPullRequestNode) -> PullReque
         node.merge_state_status.as_deref(),
     );
     PullRequestInfo {
-        number:     node.number,
-        title:      node.title,
-        url:        node.url,
-        state:      pull_request_state,
-        head:       node.head_ref_name,
-        head_owner: node
+        number:          node.number,
+        title:           node.title,
+        url:             node.url,
+        state:           pull_request_state,
+        head:            node.head_ref_name,
+        head_repository: node
             .head_repository
-            .as_ref()
-            .map(|repo| repo.owner.login.clone()),
-        head_repo:  node.head_repository.map(|repo| repo.name),
-        base:       node.base_ref_name,
+            .map_or(PullRequestHeadRepository::Unavailable, |repo| {
+                PullRequestHeadRepository::Known(OwnerRepo::new(repo.owner.login, repo.name))
+            }),
+        base:            node.base_ref_name,
     }
 }

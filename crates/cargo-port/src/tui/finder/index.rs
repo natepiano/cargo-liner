@@ -14,6 +14,7 @@ use crate::project::OwnerRepo;
 use crate::project::Package;
 use crate::project::ProjectEntry;
 use crate::project::ProjectFields;
+use crate::project::PullRequestHeadRepository;
 use crate::project::PullRequestInfoAccess;
 use crate::project::RootItem;
 use crate::project::RustProject;
@@ -192,8 +193,10 @@ fn add_pull_request_items(
         let branch = pull_request.branch_label(&info.default_branch);
         let number = pull_request.number.to_string();
         let state_label = pull_request.state.label();
-        let head_owner = pull_request.head_owner.as_deref().unwrap_or("");
-        let head_repo = pull_request.head_repo.as_deref().unwrap_or("");
+        let (head_owner, head_repo) = match &pull_request.head_repository {
+            PullRequestHeadRepository::Known(repo) => (repo.owner(), repo.repo()),
+            PullRequestHeadRepository::Unavailable => ("", ""),
+        };
         let target = FinderTarget::PullRequest(PullRequestTarget {
             owner_repo: info.owner_repo.clone(),
             number:     pull_request.number,

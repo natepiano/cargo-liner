@@ -33,6 +33,7 @@ use crate::project::GitHubDescription;
 use crate::project::GitHubInfo;
 use crate::project::HeadBranch;
 use crate::project::PinnedCommit;
+use crate::project::PriorPullRequestData;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestInfo;
@@ -680,7 +681,7 @@ fn project_pull_request_section(app: &App, path: &Path) -> PullRequestSection {
             ..PullRequestSection::default()
         },
         |repo| match &repo.pr_data {
-            ProjectPrData::Loading(Some(info)) if !can_fetch => {
+            ProjectPrData::Loading(PriorPullRequestData::LastKnown(info)) if !can_fetch => {
                 section_from_pr_info(info, PullRequestSectionState::Stale, &check_polls)
             },
             data => build_pull_request_section(data, &check_polls),
@@ -700,20 +701,20 @@ fn build_pull_request_section(
         ProjectPrData::Loaded(info) => {
             section_from_pr_info(info, PullRequestSectionState::Loaded, pr_check_polls)
         },
-        ProjectPrData::Unavailable(unavailable) => unavailable.stale.as_ref().map_or_else(
-            || PullRequestSection {
+        ProjectPrData::Unavailable(unavailable) => match &unavailable.stale {
+            PriorPullRequestData::NoPriorResult => PullRequestSection {
                 state: PullRequestSectionState::Unavailable,
                 unavailable_reason: Some(unavailable.reason),
                 fetched_at: unavailable.fetched_at.clone(),
                 ..PullRequestSection::default()
             },
-            |info| {
+            PriorPullRequestData::LastKnown(info) => {
                 let mut section =
                     section_from_pr_info(info, PullRequestSectionState::Stale, pr_check_polls);
                 section.unavailable_reason = Some(unavailable.reason);
                 section
             },
-        ),
+        },
     }
 }
 
@@ -932,6 +933,7 @@ mod git_field_tests {
     use crate::project::Comparison;
     use crate::project::FirstCommit;
     use crate::project::ProjectPrUnavailable;
+    use crate::project::PullRequestHeadRepository;
     use crate::project::RemoteOwnerName;
     use crate::project::RemoteRepositoryName;
     use crate::project::ResolvedBranch;
@@ -947,14 +949,13 @@ mod git_field_tests {
     fn pull_request_fixture() -> ProjectPrInfo {
         ProjectPrInfo {
             open:           vec![PullRequestInfo {
-                number:     7,
-                title:      "Keep the page stable".to_string(),
-                url:        "https://github.com/acme/proof/pull/7".to_string(),
-                state:      crate::project::PullRequestState::Ready,
-                head:       "topic".to_string(),
-                head_owner: None,
-                head_repo:  None,
-                base:       "main".to_string(),
+                number:          7,
+                title:           "Keep the page stable".to_string(),
+                url:             "https://github.com/acme/proof/pull/7".to_string(),
+                state:           crate::project::PullRequestState::Ready,
+                head:            "topic".to_string(),
+                head_repository: PullRequestHeadRepository::Unavailable,
+                base:            "main".to_string(),
             }],
             default_branch: "main".to_string(),
             fetched_at:     "2026-11-08T12:00:00Z".to_string(),
@@ -972,7 +973,7 @@ mod git_field_tests {
         };
         let unavailable = ProjectPrUnavailable {
             reason:     PullRequestUnavailableReason::Network,
-            stale:      None,
+            stale:      PriorPullRequestData::NoPriorResult,
             fetched_at: PullRequestObservationTime::Unrecorded,
         };
         [
@@ -990,7 +991,7 @@ mod git_field_tests {
             ),
             (
                 ProjectPrData::Unavailable(ProjectPrUnavailable {
-                    stale: Some(info),
+                    stale: PriorPullRequestData::LastKnown(info),
                     ..unavailable
                 }),
                 PullRequestSectionState::Stale,
@@ -1098,7 +1099,7 @@ mod git_field_tests {
                 )?;
                 let loading = draw_pull_request_frame(
                     &mut app,
-                    ProjectPrData::Loading(None),
+                    ProjectPrData::Loading(PriorPullRequestData::NoPriorResult),
                     PullRequestSectionState::Loading,
                     dimensions,
                 )?;
@@ -1143,7 +1144,10 @@ mod git_field_tests {
                             remotes,
                             ..RepoInfo::default()
                         });
-                        for state in [ProjectPrData::Unfetched, ProjectPrData::Loading(None)] {
+                        for state in [
+                            ProjectPrData::Unfetched,
+                            ProjectPrData::Loading(PriorPullRequestData::NoPriorResult),
+                        ] {
                             draw_pull_request_frame(
                                 &mut app,
                                 state,
