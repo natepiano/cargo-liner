@@ -204,7 +204,7 @@ A limited log can skip these errors.
 
 Drift reads the graph before it requests the log. A graph error stops selection.
 The graph reader checks history settings on the repository it already has open.
-Each in-process history walk delegates to Git when parent links can differ, including walks for branch comparisons.
+`walk_parents` delegates to Git when parent links can differ, including for branch comparisons.
 For a log boundary, Git supplies the graph with one `git rev-list` call.
 This covers grafts, replacements and shallow history.
 The gix reference iterator skips symbolic links under `refs/replace/`.
