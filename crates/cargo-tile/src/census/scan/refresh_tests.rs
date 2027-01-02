@@ -10,8 +10,16 @@ use std::io::BufRead;
 #[cfg(target_os = "macos")]
 use std::io::BufReader;
 #[cfg(target_os = "macos")]
+use std::io::ErrorKind;
+#[cfg(target_os = "macos")]
 use std::io::Write;
 use std::os::unix::fs::symlink;
+#[cfg(target_os = "macos")]
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -131,17 +139,19 @@ fn one_scan_prepares_one_census_and_one_topology() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn exec_into_cargo_establishes_cpu_without_losing_ancestry() {
-    const FIXTURE_WORK_COUNT: u32 = 5_000;
-    let root = tempdir().expect("cargo executable directory");
-    let directory = root.path().canonicalize().expect("physical directory");
-    let executable = directory.join("cargo-p43b-fixture");
-    fs::copy("/bin/bash", &executable).expect("native external cargo fixture");
+fn prepare_cargo_shell(executable: &Path) {
+    if let Some(shell) = std::env::var_os("CARGO_TILE_TEST_NAMED_SHELL") {
+        match fs::hard_link(shell, executable) {
+            Ok(()) => return,
+            Err(error) if error.kind() == ErrorKind::CrossesDevices => {},
+            Err(error) => panic!("link the signed cargo fixture: {error}"),
+        }
+    }
+    fs::copy("/bin/bash", executable).expect("native external cargo fixture");
     // Darwin rejects a relocated platform shell without a new signature.
-    let signature = std::process::Command::new("/usr/bin/codesign")
+    let signature = Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
-        .arg(&executable)
+        .arg(executable)
         .output()
         .expect("sign the owned cargo fixture");
     assert!(
@@ -149,14 +159,24 @@ fn exec_into_cargo_establishes_cpu_without_losing_ancestry() {
         "{}",
         String::from_utf8_lossy(&signature.stderr)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn exec_into_cargo_establishes_cpu_without_losing_ancestry() {
+    const FIXTURE_WORK_COUNT: u32 = 5_000;
+    let root = tempdir().expect("cargo executable directory");
+    let directory = root.path().canonicalize().expect("physical directory");
+    let executable = directory.join("cargo-p43b-fixture");
+    prepare_cargo_shell(&executable);
     let mut fixture = MetadataProcess {
-        child: std::process::Command::new("/bin/sh")
+        child: Command::new("/bin/sh")
             .args(["-c", "printf 'before\\n'; read release; exec \"$1\" -c \"$2\"", "launcher"])
             .arg(&executable)
             .arg(format!("i=0; while [ $i -lt {FIXTURE_WORK_COUNT} ]; do i=$((i+1)); done; printf 'after\\n'; read release"))
             .current_dir(&directory)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("exec fixture"),
     };

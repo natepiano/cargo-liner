@@ -21255,7 +21255,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_cell_leaves_no_spare_row_while_a_column_mate_is_short() {
+    fn the_former_layout_leaves_a_spare_command_row_beside_hidden_content() {
         let roster = directory_rich_roster(&[4, 5, 4, 5, 4, 5]);
         let area = Rect::new(0, 0, 200, 58);
         let target = TileContent::Group(roster.groups()[0].id.clone());
@@ -21267,8 +21267,11 @@ mod tests {
             settled_buffer_with_cells(&CellsWithoutRowReport(former_cells), area);
         let former = blank_rows_beside_hidden_content(&roster, &former_grid, &former_buffer, area);
         assert!(former.contains(&target));
+    }
 
-        check_column_mates(&roster, 53..=57);
+    #[test]
+    fn a_command_cell_leaves_no_spare_row_while_a_column_mate_is_short() {
+        check_column_mates(&directory_rich_roster(&[4, 5, 4, 5, 4, 5]), 53..=57);
     }
 
     #[test]
