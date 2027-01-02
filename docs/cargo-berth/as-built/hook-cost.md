@@ -1388,7 +1388,7 @@ The seven record timers each read the clock twice per interval. They reuse step 
 Four counters use existing lengths and record counts. These counters add no file read, file scan or lock.
 For each new group comparison, the recorder takes its mutex twice and builds a list of reservation IDs.
 It compares the recorded key of each reservation with the current key until it finds a reason for `other`.
-Drift takes the recorder mutex two more times. Release takes it one more time.
+Drift takes the recorder mutex up to two more times. Release takes it one more time.
 For stale reservations, the recorder reads the clock twice per target comparison.
 The recorder and the decision share one search of the planned operations per candidate.
 The recorder checks reserved scopes directly until one contains a protected scope.
@@ -1414,7 +1414,7 @@ Each Git process adds two clock reads.
 Each merge request starts another timer.
 Each recorded reply reads that timer and takes the timing mutex once.
 The recorder updates one map entry for the purpose of the merge under that mutex.
-Each successful status read inside the program adds four.
+Each successful status read inside the program adds four clock reads.
 A failed status read or a status read that requires Git adds two initial clock reads.
 A completed comparison of committed paths inside the program adds two clock reads.
 A comparison that requires Git adds three clock reads and one short lock for the record.
@@ -1426,7 +1426,8 @@ A remote result adds one mutex acquisition and no clock read.
 Each comparison with matching proof refs takes the mutex again, even for a repeat comparison.
 The recorder searches cached maps, copies proof names and shares commit IDs.
 The branch map uses larger entries. The next pass copies its keys. Release and claim also copy the map.
-The lists allocate space as they grow. Only a slow call takes the mutex to copy both lists and the group counts for JSON output.
+The lists allocate space as they grow.
+Only a slow call takes the mutex to copy the pass, remote read and holder read lists and group counts for JSON output.
 Drift logs reuse the process time. A short log adds no clock read, hash or path list.
 A qualifying log can allocate two marks and space in the list. The recorder copies the list only for a slow call.
 When a Git process ends, the recorder updates the total and maximum times under one mutex.

@@ -8850,7 +8850,18 @@ mod merge_extent {
         let fixture = Repository::with_trunk_requester();
         let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
         commit(&fixture.holder, "branch.rs", "holder work\n");
+        GIT.run(&fixture.holder, ["switch", "--detach", "main"]);
         board(fixture.trunk());
+        // The initial key omits the previous claim branch, so the board compares the group again.
+        succeed(&measured_call(
+            fixture.trunk(),
+            &["board", "--json"],
+            THIRD_RUN,
+        ));
+        assert_eq!(
+            super::slow_record(fixture.trunk())["holder_groups"],
+            json!({"target_only": 0, "unchanged": 1, "other": 0})
+        );
         commit(fixture.trunk(), "target.rs", "target work\n");
         // The holder leaves its work on the claim branch. Its new HEAD equals the target.
         GIT.run(&fixture.holder, ["switch", "--detach", "main"]);
