@@ -31,6 +31,8 @@ use crate::git::SCOPE_COMPARISONS;
 use crate::git::STATUS_MICROSECONDS;
 use crate::git::STATUS_PROCESSOR_MICROSECONDS;
 use crate::git::STATUS_READS;
+use crate::holder_times::HolderReads;
+use crate::holder_times::LockTimes;
 use crate::ids::RecordedAt;
 use crate::ledger;
 use crate::pass_times::PassSnapshot;
@@ -63,6 +65,9 @@ struct SlowCall {
     status_reads:        u64,
     status_ms:           u128,
     status_processor_ms: u128,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    holder_reads:        Vec<HolderReads>,
+    spawn_lock:          LockTimes,
 }
 
 pub(crate) fn remember_directory(directory: &Path) {
@@ -115,6 +120,8 @@ fn record_if_slow(
     let milliseconds = |microseconds| Duration::from_micros(microseconds).as_millis();
     let counts = RESERVATIONS.get();
     let finished_git = FinishedGit::snapshot();
+    let mut pass_times = PassTimes::snapshot();
+    let holder_reads = std::mem::take(&mut pass_times.holder_reads);
     let record = SlowCall {
         ended_at,
         call,
@@ -124,7 +131,9 @@ fn record_if_slow(
         git_processes: GIT_PROCESSES.load(Ordering::Relaxed),
         scope_git_fallbacks: finished_git.scope_git_fallbacks(),
         finished_git,
-        pass_times: PassTimes::snapshot(),
+        pass_times,
+        holder_reads,
+        spawn_lock: LockTimes::snapshot(),
         scope_comparisons: SCOPE_COMPARISONS.load(Ordering::Relaxed),
         scope_comparison_ms: milliseconds(SCOPE_COMPARISON_MICROSECONDS.load(Ordering::Relaxed)),
         status_reads: STATUS_READS.load(Ordering::Relaxed),

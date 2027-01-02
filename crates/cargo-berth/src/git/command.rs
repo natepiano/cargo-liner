@@ -11,6 +11,8 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
+#[cfg(test)]
+use std::sync::mpsc::channel;
 
 use super::child;
 use super::child::ChildProcess;
@@ -31,6 +33,11 @@ use super::error::GitError;
 use super::spawn_lock;
 #[cfg(test)]
 use super::spawn_observation;
+#[cfg(test)]
+use super::spawn_observation::SpawnContention;
+use crate::holder_times::LockAcquisition;
+use crate::holder_times::LockSite;
+use crate::pass_times::PassTimes;
 
 impl ChildProcess {
     pub(super) fn git_error(&self, source: Error) -> GitError {
@@ -51,11 +58,61 @@ pub(super) fn spawn_with_piped_output(command: &mut Command) -> io::Result<Child
 
 /// Include dependency-owned Git probes in the pipe-creation critical section.
 pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T> {
-    // Unit-test fixtures and product reads create pipes in the same process.
+    LockSite::Other.run(operation)
+}
+
+impl LockSite {
+    pub(super) fn run<T>(self, operation: impl FnOnce() -> T) -> io::Result<T> {
+        self.run_with(LockAcquisition::Process, operation)
+    }
+
+    pub(crate) fn run_with<T>(
+        self,
+        acquisition: LockAcquisition,
+        operation: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        if !PassTimes::enabled() {
+            return acquisition.acquire(operation);
+        }
+        let request = self.request();
+        let (result, samples) = acquisition.acquire(|| request.hold(operation))?;
+        request.record(samples);
+        Ok(result)
+    }
+
     #[cfg(test)]
-    return spawn_observation::with_spawn_lock(operation);
-    #[cfg(not(test))]
-    spawn_lock::with_spawn_lock(operation)
+    pub(crate) fn observed<T>(
+        self,
+        operation: impl FnOnce() -> T,
+    ) -> (
+        impl FnOnce() -> io::Result<T>,
+        impl FnOnce() -> io::Result<bool>,
+    ) {
+        let (sender, receiver) = channel();
+        let attempt =
+            move || spawn_observation::observe_spawn_contention(sender, || self.run(operation));
+        let waiting = move || {
+            receiver
+                .recv()
+                .map(|event| event == SpawnContention::Waiting)
+                .map_err(Error::other)
+        };
+        (attempt, waiting)
+    }
+}
+
+impl LockAcquisition {
+    fn acquire<T>(self, operation: impl FnOnce() -> T) -> io::Result<T> {
+        match self {
+            #[cfg(test)]
+            Self::Immediate => Ok(operation()),
+            // Unit-test fixtures and product reads create pipes in the same process.
+            #[cfg(test)]
+            Self::Process => spawn_observation::with_spawn_lock(operation),
+            #[cfg(not(test))]
+            Self::Process => spawn_lock::with_spawn_lock(operation),
+        }
+    }
 }
 
 /// Capture output without holding the spawn lock while the child runs.

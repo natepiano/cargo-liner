@@ -89,6 +89,8 @@ use crate::git::RewritePhaseRange;
 use crate::git::ScopedPatchComparison;
 use crate::git::ScopedPatchTargetHistory;
 use crate::git::WorktreeOperation;
+use crate::holder_times;
+use crate::holder_times::ReaderTime;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::JournalByteOffset;
@@ -142,6 +144,7 @@ use crate::output::OutputEnvelope;
 use crate::pass_times::BeforeRead;
 use crate::pass_times::DecisionTime;
 use crate::pass_times::PassReason;
+use crate::pass_times::PassTimes;
 use crate::reservation;
 use crate::reservation::DurableScopedPatchComparison;
 use crate::reservation::EditBlockingStatus;
@@ -4834,25 +4837,30 @@ fn observe_holder_merge_extents(
         let mut observers = Vec::with_capacity(observer_count);
         for _ in 0..observer_count {
             observers.push(scope.spawn(|| {
-                let mut cost = MergeExtentGitCost::default();
-                let mut observations = Vec::new();
-                while let Some((key, reservation)) = next_holder() {
-                    let observation =
-                        observe(reservation, reservations, snapshot, planned, &mut cost);
-                    observations.push((key, observation));
-                }
-                (observations, cost)
+                ReaderTime::measure(|| {
+                    let mut cost = MergeExtentGitCost::default();
+                    let mut observations = Vec::new();
+                    while let Some((key, reservation)) = next_holder() {
+                        let observation =
+                            observe(reservation, reservations, snapshot, planned, &mut cost);
+                        observations.push((key, observation));
+                    }
+                    (observations, cost)
+                })
             }));
         }
         let mut observed = HashMap::new();
+        let mut reads = ReaderTime::Unmeasured;
         for observer in observers {
-            let (observations, cost) = observer
+            let ((observations, cost), reader_time) = observer
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            reads.include(reader_time);
             git_cost.worktree_status_queries += cost.worktree_status_queries;
             git_cost.path_queries += cost.path_queries;
             observed.extend(observations);
         }
+        PassTimes::record_holders(reads);
         observed
     })
 }
@@ -4922,7 +4930,8 @@ impl HolderMergeInputs<'_> {
         }) {
             return None;
         }
-        let ForeignHolderRead::Judged(acting) = judged_files.wait() else {
+        let ForeignHolderRead::Judged(acting) = holder_times::shared_wait(|| judged_files.wait())
+        else {
             return None;
         };
         let holder = self.reservations.first()?.actor().worktree;

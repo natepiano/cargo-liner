@@ -35,6 +35,7 @@ mod fixtures;
 mod gate;
 mod gate_timing;
 mod git;
+mod holder_times;
 mod hook;
 mod ids;
 mod kept_work;

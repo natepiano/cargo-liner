@@ -1208,6 +1208,20 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
   A build with `cargo-style` can enable that feature.
   The Git and status totals can include overlapping intervals. Do not add them to the step times.
 
+- `holder_reads` lists completed passes that used at least one reader in `HolderWorktrees`.
+  The recorder omits an empty list. Each entry sums times across readers before conversion to whole milliseconds.
+  - `pass` gives the position in `passes`, starting at zero. `readers` counts the reader threads.
+  - `selected` counts requests for selected files. `complete` counts direct requests for all files.
+    `promoted` counts selected requests that also needed a complete read. These requests stay in `selected` and do not increase `complete`.
+  - `ms`, `processor_ms` and `queue_ms` give elapsed time, processor time and time in the queue for a processor.
+  - `setup` covers installation options. `open` covers the repository open. `other_lock` covers all other uses of the process lock by readers.
+    Each reports the acquisition count in `count`, the wait in `wait_ms` and the time under the lock in `held_ms`.
+    `setup` and `open` also report `held_processor_ms`. Only `open` reports `held_queue_ms`.
+    The recorder omits unavailable queue times. Only Linux supplies them.
+  - `index` reports `count`, `ms` and `processor_ms` for index reads during status checks.
+    `shared_wait_ms` measures the wait for the files that the drift check judges.
+- `spawn_lock` reports `count`, `wait_ms` and `held_ms` for all uses of the process lock on other threads.
+
 ### Reasons for another pass
 
 | Reason | What starts the pass |
@@ -1224,8 +1238,19 @@ The value can shorten the limit in milliseconds. Release builds ignore the varia
 
 ### Cost at or below two seconds
 
-The recorder starts no Git process, reads no file and writes nothing.
-It reads two clocks at the start and one at the end.
+The recorder starts no Git process and writes nothing.
+Each holder reader opens `/proc/thread-self/schedstat` once on Linux.
+The reader reads the second number when it starts and finishes.
+Inside the process lock, the recorder reads clocks and takes one raw scheduler sample before `gix::open_opts`.
+The elapsed time under the lock ends when the operation returns.
+The reader takes the second scheduler sample after the lock release.
+The recorder parses the samples, calculates durations and updates counters outside the lock.
+Each reader and each status index read add four clock reads.
+Each process lock adds three clock reads. Reader setup and repository opens add two processor clock reads each.
+Each wait for shared files adds two clock reads.
+Readers keep local totals. The caller combines them after the joins and takes the recorder mutex once.
+Other threads update three atomic counters for each process lock.
+The recorder reads two clocks at the start of the call and one at the end.
 Each step adds four clock reads and two updates to the timing map under a mutex.
 With a current engine and a held file, the usual edit hook enters three steps without a retry or lock wait.
 `EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.

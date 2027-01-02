@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Slow calls report how long holder readers wait for the process lock, a processor and shared file results (List 7534).
+
 - The ledger now stores each checkout's identity, run marker and Bash baseline together (List 7478).
   Renaming a Git folder keeps the run. A held check leaves a matching marker in place.
   The board reports unreadable markers and duplicate checkout IDs without stopping other checkouts.
