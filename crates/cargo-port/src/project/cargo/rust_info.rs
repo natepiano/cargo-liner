@@ -115,6 +115,6 @@ impl ProjectFields for VendoredPackage {
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
     fn crates_io_name(&self) -> CratesIoQuery<'_> {
-        CratesIoQuery::of(self.cargo.publish_status(), self.name())
+        self.cargo.publish_status().crates_io_query(self.name())
     }
 }

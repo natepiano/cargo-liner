@@ -21,6 +21,7 @@ use crate::project::GitStatus;
 use crate::project::GithubRunCount;
 use crate::project::LocalGitState;
 use crate::project::OwnerRepo;
+use crate::project::PriorPullRequestData;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrUnavailable;
 use crate::project::PullRequestInfoAccess;
@@ -109,8 +110,10 @@ impl App {
                     repo: owner_repo.clone(),
                 });
                 let stale = match data.pr_data.info() {
-                    PullRequestInfoAccess::Available(info) => Some(info.clone()),
-                    PullRequestInfoAccess::NoCachedResult => None,
+                    PullRequestInfoAccess::Available(info) => {
+                        PriorPullRequestData::LastKnown(info.clone())
+                    },
+                    PullRequestInfoAccess::NoCachedResult => PriorPullRequestData::NoPriorResult,
                 };
                 let _ = sender.send(BackgroundMsg::PullRequests {
                     repo: owner_repo.clone(),
@@ -452,7 +455,7 @@ impl App {
         self.project_list
             .iter()
             .find(|entry| entry.root_item.at_path(path).is_some())
-            .and_then(|entry| entry.root_item.git_directory())
+            .and_then(|entry| entry.root_item.git_directory().into_option())
             .map_or_else(
                 || StartupGitTrackingKey::ProjectPathFallback(AbsolutePath::from(path)),
                 StartupGitTrackingKey::GitDirectory,

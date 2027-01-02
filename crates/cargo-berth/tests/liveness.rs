@@ -151,6 +151,9 @@ use crate::fixtures::use_git_read_subprocess;
 use crate::fixtures::worktree_identity_and_marker_run;
 use crate::git::TestProcessGroup;
 
+// macOS moves the birth time back to an earlier modification time. Use 2100.
+const REGISTRATION_TIME: Duration = Duration::from_hours(1_139_568);
+
 const ABSENT_TARGET_LANE: &str = "absent-target-lane";
 
 const HOLDER_BRANCH: &str = "old-holder";
@@ -5606,7 +5609,7 @@ fn lost_identity_requires_a_readable_matching_mark() {
         .modified()
         .expect("read the modification time");
     commondir
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_hours(1_139_568))
+        .set_modified(std::time::UNIX_EPOCH + REGISTRATION_TIME + Duration::from_secs(1))
         .expect("change the mark");
     let mismatch = run_berth(&checkout, &["board", "--json"]);
     assert!(!mismatch.status.success());
@@ -5648,7 +5651,7 @@ fn lost_identity_requires_a_readable_matching_mark() {
     assert_eq!(next, admin);
     File::open(next.join("commondir"))
         .expect("open the next mark")
-        .set_modified(std::time::UNIX_EPOCH)
+        .set_modified(std::time::UNIX_EPOCH + REGISTRATION_TIME)
         .expect("reuse the whole second");
     complete_pass(&checkout);
     assert_ne!(entry_id(&admin), replacement);
@@ -6464,7 +6467,7 @@ fn equal_registration_times_give_distinct_identities() {
 fn set_registration_time(lane: &Path, millis: u64) {
     File::open(linked_worktree_administrative_directory(lane).join("commondir"))
         .expect("open commondir")
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(millis))
+        .set_modified(std::time::UNIX_EPOCH + REGISTRATION_TIME + Duration::from_millis(millis))
         .expect("set the registration time");
 }
 

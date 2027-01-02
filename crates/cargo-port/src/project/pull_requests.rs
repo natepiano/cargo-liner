@@ -92,23 +92,28 @@ impl PullRequestState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PullRequestHeadRepository {
+    Unavailable,
+    Known(OwnerRepo),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PullRequestInfo {
-    pub number:     u32,
-    pub title:      String,
-    pub url:        String,
-    pub state:      PullRequestState,
-    pub head:       String,
-    pub head_owner: Option<String>,
-    pub head_repo:  Option<String>,
-    pub base:       String,
+    pub number:          u32,
+    pub title:           String,
+    pub url:             String,
+    pub state:           PullRequestState,
+    pub head:            String,
+    pub head_repository: PullRequestHeadRepository,
+    pub base:            String,
 }
 
 impl PullRequestInfo {
     pub(crate) fn branch_label(&self, base_default: &str) -> String {
-        let head = self.head_owner.as_ref().map_or_else(
-            || self.head.clone(),
-            |owner| format!("{owner}:{}", self.head),
-        );
+        let head = match &self.head_repository {
+            PullRequestHeadRepository::Known(repo) => format!("{}:{}", repo.owner(), self.head),
+            PullRequestHeadRepository::Unavailable => self.head.clone(),
+        };
         if self.base == base_default {
             head
         } else {
@@ -153,16 +158,22 @@ impl ProjectPrInfo {
 }
 
 #[derive(Clone)]
+pub(crate) enum PriorPullRequestData {
+    NoPriorResult,
+    LastKnown(ProjectPrInfo),
+}
+
+#[derive(Clone)]
 pub(crate) struct ProjectPrUnavailable {
     pub reason:     PullRequestUnavailableReason,
-    pub stale:      Option<ProjectPrInfo>,
+    pub stale:      PriorPullRequestData,
     pub fetched_at: PullRequestObservationTime,
 }
 
 impl ProjectPrUnavailable {
     pub(crate) const fn new(
         reason: PullRequestUnavailableReason,
-        stale: Option<ProjectPrInfo>,
+        stale: PriorPullRequestData,
     ) -> Self {
         Self {
             reason,
@@ -183,7 +194,7 @@ pub(crate) enum PullRequestInfoAccess<'a> {
 pub(crate) enum ProjectPrData {
     #[default]
     Unfetched,
-    Loading(Option<ProjectPrInfo>),
+    Loading(PriorPullRequestData),
     Loaded(ProjectPrInfo),
     Unavailable(ProjectPrUnavailable),
 }
@@ -192,37 +203,18 @@ impl ProjectPrData {
     pub(crate) const fn info(&self) -> PullRequestInfoAccess<'_> {
         match self {
             Self::Loaded(info)
-            | Self::Loading(Some(info))
+            | Self::Loading(PriorPullRequestData::LastKnown(info))
             | Self::Unavailable(ProjectPrUnavailable {
-                stale: Some(info), ..
+                stale: PriorPullRequestData::LastKnown(info),
+                ..
             }) => PullRequestInfoAccess::Available(info),
-            Self::Unfetched | Self::Loading(None) | Self::Unavailable(_) => {
-                PullRequestInfoAccess::NoCachedResult
-            },
+            Self::Unfetched
+            | Self::Loading(PriorPullRequestData::NoPriorResult)
+            | Self::Unavailable(_) => PullRequestInfoAccess::NoCachedResult,
         }
     }
 
     pub(crate) const fn needs_fetch(&self) -> bool {
         matches!(self, Self::Unfetched | Self::Unavailable(_))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PullRequestGoneReason {
-    Merged { base: String },
-    Closed,
-    Missing,
-    Unknown,
-}
-
-impl PullRequestGoneReason {
-    pub(crate) fn from_github_status(merged: bool, closed: bool, base: String) -> Self {
-        if merged {
-            Self::Merged { base }
-        } else if closed {
-            Self::Closed
-        } else {
-            Self::Unknown
-        }
     }
 }

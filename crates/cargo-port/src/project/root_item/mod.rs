@@ -39,12 +39,81 @@ pub(crate) enum RootItem {
     Worktrees(WorktreeGroup),
 }
 
+pub(crate) enum RootGitDirectory {
+    Located(AbsolutePath),
+    Unresolved,
+}
+
+impl RootGitDirectory {
+    pub(crate) fn into_option(self) -> Option<AbsolutePath> {
+        match self {
+            Self::Located(directory) => Some(directory),
+            Self::Unresolved => None,
+        }
+    }
+}
+
+pub(crate) enum RootRustInfoLookup<T> {
+    Found(T),
+    NoRustInformationAtPath,
+}
+
+impl<T> From<Option<T>> for RootRustInfoLookup<T> {
+    fn from(result: Option<T>) -> Self { result.map_or(Self::NoRustInformationAtPath, Self::Found) }
+}
+
+pub(crate) enum RootLintOwnerLookup<T> {
+    Found(T),
+    NoEligibleLintOwner,
+}
+
+impl<T> From<Option<T>> for RootLintOwnerLookup<T> {
+    fn from(result: Option<T>) -> Self { result.map_or(Self::NoEligibleLintOwner, Self::Found) }
+}
+
+pub(crate) enum RootVendoredPathLookup<T> {
+    Found(T),
+    NoVendoredPackageAtPath,
+}
+
+impl<T> From<Option<T>> for RootVendoredPathLookup<T> {
+    fn from(result: Option<T>) -> Self { result.map_or(Self::NoVendoredPackageAtPath, Self::Found) }
+}
+
+pub(crate) enum RootMemberSelection<T> {
+    Selected(T),
+    NoMemberAtSelection,
+}
+
+impl<T> RootMemberSelection<T> {
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Selected(value) => Some(value),
+            Self::NoMemberAtSelection => None,
+        }
+    }
+}
+
+pub(crate) enum RootVendoredSelection<T> {
+    Selected(T),
+    NoVendoredPackageAtSelection,
+}
+
+impl<T> RootVendoredSelection<T> {
+    pub(crate) fn into_option(self) -> Option<T> {
+        match self {
+            Self::Selected(value) => Some(value),
+            Self::NoVendoredPackageAtSelection => None,
+        }
+    }
+}
+
 impl RootItem {
     pub(crate) fn transfer_lint_runs(&mut self, old: &Self, path: &AbsolutePath) {
-        if let Some(source) = old.lint_at_path(path.as_path()).cloned()
-            && let Some(target) = self.lint_at_path_mut(path.as_path())
+        if let RootLintOwnerLookup::Found(source) = old.lint_at_path(path.as_path())
+            && let RootLintOwnerLookup::Found(target) = self.lint_at_path_mut(path.as_path())
         {
-            *target = source;
+            target.clone_from(source);
         }
     }
 
@@ -53,15 +122,16 @@ impl RootItem {
     /// root, member, or standalone package) or a `VendoredPackage`; both store the
     /// values set by `BackgroundMsg::CratesIoVersion`.
     pub(crate) fn transfer_crates_io(&mut self, old: &Self, path: &AbsolutePath) {
-        if let Some(source_rust_info) = old.rust_info_at_path(path)
+        if let RootRustInfoLookup::Found(source_rust_info) = old.rust_info_at_path(path)
             && let CratesIoReleaseState::Released(_) = &source_rust_info.crates_io
-            && let Some(target_rust_info) = self.rust_info_at_path_mut(path)
+            && let RootRustInfoLookup::Found(target_rust_info) = self.rust_info_at_path_mut(path)
         {
             target_rust_info.crates_io = source_rust_info.crates_io.clone();
         }
-        if let Some(source_vendored_package) = old.vendored_at_path(path)
+        if let RootVendoredPathLookup::Found(source_vendored_package) = old.vendored_at_path(path)
             && let CratesIoReleaseState::Released(_) = &source_vendored_package.crates_io
-            && let Some(target_vendored_package) = self.vendored_at_path_mut(path)
+            && let RootVendoredPathLookup::Found(target_vendored_package) =
+                self.vendored_at_path_mut(path)
         {
             target_vendored_package.crates_io = source_vendored_package.crates_io.clone();
         }
@@ -92,12 +162,12 @@ impl RootItem {
         }
     }
 
-    pub(crate) fn git_directory(&self) -> Option<AbsolutePath> {
+    pub(crate) fn git_directory(&self) -> RootGitDirectory {
         match git::resolve_git_dir(self.path()) {
-            CheckoutGitDirectory::Resolved(path) => Some(path),
+            CheckoutGitDirectory::Resolved(path) => RootGitDirectory::Located(path),
             CheckoutGitDirectory::MissingEntry
             | CheckoutGitDirectory::UnreadablePointer
-            | CheckoutGitDirectory::InvalidPointer => None,
+            | CheckoutGitDirectory::InvalidPointer => RootGitDirectory::Unresolved,
         }
     }
 
@@ -164,10 +234,13 @@ impl RootItem {
         match self {
             Self::Rust(p) => p.disk_usage_bytes(),
             Self::NonRust(p) => p.disk_usage_bytes(),
-            Self::Worktrees(g) => sum_disk(
-                g.primary.disk_usage_bytes(),
-                g.linked.iter().map(ProjectFields::disk_usage_bytes),
-            ),
+            Self::Worktrees(g) => g
+                .linked
+                .iter()
+                .map(ProjectFields::disk_usage_bytes)
+                .try_fold(g.primary.disk_usage_bytes()?, |total, bytes| {
+                    Some(total.saturating_add(bytes?))
+                }),
         }
     }
 
@@ -194,20 +267,20 @@ impl RootItem {
         })
     }
 
-    pub(crate) fn rust_info_at_path(&self, path: &Path) -> Option<&RustInfo> {
+    pub(crate) fn rust_info_at_path(&self, path: &Path) -> RootRustInfoLookup<&RustInfo> {
         match self {
             Self::Rust(p) => p.rust_info_at_path(path),
             Self::NonRust(_) => None,
             Self::Worktrees(g) => g.iter_entries().find_map(|p| p.rust_info_at_path(path)),
         }
+        .into()
     }
 
     pub(crate) fn at_path_mut(&mut self, path: &Path) -> Option<&mut ProjectInfo> {
-        // `submodules` and `submodule_info_mut` run before the main `RootItem` match
-        // to avoid borrowing the hierarchy and then reborrowing submodules through
-        // the same `&mut self`.
+        // Check submodules before the main match. This lets submodule_info_mut
+        // borrow self without a second mutable borrow of the hierarchy.
         if self.submodules().iter().any(|s| s.path.as_path() == path) {
-            return submodule_info_mut(self, path);
+            return self.submodule_info_mut(path);
         }
         match self {
             Self::Rust(p) => p.at_path_mut(path),
@@ -216,45 +289,63 @@ impl RootItem {
         }
     }
 
-    pub(crate) fn rust_info_at_path_mut(&mut self, path: &Path) -> Option<&mut RustInfo> {
+    fn submodule_info_mut(&mut self, path: &Path) -> Option<&mut ProjectInfo> {
+        self.submodules_mut()
+            .iter_mut()
+            .find(|s| s.path.as_path() == path)
+            .map(|s| &mut s.project_info)
+    }
+
+    pub(crate) fn rust_info_at_path_mut(
+        &mut self,
+        path: &Path,
+    ) -> RootRustInfoLookup<&mut RustInfo> {
         match self {
             Self::Rust(p) => p.rust_info_at_path_mut(path),
             Self::NonRust(_) => None,
             Self::Worktrees(g) => find_in_group_mut(g, path, RustProject::rust_info_at_path_mut),
         }
+        .into()
     }
 
     /// Returns the `LintRuns` for the lint-owning node that contains `path`.
-    pub(crate) fn lint_at_path(&self, path: &Path) -> Option<&LintRuns> {
+    pub(crate) fn lint_at_path(&self, path: &Path) -> RootLintOwnerLookup<&LintRuns> {
         match self {
             Self::Rust(p) => p.lint_at_path(path),
             Self::NonRust(_) => None,
             Self::Worktrees(g) => g.iter_entries().find_map(|p| p.lint_at_path(path)),
         }
+        .into()
     }
 
-    pub(crate) fn vendored_at_path(&self, path: &Path) -> Option<&VendoredPackage> {
+    pub(crate) fn vendored_at_path(&self, path: &Path) -> RootVendoredPathLookup<&VendoredPackage> {
         match self {
             Self::Rust(p) => p.vendored_at_path(path),
             Self::NonRust(_) => None,
             Self::Worktrees(g) => g.iter_entries().find_map(|p| p.vendored_at_path(path)),
         }
+        .into()
     }
 
-    pub(crate) fn vendored_at_path_mut(&mut self, path: &Path) -> Option<&mut VendoredPackage> {
+    pub(crate) fn vendored_at_path_mut(
+        &mut self,
+        path: &Path,
+    ) -> RootVendoredPathLookup<&mut VendoredPackage> {
         match self {
             Self::Rust(p) => p.vendored_at_path_mut(path),
             Self::NonRust(_) => None,
             Self::Worktrees(g) => find_in_group_mut(g, path, RustProject::vendored_at_path_mut),
         }
+        .into()
     }
 
-    pub(crate) fn lint_at_path_mut(&mut self, path: &Path) -> Option<&mut LintRuns> {
+    pub(crate) fn lint_at_path_mut(&mut self, path: &Path) -> RootLintOwnerLookup<&mut LintRuns> {
         match self {
             Self::Rust(p) => p.lint_at_path_mut(path),
             Self::NonRust(_) => None,
             Self::Worktrees(g) => find_in_group_mut(g, path, RustProject::lint_at_path_mut),
         }
+        .into()
     }
 
     /// Aggregate lint status for this root item.
@@ -290,15 +381,29 @@ impl RootItem {
 
     /// Borrowed `Path` for a member by group/member index (workspace
     /// member or single-live worktree-workspace member).
-    pub(crate) fn member_path_ref(&self, group_index: usize, member_index: usize) -> Option<&Path> {
-        self.resolve_member(group_index, member_index)
-            .map(|member| member.path().as_path())
+    pub(crate) fn member_path_ref(
+        &self,
+        group_index: usize,
+        member_index: usize,
+    ) -> RootMemberSelection<&Path> {
+        match self.resolve_member(group_index, member_index) {
+            RootMemberSelection::Selected(member) => {
+                RootMemberSelection::Selected(member.path().as_path())
+            },
+            RootMemberSelection::NoMemberAtSelection => RootMemberSelection::NoMemberAtSelection,
+        }
     }
 
     /// Borrowed `Path` for a vendored package by index.
-    pub(crate) fn vendored_path_ref(&self, vendored_index: usize) -> Option<&Path> {
-        self.resolve_vendored(vendored_index)
-            .map(|package| package.path().as_path())
+    pub(crate) fn vendored_path_ref(&self, vendored_index: usize) -> RootVendoredSelection<&Path> {
+        match self.resolve_vendored(vendored_index) {
+            RootVendoredSelection::Selected(package) => {
+                RootVendoredSelection::Selected(package.path().as_path())
+            },
+            RootVendoredSelection::NoVendoredPackageAtSelection => {
+                RootVendoredSelection::NoVendoredPackageAtSelection
+            },
+        }
     }
 
     /// Resolve a member `Package` from this item (workspace member or
@@ -307,24 +412,25 @@ impl RootItem {
         &self,
         group_index: usize,
         member_index: usize,
-    ) -> Option<&Package> {
-        match self {
-            Self::Rust(RustProject::Workspace(ws)) => {
-                ws.groups().get(group_index)?.members().get(member_index)
-            },
-            Self::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
-                let LiveWorktreeSelection::Workspace(workspace) = worktree_group.live_selection()
-                else {
-                    return None;
+    ) -> RootMemberSelection<&Package> {
+        let workspace = match self {
+            Self::Rust(RustProject::Workspace(workspace)) => workspace,
+            Self::Worktrees(group) if !group.renders_as_group() => {
+                let LiveWorktreeSelection::Workspace(workspace) = group.live_selection() else {
+                    return RootMemberSelection::NoMemberAtSelection;
                 };
                 workspace
-                    .groups()
-                    .get(group_index)?
-                    .members()
-                    .get(member_index)
             },
-            _ => None,
-        }
+            _ => return RootMemberSelection::NoMemberAtSelection,
+        };
+        workspace
+            .groups()
+            .get(group_index)
+            .and_then(|group| group.members().get(member_index))
+            .map_or(
+                RootMemberSelection::NoMemberAtSelection,
+                RootMemberSelection::Selected,
+            )
     }
 
     pub(crate) fn resolve_member_vendored(
@@ -332,15 +438,23 @@ impl RootItem {
         group_index: usize,
         member_index: usize,
         vendored_index: usize,
-    ) -> Option<&VendoredPackage> {
-        self.resolve_member(group_index, member_index)?
-            .vendored()
-            .get(vendored_index)
+    ) -> RootVendoredSelection<&VendoredPackage> {
+        let RootMemberSelection::Selected(member) = self.resolve_member(group_index, member_index)
+        else {
+            return RootVendoredSelection::NoVendoredPackageAtSelection;
+        };
+        member.vendored().get(vendored_index).map_or(
+            RootVendoredSelection::NoVendoredPackageAtSelection,
+            RootVendoredSelection::Selected,
+        )
     }
 
     /// Resolve a vendored package from this item (workspace, package,
     /// or single-live worktree workspace/package).
-    pub(crate) fn resolve_vendored(&self, vendored_index: usize) -> Option<&VendoredPackage> {
+    pub(crate) fn resolve_vendored(
+        &self,
+        vendored_index: usize,
+    ) -> RootVendoredSelection<&VendoredPackage> {
         match self {
             Self::Rust(RustProject::Workspace(ws)) => ws.vendored().get(vendored_index),
             Self::Rust(RustProject::Package(pkg)) => pkg.vendored().get(vendored_index),
@@ -357,6 +471,10 @@ impl RootItem {
             },
             _ => None,
         }
+        .map_or(
+            RootVendoredSelection::NoVendoredPackageAtSelection,
+            RootVendoredSelection::Selected,
+        )
     }
 
     /// All absolute paths for this item (root + worktrees, deduplicated).
@@ -384,26 +502,6 @@ impl From<CargoParseResult> for RootItem {
     }
 }
 
-// `submodule_info_mut` and `find_in_group_mut` provide mutable hierarchy access;
-// `sum_disk` aggregates known measurements.
-
-/// Mutable access to a submodule's `ProjectInfo` by path.
-///
-/// Separated from `at_path_mut` to avoid borrow-checker conflicts when
-/// the caller has already borrowed `self` immutably for the submodule check.
-fn submodule_info_mut<'a>(item: &'a mut RootItem, path: &Path) -> Option<&'a mut ProjectInfo> {
-    let submodules = match item {
-        RootItem::Rust(RustProject::Workspace(ws)) => &mut ws.project_info.submodules,
-        RootItem::Rust(RustProject::Package(pkg)) => &mut pkg.project_info.submodules,
-        RootItem::NonRust(nr) => &mut nr.project_info.submodules,
-        RootItem::Worktrees(g) => &mut g.primary.rust_info_mut().project_info.submodules,
-    };
-    submodules
-        .iter_mut()
-        .find(|s| s.path.as_path() == path)
-        .map(|s| &mut s.project_info)
-}
-
 /// Apply a per-entry mutable accessor across primary + linked, returning the
 /// first match. Encapsulates the "find which entry contains `path`, then take
 /// `&mut`" pattern used by `at_path_mut` / `lint_at_path_mut` / etc.
@@ -426,8 +524,4 @@ where
         }
     }
     None
-}
-
-fn sum_disk(primary: Option<u64>, mut linked: impl Iterator<Item = Option<u64>>) -> Option<u64> {
-    linked.try_fold(primary?, |total, bytes| Some(total.saturating_add(bytes?)))
 }

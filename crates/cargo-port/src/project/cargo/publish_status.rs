@@ -1,3 +1,6 @@
+use crate::project::CratesIoQuery;
+use crate::project::ProjectName;
+
 /// Publish policy, normalized from `Cargo.toml`'s `publish` field. Cargo
 /// encodes three states: any-registry (omitted), never (`publish = false`),
 /// and allowlisted (`publish = ["crates-io", ...]`).
@@ -26,6 +29,18 @@ pub(crate) enum PublishStatus {
     #[default]
     Publishable,
     NotPublishable,
+}
+
+impl PublishStatus {
+    pub(crate) const fn crates_io_query(self, name: ProjectName<&str>) -> CratesIoQuery<'_> {
+        match (self, name) {
+            (Self::Publishable, ProjectName::Named(name)) => CratesIoQuery::NamedCrate(name),
+            (Self::Publishable, ProjectName::Unnamed)
+            | (Self::NotPublishable, ProjectName::Unnamed | ProjectName::Named(_)) => {
+                CratesIoQuery::NotApplicable
+            },
+        }
+    }
 }
 
 impl From<&PublishPolicy> for PublishStatus {

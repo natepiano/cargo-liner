@@ -276,6 +276,8 @@ use crate::project::OwnerRepo;
 use crate::project::ProjectFields;
 use crate::project::ProjectLanguageScan;
 use crate::project::RootItem;
+use crate::project::RootMemberSelection;
+use crate::project::RootVendoredSelection;
 use crate::project::RustProject;
 use crate::project::TestCounts;
 use crate::project::Visibility;
@@ -2284,7 +2286,9 @@ impl App {
                 let Some(item) = self.project_list.get(node_index) else {
                     return SelectedPaneData::Unavailable;
                 };
-                let Some(pkg) = item.resolve_member(group_index, member_index) else {
+                let RootMemberSelection::Selected(pkg) =
+                    item.resolve_member(group_index, member_index)
+                else {
                     return SelectedPaneData::Unavailable;
                 };
                 SelectedPaneData::Available(Box::new(panes::build_pane_data_for_member(self, pkg)))
@@ -2307,7 +2311,9 @@ impl App {
                 let Some(item) = self.project_list.get(node_index) else {
                     return SelectedPaneData::Unavailable;
                 };
-                let Some(vendored) = item.resolve_vendored(vendored_index) else {
+                let RootVendoredSelection::Selected(vendored) =
+                    item.resolve_vendored(vendored_index)
+                else {
                     return SelectedPaneData::Unavailable;
                 };
                 SelectedPaneData::Available(Box::new(panes::build_pane_data_for_vendored(
@@ -2390,7 +2396,7 @@ impl App {
         let Some(item) = self.project_list.get(node_index) else {
             return SelectedPaneData::Unavailable;
         };
-        let Some(vendored) =
+        let RootVendoredSelection::Selected(vendored) =
             item.resolve_member_vendored(group_index, member_index, vendored_index)
         else {
             return SelectedPaneData::Unavailable;
@@ -2621,7 +2627,7 @@ impl App {
                 .filter(|entry| {
                     matches!(entry.root_item.git_info(), CheckoutDetection::Detected(_))
                 })
-                .filter_map(|entry| entry.root_item.git_directory())
+                .filter_map(|entry| entry.root_item.git_directory().into_option())
                 .collect::<HashSet<_>>(),
             StartupEffect::Suppressed => HashSet::new(),
         };
@@ -13339,6 +13345,7 @@ mod tests {
         use crate::project::ManifestRepository;
         use crate::project::Package;
         use crate::project::PackageRecord;
+        use crate::project::PriorPullRequestData;
         use crate::project::ProjectCiInfoAccess;
         use crate::project::ProjectLanguageScan;
         use crate::project::ProjectName;
@@ -13348,6 +13355,7 @@ mod tests {
         use crate::project::PublishStatus;
         use crate::project::PullRequestCompleteness;
         use crate::project::PullRequestGoneReason;
+        use crate::project::PullRequestHeadRepository;
         use crate::project::PullRequestInfo;
         use crate::project::PullRequestState;
         use crate::project::RemoteList;
@@ -13392,8 +13400,10 @@ mod tests {
                 url: format!("https://github.com/natepiano/cargo-port/pull/{number}"),
                 state,
                 head: "feat/open-prs".to_string(),
-                head_owner: Some("natepiano".to_string()),
-                head_repo: Some("cargo-port".to_string()),
+                head_repository: PullRequestHeadRepository::Known(crate::project::OwnerRepo::new(
+                    "natepiano",
+                    "cargo-port",
+                )),
                 base: "main".to_string(),
             }
         }
@@ -13634,10 +13644,9 @@ mod tests {
                 &mut app,
                 BackgroundMsg::PullRequests {
                     repo: repo.clone(),
-                    data: ProjectPrData::Loading(Some(test_pr_info(vec![test_pull_request_info(
-                        1,
-                        "test: exercise PR toast",
-                    )]))),
+                    data: ProjectPrData::Loading(PriorPullRequestData::LastKnown(test_pr_info(
+                        vec![test_pull_request_info(1, "test: exercise PR toast")],
+                    ))),
                 },
             );
             assert!(

@@ -14,6 +14,9 @@ use crate::project::NonRustProject;
 use crate::project::PinnedCommit;
 use crate::project::ProjectName;
 use crate::project::RepoInfo;
+use crate::project::RootLintOwnerLookup;
+use crate::project::RootRustInfoLookup;
+use crate::project::RootVendoredPathLookup;
 use crate::project::Submodule;
 use crate::project::SubmoduleRepoEnrichment;
 use crate::project::SubmoduleTrackingBranch;
@@ -212,21 +215,36 @@ fn index_routes_linked_members_vendored_and_submodules_mutably() {
         list.rust_info_at_path(Path::new(paths[3]))
             .expect("member rust info"),
         list.iter()
-            .find_map(|entry| entry.root_item.rust_info_at_path(Path::new(paths[3])))
+            .find_map(
+                |entry| match entry.root_item.rust_info_at_path(Path::new(paths[3])) {
+                    RootRustInfoLookup::Found(value) => Some(value),
+                    RootRustInfoLookup::NoRustInformationAtPath => None,
+                }
+            )
             .expect("linear rust info")
     ));
     assert!(std::ptr::eq(
         list.vendored_at_path(Path::new(paths[1]))
             .expect("vendored info"),
         list.iter()
-            .find_map(|entry| entry.root_item.vendored_at_path(Path::new(paths[1])))
+            .find_map(
+                |entry| match entry.root_item.vendored_at_path(Path::new(paths[1])) {
+                    RootVendoredPathLookup::Found(value) => Some(value),
+                    RootVendoredPathLookup::NoVendoredPackageAtPath => None,
+                }
+            )
             .expect("linear vendored info")
     ));
     assert!(std::ptr::eq(
         list.lint_at_path(Path::new(paths[3]))
             .expect("workspace lint"),
         list.iter()
-            .find_map(|entry| entry.root_item.lint_at_path(Path::new(paths[3])))
+            .find_map(
+                |entry| match entry.root_item.lint_at_path(Path::new(paths[3])) {
+                    RootLintOwnerLookup::Found(value) => Some(value),
+                    RootLintOwnerLookup::NoEligibleLintOwner => None,
+                }
+            )
             .expect("linear lint")
     ));
     assert!(matches!(list.at_path(Path::new("/unknown")), UnknownPath));

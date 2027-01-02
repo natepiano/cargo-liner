@@ -338,6 +338,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
+    use std::time::UNIX_EPOCH;
 
     use tempfile::tempdir;
 
@@ -354,6 +355,7 @@ mod tests {
     use crate::ids::WorktreeKind;
     use crate::ledger::ResolvedCheckout;
     use crate::ledger::constants::LOCK_FILE_NAME;
+    use crate::ledger::test_support::REGISTRATION_TIME;
 
     #[test]
     fn a_read_only_ledger_keeps_the_git_file_answers() -> std::io::Result<()> {
@@ -525,7 +527,7 @@ mod tests {
         fs::write(administrative_directory.join("commondir"), "../..\n").expect("write commondir");
         fs::File::open(administrative_directory.join("commondir"))
             .expect("open the new registration")
-            .set_modified(std::time::UNIX_EPOCH)
+            .set_modified(UNIX_EPOCH + REGISTRATION_TIME)
             .expect("give the registration a distinct time");
         // Resume the locked creation with the mark that the caller saw before the wait.
         assert!(create_after_wait(&context, mark).is_err());
