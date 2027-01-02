@@ -15,6 +15,8 @@ use rustix::time::Timespec;
 use rustix::time::clock_gettime;
 use serde::Serialize;
 
+use crate::record_times::NamedStep;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ClockRole {
     Observer,
@@ -207,7 +209,12 @@ pub(crate) fn report() -> String {
     })
 }
 
-pub(crate) struct ResumeStep(GateStep);
+pub(crate) struct ResumeStep(GateStep, NamedStep);
+
+enum ClockSwitch {
+    Inactive,
+    Active { parent: GateStep, start: Instant },
+}
 
 impl GateStep {
     const GATE: [Self; 11] = [
@@ -231,21 +238,41 @@ impl GateStep {
         }
     }
 
-    pub(crate) fn enter(self) -> Option<ResumeStep> { self.switch().map(ResumeStep) }
+    pub(crate) fn enter(self) -> Option<ResumeStep> {
+        match self.switch() {
+            ClockSwitch::Inactive => None,
+            ClockSwitch::Active { parent, start } => {
+                Some(ResumeStep(parent, NamedStep::start(start)))
+            },
+        }
+    }
 
-    fn switch(self) -> Option<Self> {
+    fn switch(self) -> ClockSwitch {
         match ROLE.get() {
-            ClockRole::Observer | ClockRole::GatePreparation => return None,
-            ClockRole::Gate if !Self::GATE.contains(&self.report_step()) => return None,
+            ClockRole::Observer | ClockRole::GatePreparation => return ClockSwitch::Inactive,
+            ClockRole::Gate if !Self::GATE.contains(&self.report_step()) => {
+                return ClockSwitch::Inactive;
+            },
             ClockRole::Gate | ClockRole::Command => {},
         }
-        let mut timing = TIMING.get()?.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(timing.switch(self, Reading::now()))
+        let Some(clock) = TIMING.get() else {
+            return ClockSwitch::Inactive;
+        };
+        let mut timing = clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Reading::now();
+        ClockSwitch::Active {
+            parent: timing.switch(self, now),
+            start:  now.wall,
+        }
     }
 }
 
 impl Drop for ResumeStep {
-    fn drop(&mut self) { let _ = self.0.switch(); }
+    fn drop(&mut self) {
+        if let ClockSwitch::Active { start: end, .. } = self.0.switch() {
+            self.1.finish(end);
+        }
+    }
 }
 
 #[cfg(test)]

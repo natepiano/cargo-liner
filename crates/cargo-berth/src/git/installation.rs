@@ -16,6 +16,7 @@ use super::child::ChildProcess;
 use super::command;
 use super::constants::GIT_BINARY;
 use super::constants::GIT_COMMAND_DEADLINE;
+use crate::holder_times::LockSite;
 
 static INSTALLATION_CONFIGURATION: OnceLock<GitInstallationConfiguration> = OnceLock::new();
 
@@ -34,33 +35,34 @@ enum InstallationScope {
 
 /// Supply the same installation file gix discovers, without its unbounded subprocess.
 pub(super) fn open_options() -> io::Result<Options> {
-    command::with_spawn_lock(|| {
-        if INSTALLATION_CONFIGURATION.get().is_none() {
-            let configuration = discover()?;
-            let _ = INSTALLATION_CONFIGURATION.set(configuration);
-        }
-        let configuration = INSTALLATION_CONFIGURATION.get().ok_or_else(|| {
-            io::Error::other("Cannot read the installation configuration from git config at /")
-        })?;
-        let mut permissions = gix::open::Permissions::default();
-        let mut options = gix::open::Options::default().strict_config(true);
-        if let GitInstallationConfiguration::File { path, scope } = configuration {
-            permissions.config.git_binary = true;
-            let path = match scope {
-                InstallationScope::System => std::env::var_os("GIT_CONFIG_SYSTEM")
-                    .map_or_else(|| path.clone(), PathBuf::from),
-                InstallationScope::Other => path.clone(),
-            };
-            options = options.git_installation_config_path(path);
-        }
-        Ok(options.permissions(permissions))
-    })
-    .map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("Cannot acquire the spawn lock for git config at /: {error}"),
-        )
-    })?
+    LockSite::Setup
+        .run(|| {
+            if INSTALLATION_CONFIGURATION.get().is_none() {
+                let configuration = discover()?;
+                let _ = INSTALLATION_CONFIGURATION.set(configuration);
+            }
+            let configuration = INSTALLATION_CONFIGURATION.get().ok_or_else(|| {
+                io::Error::other("Cannot read the installation configuration from git config at /")
+            })?;
+            let mut permissions = gix::open::Permissions::default();
+            let mut options = gix::open::Options::default().strict_config(true);
+            if let GitInstallationConfiguration::File { path, scope } = configuration {
+                permissions.config.git_binary = true;
+                let path = match scope {
+                    InstallationScope::System => std::env::var_os("GIT_CONFIG_SYSTEM")
+                        .map_or_else(|| path.clone(), PathBuf::from),
+                    InstallationScope::Other => path.clone(),
+                };
+                options = options.git_installation_config_path(path);
+            }
+            Ok(options.permissions(permissions))
+        })
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Cannot acquire the spawn lock for git config at /: {error}"),
+            )
+        })?
 }
 
 fn discover() -> io::Result<GitInstallationConfiguration> {

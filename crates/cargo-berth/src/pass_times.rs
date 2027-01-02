@@ -12,6 +12,8 @@ use serde::Serialize;
 use crate::edge::TargetObservation;
 use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
+use crate::holder_times::HolderReads;
+use crate::holder_times::ReaderTime;
 use crate::ids::GitObjectId;
 use crate::ledger::FullRefName;
 use crate::ledger::IntegrationTarget;
@@ -21,14 +23,17 @@ static TIMES: OnceLock<Mutex<PassTimes>> = OnceLock::new();
 #[derive(Default)]
 pub(crate) struct PassTimes {
     passes:       Vec<Pass>,
+    holder_reads: Vec<HolderReads>,
     remote_reads: Vec<RemoteRead>,
 }
 
 #[derive(Default, Serialize)]
 pub(crate) struct PassSnapshot {
-    passes:       Vec<RecordedPass>,
+    passes:                  Vec<RecordedPass>,
+    #[serde(skip)]
+    pub(crate) holder_reads: Vec<HolderReads>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    remote_reads: Vec<RemoteRead>,
+    remote_reads:            Vec<RemoteRead>,
 }
 
 impl PassTimes {
@@ -46,8 +51,39 @@ impl PassTimes {
             PassSnapshot {
                 passes:       times.passes.iter().map(|pass| pass.record(now)).collect(),
                 remote_reads: times.remote_reads.clone(),
+                holder_reads: times
+                    .holder_reads
+                    .iter()
+                    .filter(|reads| {
+                        matches!(times.passes[reads.pass].state, PassState::Complete(_))
+                    })
+                    .cloned()
+                    .collect(),
             }
         })
+    }
+
+    pub(crate) fn record_holders(reads: ReaderTime) {
+        if let ReaderTime::Complete(totals) = reads
+            && let Some(mut times) = Self::lock()
+            && let Some(index) = times
+                .passes
+                .iter()
+                .rposition(|pass| matches!(pass.state, PassState::Running(_)))
+        {
+            if let Some(previous) = times
+                .holder_reads
+                .last_mut()
+                .filter(|last| last.pass == index)
+            {
+                previous.totals.add(&totals);
+            } else {
+                times.holder_reads.push(HolderReads {
+                    pass: index,
+                    totals,
+                });
+            }
+        }
     }
 
     pub(crate) fn failed_read() {
