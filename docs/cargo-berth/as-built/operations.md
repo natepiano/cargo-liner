@@ -1051,6 +1051,14 @@ cargo-berth reports the path and cannot work on this disk.
 On Linux, programs cannot set the birth time or preserve it on a new file.
 On macOS, programs can set it. A clone or a `ditto` copy can preserve it.
 A false match also requires the same inode number.
+On macOS, a modification time of `commondir` before its birth time also moves the birth time. Git does not set such a time.
+If a person sets it, no working file or commit is lost.
+
+- If the new birth time is after the start of 1970 UTC, a checkout without a matching entry or Git identity gets a new identity.
+  The board can show the `holder_without_checkout` alert for its open reservation.
+  Use the recovery steps under “Repository copies” in that checkout.
+- If the new birth time is at or before the start of 1970 UTC, cargo-berth reports “No birth time” for the file.
+  Save the text of `commondir`, remove the file and create it again with the same text. Then continue as above.
 
 The reader checks the registration, then Git, then the entry, then Git again.
 It checks the registration again before it accepts a Git identity.
