@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use tempfile::tempdir;
@@ -13,6 +14,9 @@ use crate::git;
 use crate::git::CommandDeadlineExt as _;
 use crate::ids::EventId;
 use crate::ids::GitObjectId;
+
+// macOS moves the birth time back to an earlier modification time. Use 2100.
+pub(super) const REGISTRATION_TIME: Duration = Duration::from_hours(1_139_568);
 
 /// Initialize an empty git repository in a temporary directory.
 pub(crate) fn scratch_repository() -> TempDir {

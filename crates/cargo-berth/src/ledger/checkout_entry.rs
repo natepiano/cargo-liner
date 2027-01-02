@@ -1428,6 +1428,7 @@ mod tests {
     use crate::ledger::publication::sync_tests::MarkerStep;
     use crate::ledger::publication::sync_tests::SyncStep;
     use crate::ledger::test_support;
+    use crate::ledger::test_support::REGISTRATION_TIME;
     use crate::reservation::ReleaseDisposition;
 
     #[test]
@@ -1608,7 +1609,7 @@ mod tests {
             fs::create_dir_all(&directory)?;
             let path = directory.join("commondir");
             fs::write(&path, "../..")?;
-            File::open(&path)?.set_modified(UNIX_EPOCH)?;
+            File::open(&path)?.set_modified(UNIX_EPOCH + REGISTRATION_TIME)?;
             let lane = common.join(name);
             fs::create_dir(&lane)?;
             fs::write(
@@ -2026,7 +2027,7 @@ mod tests {
             fs::create_dir_all(&directory)?;
             let path = directory.join("commondir");
             fs::write(&path, "../..")?;
-            File::open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
+            File::open(&path)?.set_modified(UNIX_EPOCH + REGISTRATION_TIME)?;
             let lane = common.join(name);
             fs::create_dir(&lane)?;
             fs::write(
