@@ -115,7 +115,10 @@ impl CaptureRoots {
     }
 
     /// Refresh discovery every scan so an account's first run appears immediately.
-    pub(super) fn discover(&self, users: &Users) -> Vec<AccountCaptureDirectory> {
+    pub(super) fn discover(
+        &self,
+        name: impl Fn(RootOwner) -> AccountName,
+    ) -> Vec<AccountCaptureDirectory> {
         let accounts = match &self.parent {
             CaptureParent::Shared(parent) => self.discover_accounts(parent),
             #[cfg(test)]
@@ -123,7 +126,7 @@ impl CaptureRoots {
         };
         accounts
             .into_iter()
-            .map(|root| AccountCaptureDirectory::inspect(root, users))
+            .map(|root| AccountCaptureDirectory::inspect(root, &name))
             .collect()
     }
 
@@ -207,9 +210,9 @@ pub(crate) enum RootReadStatus {
 
 impl AccountCaptureDirectory {
     /// Inspect the final component without following links before reading captures.
-    fn inspect(root: CaptureRoot, users: &Users) -> Self {
+    fn inspect(root: CaptureRoot, name: &impl Fn(RootOwner) -> AccountName) -> Self {
         let mut status = Self {
-            account: AccountName::resolve(RootOwner::Uid(root.uid), users),
+            account: name(RootOwner::Uid(root.uid)),
             root,
             owner: RootOwner::Unavailable,
             state: RootReadStatus::Readable,
@@ -229,7 +232,7 @@ impl AccountCaptureDirectory {
                 status.owner = RootOwner::Uid(metadata.uid());
                 if metadata.uid() != status.root.uid {
                     status.state = RootReadStatus::ForeignOwned {
-                        owner: AccountName::resolve(status.owner, users),
+                        owner: name(status.owner),
                     };
                 }
             },
@@ -274,7 +277,7 @@ mod tests {
         fs::create_dir(actual.join("not-an-account")).unwrap();
         fs::create_dir(actual.join("0123")).unwrap();
         symlink(actual.join("123"), actual.join("456")).unwrap();
-        let accounts = roots.discover(&sysinfo::Users::new());
+        let accounts = roots.discover(|_| AccountName::Unavailable);
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].root.uid, 123);
     }

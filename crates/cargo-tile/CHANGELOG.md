@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- On macOS, scans use less CPU time: cargo-tile keeps the account names and does not read all accounts in each scan.
 - Shim version 4 uses native capture setup to reduce the cost of each cargo call.
 
 ### Removed

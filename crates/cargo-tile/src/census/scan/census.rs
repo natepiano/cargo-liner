@@ -252,7 +252,7 @@ pub(in crate::census) struct Census {
     pub(super) memory:                   HashMap<Pid, u64>,
     /// Own accumulated task time is the available counter on Darwin.
     pub(super) accumulated:              HashMap<Pid, Duration>,
-    /// Owners of retained invocations, named from this scan's account table.
+    /// The worker names the owners of retained invocations.
     pub(super) owners:                   HashMap<Pid, ProcessOwner>,
     /// Fixture rows enter group assembly without a process-row measurement.
     #[cfg(test)]
@@ -338,7 +338,7 @@ impl Census {
             .iter()
             .filter_map(|&pid| {
                 let process = records.process(pid)?;
-                Some((pid, ProcessOwner::observe(process.uid, capture)))
+                Some((pid, ProcessOwner::observe(process.uid)))
             })
             .collect();
     }

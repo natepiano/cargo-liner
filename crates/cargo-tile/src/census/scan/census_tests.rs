@@ -824,7 +824,7 @@ fn an_uncaptured_row_names_its_process_owner_on_the_worker() {
         );
     }
     assert_eq!(
-        capture.account_name(uid),
+        Capture::account_name(uid),
         AccountName::resolve(RootOwner::Uid(uid), &Users::new_with_refreshed_list())
     );
 }
